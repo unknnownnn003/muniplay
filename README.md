@@ -2,7 +2,7 @@
 
 High-precision CHUNITHM chart rendering and gameplay simulation engine, embeddable Web SDK (`<muni-player>`), and standalone interactive workbench.
 
-MuniPlay is built as a clean-room TypeScript implementation verified against primary arcade binary behavior and the full 7,065-chart official `.c2s` corpus, with zero runtime framework dependencies and zero bundled proprietary assets.
+MuniPlay is a TypeScript implementation targeting 1:1 arcade reproduction, verified against primary arcade runtime behavior and the full 7,065-chart official `.c2s` corpus, with zero runtime framework dependencies.
 
 ---
 
@@ -11,9 +11,9 @@ MuniPlay is built as a clean-room TypeScript implementation verified against pri
 | Package | Role | Runtime Dependencies |
 | :--- | :--- | :--- |
 | **`@muniplay/core`** (`packages/core`) | Headless parsers (`.c2s`, `.sus`, `.ugc` v8, `Music.xml`), IEEE-754 `float32` timing & `ProgJudge` engine, multi-timeline `SFL`/`SLP`/`SLA` & `DCM` scroll kinematics, 6 `JudgeTiming` presets, overlap `CUT`/`MINIMALIZE`/`FIX` & FIFO arbiter, exact 64-bit `1,010,000` scoring, non-uniform Clear Gauge, mirror involution, and deterministic replay verification. | None (`0` DOM / WebGL / WebAudio) |
-| **`@muniplay/renderer`** (`packages/renderer`) | Clean-room 120fps+ zero-GC WebGL2 3D perspective field renderer (exact right-handed `nf_gamecamera` optics, 9-slice beveled 3D notes, piecewise-linear ribbons with reverse-scroll winding flip, 16-color `ALD` Air-Crush rails, `FieldWall` 3D shutter, Layer 14 `FieldInfo`, 3D world-Z `JudgePos` popups) + `Canvas2DFallbackRenderer`. | `@muniplay/core` |
+| **`@muniplay/renderer`** (`packages/renderer`) | 120fps+ zero-GC WebGL2 3D perspective field renderer (exact right-handed `nf_gamecamera` optics, 9-slice beveled 3D notes, piecewise-linear ribbons with reverse-scroll winding flip, 16-color `ALD` Air-Crush rails, `FieldWall` 3D shutter, Layer 14 `FieldInfo`, 3D world-Z `JudgePos` popups) + `Canvas2DFallbackRenderer`. | `@muniplay/core` |
 | **`@muniplay/player`** (`packages/player`) | Embeddable imperative `MuniPlayer` controller, `<muni-player>` Shadow DOM Custom Element, 2nd-order PI `PllAudioClock`, 10 procedural WebAudio SE presets (`A..J`), and `InputHub` (multi-touch canvas, 16×2 capacitive slider + 6-IR touch deck, keyboard, Brokenithm WebSocket, WebHID, WebUSB, WebSerial). | `@muniplay/core`, `@muniplay/renderer` |
-| **`@muniplay/studio`** (`apps/studio`) | Standalone browser workbench with 3 authored clean-room showcase charts, deterministic stereo DSP music synthesizer, live Play Options inspector, multi-difficulty folder/file drag-and-drop loader, 2ms timing histogram analytics, and replay verifier. | Workspace packages only |
+| **`@muniplay/studio`** (`apps/studio`) | Standalone browser workbench with 3 built-in showcase charts, deterministic stereo DSP music synthesizer, live Play Options inspector, multi-difficulty folder/file drag-and-drop loader, 2ms timing histogram analytics, and replay verifier. | Workspace packages only |
 
 ---
 

@@ -21,17 +21,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Strictly forbid any proprietary arcade assets or dumps
+# Raw disk images & native executables
 *.exe
 *.dll
 *.vhd
-*.acb
-*.awb
-*.acf
-*.svo
-*.afb
-*.srd
-*.dds
-*.enc
-*.rfz
-*.emtbytes
