@@ -1,0 +1,961 @@
+import {
+  type ChartData,
+  type ChartFormat,
+  DEFAULT_PLAY_OPTIONS,
+  type FrameInputEvent,
+  type JudgeEvent,
+  type JudgeGrade,
+  type JudgeTickCategory,
+  type JudgeTimingSide,
+  MS_PER_FRAME,
+  type PlayOptions,
+  type ReplayData,
+  type ReplayVerificationResult,
+  SimulationEngine,
+  type SimulationMode,
+  type SimulationSnapshot,
+  type StepResult,
+  detectAndParseChart,
+  detectChartFormat,
+  normalizePlayOptions,
+} from '@muniplay/core';
+import {
+  AudioEngine,
+  type AudioSourceInput,
+  type PitchMode,
+  type PllDiagnostics,
+  type SePresetId,
+} from './audio/index.js';
+import {
+  CanvasPointerAdapter,
+  InputHub,
+  KeyboardAdapter,
+  type KeyboardBindingConfig,
+} from './input/index.js';
+import {
+  type AspectMode,
+  type FieldInfoMode,
+  type FieldRendererFactory,
+  type FieldRendererOptions,
+  type IFieldRenderer,
+  type RenderFrameState,
+  type RendererBackendType,
+  type RendererTelemetry,
+  createFieldRendererSync,
+} from './renderer-bridge.js';
+
+export type ChartSourceInput =
+  | ChartData
+  | string
+  | {
+      text: string;
+      filename?: string;
+      format?: ChartFormat;
+    };
+
+export type PlayerPlaybackState = 'idle' | 'ready' | 'playing' | 'paused' | 'ended';
+
+export interface JudgeHistoryEntry {
+  readonly tickId: number;
+  readonly noteId: number;
+  readonly frame: number;
+  readonly curMs: number;
+  readonly deltaFrames: number;
+  readonly deltaMs: number;
+  readonly grade: JudgeGrade;
+  readonly fastLate: JudgeTimingSide;
+  readonly noteKind: JudgeTickCategory;
+}
+
+export interface PlayerTelemetry {
+  readonly state: PlayerPlaybackState;
+  readonly mode: SimulationMode;
+  readonly fps: number;
+  readonly playbackRate: number;
+  readonly pitchMode: PitchMode;
+  readonly renderer: RendererTelemetry;
+  readonly clock: PllDiagnostics;
+}
+
+export interface MuniPlayerOptions {
+  backend?: RendererBackendType;
+  maxDpr?: number;
+  stagePalette?: number; // 0..9
+  aspectMode?: AspectMode;
+  mode?: SimulationMode;
+  playOptions?: Partial<PlayOptions>;
+  fieldInfoMode?: FieldInfoMode;
+  noteThickness?: number;
+  sePreset?: SePresetId;
+  playbackRate?: number;
+  pitchMode?: PitchMode;
+  bgmVolume?: number;
+  masterSeVolume?: number;
+  enableKeyboard?: boolean;
+  keyboardBindings?: Partial<KeyboardBindingConfig>;
+  enableCanvasPointer?: boolean;
+  /** Optional pre-created renderer instance (useful for custom backends or testing). */
+  renderer?: IFieldRenderer;
+  /** Optional custom renderer factory (e.g. `createFieldRenderer` from `@muniplay/renderer`). */
+  createRenderer?: FieldRendererFactory;
+}
+
+export interface MuniPlayerEventMap {
+  ready: { backend: 'webgl2' | 'canvas2d' };
+  load: { chart: ChartData };
+  play: { curMs: number };
+  pause: { curMs: number };
+  stop: undefined;
+  seek: { curMs: number };
+  ended: { snapshot: SimulationSnapshot };
+  judge: JudgeHistoryEntry;
+  snapshot: SimulationSnapshot;
+  optionschange: PlayOptions;
+  modechange: { mode: SimulationMode };
+  contextlost: undefined;
+  contextrestored: { backend: 'webgl2' | 'canvas2d' };
+  error: Error;
+}
+
+type EventHandler<T> = (payload: T) => void;
+
+const MAX_RECENT_JUDGES = 24;
+const RECENT_JUDGE_TTL_FRAMES = 32;
+
+function isChartDataObject(src: unknown): src is ChartData {
+  return (
+    typeof src === 'object' &&
+    src !== null &&
+    'header' in src &&
+    'judgeTicks' in src &&
+    Array.isArray((src as ChartData).judgeTicks)
+  );
+}
+
+function looksLikeChartUrl(str: string): boolean {
+  const trimmed = str.trim();
+  if (trimmed.includes('\n') || trimmed.includes('\r')) return false;
+  if (
+    /^(https?:\/\/|blob:|data:|\/|\.\.?\/)/i.test(trimmed) ||
+    /\.(c2s|sus|ugc)(\?.*)?$/i.test(trimmed)
+  ) {
+    return detectChartFormat(trimmed) === 'unknown' || /\.(c2s|sus|ugc)(\?.*)?$/i.test(trimmed);
+  }
+  return false;
+}
+
+function createEmptySnapshot(mode: SimulationMode): SimulationSnapshot {
+  return {
+    mode,
+    curFrame: 0,
+    curMs: 0,
+    score: 0,
+    ceilingScore: 1_010_000,
+    maxScore: 1_010_000,
+    combo: 0,
+    maxCombo: 0,
+    rank: 'D',
+    lamp: 'NONE',
+    gauge: 0,
+    cleared: false,
+    trackSkipped: false,
+    judgedCount: 0,
+    totalCount: 0,
+    counts: { jhv: 0, jcr: 0, jus: 0, atk: 0, mis: 0, fast: 0, late: 0 },
+    holdLoopActive: false,
+    slideLoopActive: false,
+    airHoldLoopActive: false,
+    finished: false,
+  };
+}
+
+/**
+ * Imperative, framework-free embeddable MuniPlay SDK player.
+ * Orchestrates `@muniplay/core` (`SimulationEngine`), `IFieldRenderer`,
+ * `AudioEngine` (`PllAudioClock` + `SynthSeBank`), and `InputHub`.
+ */
+export class MuniPlayer {
+  private readonly container: HTMLElement | null;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ownsCanvas: boolean;
+  private readonly rendererOptions: Omit<FieldRendererOptions, 'canvas'>;
+  private readonly rendererFactory?: FieldRendererFactory;
+
+  private renderer: IFieldRenderer;
+  private readonly audio: AudioEngine;
+  private readonly inputHub: InputHub;
+  private readonly pointerAdapter: CanvasPointerAdapter | null;
+  private readonly keyboardAdapter: KeyboardAdapter | null;
+
+  private resizeObserver: ResizeObserver | null = null;
+  private sim: SimulationEngine | null = null;
+  private baseChart: ChartData | null = null;
+  private mode: SimulationMode;
+  private playOptions: PlayOptions;
+  private stagePalette: number;
+  private fieldInfoMode: FieldInfoMode;
+  private noteThickness: number;
+  private state: PlayerPlaybackState = 'idle';
+
+  private rafId: number | null = null;
+  private lastRafPerfMs = 0;
+  private smoothedFps = 60;
+  private lastSnapshotEmitPerfMs = 0;
+  private playGeneration = 0;
+  private lastSteppedFrame = -120;
+  private contextLost = false;
+  private destroyed = false;
+
+  private readonly judgeHistory: JudgeHistoryEntry[] = [];
+  private readonly recentJudges: JudgeEvent[] = [];
+  private readonly listeners = new Map<keyof MuniPlayerEventMap, Set<EventHandler<unknown>>>();
+
+  // Reusable zero-GC render frame state
+  private readonly renderFrameScratch: RenderFrameState;
+
+  constructor(
+    containerOrCanvas: HTMLElement | HTMLCanvasElement,
+    options?: MuniPlayerOptions,
+  ) {
+    if (
+      typeof HTMLCanvasElement !== 'undefined' &&
+      containerOrCanvas instanceof HTMLCanvasElement
+    ) {
+      this.canvas = containerOrCanvas;
+      this.container = containerOrCanvas.parentElement;
+      this.ownsCanvas = false;
+    } else {
+      this.container = containerOrCanvas;
+      const doc = containerOrCanvas.ownerDocument ?? document;
+      const canvas = doc.createElement('canvas');
+      canvas.style.display = 'block';
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      containerOrCanvas.appendChild(canvas);
+      this.canvas = canvas;
+      this.ownsCanvas = true;
+    }
+
+    this.mode = options?.mode ?? 'play';
+    this.playOptions = normalizePlayOptions(options?.playOptions ?? DEFAULT_PLAY_OPTIONS);
+    this.stagePalette = Math.max(0, Math.min(9, Math.round(options?.stagePalette ?? 0)));
+    this.fieldInfoMode = options?.fieldInfoMode ?? 'COMBO';
+    this.noteThickness =
+      options?.noteThickness !== undefined && Number.isFinite(options.noteThickness)
+        ? Math.max(0.25, Math.min(3.0, options.noteThickness))
+        : 1.0;
+
+    this.rendererFactory = options?.createRenderer;
+    this.rendererOptions = {
+      backend: options?.backend ?? 'auto',
+      maxDpr: options?.maxDpr ?? 2,
+      stagePalette: this.stagePalette,
+      aspectMode: options?.aspectMode ?? 'locked-16-9',
+    };
+
+    this.renderer =
+      options?.renderer ??
+      createFieldRendererSync(
+        { canvas: this.canvas, ...this.rendererOptions },
+        this.rendererFactory,
+      );
+
+    this.audio = new AudioEngine({
+      sePreset: options?.sePreset ?? 'A',
+      playbackRate: options?.playbackRate ?? 1.0,
+      pitchMode: options?.pitchMode ?? 'varispeed',
+      bgmVolume: options?.bgmVolume ?? 0.85,
+      masterSeVolume: options?.masterSeVolume ?? 1.0,
+      onLoopWrap: (loopStartMs) => {
+        if (this.sim) {
+          this.sim.seek(loopStartMs / MS_PER_FRAME);
+          this.recentJudges.length = 0;
+        }
+      },
+    });
+
+    this.inputHub = new InputHub({
+      perfTimeToFrame: (ts) => this.audio.perfTimeToFrame(ts),
+    });
+
+    if (options?.enableCanvasPointer !== false) {
+      this.pointerAdapter = new CanvasPointerAdapter(this.canvas, this.inputHub, {
+        unprojectPointer: (nx, ny) => this.renderer.unprojectPointer(nx, ny),
+      });
+      this.pointerAdapter.attach();
+    } else {
+      this.pointerAdapter = null;
+    }
+
+    if (options?.enableKeyboard !== false) {
+      this.keyboardAdapter = new KeyboardAdapter(this.inputHub, {
+        bindings: options?.keyboardBindings,
+      });
+      this.keyboardAdapter.attach();
+    } else {
+      this.keyboardAdapter = null;
+    }
+
+    this.renderFrameScratch = {
+      curFrame: 0,
+      curMs: 0,
+      options: this.playOptions,
+      snapshot: createEmptySnapshot(this.mode),
+      recentJudges: this.recentJudges,
+      input: this.inputHub.getVisualState(),
+      stagePalette: this.stagePalette,
+      fieldInfoMode: this.fieldInfoMode,
+      noteThickness: this.noteThickness,
+    };
+
+    this.canvas.addEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
+
+    this.setupResizeObserver();
+    this.resize();
+    this.emit('ready', { backend: this.renderer.backend });
+  }
+
+  /** Loads a chart (URL, raw `.c2s`/`.sus`/`.ugc` text, or parsed `ChartData`) and optional BGM. */
+  async load(
+    chartSourceOrIR: ChartSourceInput,
+    bgm?: AudioSourceInput | null,
+  ): Promise<ChartData> {
+    this.assertNotDestroyed();
+    this.pause();
+
+    try {
+      let chart: ChartData;
+      if (isChartDataObject(chartSourceOrIR)) {
+        chart = chartSourceOrIR;
+      } else if (typeof chartSourceOrIR === 'string') {
+        if (looksLikeChartUrl(chartSourceOrIR)) {
+          const resp = await fetch(chartSourceOrIR);
+          if (!resp.ok) {
+            throw new Error(`Failed to fetch chart from "${chartSourceOrIR}": ${resp.status}`);
+          }
+          const text = await resp.text();
+          chart = detectAndParseChart(text, {
+            filename: chartSourceOrIR,
+            susAirDownDirMode: this.playOptions.susAirDownDirMode,
+          });
+        } else {
+          chart = detectAndParseChart(chartSourceOrIR, {
+            susAirDownDirMode: this.playOptions.susAirDownDirMode,
+          });
+        }
+      } else {
+        chart = detectAndParseChart(chartSourceOrIR.text, {
+          filename: chartSourceOrIR.filename,
+          format: chartSourceOrIR.format,
+          susAirDownDirMode: this.playOptions.susAirDownDirMode,
+        });
+      }
+
+      if (bgm !== undefined) {
+        await this.audio.loadBgm(bgm);
+      }
+
+      this.baseChart = chart;
+      this.sim = new SimulationEngine(chart, {
+        mode: this.mode,
+        playOptions: this.playOptions,
+      });
+      this.judgeHistory.length = 0;
+      this.recentJudges.length = 0;
+      this.lastSteppedFrame = -120;
+      this.playGeneration++;
+
+      this.renderer.setChart(this.sim.getChart());
+      this.audio.setMusicOffsetMs(chart.header.waveOffsetMs ?? 0);
+      this.audio.stop();
+      this.state = 'ready';
+      this.renderCurrentFrame(0);
+      this.emit('load', { chart: this.sim.getChart() });
+      this.emit('snapshot', this.sim.getSnapshot());
+      return this.sim.getChart();
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.emit('error', error);
+      throw error;
+    }
+  }
+
+  async play(): Promise<void> {
+    this.assertNotDestroyed();
+    if (!this.sim) return;
+
+    const gen = ++this.playGeneration;
+    if (this.state === 'ended') {
+      this.sim.reset();
+      this.judgeHistory.length = 0;
+      this.recentJudges.length = 0;
+      this.lastSteppedFrame = -120;
+      await this.audio.play(0);
+    } else {
+      await this.audio.play();
+    }
+
+    if (this.destroyed || gen !== this.playGeneration) return;
+
+    this.state = 'playing';
+    this.startLoop();
+    this.emit('play', { curMs: this.audio.getMediaMs() });
+  }
+
+  pause(): void {
+    if (this.destroyed) return;
+    this.playGeneration++;
+    if (this.state !== 'playing') return;
+    const curMs = this.audio.pause();
+    this.stopLoop();
+    this.inputHub.releaseAll();
+    this.state = 'paused';
+    this.renderCurrentFrame(curMs);
+    this.emit('pause', { curMs });
+  }
+
+  stop(): void {
+    if (this.destroyed) return;
+    this.playGeneration++;
+    this.stopLoop();
+    this.audio.stop();
+    this.inputHub.releaseAll();
+    if (this.sim) {
+      this.sim.reset();
+      this.state = 'ready';
+    } else {
+      this.state = 'idle';
+    }
+    this.judgeHistory.length = 0;
+    this.recentJudges.length = 0;
+    this.lastSteppedFrame = -120;
+    this.renderCurrentFrame(0);
+    if (this.sim) {
+      this.emit('snapshot', this.sim.getSnapshot());
+    }
+    this.emit('stop', undefined);
+  }
+
+  seek(ms: number): void {
+    this.assertNotDestroyed();
+    const targetMs = Number.isFinite(ms) ? ms : 0;
+    this.audio.seek(targetMs);
+    if (this.sim) {
+      const targetFrame = targetMs / MS_PER_FRAME;
+      this.sim.seek(targetFrame);
+      this.lastSteppedFrame = targetFrame;
+      this.recentJudges.length = 0;
+      if (this.state === 'ended') {
+        this.state = 'paused';
+      }
+    }
+    this.renderCurrentFrame(targetMs);
+    if (this.sim) {
+      this.emit('snapshot', this.sim.getSnapshot());
+    }
+    this.emit('seek', { curMs: targetMs });
+  }
+
+  setMode(mode: SimulationMode, replay?: ReplayData): void {
+    this.assertNotDestroyed();
+    this.mode = mode;
+    if (this.sim) {
+      this.sim.setMode(mode, replay);
+      if (mode === 'replay' && replay) {
+        this.playOptions = normalizePlayOptions(replay.options);
+      }
+      this.renderer.setChart(this.sim.getChart());
+      this.judgeHistory.length = 0;
+      this.recentJudges.length = 0;
+      if (this.state === 'playing' || this.state === 'paused') {
+        const curMs = this.audio.getMediaMs();
+        this.sim.seek(curMs / MS_PER_FRAME);
+      }
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+    this.emit('modechange', { mode });
+  }
+
+  setPlayOptions(partial: Partial<PlayOptions>): void {
+    this.assertNotDestroyed();
+    const prevMirror = this.playOptions.mirror;
+    this.playOptions = normalizePlayOptions({ ...this.playOptions, ...partial });
+    if (this.sim) {
+      this.sim.updateOptions(this.playOptions);
+      if (this.playOptions.mirror !== prevMirror) {
+        this.renderer.setChart(this.sim.getChart());
+      }
+    }
+    this.renderFrameScratch.options = this.playOptions;
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+    this.emit('optionschange', { ...this.playOptions });
+  }
+
+  getPlayOptions(): PlayOptions {
+    return { ...this.playOptions };
+  }
+
+  setPlaybackRate(rate: number): void {
+    this.assertNotDestroyed();
+    this.audio.setPlaybackRate(rate);
+  }
+
+  setPitchMode(mode: PitchMode): void {
+    this.assertNotDestroyed();
+    this.audio.setPitchMode(mode);
+  }
+
+  setLoopRange(startMs: number | null, endMs: number | null): void {
+    this.assertNotDestroyed();
+    this.audio.setLoopRange(startMs, endMs);
+  }
+
+  setStagePalette(id: number): void {
+    this.assertNotDestroyed();
+    this.stagePalette = Math.max(0, Math.min(9, Math.round(id)));
+    this.renderFrameScratch.stagePalette = this.stagePalette;
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  setFieldInfoMode(mode: FieldInfoMode): void {
+    this.assertNotDestroyed();
+    this.fieldInfoMode = mode;
+    this.renderFrameScratch.fieldInfoMode = mode;
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  setNoteThickness(thickness: number): void {
+    this.assertNotDestroyed();
+    if (!Number.isFinite(thickness)) return;
+    this.noteThickness = Math.max(0.25, Math.min(3.0, thickness));
+    this.renderFrameScratch.noteThickness = this.noteThickness;
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  async setSePreset(preset: SePresetId): Promise<void> {
+    this.assertNotDestroyed();
+    await this.audio.setSePreset(preset);
+  }
+
+  exportReplay(): ReplayData | null {
+    return this.sim ? this.sim.exportReplay() : null;
+  }
+
+  /**
+   * Verifies a `ReplayData` deterministically against the unmirrored base chart
+   * (avoiding double-mirroring when `playOptions.mirror === true`).
+   */
+  verifyReplay(replay: ReplayData): ReplayVerificationResult | null {
+    return this.sim ? this.sim.verifyReplay(replay) : null;
+  }
+
+  getSnapshot(): SimulationSnapshot | null {
+    return this.sim ? this.sim.getSnapshot() : null;
+  }
+
+  getTelemetry(): PlayerTelemetry {
+    return {
+      state: this.state,
+      mode: this.mode,
+      fps: this.smoothedFps,
+      playbackRate: this.audio.getPlaybackRate(),
+      pitchMode: this.audio.getPitchMode(),
+      renderer: this.renderer.getTelemetry(),
+      clock: this.audio.getDiagnostics(),
+    };
+  }
+
+  getJudgeHistory(): readonly JudgeHistoryEntry[] {
+    return this.judgeHistory;
+  }
+
+  getState(): PlayerPlaybackState {
+    return this.state;
+  }
+
+  getMode(): SimulationMode {
+    return this.mode;
+  }
+
+  getChart(): ChartData | null {
+    return this.sim ? this.sim.getChart() : this.baseChart;
+  }
+
+  getInputHub(): InputHub {
+    return this.inputHub;
+  }
+
+  getAudioEngine(): AudioEngine {
+    return this.audio;
+  }
+
+  getRenderer(): IFieldRenderer {
+    return this.renderer;
+  }
+
+  getCanvas(): HTMLCanvasElement {
+    return this.canvas;
+  }
+
+  getKeyboardAdapter(): KeyboardAdapter | null {
+    return this.keyboardAdapter;
+  }
+
+  getSimulationEngine(): SimulationEngine | null {
+    return this.sim;
+  }
+
+  getFieldInfoMode(): FieldInfoMode {
+    return this.fieldInfoMode;
+  }
+
+  getStagePalette(): number {
+    return this.stagePalette;
+  }
+
+  getNoteThickness(): number {
+    return this.noteThickness;
+  }
+
+  /**
+   * Advances simulation deterministically to `curFrame` (with optional `input`),
+   * processing judge events and optionally rendering the WebGL2/Canvas2D frame.
+   */
+  stepFrame(curFrame: number, input?: FrameInputEvent, render = true): StepResult | null {
+    this.assertNotDestroyed();
+    if (!this.sim) return null;
+    const res = this.sim.step(curFrame, input);
+    this.lastSteppedFrame = curFrame;
+    this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
+    this.pruneRecentJudges(curFrame);
+    const curMs = curFrame * MS_PER_FRAME;
+    if (this.state !== 'playing') {
+      this.audio.seek(Math.max(0, curMs));
+    }
+    if (render) {
+      this.renderCurrentFrame(curMs);
+    }
+    this.emit('snapshot', res.snapshot);
+    return res;
+  }
+
+  /** Forces an immediate frame render at `curMs` (defaults to current audio clock time). */
+  renderNow(curMs?: number): void {
+    this.assertNotDestroyed();
+    this.renderCurrentFrame(curMs ?? this.audio.getMediaMs());
+  }
+
+  /**
+   * Swaps the active renderer dynamically (e.g. upgrading from fallback to `@muniplay/renderer`).
+   */
+  setRenderer(nextRenderer: IFieldRenderer): void {
+    if (this.destroyed) return;
+    const prev = this.renderer;
+    this.renderer = nextRenderer;
+    this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
+    if (this.sim) {
+      this.renderer.setChart(this.sim.getChart());
+    }
+    this.resize();
+    this.renderCurrentFrame(this.audio.getMediaMs());
+    if (prev !== nextRenderer) {
+      prev.dispose();
+    }
+  }
+
+  resize(widthCssPx?: number, heightCssPx?: number, dpr?: number): void {
+    if (this.destroyed || this.contextLost) return;
+    const target = this.container ?? this.canvas;
+    const rect = target.getBoundingClientRect?.();
+    const w = widthCssPx ?? (rect && rect.width > 0 ? rect.width : this.canvas.clientWidth || 640);
+    const h = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight || 360);
+    const ratio =
+      dpr ?? (typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1);
+    this.renderer.resize(w, h, ratio);
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  on<K extends keyof MuniPlayerEventMap>(
+    event: K,
+    fn: EventHandler<MuniPlayerEventMap[K]>,
+  ): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(fn as EventHandler<unknown>);
+    return () => this.off(event, fn);
+  }
+
+  off<K extends keyof MuniPlayerEventMap>(
+    event: K,
+    fn: EventHandler<MuniPlayerEventMap[K]>,
+  ): void {
+    this.listeners.get(event)?.delete(fn as EventHandler<unknown>);
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.stopLoop();
+
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
+
+    this.pointerAdapter?.dispose();
+    this.keyboardAdapter?.dispose();
+    this.inputHub.releaseAll();
+    this.audio.dispose();
+    this.renderer.dispose();
+
+    if (this.ownsCanvas && this.canvas.parentElement) {
+      this.canvas.parentElement.removeChild(this.canvas);
+    }
+
+    this.listeners.clear();
+    this.sim = null;
+    this.baseChart = null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Frame Loop & Context Recovery
+  // ---------------------------------------------------------------------------
+
+  private startLoop(): void {
+    if (this.rafId !== null || typeof requestAnimationFrame !== 'function') return;
+    this.lastRafPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.rafId = requestAnimationFrame(this.tickFrame);
+  }
+
+  private stopLoop(): void {
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = null;
+  }
+
+  private readonly tickFrame = (nowPerfMs: number): void => {
+    this.rafId = null;
+    if (this.destroyed || this.state !== 'playing') return;
+
+    const dt = nowPerfMs - this.lastRafPerfMs;
+    this.lastRafPerfMs = nowPerfMs;
+    if (dt > 0.5 && dt < 250) {
+      const instFps = 1000 / dt;
+      this.smoothedFps = this.smoothedFps * 0.9 + instFps * 0.1;
+    }
+
+    const curMs = this.audio.update(nowPerfMs);
+    const curFrame = curMs / MS_PER_FRAME;
+
+    if (this.sim) {
+      // Drain sub-frame timestamped events in play mode, then step steady-state curFrame
+      if (this.mode === 'play') {
+        const queued = this.inputHub.drainEvents(curFrame);
+        for (let i = 0; i < queued.length; i++) {
+          const ev = queued[i];
+          const clampedFrame = Math.max(this.lastSteppedFrame, Math.min(curFrame, ev.frame));
+          const subRes = this.sim.step(clampedFrame, ev);
+          this.lastSteppedFrame = clampedFrame;
+          this.handleStepResult(subRes.judgeEvents, subRes.seEvents, clampedFrame);
+        }
+        const frameInput = this.inputHub.sampleCurrentState(curFrame);
+        const res = this.sim.step(curFrame, frameInput);
+        this.lastSteppedFrame = curFrame;
+        this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
+        this.audio.updateLoopVoices(
+          res.snapshot.holdLoopActive,
+          res.snapshot.slideLoopActive,
+          this.playOptions,
+          res.snapshot.airHoldLoopActive,
+        );
+      } else {
+        const res = this.sim.step(curFrame);
+        this.lastSteppedFrame = curFrame;
+        this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
+        this.audio.updateLoopVoices(
+          res.snapshot.holdLoopActive,
+          res.snapshot.slideLoopActive,
+          this.playOptions,
+          res.snapshot.airHoldLoopActive,
+        );
+      }
+
+      // Prune expired recent judge popups
+      this.pruneRecentJudges(curFrame);
+      this.renderCurrentFrame(curMs);
+
+      if (nowPerfMs - this.lastSnapshotEmitPerfMs >= 50) {
+        this.lastSnapshotEmitPerfMs = nowPerfMs;
+        this.emit('snapshot', this.sim.getSnapshot());
+      }
+
+      const snap = this.sim.getSnapshot();
+      const chartEndMs = Math.max(
+        this.sim.getChart().finalMsec + 1500,
+        this.audio.getDurationMs(),
+      );
+      if (snap.finished && !this.audio.getLoopRange() && curMs >= chartEndMs) {
+        this.audio.pause();
+        this.state = 'ended';
+        this.emit('snapshot', snap);
+        this.emit('ended', { snapshot: snap });
+        return;
+      }
+    } else {
+      this.renderCurrentFrame(curMs);
+    }
+
+    if (this.state === 'playing' && !this.destroyed) {
+      this.rafId = requestAnimationFrame(this.tickFrame);
+    }
+  };
+
+  private handleStepResult(
+    judgeEvents: readonly JudgeEvent[],
+    seEvents: readonly import('@muniplay/core').SeEvent[],
+    curFrame: number,
+  ): void {
+    if (seEvents.length > 0) {
+      this.audio.playSeEvents(seEvents, this.playOptions);
+    }
+
+    for (let i = 0; i < judgeEvents.length; i++) {
+      const je = judgeEvents[i];
+      // Clone since SimulationEngine pools JudgeEvent objects across steps
+      const cloned: JudgeEvent = { ...je };
+      this.recentJudges.push(cloned);
+      if (this.recentJudges.length > MAX_RECENT_JUDGES) {
+        this.recentJudges.shift();
+      }
+
+      const entry: JudgeHistoryEntry = {
+        tickId: je.tickId,
+        noteId: je.noteId,
+        frame: je.frame,
+        curMs: curFrame * MS_PER_FRAME,
+        deltaFrames: je.deltaFrame,
+        deltaMs: je.deltaFrame * MS_PER_FRAME,
+        grade: je.grade,
+        fastLate: je.timingSide,
+        noteKind: je.category,
+      };
+      this.judgeHistory.push(entry);
+      this.emit('judge', entry);
+    }
+  }
+
+  private pruneRecentJudges(curFrame: number): void {
+    let drop = 0;
+    for (let i = 0; i < this.recentJudges.length; i++) {
+      if (curFrame - this.recentJudges[i].frame > RECENT_JUDGE_TTL_FRAMES) {
+        drop = i + 1;
+      } else {
+        break;
+      }
+    }
+    if (drop > 0) {
+      this.recentJudges.splice(0, drop);
+    }
+  }
+
+  private renderCurrentFrame(curMs: number): void {
+    if (this.contextLost || this.destroyed) return;
+    const f = this.renderFrameScratch;
+    f.curMs = curMs;
+    f.curFrame = curMs / MS_PER_FRAME;
+    f.options = this.playOptions;
+    f.snapshot = this.sim ? this.sim.getSnapshot() : createEmptySnapshot(this.mode);
+    f.input = this.inputHub.getVisualState();
+    f.stagePalette = this.stagePalette;
+    f.fieldInfoMode = this.fieldInfoMode;
+    f.noteThickness = this.noteThickness;
+    this.renderer.render(f);
+  }
+
+  private setupResizeObserver(): void {
+    if (typeof ResizeObserver === 'undefined') return;
+    const observeTarget = this.container ?? this.canvas;
+    this.resizeObserver = new ResizeObserver((entries) => {
+      if (this.destroyed) return;
+      for (let i = 0; i < entries.length; i++) {
+        const cr = entries[i].contentRect;
+        if (cr.width > 0 && cr.height > 0) {
+          this.resize(cr.width, cr.height);
+        }
+      }
+    });
+    this.resizeObserver.observe(observeTarget);
+  }
+
+  private readonly onContextLost = (ev: Event): void => {
+    ev.preventDefault();
+    this.contextLost = true;
+    this.emit('contextlost', undefined);
+  };
+
+  private readonly onContextRestored = (): void => {
+    if (this.destroyed) return;
+    this.contextLost = false;
+    try {
+      this.renderer.dispose();
+    } catch {
+      // ignore
+    }
+    this.renderer = createFieldRendererSync(
+      { canvas: this.canvas, ...this.rendererOptions },
+      this.rendererFactory,
+    );
+    this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
+    if (this.sim) {
+      this.renderer.setChart(this.sim.getChart());
+    }
+    this.resize();
+    this.renderCurrentFrame(this.audio.getMediaMs());
+    this.emit('contextrestored', { backend: this.renderer.backend });
+  };
+
+  private emit<K extends keyof MuniPlayerEventMap>(
+    event: K,
+    payload: MuniPlayerEventMap[K],
+  ): void {
+    const set = this.listeners.get(event);
+    if (!set || set.size === 0) return;
+    for (const fn of set) {
+      fn(payload);
+    }
+  }
+
+  private assertNotDestroyed(): void {
+    if (this.destroyed) {
+      throw new Error('MuniPlayer instance has been destroyed.');
+    }
+  }
+}
+
+/**
+ * Factory helper creating a `MuniPlayer` attached to a container `HTMLElement` or `HTMLCanvasElement`.
+ */
+export function createMuniPlayer(
+  containerOrCanvas: HTMLElement | HTMLCanvasElement,
+  options?: MuniPlayerOptions,
+): MuniPlayer {
+  return new MuniPlayer(containerOrCanvas, options);
+}

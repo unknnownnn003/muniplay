@@ -1,0 +1,121 @@
+# MuniPlay
+
+High-precision CHUNITHM chart rendering and gameplay simulation engine, embeddable Web SDK (`<muni-player>`), and standalone interactive workbench.
+
+MuniPlay is built as a clean-room TypeScript implementation verified against primary arcade binary behavior and the full 7,065-chart official `.c2s` corpus, with zero runtime framework dependencies and zero bundled proprietary assets.
+
+---
+
+## Architecture & Packages
+
+| Package | Role | Runtime Dependencies |
+| :--- | :--- | :--- |
+| **`@muniplay/core`** (`packages/core`) | Headless parsers (`.c2s`, `.sus`, `.ugc` v8, `Music.xml`), IEEE-754 `float32` timing & `ProgJudge` engine, multi-timeline `SFL`/`SLP`/`SLA` & `DCM` scroll kinematics, 6 `JudgeTiming` presets, overlap `CUT`/`MINIMALIZE`/`FIX` & FIFO arbiter, exact 64-bit `1,010,000` scoring, non-uniform Clear Gauge, mirror involution, and deterministic replay verification. | None (`0` DOM / WebGL / WebAudio) |
+| **`@muniplay/renderer`** (`packages/renderer`) | Clean-room 120fps+ zero-GC WebGL2 3D perspective field renderer (exact right-handed `nf_gamecamera` optics, 9-slice beveled 3D notes, piecewise-linear ribbons with reverse-scroll winding flip, 16-color `ALD` Air-Crush rails, `FieldWall` 3D shutter, Layer 14 `FieldInfo`, 3D world-Z `JudgePos` popups) + `Canvas2DFallbackRenderer`. | `@muniplay/core` |
+| **`@muniplay/player`** (`packages/player`) | Embeddable imperative `MuniPlayer` controller, `<muni-player>` Shadow DOM Custom Element, 2nd-order PI `PllAudioClock`, 10 procedural WebAudio SE presets (`A..J`), and `InputHub` (multi-touch canvas, 16×2 capacitive slider + 6-IR touch deck, keyboard, Brokenithm WebSocket, WebHID, WebUSB, WebSerial). | `@muniplay/core`, `@muniplay/renderer` |
+| **`@muniplay/studio`** (`apps/studio`) | Standalone browser workbench with 3 authored clean-room showcase charts, deterministic stereo DSP music synthesizer, live Play Options inspector, multi-difficulty folder/file drag-and-drop loader, 2ms timing histogram analytics, and replay verifier. | Workspace packages only |
+
+---
+
+## Quick Start
+
+```bash
+# Install dependencies (Node.js 22+)
+npm install
+
+# Launch MuniPlay Studio dev server
+npm run dev
+
+# Typecheck & build all packages + Studio bundle
+npm run build
+
+# Run Tier 1 & Tier 3 unit + oracle test suite (Vitest)
+npm test
+
+# Run zero-allocation & frame-step benchmarks
+npm run bench
+
+# Run real WebGL2 browser E2E suite (Playwright)
+npm run test:e2e
+```
+
+### Optional: Read-Only Local HDD Corpus Verification
+
+To verify `@muniplay/core` against a local CHUNITHM HDD + Option directory strictly in read-only mode (no files modified or copied):
+
+```bash
+node scripts/verify-hdd-corpus.mjs \
+  --hdd-path "E:/path/to/HDD/data/A000/music" \
+  --hdd-path "E:/path/to/option"
+```
+
+---
+
+## Embedding MuniPlay as an SDK
+
+### 1. Declarative Web Component (`<muni-player>`)
+
+```html
+<script type="module">
+  import '@muniplay/player/element';
+</script>
+
+<muni-player
+  src="/charts/demo.c2s"
+  audio="/charts/demo.ogg"
+  mode="play"
+  speed="7.5"
+  field-wall="2"
+  judge-pos="1"
+  field-info="COMBO"
+  controls
+  touch-deck
+></muni-player>
+```
+
+### 2. Imperative TypeScript / JavaScript SDK
+
+```ts
+import { createMuniPlayer } from '@muniplay/player';
+
+const player = createMuniPlayer(document.getElementById('stage')!, {
+  mode: 'play',
+  stagePalette: 0,
+  playOptions: {
+    speed: 9.0,
+    mirror: false,
+    playTimingOffset: 0.0,   // Offset A (-2.0 .. +2.0 frames @ 60Hz)
+    judgeTimingOffset: 0.0,  // Offset B (-2.0 .. +2.0 frames @ 60Hz)
+    judgePreset: 'normal',
+    fieldWallLevel: 0,
+    fieldColorLevel: 0,
+    guideLine: 4,
+    judgePos: 1,
+  },
+});
+
+await player.load({ text: c2sText, format: 'c2s' }, audioArrayBuffer);
+await player.play();
+
+player.on('judge', (ev) => {
+  console.log(ev.grade, ev.fastLate, ev.deltaMs);
+});
+```
+
+### 3. Headless Simulation & Deterministic Replay Verification (`@muniplay/core`)
+
+```ts
+import { parseC2s, SimulationEngine, verifyReplay } from '@muniplay/core';
+
+const chart = parseC2s(c2sText);
+const sim = new SimulationEngine(chart, { mode: 'autoplay' });
+const finalSnap = sim.seek(chart.finalMsec / (1000 / 60) + 30);
+
+console.log(finalSnap.score); // 1010000
+```
+
+---
+
+## Ground-Truth Mechanics Specification
+
+See [`docs/SPECIFICATION.md`](./docs/SPECIFICATION.md) for the complete mathematical and binary-verified specification of `.c2s` / `.sus` / `.ugc` parsing, 3D camera projection, scroll kinematics, `JudgeTiming` windows, `ProgJudge` tick generation, scoring, Clear Gauge weights, and Play Options.

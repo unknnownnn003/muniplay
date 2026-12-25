@@ -1,0 +1,18 @@
+{
+  "name": "@muniplay/renderer",
+  "version": "0.1.0",
+  "description": "Clean-room zero-GC WebGL2 3D perspective field renderer & Canvas2D fallback for MuniPlay",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@muniplay/core": "*"
+  }
+}

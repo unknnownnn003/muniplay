@@ -1,0 +1,759 @@
+import {
+  type ChartData,
+  type JudgePresetName,
+  type PlayOptions,
+  type ReplayData,
+  type SimulationMode,
+  type SimulationSnapshot,
+  type SpeedOption,
+} from '@muniplay/core';
+import type { AudioSourceInput, PitchMode, SePresetId } from './audio/index.js';
+import { VirtualTouchDeckAdapter } from './input/touch-deck.js';
+import {
+  type ChartSourceInput,
+  type JudgeHistoryEntry,
+  MuniPlayer,
+  type MuniPlayerEventMap,
+  type MuniPlayerOptions,
+  type PlayerTelemetry,
+} from './player.js';
+import type { FieldInfoMode, FieldRendererFactory, IFieldRenderer } from './renderer-bridge.js';
+
+export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
+  'src',
+  'audio',
+  'mode',
+  'speed',
+  'mirror',
+  'offset-a',
+  'offset-b',
+  'judge-preset',
+  'field-wall',
+  'field-color',
+  'guide-line',
+  'note-thickness',
+  'judge-pos',
+  'field-info',
+  'playback-rate',
+  'controls',
+  'touch-deck',
+] as const);
+
+export type MuniPlayerAttributeName = (typeof MUNI_PLAYER_OBSERVED_ATTRIBUTES)[number];
+
+const VALID_MODES = new Set<SimulationMode>(['play', 'autoplay', 'replay']);
+const VALID_PRESETS = new Set<JudgePresetName>(['normal', 'lv1', 'lv2', 'lv3', 'air', 'lv2air']);
+const VALID_FIELD_INFO = new Set<FieldInfoMode>([
+  'OFF',
+  'COMBO',
+  'SCORE',
+  'SCORE_MINUS',
+  'BORDER_S',
+  'BORDER_S_PLUS',
+  'BORDER_SS',
+  'BORDER_SS_PLUS',
+  'BORDER_SSS',
+  'BORDER_SSS_PLUS',
+  'FAST_LATE',
+]);
+
+function parseBooleanAttr(val: string | null): boolean {
+  if (val === null) return false;
+  const norm = val.trim().toLowerCase();
+  return norm !== 'false' && norm !== '0' && norm !== 'off';
+}
+
+function parseSpeedAttr(val: string | null): SpeedOption | undefined {
+  if (val === null) return undefined;
+  const trimmed = val.trim().toUpperCase();
+  if (trimmed === 'SONIC') return 'SONIC';
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function parseNumberAttr(val: string | null): number | undefined {
+  if (val === null || val.trim() === '') return undefined;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function formatMs(ms: number): string {
+  const safe = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(safe / 60);
+  const sec = safe % 60;
+  return `${min}:${sec < 10 ? '0' : ''}${sec}`;
+}
+
+const SHADOW_STYLES = `
+:host {
+  display: block;
+  position: relative;
+  width: 100%;
+  min-height: 240px;
+  background: #070b14;
+  color: #e8eef8;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  box-sizing: border-box;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mp-root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+.mp-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 180px;
+  width: 100%;
+  background: #050810;
+  overflow: hidden;
+}
+
+.mp-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.mp-touch-deck {
+  display: none;
+  flex: 0 0 auto;
+  gap: 6px;
+  padding: 6px;
+  background: #0b1120;
+  border-top: 1px solid rgba(120, 160, 220, 0.2);
+}
+
+:host([touch-deck]:not([touch-deck="false"]):not([touch-deck="0"])) .mp-touch-deck {
+  display: flex;
+}
+
+.mp-deck-ground {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: repeat(16, 1fr);
+  grid-template-rows: repeat(2, 34px);
+  gap: 2px;
+  touch-action: none;
+}
+
+.mp-deck-cell {
+  background: linear-gradient(180deg, rgba(40, 56, 84, 0.72), rgba(20, 28, 46, 0.85));
+  border: 1px solid rgba(110, 160, 235, 0.25);
+  border-radius: 3px;
+  transition: background-color 40ms linear;
+}
+
+.mp-deck-cell[data-active="true"] {
+  background: linear-gradient(180deg, #38e8ff, #0098e6);
+  border-color: #a6f6ff;
+  box-shadow: 0 0 8px rgba(0, 216, 255, 0.65);
+}
+
+.mp-deck-air {
+  flex: 0 0 42px;
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+  touch-action: none;
+}
+
+.mp-deck-beam {
+  flex: 1 1 0;
+  background: rgba(45, 70, 58, 0.45);
+  border: 1px solid rgba(74, 222, 128, 0.25);
+  border-radius: 2px;
+}
+
+.mp-deck-beam[data-active="true"] {
+  background: #34d399;
+  border-color: #bbf7d0;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.7);
+}
+
+.mp-controls {
+  display: none;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #0d1424;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  font-size: 12px;
+}
+
+:host([controls]:not([controls="false"]):not([controls="0"])) .mp-controls {
+  display: flex;
+}
+
+.mp-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(30, 41, 59, 0.85);
+  color: #f1f5f9;
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mp-btn:hover {
+  background: rgba(51, 65, 85, 0.95);
+}
+
+.mp-scrub {
+  flex: 1 1 auto;
+  min-width: 80px;
+  accent-color: #38bdf8;
+}
+
+.mp-readout {
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+`;
+
+const BaseHTMLElement = (
+  typeof HTMLElement !== 'undefined' ? HTMLElement : class {}
+) as typeof HTMLElement;
+
+/**
+ * Shadow DOM `<muni-player>` Custom Element.
+ * Exposes CSS parts (`::part(stage)`, `::part(canvas)`, `::part(touch-deck)`, `::part(controls)`),
+ * declarative HTML attributes, responsive `ResizeObserver`, optional built-in touch deck & controls,
+ * `webglcontextlost` recovery, and composed `muni-*` CustomEvents.
+ */
+export class MuniPlayerElement extends BaseHTMLElement {
+  static get observedAttributes(): readonly string[] {
+    return MUNI_PLAYER_OBSERVED_ATTRIBUTES;
+  }
+
+  private readonly root: ShadowRoot;
+  private readonly stageEl: HTMLDivElement;
+  private readonly canvasEl: HTMLCanvasElement;
+  private readonly touchDeckEl: HTMLDivElement;
+  private readonly deckGroundEl: HTMLDivElement;
+  private readonly deckAirEl: HTMLDivElement;
+  private readonly controlsEl: HTMLDivElement;
+  private readonly playPauseBtn: HTMLButtonElement;
+  private readonly stopBtn: HTMLButtonElement;
+  private readonly scrubInput: HTMLInputElement;
+  private readonly readoutEl: HTMLSpanElement;
+
+  private playerInstance: MuniPlayer | null = null;
+  private touchDeckAdapter: VirtualTouchDeckAdapter | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private unsubscribers: Array<() => void> = [];
+  private customRenderer?: IFieldRenderer;
+  private customRendererFactory?: FieldRendererFactory;
+  private pendingLoadToken = 0;
+
+  constructor() {
+    super();
+    this.root = this.attachShadow({ mode: 'open' });
+
+    const style = document.createElement('style');
+    style.textContent = SHADOW_STYLES;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'mp-root';
+
+    const stage = document.createElement('div');
+    stage.className = 'mp-stage';
+    stage.setAttribute('part', 'stage');
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'mp-canvas';
+    canvas.setAttribute('part', 'canvas');
+    stage.appendChild(canvas);
+
+    const overlaySlot = document.createElement('slot');
+    overlaySlot.name = 'overlay';
+    stage.appendChild(overlaySlot);
+
+    // Built-in 16x2 capacitive touch deck + 6-IR air strip
+    const touchDeck = document.createElement('div');
+    touchDeck.className = 'mp-touch-deck';
+    touchDeck.setAttribute('part', 'touch-deck');
+
+    const groundGrid = document.createElement('div');
+    groundGrid.className = 'mp-deck-ground';
+    for (let row = 0; row < 2; row++) {
+      for (let lane = 0; lane < 16; lane++) {
+        const cell = document.createElement('div');
+        cell.className = 'mp-deck-cell';
+        cell.dataset.lane = String(lane);
+        cell.dataset.row = String(row);
+        groundGrid.appendChild(cell);
+      }
+    }
+
+    const airStrip = document.createElement('div');
+    airStrip.className = 'mp-deck-air';
+    for (let beam = 0; beam < 6; beam++) {
+      const beamEl = document.createElement('div');
+      beamEl.className = 'mp-deck-beam';
+      beamEl.dataset.airBeam = String(beam);
+      airStrip.appendChild(beamEl);
+    }
+
+    const deckSlot = document.createElement('slot');
+    deckSlot.name = 'touch-deck';
+    touchDeck.appendChild(groundGrid);
+    touchDeck.appendChild(airStrip);
+    touchDeck.appendChild(deckSlot);
+
+    // Minimal transport controls
+    const controls = document.createElement('div');
+    controls.className = 'mp-controls';
+    controls.setAttribute('part', 'controls');
+
+    const playPauseBtn = document.createElement('button');
+    playPauseBtn.type = 'button';
+    playPauseBtn.className = 'mp-btn';
+    playPauseBtn.textContent = 'Play';
+
+    const stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.className = 'mp-btn';
+    stopBtn.textContent = 'Stop';
+
+    const scrubInput = document.createElement('input');
+    scrubInput.type = 'range';
+    scrubInput.className = 'mp-scrub';
+    scrubInput.min = '0';
+    scrubInput.max = '1000';
+    scrubInput.value = '0';
+
+    const readout = document.createElement('span');
+    readout.className = 'mp-readout';
+    readout.textContent = '0:00';
+
+    const controlsSlot = document.createElement('slot');
+    controlsSlot.name = 'controls';
+    controls.appendChild(playPauseBtn);
+    controls.appendChild(stopBtn);
+    controls.appendChild(scrubInput);
+    controls.appendChild(readout);
+    controls.appendChild(controlsSlot);
+
+    wrapper.appendChild(stage);
+    wrapper.appendChild(touchDeck);
+    wrapper.appendChild(controls);
+
+    this.root.appendChild(style);
+    this.root.appendChild(wrapper);
+
+    this.stageEl = stage;
+    this.canvasEl = canvas;
+    this.touchDeckEl = touchDeck;
+    this.deckGroundEl = groundGrid;
+    this.deckAirEl = airStrip;
+    this.controlsEl = controls;
+    this.playPauseBtn = playPauseBtn;
+    this.stopBtn = stopBtn;
+    this.scrubInput = scrubInput;
+    this.readoutEl = readout;
+
+    this.playPauseBtn.addEventListener('click', () => {
+      if (!this.playerInstance) return;
+      if (this.playerInstance.getState() === 'playing') {
+        this.playerInstance.pause();
+      } else {
+        void this.playerInstance.play();
+      }
+    });
+
+    this.stopBtn.addEventListener('click', () => {
+      this.playerInstance?.stop();
+    });
+
+    this.scrubInput.addEventListener('input', () => {
+      const ms = Number(this.scrubInput.value);
+      if (Number.isFinite(ms)) {
+        this.playerInstance?.seek(ms);
+      }
+    });
+  }
+
+  /** Access the underlying imperative `MuniPlayer` instance (available once connected). */
+  get player(): MuniPlayer | null {
+    return this.playerInstance;
+  }
+
+  /** Optional pre-mount renderer override (set before connecting or swap live). */
+  set renderer(r: IFieldRenderer | undefined) {
+    this.customRenderer = r;
+    if (r && this.playerInstance) {
+      this.playerInstance.setRenderer(r);
+    }
+  }
+
+  set createRenderer(factory: FieldRendererFactory | undefined) {
+    this.customRendererFactory = factory;
+  }
+
+  connectedCallback(): void {
+    if (this.playerInstance) return;
+
+    const initOpts = this.buildInitialOptions();
+    const player = new MuniPlayer(this.canvasEl, initOpts);
+    this.playerInstance = player;
+
+    this.touchDeckAdapter = new VirtualTouchDeckAdapter(this.deckGroundEl, player.getInputHub(), {
+      groundElement: this.deckGroundEl,
+      airElement: this.deckAirEl,
+    });
+    this.touchDeckAdapter.attach();
+
+    this.wirePlayerEvents(player);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        for (let i = 0; i < entries.length; i++) {
+          const cr = entries[i].contentRect;
+          if (cr.width > 0 && cr.height > 0) {
+            player.resize(cr.width, cr.height);
+          }
+        }
+      });
+      this.resizeObserver.observe(this.stageEl);
+    }
+
+    this.dispatchMuniEvent('ready', { backend: player.getRenderer().backend });
+
+    // Auto-load if `src` attribute was set prior to connection
+    const srcAttr = this.getAttribute('src');
+    if (srcAttr) {
+      void this.loadFromAttributes();
+    }
+  }
+
+  disconnectedCallback(): void {
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+    for (let i = 0; i < this.unsubscribers.length; i++) {
+      this.unsubscribers[i]();
+    }
+    this.unsubscribers.length = 0;
+
+    if (this.touchDeckAdapter) {
+      this.touchDeckAdapter.dispose();
+      this.touchDeckAdapter = null;
+    }
+    if (this.playerInstance) {
+      this.playerInstance.destroy();
+      this.playerInstance = null;
+    }
+  }
+
+  attributeChangedCallback(
+    name: string,
+    oldValue: string | null,
+    newValue: string | null,
+  ): void {
+    if (oldValue === newValue) return;
+    if (!this.playerInstance) return;
+
+    const p = this.playerInstance;
+
+    switch (name as MuniPlayerAttributeName) {
+      case 'src':
+      case 'audio':
+        if (this.getAttribute('src')) {
+          void this.loadFromAttributes();
+        }
+        break;
+      case 'mode': {
+        const m = (newValue ?? '').trim().toLowerCase() as SimulationMode;
+        if (VALID_MODES.has(m)) p.setMode(m);
+        break;
+      }
+      case 'speed': {
+        const speed = parseSpeedAttr(newValue);
+        if (speed !== undefined) p.setPlayOptions({ speed });
+        break;
+      }
+      case 'mirror':
+        p.setPlayOptions({ mirror: parseBooleanAttr(newValue) });
+        break;
+      case 'offset-a': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setPlayOptions({ offsetA: v });
+        break;
+      }
+      case 'offset-b': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setPlayOptions({ offsetB: v });
+        break;
+      }
+      case 'judge-preset': {
+        const preset = (newValue ?? '').trim().toLowerCase() as JudgePresetName;
+        if (VALID_PRESETS.has(preset)) p.setPlayOptions({ judgePreset: preset });
+        break;
+      }
+      case 'field-wall': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setPlayOptions({ fieldWallLevel: v });
+        break;
+      }
+      case 'field-color': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setPlayOptions({ fieldColorLevel: v });
+        break;
+      }
+      case 'guide-line': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setPlayOptions({ guideLineDivision: v });
+        break;
+      }
+      case 'note-thickness': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setNoteThickness(v);
+        break;
+      }
+      case 'judge-pos': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setPlayOptions({ judgePosIndex: v });
+        break;
+      }
+      case 'field-info': {
+        const fi = (newValue ?? '').trim().toUpperCase() as FieldInfoMode;
+        if (VALID_FIELD_INFO.has(fi)) p.setFieldInfoMode(fi);
+        break;
+      }
+      case 'playback-rate': {
+        const v = parseNumberAttr(newValue);
+        if (v !== undefined) p.setPlaybackRate(v);
+        break;
+      }
+      case 'controls':
+      case 'touch-deck':
+        // Styled reactively via :host([controls]) / :host([touch-deck]); trigger resize
+        p.resize();
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Proxied Public Methods
+  // ---------------------------------------------------------------------------
+
+  async load(chartSourceOrIR: ChartSourceInput, bgm?: AudioSourceInput | null): Promise<ChartData> {
+    if (!this.playerInstance) {
+      throw new Error('<muni-player> must be connected to the DOM before calling load().');
+    }
+    return this.playerInstance.load(chartSourceOrIR, bgm);
+  }
+
+  async play(): Promise<void> {
+    await this.playerInstance?.play();
+  }
+
+  pause(): void {
+    this.playerInstance?.pause();
+  }
+
+  stop(): void {
+    this.playerInstance?.stop();
+  }
+
+  seek(ms: number): void {
+    this.playerInstance?.seek(ms);
+  }
+
+  setMode(mode: SimulationMode, replay?: ReplayData): void {
+    this.playerInstance?.setMode(mode, replay);
+  }
+
+  setPlayOptions(partial: Partial<PlayOptions>): void {
+    this.playerInstance?.setPlayOptions(partial);
+  }
+
+  setPlaybackRate(rate: number): void {
+    this.playerInstance?.setPlaybackRate(rate);
+  }
+
+  setPitchMode(mode: PitchMode): void {
+    this.playerInstance?.setPitchMode(mode);
+  }
+
+  setLoopRange(startMs: number | null, endMs: number | null): void {
+    this.playerInstance?.setLoopRange(startMs, endMs);
+  }
+
+  setStagePalette(id: number): void {
+    this.playerInstance?.setStagePalette(id);
+  }
+
+  setFieldInfoMode(mode: FieldInfoMode): void {
+    this.playerInstance?.setFieldInfoMode(mode);
+  }
+
+  setNoteThickness(thickness: number): void {
+    this.playerInstance?.setNoteThickness(thickness);
+  }
+
+  async setSePreset(preset: SePresetId): Promise<void> {
+    await this.playerInstance?.setSePreset(preset);
+  }
+
+  exportReplay(): ReplayData | null {
+    return this.playerInstance?.exportReplay() ?? null;
+  }
+
+  getSnapshot(): SimulationSnapshot | null {
+    return this.playerInstance?.getSnapshot() ?? null;
+  }
+
+  getTelemetry(): PlayerTelemetry | null {
+    return this.playerInstance?.getTelemetry() ?? null;
+  }
+
+  getJudgeHistory(): readonly JudgeHistoryEntry[] {
+    return this.playerInstance?.getJudgeHistory() ?? [];
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+
+  private buildInitialOptions(): MuniPlayerOptions {
+    const playOptions: Partial<PlayOptions> = {};
+    const speed = parseSpeedAttr(this.getAttribute('speed'));
+    if (speed !== undefined) playOptions.speed = speed;
+    if (this.hasAttribute('mirror')) {
+      playOptions.mirror = parseBooleanAttr(this.getAttribute('mirror'));
+    }
+    const offsetA = parseNumberAttr(this.getAttribute('offset-a'));
+    if (offsetA !== undefined) playOptions.offsetA = offsetA;
+    const offsetB = parseNumberAttr(this.getAttribute('offset-b'));
+    if (offsetB !== undefined) playOptions.offsetB = offsetB;
+    const preset = (this.getAttribute('judge-preset') ?? '').trim().toLowerCase() as JudgePresetName;
+    if (VALID_PRESETS.has(preset)) playOptions.judgePreset = preset;
+    const wall = parseNumberAttr(this.getAttribute('field-wall'));
+    if (wall !== undefined) playOptions.fieldWallLevel = wall;
+    const color = parseNumberAttr(this.getAttribute('field-color'));
+    if (color !== undefined) playOptions.fieldColorLevel = color;
+    const guide = parseNumberAttr(this.getAttribute('guide-line'));
+    if (guide !== undefined) playOptions.guideLineDivision = guide;
+    const judgePos = parseNumberAttr(this.getAttribute('judge-pos'));
+    if (judgePos !== undefined) playOptions.judgePosIndex = judgePos;
+
+    const modeAttr = (this.getAttribute('mode') ?? '').trim().toLowerCase() as SimulationMode;
+    const mode: SimulationMode = VALID_MODES.has(modeAttr) ? modeAttr : 'play';
+
+    const fiAttr = (this.getAttribute('field-info') ?? '').trim().toUpperCase() as FieldInfoMode;
+    const fieldInfoMode: FieldInfoMode = VALID_FIELD_INFO.has(fiAttr) ? fiAttr : 'COMBO';
+
+    const noteThickness = parseNumberAttr(this.getAttribute('note-thickness'));
+    const playbackRate = parseNumberAttr(this.getAttribute('playback-rate'));
+
+    return {
+      mode,
+      playOptions,
+      fieldInfoMode,
+      noteThickness,
+      playbackRate,
+      renderer: this.customRenderer,
+      createRenderer: this.customRendererFactory,
+    };
+  }
+
+  private async loadFromAttributes(): Promise<void> {
+    const src = this.getAttribute('src');
+    if (!src || !this.playerInstance) return;
+    const audio = this.getAttribute('audio');
+    const token = ++this.pendingLoadToken;
+    try {
+      await this.playerInstance.load(src, audio ?? undefined);
+      if (token !== this.pendingLoadToken) return;
+    } catch {
+      // Error already emitted by MuniPlayer as 'error' -> 'muni-error'
+    }
+  }
+
+  private wirePlayerEvents(player: MuniPlayer): void {
+    const forward = <K extends keyof MuniPlayerEventMap>(name: K): void => {
+      const unsub = player.on(name, (detail) => {
+        if (name === 'load') {
+          const chart = (detail as MuniPlayerEventMap['load']).chart;
+          const totalMs = Math.max(
+            1000,
+            Math.ceil(chart.finalMsec),
+            Math.ceil(player.getAudioEngine().getDurationMs()),
+          );
+          this.scrubInput.max = String(totalMs);
+          this.scrubInput.value = '0';
+          this.readoutEl.textContent = `0:00 / ${formatMs(totalMs)}`;
+        } else if (name === 'play') {
+          this.playPauseBtn.textContent = 'Pause';
+        } else if (name === 'stop') {
+          this.playPauseBtn.textContent = 'Play';
+          this.scrubInput.value = '0';
+          const totalMs = Number(this.scrubInput.max) || 0;
+          this.readoutEl.textContent = `0:00 / ${formatMs(totalMs)}`;
+        } else if (name === 'pause' || name === 'ended') {
+          this.playPauseBtn.textContent = 'Play';
+        } else if (name === 'snapshot') {
+          const snap = detail as SimulationSnapshot;
+          this.scrubInput.value = String(Math.max(0, Math.round(snap.curMs)));
+          const totalMs = Number(this.scrubInput.max) || 0;
+          this.readoutEl.textContent = `${formatMs(snap.curMs)} / ${formatMs(totalMs)}`;
+        }
+        this.dispatchMuniEvent(name, detail);
+      });
+      this.unsubscribers.push(unsub);
+    };
+
+    forward('load');
+    forward('play');
+    forward('pause');
+    forward('stop');
+    forward('seek');
+    forward('ended');
+    forward('judge');
+    forward('snapshot');
+    forward('optionschange');
+    forward('modechange');
+    forward('contextlost');
+    forward('contextrestored');
+    forward('error');
+  }
+
+  private dispatchMuniEvent<K extends keyof MuniPlayerEventMap>(
+    name: K,
+    detail: MuniPlayerEventMap[K],
+  ): void {
+    if (typeof CustomEvent === 'undefined') return;
+    this.dispatchEvent(
+      new CustomEvent(`muni-${name}`, {
+        bubbles: true,
+        composed: true,
+        detail,
+      }),
+    );
+  }
+}
+
+/**
+ * Registers the `<muni-player>` custom element idempotently.
+ */
+export function defineMuniPlayer(tagName = 'muni-player'): boolean {
+  if (typeof customElements === 'undefined') return false;
+  if (!customElements.get(tagName)) {
+    customElements.define(tagName, MuniPlayerElement);
+    return true;
+  }
+  return false;
+}

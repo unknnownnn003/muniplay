@@ -1,0 +1,738 @@
+import {
+  AIR_COLOR_PALETTE,
+  FIELD_COLOR_TINTS,
+  FIELD_WALL_Z_TABLE,
+  MS_PER_FRAME,
+  SPACE,
+  calcPosXCenter,
+  calcPosXEdge,
+  calcPosZ,
+  getDcmMultiplier,
+  getEffectiveDeltaFrame,
+  resolveSpeedValue,
+  sampleAirSlideStateInto,
+  sampleSlideLaneWidthInto,
+  type AirSlideSample,
+  type SlideSample,
+} from '@muniplay/core';
+import {
+  BORDER_TARGETS,
+  GRADE_GUILTY,
+  GlyphQuadBatcher,
+  createGlyphAtlas,
+  evaluateJudgePopupDisplay,
+  type JudgePopupDecision,
+} from '../geometry/glyph-atlas.js';
+import { NOTE_Z_MAX, NOTE_Z_MIN } from '../geometry/note-mesh.js';
+import {
+  RIBBON_FLAG,
+  RIBBON_VERTEX_FLOATS,
+  RibbonBatcher,
+} from '../geometry/ribbon-batcher.js';
+import {
+  STANDARD_AIR_WORLD_Y,
+  airHeightToWorldY,
+  airHeightToWorldYBar,
+  computeOpticalViewport,
+  createCameraMatrices,
+  projectWorldToScreen,
+  unprojectPointer as unprojectPointerMath,
+  updateCameraMatrices,
+  type CameraMatrices,
+} from '../math.js';
+import type {
+  AspectMode,
+  ChartIR,
+  FieldRendererOptions,
+  IFieldRenderer,
+  OpticalViewport,
+  PointerUnprojection,
+  ProjectedPoint,
+  RenderFrameState,
+  RendererTelemetry,
+} from '../types.js';
+import { getStagePalette } from '../webgl2/palettes.js';
+
+function rgbStr(c: readonly [number, number, number], mul = 1.0, alpha = 1.0): string {
+  const r = Math.min(255, Math.max(0, Math.round(c[0] * 255 * mul)));
+  const g = Math.min(255, Math.max(0, Math.round(c[1] * 255 * mul)));
+  const b = Math.min(255, Math.max(0, Math.round(c[2] * 255 * mul)));
+  return alpha >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+}
+
+function hexToCss(hex: number, alpha = 1.0): string {
+  const r = (hex >>> 16) & 0xff;
+  const g = (hex >>> 8) & 0xff;
+  const b = hex & 0xff;
+  return alpha >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+}
+
+/**
+ * Clean Canvas2D fallback renderer projecting via the exact same `math.ts` 3D camera
+ * matrices and `RibbonBatcher` when WebGL2 is unavailable or `backend: 'canvas2d'`.
+ */
+export class Canvas2DFallbackRenderer implements IFieldRenderer {
+  public readonly backend = 'canvas2d' as const;
+
+  private readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+  private readonly ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  private readonly maxDpr: number;
+  private readonly aspectMode: AspectMode;
+  private readonly defaultStagePalette: number;
+
+  private chart: ChartIR | null = null;
+  private bufferWidth = 1280;
+  private bufferHeight = 720;
+  private readonly viewport: OpticalViewport = { x: 0, y: 0, width: 1280, height: 720, aspect: 16 / 9 };
+  private readonly camera: CameraMatrices;
+
+  private readonly shadowBatcher = new RibbonBatcher(1024);
+  private readonly groundRibbonBatcher = new RibbonBatcher(4096);
+  private readonly airRibbonBatcher = new RibbonBatcher(2048);
+  private readonly p0: ProjectedPoint = { x: 0, y: 0, z: 0, w: 1, ndcX: 0, ndcY: 0, ndcZ: 0, visible: false };
+  private readonly p1: ProjectedPoint = { x: 0, y: 0, z: 0, w: 1, ndcX: 0, ndcY: 0, ndcZ: 0, visible: false };
+  private readonly p2: ProjectedPoint = { x: 0, y: 0, z: 0, w: 1, ndcX: 0, ndcY: 0, ndcZ: 0, visible: false };
+  private readonly p3: ProjectedPoint = { x: 0, y: 0, z: 0, w: 1, ndcX: 0, ndcY: 0, ndcZ: 0, visible: false };
+  private readonly slideSampleScratch: SlideSample = { lane: 0, width: 1 };
+  private readonly airSlideSampleScratch: AirSlideSample = { lane: 0, width: 1, height: 1 };
+
+  private readonly judgePopupBatcher: GlyphQuadBatcher;
+  private readonly decisionScratch: JudgePopupDecision = {
+    showMain: false,
+    mainKey: '',
+    isHeaven: false,
+    showSub: false,
+    subKey: '',
+    worldZ: SPACE.Z_JUDGE,
+  };
+
+  private disposed = false;
+  private readonly telemetry: RendererTelemetry = {
+    backend: 'canvas2d',
+    drawCalls: 0,
+    activeNotes: 0,
+    activeRibbonQuads: 0,
+    resourceAllocCount: 0,
+  };
+
+  constructor(options: FieldRendererOptions) {
+    this.canvas = options.canvas;
+    this.maxDpr = options.maxDpr ?? 2;
+    this.aspectMode = options.aspectMode ?? 'locked-16-9';
+    this.defaultStagePalette = options.stagePalette ?? 0;
+
+    const ctx = this.canvas.getContext('2d') as
+      | CanvasRenderingContext2D
+      | OffscreenCanvasRenderingContext2D
+      | null;
+    if (!ctx) {
+      throw new Error('[renderer] Canvas2D context unavailable');
+    }
+    this.ctx = ctx;
+    this.camera = createCameraMatrices();
+    this.judgePopupBatcher = new GlyphQuadBatcher(createGlyphAtlas(), 16, 32);
+
+    const initW = Math.max(1, this.canvas.width || 1280);
+    const initH = Math.max(1, this.canvas.height || 720);
+    this.resize(initW, initH, 1);
+  }
+
+  setChart(chart: ChartIR | null): void {
+    this.chart = chart;
+    this.judgePopupBatcher.clearPopups();
+  }
+
+  resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {
+    if (this.disposed) return;
+    const clampedDpr = Math.max(1, Math.min(this.maxDpr, Number.isFinite(dpr) ? dpr : 1));
+    const w = Math.max(1, Math.round(widthCssPx * clampedDpr));
+    const h = Math.max(1, Math.round(heightCssPx * clampedDpr));
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== h) this.canvas.height = h;
+    this.bufferWidth = w;
+    this.bufferHeight = h;
+
+    computeOpticalViewport(w, h, this.aspectMode, this.viewport);
+    updateCameraMatrices(this.camera, this.viewport.aspect);
+  }
+
+  unprojectPointer(normX: number, normY: number): PointerUnprojection {
+    const px = normX * this.bufferWidth;
+    const py = normY * this.bufferHeight;
+    const vpNormX = (px - this.viewport.x) / this.viewport.width;
+    const vpNormY = (py - this.viewport.y) / this.viewport.height;
+    if (vpNormX < 0 || vpNormX > 1 || vpNormY < 0 || vpNormY > 1) {
+      return { rawLane: -1, lane: -1, row: 0, airZone: 0 };
+    }
+    return unprojectPointerMath(vpNormX, vpNormY, this.camera.invViewProj);
+  }
+
+  getTelemetry(): RendererTelemetry {
+    this.telemetry.resourceAllocCount =
+      this.shadowBatcher.allocCount +
+      this.groundRibbonBatcher.allocCount +
+      this.airRibbonBatcher.allocCount;
+    return { ...this.telemetry };
+  }
+
+  private drawProjectedRibbonBatch(batcher: RibbonBatcher): number {
+    if (batcher.quadCount === 0) return 0;
+    const ctx = this.ctx;
+    const vBuf = batcher.vertices;
+    for (let q = 0; q < batcher.quadCount; q++) {
+      const b0 = q * 4 * RIBBON_VERTEX_FLOATS;
+      const b1 = (q * 4 + 1) * RIBBON_VERTEX_FLOATS;
+      const b2 = (q * 4 + 2) * RIBBON_VERTEX_FLOATS;
+      const b3 = (q * 4 + 3) * RIBBON_VERTEX_FLOATS;
+
+      const r = Math.min(255, Math.round(vBuf[b0 + 5] * vBuf[b0 + 10] * 255));
+      const g = Math.min(255, Math.round(vBuf[b0 + 6] * vBuf[b0 + 10] * 255));
+      const b = Math.min(255, Math.round(vBuf[b0 + 7] * vBuf[b0 + 10] * 255));
+      const a = vBuf[b0 + 8];
+      this.fillWorldQuad(
+        vBuf[b0], vBuf[b0 + 1], vBuf[b0 + 2],
+        vBuf[b1], vBuf[b1 + 1], vBuf[b1 + 2],
+        vBuf[b2], vBuf[b2 + 1], vBuf[b2 + 2],
+        vBuf[b3], vBuf[b3 + 1], vBuf[b3 + 2],
+        `rgba(${r},${g},${b},${a.toFixed(2)})`,
+      );
+
+      if (Math.round(vBuf[b0 + 9]) === RIBBON_FLAG.SLIDE_WITH_GUIDE) {
+        const cx0 = 0.5 * (vBuf[b0] + vBuf[b1]);
+        const cx1 = 0.5 * (vBuf[b2] + vBuf[b3]);
+        const s0 = this.proj(cx0, vBuf[b0 + 1] + 0.02, vBuf[b0 + 2], this.p0);
+        const s1 = this.proj(cx1, vBuf[b2 + 1] + 0.02, vBuf[b2 + 2], this.p1);
+        ctx.strokeStyle = 'rgba(240, 252, 255, 0.85)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(s0.x, s0.y);
+        ctx.lineTo(s1.x, s1.y);
+        ctx.stroke();
+      }
+    }
+    return 1;
+  }
+
+  private proj(x: number, y: number, z: number, out: ProjectedPoint): ProjectedPoint {
+    const vp = this.viewport;
+    projectWorldToScreen(x, y, z, vp.width, vp.height, this.camera.viewProj, out);
+    out.x += vp.x;
+    out.y += vp.y;
+    return out;
+  }
+
+  private fillWorldQuad(
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    x2: number, y2: number, z2: number,
+    x3: number, y3: number, z3: number,
+    fillStyle: string,
+  ): void {
+    const a = this.proj(x0, y0, z0, this.p0);
+    const b = this.proj(x1, y1, z1, this.p1);
+    const c = this.proj(x2, y2, z2, this.p2);
+    const d = this.proj(x3, y3, z3, this.p3);
+    if (a.w <= 0 || b.w <= 0 || c.w <= 0 || d.w <= 0) return;
+
+    const ctx = this.ctx;
+    ctx.fillStyle = fillStyle;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.lineTo(d.x, d.y);
+    ctx.lineTo(c.x, c.y);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  render(state: RenderFrameState): void {
+    if (this.disposed) return;
+    const ctx = this.ctx;
+    const vp = this.viewport;
+    const opts = state.options;
+    const palette = getStagePalette(state.stagePalette ?? this.defaultStagePalette);
+
+    const speedValue = resolveSpeedValue(opts.speed);
+    const offsetAFrames = opts.applyOffsetA ? opts.offsetA : 0.0;
+    const visualFrame = state.curFrame + offsetAFrames;
+    const visualMs = visualFrame * MS_PER_FRAME;
+    const wallEnabled = opts.fieldWallLevel > 0;
+    const wallZ = FIELD_WALL_Z_TABLE[opts.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0];
+    const fieldColorTint = FIELD_COLOR_TINTS[opts.fieldColorLevel] ?? 1.0;
+    const noteThickness = state.noteThickness ?? 1.0;
+    const glowPhase = (state.curMs * 0.0032) % 1.0;
+
+    let drawCalls = 0;
+    let activeNotes = 0;
+
+    // Full canvas clear (pillarbox/letterbox black)
+    ctx.fillStyle = '#030408';
+    ctx.fillRect(0, 0, this.bufferWidth, this.bufferHeight);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(vp.x, vp.y, vp.width, vp.height);
+    ctx.clip();
+
+    // 1. Stage Backdrop
+    const grad = ctx.createLinearGradient(vp.x, vp.y, vp.x, vp.y + vp.height);
+    grad.addColorStop(0, rgbStr(palette.skyTop));
+    grad.addColorStop(0.22, rgbStr(palette.skyHorizon));
+    grad.addColorStop(1, rgbStr(palette.skyTop, 0.5));
+    ctx.fillStyle = grad;
+    ctx.fillRect(vp.x, vp.y, vp.width, vp.height);
+    drawCalls++;
+
+    // 2. 3D Field Deck & Side Rails
+    this.fillWorldQuad(
+      -34.8, 0, 50, 34.8, 0, 50,
+      -34.8, 0, -600, 34.8, 0, -600,
+      rgbStr(palette.railTrim, 0.55, 0.9),
+    );
+    this.fillWorldQuad(
+      -32, 0, 50, 32, 0, 50,
+      -32, 0, -600, 32, 0, -600,
+      rgbStr(palette.deckBase, fieldColorTint, 0.94),
+    );
+    drawCalls += 2;
+
+    // GuideLine dividers (OFF / 2 / 4 / 8 / 16)
+    const divs = opts.guideLineDivision;
+    if (divs >= 2) {
+      ctx.strokeStyle = rgbStr(palette.railTrim, 0.85, 0.42);
+      ctx.lineWidth = Math.max(1, vp.height * 0.0014);
+      const step = 16 / divs;
+      for (let l = step; l < 16; l += step) {
+        const x = calcPosXEdge(l);
+        const nearP = this.proj(x, 0, 50, this.p0);
+        const farP = this.proj(x, 0, -600, this.p1);
+        ctx.beginPath();
+        ctx.moveTo(nearP.x, nearP.y);
+        ctx.lineTo(farP.x, farP.y);
+        ctx.stroke();
+      }
+      drawCalls++;
+    }
+
+    // 16-lane touch key-beams
+    const gMask = state.input.groundMask;
+    for (let lane = 0; lane < 16; lane++) {
+      const lit = (((gMask >>> (lane * 2)) & 3) !== 0);
+      if (!lit) continue;
+      const xL = calcPosXEdge(lane);
+      const xR = calcPosXEdge(lane + 1);
+      this.fillWorldQuad(
+        xL, 0.02, 20, xR, 0.02, 20,
+        xL, 0.02, -320, xR, 0.02, -320,
+        rgbStr(palette.keyBeam, 1.0, 0.34),
+      );
+      drawCalls++;
+    }
+
+    // 6-level IR Air side pillars
+    const airMask = state.input.airMask;
+    for (let lvl = 0; lvl < 6; lvl++) {
+      const lit = ((airMask >>> lvl) & 1) !== 0;
+      const y0 = lvl * SPACE.AIR_HEIGHT_UNIT;
+      const y1 = y0 + SPACE.AIR_HEIGHT_UNIT * 0.8;
+      const col = lit ? 'rgba(64,255,184,0.88)' : rgbStr(palette.railTrim, 0.35, 0.25);
+      this.fillWorldQuad(-35.2, y0, SPACE.Z_JUDGE, -33.8, y0, SPACE.Z_JUDGE, -35.2, y1, SPACE.Z_JUDGE, -33.8, y1, SPACE.Z_JUDGE, col);
+      this.fillWorldQuad(33.8, y0, SPACE.Z_JUDGE, 35.2, y0, SPACE.Z_JUDGE, 33.8, y1, SPACE.Z_JUDGE, 35.2, y1, SPACE.Z_JUDGE, col);
+    }
+    drawCalls++;
+
+    // Glowing GoalLine at Z = -65.0
+    this.fillWorldQuad(
+      -32, 0.03, SPACE.Z_JUDGE + 1.8, 32, 0.03, SPACE.Z_JUDGE + 1.8,
+      -32, 0.03, SPACE.Z_JUDGE - 1.8, 32, 0.03, SPACE.Z_JUDGE - 1.8,
+      rgbStr(palette.goalLine, 1.15, 0.92),
+    );
+    drawCalls++;
+
+    // Layer 14 On-Track FieldInfo (skip when occluded behind FieldWall)
+    const fiMode = state.fieldInfoMode ?? 'COMBO';
+    if (fiMode !== 'OFF' && (!wallEnabled || -210 >= wallZ)) {
+      const center = this.proj(0, 0.06, -210, this.p0);
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      let fillStyle = 'rgba(235, 248, 255, 0.72)';
+      ctx.font = `800 ${Math.round(vp.height * 0.052)}px system-ui, sans-serif`;
+      let txt = '';
+      if (fiMode === 'COMBO' && state.snapshot.combo > 0) {
+        const isAjPace =
+          state.snapshot.lamp === 'AJC' ||
+          state.snapshot.lamp === 'AJ' ||
+          (state.snapshot.counts.mis === 0 && state.snapshot.counts.atk === 0);
+        const isFcPace = state.snapshot.lamp === 'FC' || state.snapshot.counts.mis === 0;
+        if (isAjPace) fillStyle = 'rgba(255, 224, 82, 0.86)';
+        else if (isFcPace) fillStyle = 'rgba(97, 235, 255, 0.86)';
+        txt = `${state.snapshot.combo}`;
+      } else if (fiMode === 'SCORE') {
+        txt = `${state.snapshot.score}`;
+      } else if (fiMode === 'SCORE_MINUS') {
+        txt = `${state.snapshot.ceilingScore - state.snapshot.maxScore}`;
+      } else if (fiMode === 'FAST_LATE') {
+        txt = `F:${state.snapshot.counts.fast} L:${state.snapshot.counts.late}`;
+      } else {
+        const border = BORDER_TARGETS[fiMode];
+        if (border) {
+          const margin = state.snapshot.ceilingScore - border.score;
+          const sign = margin >= 0 ? '+' : '';
+          fillStyle = margin >= 0 ? 'rgba(97, 245, 173, 0.84)' : 'rgba(255, 92, 107, 0.84)';
+          txt = `${border.label} ${sign}${margin}`;
+        }
+      }
+      if (txt) {
+        ctx.fillStyle = fillStyle;
+        ctx.fillText(txt, center.x, center.y);
+        drawCalls++;
+      }
+      ctx.restore();
+    }
+
+    // FieldWall 3D shutter drawn BEFORE foreground barlines, ribbons, notes, and air stems
+    if (wallEnabled) {
+      this.fillWorldQuad(
+        SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MIN, wallZ,
+        SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MIN, wallZ,
+        SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MAX, wallZ,
+        SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MAX, wallZ,
+        'rgba(8, 13, 24, 0.86)',
+      );
+      drawCalls++;
+    }
+
+    // Chart geometry (ordered passes: shadows -> ground ribbons -> ground notes -> air ribbons -> air stems/chevrons/bars)
+    this.shadowBatcher.reset();
+    this.groundRibbonBatcher.reset();
+    this.airRibbonBatcher.reset();
+    const zClipMin = wallEnabled ? Math.max(SPACE.RIBBON_CLIP_Z_MIN, wallZ) : SPACE.RIBBON_CLIP_Z_MIN;
+    const isAutoplay = state.snapshot.mode === 'autoplay';
+    const singleNoteZMax = isAutoplay ? SPACE.Z_JUDGE + 2.0 : SPACE.Z_JUDGE + 14.0;
+
+    const chart = this.chart;
+    if (chart) {
+      // Barlines
+      ctx.strokeStyle = 'rgba(220, 235, 255, 0.42)';
+      for (let i = 0; i < chart.barLines.length; i++) {
+        const bl = chart.barLines[i];
+        const df = getEffectiveDeltaFrame(chart, bl.timelineId, visualMs, bl.msec, true);
+        const z = calcPosZ(df, speedValue, getDcmMultiplier(chart, visualFrame, df, opts.applyOffsetA, opts.applyDcm));
+        if (z < SPACE.VISIBILITY_Z_MIN || z > 20) continue;
+        if (wallEnabled && z < wallZ) continue;
+        const lP = this.proj(-32, 0.04, z, this.p0);
+        const rP = this.proj(32, 0.04, z, this.p1);
+        ctx.lineWidth = bl.isMajor ? 2 : 1;
+        ctx.beginPath();
+        ctx.moveTo(lP.x, lP.y);
+        ctx.lineTo(rP.x, rP.y);
+        ctx.stroke();
+      }
+      drawCalls++;
+
+      // Collect ribbons into separate ordered batchers clipped smoothly to [zClipMin, Z_JUDGE]
+      for (let i = 0; i < chart.notes.length; i++) {
+        const note = chart.notes[i];
+        if (note.noteType === 1) {
+          const inProg = visualMs >= note.msec && visualMs <= note.endMsec;
+          const isHeld = inProg && (isAutoplay || state.snapshot.holdLoopActive);
+          this.groundRibbonBatcher.emitGroundHold(
+            chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
+            isHeld, glowPhase, visualMs >= note.msec, zClipMin,
+          );
+        } else if (note.noteType === 2) {
+          const inProg = visualMs >= note.msec && visualMs <= note.endMsec;
+          const isHeld = inProg && (isAutoplay || state.snapshot.slideLoopActive);
+          this.groundRibbonBatcher.emitGroundSlide(
+            chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
+            isHeld, glowPhase, visualMs >= note.msec, zClipMin,
+          );
+        } else if (note.noteType === 9) {
+          const railZMax = visualMs >= note.msec ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
+          this.airRibbonBatcher.emitAirCrushRails(
+            chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm, zClipMin, railZMax,
+          );
+        }
+        if (note.airType === 5 && note.airEndMsec !== undefined) {
+          const inProg = visualMs >= note.endMsec && visualMs <= note.airEndMsec;
+          const isHeld = inProg && (isAutoplay || state.snapshot.airHoldLoopActive);
+          this.shadowBatcher.emitAirHold(
+            chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
+            isHeld, glowPhase, true, false, visualMs >= note.endMsec, zClipMin,
+          );
+          this.airRibbonBatcher.emitAirHold(
+            chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
+            isHeld, glowPhase, false, true, visualMs >= note.endMsec, zClipMin,
+          );
+        } else if (note.airType === 8 && note.airSlideNodes && note.airSlideNodes.length >= 2) {
+          const airEnd = note.airEndMsec ?? note.airSlideNodes[note.airSlideNodes.length - 1].msec;
+          const inProg = visualMs >= note.endMsec && visualMs <= airEnd;
+          const isHeld = inProg && (isAutoplay || state.snapshot.airHoldLoopActive);
+          this.shadowBatcher.emitAirSlide(
+            chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
+            isHeld, glowPhase, true, false, visualMs >= note.endMsec, zClipMin,
+          );
+          this.airRibbonBatcher.emitAirSlide(
+            chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
+            isHeld, glowPhase, false, true, visualMs >= note.endMsec, zClipMin,
+          );
+        }
+      }
+
+      // Pass A: Layer 28 ground drop-shadows -> Pass B: Ground Hold/Slide ribbons
+      drawCalls += this.drawProjectedRibbonBatch(this.shadowBatcher);
+      drawCalls += this.drawProjectedRibbonBatch(this.groundRibbonBatcher);
+
+      // Pass C: Ground Notes (including pinned Hold/Slide heads & tail caps)
+      const zMinOff = NOTE_Z_MIN * noteThickness;
+      const zMaxOff = NOTE_Z_MAX * noteThickness;
+      const coreZPos = 1.8 * noteThickness;
+      const coreZNeg = -1.5 * noteThickness;
+
+      for (let i = 0; i < chart.notes.length; i++) {
+        const note = chart.notes[i];
+        if (note.noteType === 9) continue;
+
+        const df = getEffectiveDeltaFrame(chart, note.timelineId, visualMs, note.msec, true);
+        const z = calcPosZ(df, speedValue, getDcmMultiplier(chart, visualFrame, df, opts.applyOffsetA, opts.applyDcm));
+        const inProgress = (note.noteType === 1 || note.noteType === 2) && visualMs >= note.msec && visualMs <= note.endMsec;
+
+        let drawLane = note.lane;
+        let drawWidth = note.width;
+        if (note.noteType === 2 && inProgress && note.slideNodes && note.slideNodes.length > 0) {
+          sampleSlideLaneWidthInto(note.slideNodes, visualMs, this.slideSampleScratch);
+          drawLane = this.slideSampleScratch.lane;
+          drawWidth = this.slideSampleScratch.width;
+        }
+        const zHeadDraw = inProgress ? SPACE.Z_JUDGE : z;
+
+        if (zHeadDraw >= SPACE.VISIBILITY_Z_MIN && zHeadDraw <= singleNoteZMax && (!wallEnabled || zHeadDraw >= wallZ)) {
+          const xL = calcPosXEdge(drawLane);
+          const xR = calcPosXEdge(drawLane + drawWidth);
+          let col = '#ff2e55';
+          if (note.isEx && !inProgress) col = '#ffd633';
+          else if (note.noteType === 4) col = '#66e3ff';
+          else if (note.noteType === 11) col = '#3c1555';
+          else if (note.noteType === 1) col = '#ff9e1b';
+          else if (note.noteType === 2) col = '#19b5ff';
+
+          this.fillWorldQuad(xL, 0.5, zHeadDraw + zMaxOff, xR, 0.5, zHeadDraw + zMaxOff, xL, 0.5, zHeadDraw + zMinOff, xR, 0.5, zHeadDraw + zMinOff, col);
+          this.fillWorldQuad(xL + 0.7, 0.65, zHeadDraw + coreZPos, xR - 0.7, 0.65, zHeadDraw + coreZPos, xL + 0.7, 0.65, zHeadDraw + coreZNeg, xR - 0.7, 0.65, zHeadDraw + coreZNeg, '#ffffff');
+          activeNotes++;
+        }
+
+        // Hold / Slide tail cap
+        if (note.noteType === 1 || note.noteType === 2) {
+          const dfT = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec, true);
+          const zT = calcPosZ(dfT, speedValue, getDcmMultiplier(chart, visualFrame, dfT, opts.applyOffsetA, opts.applyDcm));
+          if (zT >= SPACE.VISIBILITY_Z_MIN && zT <= singleNoteZMax && (!wallEnabled || zT >= wallZ)) {
+            const xL = calcPosXEdge(note.endLane);
+            const xR = calcPosXEdge(note.endLane + note.endWidth);
+            const col = note.noteType === 1 ? '#ff9e1b' : '#19b5ff';
+            this.fillWorldQuad(xL, 0.45, zT + zMaxOff * 0.7, xR, 0.45, zT + zMaxOff * 0.7, xL, 0.45, zT + zMinOff * 0.7, xR, 0.45, zT + zMinOff * 0.7, col);
+          }
+        }
+      }
+
+      // Pass D: 3D Air ribbons & AirCrush rails ON TOP of ground notes
+      drawCalls += this.drawProjectedRibbonBatch(this.airRibbonBatcher);
+
+      // Pass E: Air stems, directional 6-way chevrons, AirHold/AirSlide/AirCrush floating AirAction bars
+      for (let i = 0; i < chart.notes.length; i++) {
+        const note = chart.notes[i];
+        if (note.noteType === 9) {
+          // AirCrush floating bars (piecewise segment interpolation across all nodes!)
+          const nodes = note.airCrushNodes;
+          if (nodes && nodes.length >= 2 && note.airCrushTicks) {
+            const hex = AIR_COLOR_PALETTE[note.airCrushColor ?? 'DEF'] ?? 0x00d8ff;
+            const css = hexToCss(note.airCrushColor === 'NON' ? 0x00d8ff : hex, 0.94);
+            let seg = 0;
+            const lastSeg = nodes.length - 2;
+            for (let k = 0; k < note.airCrushTicks.length; k++) {
+              const rt = note.airCrushTicks[k];
+              while (seg < lastSeg && rt > nodes[seg + 1].resTick) seg++;
+              const a = nodes[seg];
+              const b = nodes[seg + 1];
+              const span = Math.max(1, b.resTick - a.resTick);
+              const u = Math.max(0, Math.min(1, (rt - a.resTick) / span));
+              const tMs = a.msec + (b.msec - a.msec) * u;
+              const tDf = getEffectiveDeltaFrame(chart, a.timelineId, visualMs, tMs, true);
+              const tz = calcPosZ(tDf, speedValue, getDcmMultiplier(chart, visualFrame, tDf, opts.applyOffsetA, opts.applyDcm));
+              if (tz < SPACE.VISIBILITY_Z_MIN || tz > singleNoteZMax || (wallEnabled && tz < wallZ)) continue;
+              const lane = a.lane + (b.lane - a.lane) * u;
+              const width = a.width + (b.width - a.width) * u;
+              const height = a.height + (b.height - a.height) * u;
+              const yBar = airHeightToWorldYBar(height);
+              const xL = calcPosXEdge(lane);
+              const xR = calcPosXEdge(lane + width);
+              this.fillWorldQuad(xL, yBar, tz + 2.2, xR, yBar, tz + 2.2, xL, yBar, tz - 2.2, xR, yBar, tz - 2.2, css);
+              activeNotes++;
+            }
+          }
+          continue;
+        }
+
+        if (note.airType !== 0) {
+          const dfA = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec, true);
+          const zA = calcPosZ(dfA, speedValue, getDcmMultiplier(chart, visualFrame, dfA, opts.applyOffsetA, opts.applyDcm));
+          if (zA >= SPACE.VISIBILITY_Z_MIN && zA <= singleNoteZMax && (!wallEnabled || zA >= wallZ)) {
+            const cx = calcPosXCenter(note.endLane, note.endWidth);
+            const dir = note.airDirection ?? 'AIR';
+            const isDown = dir === 'ADW' || dir === 'ADL' || dir === 'ADR';
+            const slant = dir === 'AUR' || dir === 'ADR' ? 1 : dir === 'AUL' || dir === 'ADL' ? -1 : 0;
+            const chevY =
+              note.airType === 8 && note.airSlideNodes?.[0]
+                ? Math.max(4.5, airHeightToWorldY(note.airSlideNodes[0].height))
+                : note.airType === 5
+                  ? STANDARD_AIR_WORLD_Y * 0.65
+                  : STANDARD_AIR_WORLD_Y * 0.58;
+            const stemTopY = note.airType === 5 ? STANDARD_AIR_WORLD_Y : chevY;
+            const stemBase = this.proj(cx, 0.2, zA, this.p0);
+            const stemTop = this.proj(cx, stemTopY, zA, this.p1);
+            const color = isDown ? '#ff2ea6' : '#1ce878';
+            ctx.strokeStyle = color;
+            ctx.lineWidth = Math.max(2, vp.height * 0.004);
+            ctx.beginPath();
+            ctx.moveTo(stemBase.x, stemBase.y);
+            ctx.lineTo(stemTop.x, stemTop.y);
+            ctx.stroke();
+
+            // Directional chevron arrowhead polygon (UP/DOWN/LEFT/RIGHT distinguishable!)
+            const halfW = Math.max(2.2, note.endWidth * SPACE.LANE_WIDTH * 0.36);
+            const flipY = isDown ? -1 : 1;
+            const apex = this.proj(cx + slant * 2.2, chevY + flipY * 3.4, zA, this.p0);
+            const leftW = this.proj(cx - halfW - slant * 0.8, chevY - flipY * 1.4, zA, this.p1);
+            const rightW = this.proj(cx + halfW - slant * 0.8, chevY - flipY * 1.4, zA, this.p2);
+            const inner = this.proj(cx, chevY + flipY * 0.6, zA, this.p3);
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.moveTo(apex.x, apex.y);
+            ctx.lineTo(rightW.x, rightW.y);
+            ctx.lineTo(inner.x, inner.y);
+            ctx.lineTo(leftW.x, leftW.y);
+            ctx.closePath();
+            ctx.fill();
+            activeNotes++;
+          }
+
+          // Floating AirAction bars for AirHold & AirSlide + active cursor at Z_JUDGE
+          if (note.airType === 5 && note.airEndMsec !== undefined) {
+            const css = hexToCss(note.airColor && note.airColor !== 'DEF' ? (AIR_COLOR_PALETTE[note.airColor] ?? 0xff42b8) : 0xff42b8, 0.94);
+            const yBar = STANDARD_AIR_WORLD_Y + SPACE.AIR_BAR_Y_OFFSET;
+            const xL = calcPosXEdge(note.endLane);
+            const xR = calcPosXEdge(note.endLane + note.endWidth);
+            if (visualMs >= note.endMsec && visualMs <= note.airEndMsec) {
+              this.fillWorldQuad(xL, yBar, SPACE.Z_JUDGE + 2.0, xR, yBar, SPACE.Z_JUDGE + 2.0, xL, yBar, SPACE.Z_JUDGE - 2.0, xR, yBar, SPACE.Z_JUDGE - 2.0, css);
+            }
+            if (note.airHoldNodes) {
+              for (let j = 0; j < note.airHoldNodes.length; j++) {
+                const ahn = note.airHoldNodes[j];
+                if (!ahn.hasAction) continue;
+                const dfAct = getEffectiveDeltaFrame(chart, ahn.timelineId, visualMs, ahn.msec, true);
+                const zAct = calcPosZ(dfAct, speedValue, getDcmMultiplier(chart, visualFrame, dfAct, opts.applyOffsetA, opts.applyDcm));
+                if (zAct < SPACE.VISIBILITY_Z_MIN || zAct > singleNoteZMax || (wallEnabled && zAct < wallZ)) continue;
+                this.fillWorldQuad(xL, yBar, zAct + 2.0, xR, yBar, zAct + 2.0, xL, yBar, zAct - 2.0, xR, yBar, zAct - 2.0, css);
+              }
+            }
+            if (note.airEndAction) {
+              const dfE = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.airEndMsec, true);
+              const zE = calcPosZ(dfE, speedValue, getDcmMultiplier(chart, visualFrame, dfE, opts.applyOffsetA, opts.applyDcm));
+              if (zE >= SPACE.VISIBILITY_Z_MIN && zE <= singleNoteZMax && (!wallEnabled || zE >= wallZ)) {
+                this.fillWorldQuad(xL, yBar, zE + 2.0, xR, yBar, zE + 2.0, xL, yBar, zE - 2.0, xR, yBar, zE - 2.0, css);
+              }
+            }
+          } else if (note.airType === 8 && note.airSlideNodes && note.airSlideNodes.length >= 2) {
+            const nodes = note.airSlideNodes;
+            const airEnd = note.airEndMsec ?? nodes[nodes.length - 1].msec;
+            const css = hexToCss(note.airColor && note.airColor !== 'DEF' ? (AIR_COLOR_PALETTE[note.airColor] ?? 0xff42b8) : 0xff42b8, 0.94);
+            if (visualMs >= note.endMsec && visualMs <= airEnd) {
+              sampleAirSlideStateInto(nodes, visualMs, this.airSlideSampleScratch);
+              const xL = calcPosXEdge(this.airSlideSampleScratch.lane);
+              const xR = calcPosXEdge(this.airSlideSampleScratch.lane + this.airSlideSampleScratch.width);
+              const yBar = airHeightToWorldYBar(this.airSlideSampleScratch.height);
+              this.fillWorldQuad(xL, yBar, SPACE.Z_JUDGE + 2.0, xR, yBar, SPACE.Z_JUDGE + 2.0, xL, yBar, SPACE.Z_JUDGE - 2.0, xR, yBar, SPACE.Z_JUDGE - 2.0, css);
+            }
+            for (let j = 1; j < nodes.length; j++) {
+              const asn = nodes[j];
+              if (!asn.isRelay) continue;
+              const dfAct = getEffectiveDeltaFrame(chart, asn.timelineId, visualMs, asn.msec, true);
+              const zAct = calcPosZ(dfAct, speedValue, getDcmMultiplier(chart, visualFrame, dfAct, opts.applyOffsetA, opts.applyDcm));
+              if (zAct < SPACE.VISIBILITY_Z_MIN || zAct > singleNoteZMax || (wallEnabled && zAct < wallZ)) continue;
+              const xL = calcPosXEdge(asn.lane);
+              const xR = calcPosXEdge(asn.lane + asn.width);
+              const yBar = airHeightToWorldYBar(asn.height);
+              this.fillWorldQuad(xL, yBar, zAct + 2.0, xR, yBar, zAct + 2.0, xL, yBar, zAct - 2.0, xR, yBar, zAct - 2.0, css);
+            }
+          }
+        }
+      }
+      drawCalls += activeNotes > 0 ? 1 : 0;
+    }
+
+    // 3D World-Z JudgePos Popups (shared GlyphQuadBatcher seen-tick + neighborhood superseding)
+    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, opts);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const popups = this.judgePopupBatcher.popups;
+    for (let i = 0; i < popups.length; i++) {
+      const p = popups[i];
+      if (!p.active) continue;
+      const lifetimeMs = p.isSubTick ? 180 : 300;
+      const age = state.curMs - p.startMs;
+      if (age < 0 || age > lifetimeMs) {
+        p.active = false;
+        continue;
+      }
+      const dec = evaluateJudgePopupDisplay(
+        p.grade,
+        p.timingSide,
+        opts.judgeDisplayMode,
+        opts.fastLateMode,
+        opts.judgePosIndex,
+        this.decisionScratch,
+      );
+      const t = age / lifetimeMs;
+      const alpha = t < 0.65 ? 1 : 1 - (t - 0.65) / 0.35;
+      const sp = this.proj(p.worldX, (p.isSubTick ? 5.2 : 5.8) + t * 2.2, dec.worldZ, this.p0);
+      const fontScale = p.isSubTick ? 0.78 : 1.0;
+      if (dec.showMain && dec.mainKey) {
+        const displayLabel = dec.mainKey === 'CRITICAL' ? 'JUSTICE CRITICAL' : dec.mainKey;
+        ctx.font = `italic 900 ${Math.round(vp.height * (dec.mainKey === 'CRITICAL' ? 0.022 : 0.028) * fontScale)}px system-ui, sans-serif`;
+        ctx.fillStyle =
+          p.grade === GRADE_GUILTY
+            ? `rgba(170,180,200,${alpha.toFixed(2)})`
+            : dec.mainKey === 'CRITICAL'
+              ? dec.isHeaven && opts.showJusticeHeaven
+                ? `rgba(255,250,198,${alpha.toFixed(2)})`
+                : `rgba(255,220,60,${alpha.toFixed(2)})`
+              : dec.mainKey === 'JUSTICE'
+                ? `rgba(255,145,45,${alpha.toFixed(2)})`
+                : `rgba(75,225,120,${alpha.toFixed(2)})`;
+        ctx.fillText(displayLabel, sp.x, sp.y);
+      }
+      if (dec.showSub && dec.subKey) {
+        ctx.font = `italic 900 ${Math.round(vp.height * 0.018 * fontScale)}px system-ui, sans-serif`;
+        ctx.fillStyle =
+          dec.subKey === 'FAST'
+            ? `rgba(60,195,255,${alpha.toFixed(2)})`
+            : `rgba(255,75,110,${alpha.toFixed(2)})`;
+        ctx.fillText(dec.subKey, sp.x, sp.y - vp.height * 0.025);
+      }
+    }
+
+    ctx.restore();
+
+    this.telemetry.drawCalls = drawCalls;
+    this.telemetry.activeNotes = activeNotes;
+    this.telemetry.activeRibbonQuads =
+      this.shadowBatcher.quadCount +
+      this.groundRibbonBatcher.quadCount +
+      this.airRibbonBatcher.quadCount;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+  }
+}

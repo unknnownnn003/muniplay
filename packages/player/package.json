@@ -1,0 +1,41 @@
+{
+  "name": "@muniplay/player",
+  "version": "0.1.0",
+  "description": "Embeddable MuniPlay SDK, <muni-player> Web Component, WebAudio PLL engine, and multi-transport input hub",
+  "type": "module",
+  "sideEffects": [
+    "./dist/element-auto.js",
+    "./src/element-auto.ts"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./audio": {
+      "types": "./dist/audio/index.d.ts",
+      "default": "./dist/audio/index.js"
+    },
+    "./input": {
+      "types": "./dist/input/index.d.ts",
+      "default": "./dist/input/index.js"
+    },
+    "./controllers": {
+      "types": "./dist/input/controllers/index.d.ts",
+      "default": "./dist/input/controllers/index.js"
+    },
+    "./element": {
+      "types": "./dist/element-auto.d.ts",
+      "default": "./dist/element-auto.js"
+    }
+  },
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@muniplay/core": "*",
+    "@muniplay/renderer": "*"
+  }
+}

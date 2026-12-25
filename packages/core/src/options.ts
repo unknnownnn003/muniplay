@@ -1,0 +1,166 @@
+import {
+  FIELD_COLOR_TINTS,
+  FIELD_WALL_Z_TABLE,
+  GUIDE_LINE_DIVISIONS,
+  JUDGE_POS_Z_OFFSETS,
+  type JudgePresetName,
+  JUDGE_TIMING_PRESETS,
+  SE_VOLUME_CURVE,
+  resolveSpeedValue,
+} from './constants.js';
+
+export type SpeedOption = number | 'SONIC';
+
+export type JudgeAppendSeMode = 'OFF' | 'MISS' | 'ATTACK' | 'JUSTICE' | 'ALL';
+
+export type TrackSkipMode =
+  | 'OFF'
+  | 'BORDER'
+  | 'S'
+  | 'S+'
+  | 'SS'
+  | 'SS+'
+  | 'SSS'
+  | 'SSS+'
+  | 'FC'
+  | 'AJ'
+  | 'AJC';
+
+export type SusAirDownDirMode = 'auto' | 'standard' | 'seaurchin';
+
+export type JudgeDisplayMode = 'ALL' | 'NO_JHV' | 'ERROR_ONLY' | 'OFF';
+
+export type FastLateDisplayMode = 'OFF' | 'ALL' | 'JUSTICE_BELOW' | 'ATTACK_BELOW';
+
+export interface PlayOptions {
+  /** Note scroll speed display value (1.00..15.00 step 0.25, 16..19, or 'SONIC'). */
+  speed: SpeedOption;
+  /** Mirror chart horizontally (lossless involution). */
+  mirror: boolean;
+  /** Visual timing offset A in frames (-2.0 .. +2.0, step 0.1). Shifts note arrival Z. */
+  offsetA: number;
+  /** Judgement timing offset B in frames (-2.0 .. +2.0, step 0.1). Shifts hit window only. */
+  offsetB: number;
+  /** Field wall level (0..16 indexing FIELD_WALL_Z_TABLE). */
+  fieldWallLevel: number;
+  /** Field brightness tint level (0 down to -5). */
+  fieldColorLevel: number;
+  /** Lane guide line division count (0 | 2 | 4 | 8 | 16). */
+  guideLineDivision: number;
+  /** Judge text Z-position index (0..3 indexing JUDGE_POS_Z_OFFSETS). */
+  judgePosIndex: number;
+  /** Judge timing preset (normal, lv1, lv2, lv3, air, lv2air). */
+  judgePreset: JudgePresetName;
+  /** Show FAST/LATE indicator mode. */
+  fastLateMode: FastLateDisplayMode;
+  /** Judge popup verbosity. */
+  judgeDisplayMode: JudgeDisplayMode;
+  /** Show Justice Critical / Justice Heaven split. */
+  showJusticeHeaven: boolean;
+  /** Error append SE trigger threshold. */
+  judgeAppendSe: JudgeAppendSeMode;
+  /** Guide/answer SE volume step (0..10 indexing SE_VOLUME_CURVE). */
+  guideSeVolume: number;
+  /** Tap/hit SE volume step (0..10 indexing SE_VOLUME_CURVE). */
+  tapSeVolume: number;
+  /** Track skip trigger mode. */
+  trackSkip: TrackSkipMode;
+  /** Apply DCM speed multiplier curves during rendering/kinematics. */
+  applyDcm: boolean;
+  /** Apply offsetA to kinematics/DCM sampling. */
+  applyOffsetA: boolean;
+  /** Air down direction mode for `.sus` parsing. */
+  susAirDownDirMode: SusAirDownDirMode;
+  /** Input polling rate in Hz (60 or 120) for AirInput substep scaling. */
+  inputRateHz: 60 | 120;
+}
+
+export const DEFAULT_PLAY_OPTIONS: Readonly<PlayOptions> = Object.freeze({
+  speed: 6.0,
+  mirror: false,
+  offsetA: 0.0,
+  offsetB: 0.0,
+  fieldWallLevel: 0,
+  fieldColorLevel: 0,
+  guideLineDivision: 4,
+  judgePosIndex: 1,
+  judgePreset: 'normal',
+  fastLateMode: 'ALL',
+  judgeDisplayMode: 'ALL',
+  showJusticeHeaven: false,
+  judgeAppendSe: 'OFF',
+  guideSeVolume: 5,
+  tapSeVolume: 7,
+  trackSkip: 'OFF',
+  applyDcm: true,
+  applyOffsetA: true,
+  susAirDownDirMode: 'auto',
+  inputRateHz: 60,
+});
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+function roundTenth(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+export function normalizePlayOptions(partial?: Partial<PlayOptions>): PlayOptions {
+  const src = { ...DEFAULT_PLAY_OPTIONS, ...(partial ?? {}) };
+
+  let speed: SpeedOption = src.speed;
+  if (speed !== 'SONIC') {
+    if (!Number.isFinite(speed)) {
+      speed = DEFAULT_PLAY_OPTIONS.speed;
+    } else if (speed >= 16) {
+      speed = clamp(Math.round(speed), 16, 19);
+    } else {
+      speed = Math.round(clamp(speed, 1.0, 15.0) * 4) / 4;
+    }
+  }
+
+  const fieldWallLevel = clamp(Math.round(src.fieldWallLevel), 0, FIELD_WALL_Z_TABLE.length - 1);
+  const fieldColorLevel = clamp(Math.round(src.fieldColorLevel), -5, 0);
+  const guideLineDivision = GUIDE_LINE_DIVISIONS.includes(src.guideLineDivision)
+    ? src.guideLineDivision
+    : DEFAULT_PLAY_OPTIONS.guideLineDivision;
+  const judgePosIndex = clamp(Math.round(src.judgePosIndex), 0, JUDGE_POS_Z_OFFSETS.length - 1);
+  const judgePreset: JudgePresetName =
+    src.judgePreset in JUDGE_TIMING_PRESETS ? src.judgePreset : 'normal';
+
+  return {
+    speed,
+    mirror: Boolean(src.mirror),
+    offsetA: roundTenth(clamp(Number.isFinite(src.offsetA) ? src.offsetA : 0, -2.0, 2.0)),
+    offsetB: roundTenth(clamp(Number.isFinite(src.offsetB) ? src.offsetB : 0, -2.0, 2.0)),
+    fieldWallLevel,
+    fieldColorLevel,
+    guideLineDivision,
+    judgePosIndex,
+    judgePreset,
+    fastLateMode: src.fastLateMode,
+    judgeDisplayMode: src.judgeDisplayMode,
+    showJusticeHeaven: Boolean(src.showJusticeHeaven),
+    judgeAppendSe: src.judgeAppendSe,
+    guideSeVolume: clamp(Math.round(src.guideSeVolume), 0, SE_VOLUME_CURVE.length - 1),
+    tapSeVolume: clamp(Math.round(src.tapSeVolume), 0, SE_VOLUME_CURVE.length - 1),
+    trackSkip: src.trackSkip,
+    applyDcm: Boolean(src.applyDcm),
+    applyOffsetA: Boolean(src.applyOffsetA),
+    susAirDownDirMode: src.susAirDownDirMode,
+    inputRateHz: src.inputRateHz === 120 ? 120 : 60,
+  };
+}
+
+export function getResolvedOptionsMetrics(options: PlayOptions) {
+  return {
+    speedValue: resolveSpeedValue(options.speed),
+    fieldWallZ: FIELD_WALL_Z_TABLE[options.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0],
+    fieldColorTint: FIELD_COLOR_TINTS[options.fieldColorLevel] ?? 1.0,
+    judgePosZOffset: JUDGE_POS_Z_OFFSETS[options.judgePosIndex] ?? 0,
+    guideSeGain: SE_VOLUME_CURVE[options.guideSeVolume] ?? 0.3,
+    tapSeGain: SE_VOLUME_CURVE[options.tapSeVolume] ?? 0.4,
+    timingPreset: JUDGE_TIMING_PRESETS[options.judgePreset],
+  };
+}

@@ -1,0 +1,82 @@
+/* ==========================================================================
+   MuniPlay Studio — Anodized Arcade Cabinet Obsidian Design Tokens
+   ========================================================================== */
+
+:root {
+  /* Cabinet Obsidian Surface Elevation Scale (single cool-slate hue, quiet steps) */
+  --cabinet-void: #06080d;
+  --stage-abyss: #0b0f17;
+  --rail-slate: #121824;
+  --deck-elevated: #182030;
+  --deck-hover: #1e283b;
+  --inset-well: #080b12;
+  --drawer-backdrop: rgba(6, 8, 13, 0.88);
+
+  /* Whisper-Quiet Hairlines & Focus Rings */
+  --hairline: rgba(255, 255, 255, 0.068);
+  --hairline-soft: rgba(255, 255, 255, 0.042);
+  --hairline-strong: rgba(255, 255, 255, 0.13);
+  --hairline-focus: rgba(58, 196, 255, 0.6);
+
+  /* Four-Tier Ink Hierarchy */
+  --ink-primary: #eef2f9;
+  --ink-secondary: #a4b1c6;
+  --ink-tertiary: #6d7c94;
+  --ink-muted: #475368;
+
+  /* Arcade Semantic Accents */
+  --studio-accent: #3ac4ff;
+  --studio-accent-dim: rgba(58, 196, 255, 0.15);
+  --studio-accent-border: rgba(58, 196, 255, 0.42);
+  --justice-gold: #f5c84c;
+  --justice-gold-dim: rgba(245, 200, 76, 0.16);
+  --justice-amber: #fb923c;
+  --air-emerald: #2ee89a;
+  --air-emerald-dim: rgba(46, 232, 154, 0.16);
+  --air-magenta: #f24b99;
+  --air-magenta-dim: rgba(242, 75, 153, 0.16);
+  --miss-crimson: #f43f5e;
+  --miss-crimson-dim: rgba(244, 63, 94, 0.15);
+  --fast-cyan: #38bdf8;
+  --late-rose: #fb7185;
+
+  /* CHUNITHM Difficulty Pill Spectrum */
+  --diff-bas: #22c55e;
+  --diff-adv: #f59e0b;
+  --diff-exp: #ef4444;
+  --diff-mas: #a855f7;
+  --diff-ult: #f43f5e;
+  --diff-we: #38bdf8;
+
+  /* Typography Stacks (with instant system fallbacks for offline/headless) */
+  --font-display: 'Chakra Petch', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-ui: 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+
+  /* Concentric Radii Scale */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  /* Spacing Base Unit (4px) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* Workbench Dimensions */
+  --header-h: 48px;
+  --deck-h: 44px;
+  --transport-h: 64px;
+  --drawer-w: 380px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-io: cubic-bezier(0.77, 0, 0.175, 1);
+  --dur-press: 110ms;
+  --dur-ui: 180ms;
+  --dur-drawer: 240ms;
+}
