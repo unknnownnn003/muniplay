@@ -314,7 +314,9 @@ Method: the original song is aligned to official movies 005001-005004 and subtra
 | Count-in on the beats of bar 0 | `se_count` | first about +1.5, others -1 |
 | All Justice | `vo_system_003` (system voice line 0002) | about +2.5 after the final tick |
 
-- Recordings of 2999 and 3078 without input were reported to contain no audible mine sound and to include guide tones at visible Slide relays. MuniPlay follows the executable and requests a grade-4 Tap for an avoided mine. The recording does not establish the gain of that request. The measured guide delay averaged 11 ms after the note with one frame of spread.
+- In the no-input ULTIMA recordings of 2999 and 3078, guide tones were detected at all 164 and 338 isolated guide times, respectively. Visible Slide relays also carry guides. The measured guide delay averaged 11 ms after the note with one frame of spread.
+- After song subtraction, the matched-filter peak RMS at 164 and 229 isolated ground-head timeouts was 0.50 and 1.13 dB below local random controls. Only 2999 has mines. At 95 isolated mine centres the default Tap template was 0.83 dB above controls, with no convincing detection across A..J. The guide controls were 28.82 and 29.28 dB above baseline.
+- Both cues share `VolumeOptions_Tap` (category 14), independent of `VolumeOptions_Guide` (13). The recordings are consistent with muted Tap audio. Keep the executable's grade-4 Tap request for a safe mine and the miss request for an expired ground head. Their gain with Tap enabled remains unverified in these recordings.
 - Interior keep ticks have no regular hit cue. The measured headphone mix shows no lane panning or chord level normalization.
 - Amplitude relative to the song at option step 5: guide .82, tap A .59, laser .48, Hold/Slide end .67, air up .58, AirHold in .48, AirHold beat .39, hold loop .30, AirHold loop .47, count .41, All Justice voice .60 (peak-based gains of the rendered cues; they include a common factor 0.9, and a further 0.82 for taps, fitted to the movies).
 

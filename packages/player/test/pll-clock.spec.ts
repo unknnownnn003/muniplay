@@ -259,6 +259,18 @@ describe('SynthSeBank & AudioEngine', () => {
     expect(bank.isReady()).toBe(true);
   });
 
+  it('mutes ground misses and avoided mine taps together while keeping guides audible', () => {
+    const opts = { ...DEFAULT_PLAY_OPTIONS, tapSeVolume: 0, guideSeVolume: 5 };
+    const gain = (event: SeEvent) => {
+      const slot = mapSeEventToCueSlot(event);
+      if (!slot) throw new Error(`Missing cue for ${event.kind}`);
+      return getCueOptionGain(slot, opts);
+    };
+    expect(gain({ kind: 'TAP_MISS', frame: 0, lane: 0, grade: 0 })).toBe(0);
+    expect(gain({ kind: 'TAP', frame: 0, lane: 0, grade: 4 })).toBe(0);
+    expect(gain({ kind: 'GUIDE', frame: 0, lane: 0 })).toBe(1);
+  });
+
   it('routes error append through the skill action volume independently of ordinary misses', () => {
     const muted = { ...DEFAULT_PLAY_OPTIONS, skillSeVolume: 0 };
     const event: SeEvent = { kind: 'ERROR_APPEND', frame: 0, grade: 2, lane: 0 };
