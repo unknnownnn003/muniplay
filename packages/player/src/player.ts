@@ -21,6 +21,7 @@ import {
   detectAndParseChart,
   detectChartFormat,
   normalizePlayOptions,
+  resolveMapGaugeConfig,
 } from '@muniplay/core';
 import { ArcadeHudRenderer } from '@muniplay/renderer';
 import {
@@ -94,11 +95,15 @@ export interface PlayerTelemetry {
 export interface MuniPlayerOptions {
   backend?: RendererBackendType;
   maxDpr?: number;
+  /** Size the field canvas in whole device pixels inside its container. */
+  snapCanvasToDevicePixels?: boolean;
   stagePalette?: number; // 0..9
   aspectMode?: AspectMode;
   mode?: SimulationMode;
   playOptions?: Partial<PlayOptions>;
   fieldInfoMode?: FieldInfoMode;
+  /** Map.xml area gaugeName.id. Defaults to the core's set 34 when no map is selected. */
+  gaugeSetId?: 31 | 32 | 34;
   noteThickness?: number;
   sePreset?: SePresetId;
   playbackRate?: number;
@@ -273,6 +278,8 @@ export class MuniPlayer {
   private readonly pointerAdapter: CanvasPointerAdapter | null;
   private readonly keyboardAdapter: KeyboardAdapter | null;
 
+  private readonly snapCanvasToDevicePixels: boolean;
+  private resolutionQuery: MediaQueryList | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private sim: SimulationEngine | null = null;
   private baseChart: ChartData | null = null;
@@ -280,6 +287,7 @@ export class MuniPlayer {
   private playOptions: PlayOptions;
   private skillInput: SkillEngineInput = null;
   private skillGrade = 1;
+  private readonly gaugeSetId: 31 | 32 | 34;
   private stagePalette: number;
   private fieldInfoMode: FieldInfoMode;
   private noteThickness: number;
@@ -337,7 +345,9 @@ export class MuniPlayer {
     }
 
     this.hudCanvas = options?.hudCanvas ?? null;
+    this.snapCanvasToDevicePixels = options?.snapCanvasToDevicePixels ?? false;
     this.mode = options?.mode ?? 'play';
+    this.gaugeSetId = options?.gaugeSetId ?? 34;
     this.playOptions = normalizePlayOptions(options?.playOptions ?? DEFAULT_PLAY_OPTIONS);
     this.stagePalette = Math.max(0, Math.min(9, Math.round(options?.stagePalette ?? 0)));
     this.fieldInfoMode = options?.fieldInfoMode ?? 'COMBO';
@@ -429,7 +439,9 @@ export class MuniPlayer {
       masterSeVolume: options?.masterSeVolume,
       onLoopWrap: (loopStartMs) => {
         if (this.sim) {
-          this.sim.seek(loopStartMs / MS_PER_FRAME);
+          this.inputHub.drainEvents();
+          this.lastSteppedFrame = loopStartMs / MS_PER_FRAME;
+          this.sim.seek(this.lastSteppedFrame);
           this.wasFinished = this.sim.getSnapshot().finished;
           this.recentJudges.length = 0;
         }
@@ -484,6 +496,7 @@ export class MuniPlayer {
     this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
 
     this.setupResizeObserver();
+    this.watchResolution();
     this.resize();
     this.emit('ready', { backend: this.renderer.backend });
   }
@@ -532,6 +545,7 @@ export class MuniPlayer {
       this.sim = new SimulationEngine(chart, {
         mode: this.mode,
         playOptions: this.playOptions,
+        gaugeConfig: resolveMapGaugeConfig(this.gaugeSetId, chart.header.difficulty),
         skill: this.skillInput,
         skillGrade: this.skillGrade,
       });
@@ -636,6 +650,7 @@ export class MuniPlayer {
   seek(ms: number): void {
     this.assertNotDestroyed();
     const targetMs = Number.isFinite(ms) ? ms : 0;
+    this.inputHub.drainEvents();
     this.audio.seek(targetMs);
     if (this.sim) {
       const targetFrame = targetMs / MS_PER_FRAME;
@@ -1019,20 +1034,31 @@ export class MuniPlayer {
     if (this.destroyed || this.contextLost) return;
     const target = this.container ?? this.canvas;
     const rect = target.getBoundingClientRect?.();
-    const w = widthCssPx ?? (rect && rect.width > 0 ? rect.width : this.canvas.clientWidth || 640);
-    const h = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight || 360);
-    const ratio =
-      dpr ?? (typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1);
+    let w = widthCssPx ?? (rect && rect.width > 0 ? rect.width : this.canvas.clientWidth || 640);
+    let h = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight || 360);
+    const requested = dpr ?? (typeof window !== 'undefined' ? window.devicePixelRatio : 1);
+    const ratio = Number.isFinite(requested) && requested > 0 ? requested : 1;
+    if (this.snapCanvasToDevicePixels && this.container) {
+      w = Math.max(1, Math.floor(w * ratio + 0.01)) / ratio;
+      h = Math.max(1, Math.floor(h * ratio + 0.01)) / ratio;
+      this.canvas.style.width = `${w}px`;
+      this.canvas.style.height = `${h}px`;
+    }
     this.renderer.resize(w, h, ratio);
 
     if (this.hudCanvas) {
-      const vp = computeOpticalViewport(w, h, this.rendererOptions.aspectMode ?? 'locked-16-9');
-      this.hudCanvas.style.left = `${vp.x}px`;
-      this.hudCanvas.style.top = `${vp.y}px`;
-      this.hudCanvas.style.width = `${vp.width}px`;
-      this.hudCanvas.style.height = `${vp.height}px`;
-      const clampedDpr = Math.max(1, Math.min(this.rendererOptions.maxDpr ?? 2, ratio));
-      this.hudRenderer?.resize(vp.width, vp.height, clampedDpr);
+      const scale = Math.max(1, Math.min(this.rendererOptions.maxDpr ?? 2, ratio));
+      const actual = this.renderer.getViewportPixels?.();
+      const bw = Math.max(1, actual ? this.canvas.width : Math.round(w * scale));
+      const bh = Math.max(1, actual ? this.canvas.height : Math.round(h * scale));
+      const vp = actual ?? computeOpticalViewport(bw, bh, this.rendererOptions.aspectMode ?? 'locked-16-9');
+      const top = !actual && this.renderer.backend === 'webgl2' ? bh - vp.y - vp.height : vp.y;
+      // The device ratio and the rounded backing buffer's CSS scale can differ.
+      this.hudCanvas.style.left = `${vp.x * w / bw}px`;
+      this.hudCanvas.style.top = `${top * h / bh}px`;
+      this.hudCanvas.style.width = `${vp.width * w / bw}px`;
+      this.hudCanvas.style.height = `${vp.height * h / bh}px`;
+      this.hudRenderer?.resize(vp.width / scale, vp.height / scale, scale);
     }
 
     if (this.state !== 'playing') {
@@ -1070,6 +1096,8 @@ export class MuniPlayer {
       this.resizeObserver = null;
     }
 
+    this.resolutionQuery?.removeEventListener?.('change', this.onResolutionChange);
+    this.resolutionQuery = null;
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
 
@@ -1258,6 +1286,18 @@ export class MuniPlayer {
       this.hudRenderer.render(hf);
     }
   }
+
+  private watchResolution(): void {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    this.resolutionQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    this.resolutionQuery.addEventListener?.('change', this.onResolutionChange, { once: true });
+  }
+
+  private readonly onResolutionChange = (): void => {
+    if (this.destroyed) return;
+    this.watchResolution();
+    this.resize();
+  };
 
   private setupResizeObserver(): void {
     if (typeof ResizeObserver === 'undefined') return;

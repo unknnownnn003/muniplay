@@ -137,6 +137,8 @@ const SHADOW_STYLES = `
 }
 
 .mp-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
@@ -266,7 +268,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
   }
 
   private readonly root: ShadowRoot;
-  private readonly stageEl: HTMLDivElement;
   private readonly canvasEl: HTMLCanvasElement;
   private readonly hudCanvasEl: HTMLCanvasElement;
   private readonly touchDeckEl: HTMLDivElement;
@@ -280,7 +281,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   private playerInstance: MuniPlayer | null = null;
   private touchDeckAdapter: VirtualTouchDeckAdapter | null = null;
-  private resizeObserver: ResizeObserver | null = null;
   private unsubscribers: Array<() => void> = [];
   private customRenderer?: IFieldRenderer;
   private customRendererFactory?: FieldRendererFactory;
@@ -396,7 +396,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.root.appendChild(style);
     this.root.appendChild(wrapper);
 
-    this.stageEl = stage;
     this.canvasEl = canvas;
     this.hudCanvasEl = hudCanvas;
     this.touchDeckEl = touchDeck;
@@ -471,18 +470,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.wirePlayerEvents(player);
     this.syncControlLabels();
 
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver((entries) => {
-        for (let i = 0; i < entries.length; i++) {
-          const cr = entries[i].contentRect;
-          if (cr.width > 0 && cr.height > 0) {
-            player.resize(cr.width, cr.height);
-          }
-        }
-      });
-      this.resizeObserver.observe(this.stageEl);
-    }
-
     this.dispatchMuniEvent('ready', { backend: player.getRenderer().backend });
 
     // Auto-load if `src` attribute was set prior to connection
@@ -493,10 +480,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
   }
 
   disconnectedCallback(): void {
-    if (this.resizeObserver) {
-      this.resizeObserver.disconnect();
-      this.resizeObserver = null;
-    }
     for (let i = 0; i < this.unsubscribers.length; i++) {
       this.unsubscribers[i]();
     }
@@ -783,6 +766,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
       noteThickness,
       playbackRate,
       hudCanvas: this.hudCanvasEl,
+      snapCanvasToDevicePixels: true,
       assetPack: this.pendingAssetPack,
       arcadeHudVisible: this.pendingArcadeHudVisible,
       hudSongInfo: this.pendingHudSongInfo,

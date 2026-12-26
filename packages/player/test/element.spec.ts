@@ -172,6 +172,55 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     el.remove();
   });
 
+  it('drops queued presses across a seek while keeping the map gauge and held inputs', async () => {
+    const player = createMuniPlayer(document.createElement('div'), { gaugeSetId: 31 });
+    await player.load(SAMPLE_C2S);
+    const spec = player.getSnapshot()!.gaugeSpec;
+    expect(spec).toEqual({ norm: 2, max: 9 });
+    player.seek(4000);
+    const hub = player.getInputHub();
+    hub.setSlotState('test', 1, 0);
+    player.seek(1000);
+    hub.setSlotState('test', 3, 0);
+    expect(hub.drainEvents(61)).toHaveLength(1);
+    expect(hub.getGroundMask()).toBe(3);
+    expect(player.getSnapshot()!.gaugeSpec).toBe(spec);
+    player.stop();
+    expect(player.getSnapshot()!.gaugeSpec).toBe(spec);
+    player.destroy();
+  });
+
+  it('uses one stage observer and responds to DPR changes at constant CSS size', () => {
+    defineMuniPlayer();
+    const observe = vi.fn();
+    const listeners: (() => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class { observe = observe; disconnect() {} });
+    vi.stubGlobal('matchMedia', () => ({
+      addEventListener: (_: string, fn: () => void) => listeners.push(fn),
+      removeEventListener: vi.fn(),
+    }));
+    vi.stubGlobal('devicePixelRatio', 1);
+    const el = document.createElement('muni-player') as MuniPlayerElement;
+    try {
+      const root = el.shadowRoot!;
+      const stage = root.querySelector<HTMLElement>('[part="stage"]')!;
+      stage.getBoundingClientRect = () => ({ width: 800.5, height: 450.5 } as DOMRect);
+      document.body.appendChild(el);
+      expect(observe).toHaveBeenCalledTimes(1);
+      expect(observe).toHaveBeenCalledWith(stage);
+      const field = root.querySelector<HTMLCanvasElement>('[part="canvas"]')!;
+      expect(field.style.width).toBe('800px');
+      vi.stubGlobal('devicePixelRatio', 2);
+      listeners[0]();
+      expect(field.style.width).toBe('800.5px');
+      const hud = root.querySelector<HTMLCanvasElement>('[part="hud"]')!;
+      expect(hud.width).toBe(1601);
+    } finally {
+      el.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('createMuniPlayer imperative SDK records judgeHistory entries during autoplay frames', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -389,6 +438,18 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     expect(hudCanvas.style.height).toBe('450px');
     expect(hudCanvas.style.left).toBe('0px');
     expect(hudCanvas.style.top).toBe('225px');
+
+    player.resize(800, 901, 1);
+    expect(hudCanvas.style.top).toBe('225px');
+    el.renderer = { ...mockRenderer, backend: 'webgl2' };
+    player.resize(800, 901, 1);
+    expect(hudCanvas.style.top).toBe('226px');
+    player.resize(800.4, 450.4, 0.8);
+    expect(hudCanvas.style.width).toBe('800px');
+    player.resize(800.4, 450.4, 3);
+    expect(hudCanvas.width).toBe(1601);
+    expect(parseFloat(hudCanvas.style.width)).toBeCloseTo(800 + 1 / 3);
+    el.renderer = mockRenderer;
 
     // Without asset pack, Arcade HUD starts disabled
     expect(el.isArcadeHudVisible()).toBe(false);

@@ -89,7 +89,6 @@ const MANIFEST_KEY_TO_SLOT: Readonly<Record<string, SeCueSlot>> = Object.freeze(
   airholdin: 'airHoldIn',
   aircrush: 'airCrush',
   flickattack: 'flickAttack',
-  mineok: 'mineOk',
   count: 'count',
   skillstart: 'skillStart',
   skillstartdanger: 'skillStartDanger',
@@ -106,6 +105,8 @@ const MANIFEST_KEY_TO_SLOT: Readonly<Record<string, SeCueSlot>> = Object.freeze(
   holdtick: 'holdHit',
   slidehit: 'slideHit',
   slidetick: 'slideHit',
+  holdattack: 'holdAttack',
+  slideattack: 'slideAttack',
   airup: 'airUp',
   air: 'airUp',
   airdown: 'airDown',
@@ -160,6 +161,11 @@ function resolveManifestAssetUrl(manifestUrl: string, assetPath: string, explici
   return trimmed;
 }
 
+function tapSlot(ev: SeEvent): SeCueSlot {
+  if (ev.grade === GRADE_JUSTICE) return 'tapJustice';
+  return ev.grade === GRADE_ATTACK ? 'tapAttack' : 'tap';
+}
+
 /**
  * Maps a simulation `SeEvent` to its arcade-authentic `SeCueSlot`.
  * Extended slots cleanly fall back to core slots inside `SynthSeBank.getCueEntry()`
@@ -171,9 +177,7 @@ export function mapSeEventToCueSlot(ev: SeEvent): SeCueSlot | null {
     case 'GUIDE':
       return ev.isBarDownbeat === true ? 'guideBar' : 'guideBeat';
     case 'TAP':
-      if (ev.grade === GRADE_JUSTICE) return 'tapJustice';
-      if (ev.grade === GRADE_ATTACK) return 'tapAttack';
-      return 'tap';
+      return tapSlot(ev);
     case 'EXTAP':
       return 'extap';
     case 'FLICK':
@@ -194,13 +198,11 @@ export function mapSeEventToCueSlot(ev: SeEvent): SeCueSlot | null {
     case 'AIR_CRUSH':
       return 'airCrush';
     case 'HOLD_END':
-      return 'holdHit';
+      return ev.grade === GRADE_ATTACK ? 'holdAttack' : 'holdHit';
     case 'SLIDE_END':
-      return 'slideHit';
+      return ev.grade === GRADE_ATTACK ? 'slideAttack' : 'slideHit';
     case 'COUNT_IN':
       return 'count';
-    case 'MINE_OK':
-      return 'mineOk';
     case 'MINE_HIT':
       return 'damageHit';
     case 'ERROR_APPEND':
@@ -411,7 +413,6 @@ export class AudioEngine {
               this.playing &&
               ctx.state === 'running' &&
               !this.bufferSource &&
-              !this.mediaEl &&
               this.bgmBuffer &&
               this.pitchMode !== 'preserve-pitch'
             ) {
@@ -564,6 +565,11 @@ export class AudioEngine {
           throw new Error(`Failed to fetch BGM from ${source}: ${resp.status}`);
         }
         const ab = await resp.arrayBuffer();
+        if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          // The media element plays these bytes instead of requesting the address again.
+          this.bgmSourceUrl = URL.createObjectURL(new Blob([ab], { type: 'audio/mpeg' }));
+          this.bgmObjectUrlOwned = true;
+        }
         this.bgmBuffer = await ctx.decodeAudioData(ab);
         this.bgmDurationMs = this.bgmBuffer.duration * 1000;
       }
@@ -637,7 +643,9 @@ export class AudioEngine {
     this.stopResultVoices();
 
     if (this.pitchMode === 'preserve-pitch' && this.hasBgm() && typeof Audio !== 'undefined') {
-      // Synchronously advance clock so A-B loop wrap checks never storm before el.play() resolves
+      // Hold the seek target until play() resolves. The old provider is paused and
+      // free-running here would make the clock jump backwards when the new one starts.
+      this.clock.pause();
       this.clock.seek(target);
       void this.startMediaElementPlayback(target, gen).then((started) => {
         if (started || this.disposed || !this.playing || gen !== this.playGeneration) return;
@@ -653,25 +661,24 @@ export class AudioEngine {
       return;
     }
 
-    this.clock.seek(target);
+    this.clock.startWallClock(target);
   }
 
   setPlaybackRate(rate: number): void {
     const next = clamp(Number.isFinite(rate) ? rate : 1.0, MIN_RATE, MAX_RATE);
     if (next === this.playbackRate) return;
 
-    const curMs = this.playing ? this.clock.update() : this.pausedMediaMs;
     this.playbackRate = next;
     this.clock.setPlaybackRate(next);
 
     if (this.playing) {
-      if (this.mediaEl) {
+      if (this.mediaEl && !this.bufferSource) {
         this.mediaEl.playbackRate = next;
         this.applyPreservesPitch(this.mediaEl, this.pitchMode === 'preserve-pitch');
       } else if (this.bufferSource && this.ctx) {
         // Re-anchor buffer source cleanly so loop bounds & clock anchor stay exact
         this.stopActiveBgmNodes();
-        this.startBufferSourcePlayback(this.ctx, curMs);
+        this.startBufferSourcePlayback(this.ctx, this.clock.getMediaMs());
       }
     }
   }
@@ -767,7 +774,10 @@ export class AudioEngine {
       if (!slot) continue;
       if (!slots.includes(slot)) slots.push(slot);
       // The ExTap cue is an accent on top of the tap cue.
-      if (slot === 'extap' && !slots.includes('tap')) slots.push('tap');
+      if (slot === 'extap') {
+        const tap = tapSlot(events[i]);
+        if (!slots.includes(tap)) slots.push(tap);
+      }
     }
     for (let i = 0; i < slots.length; i++) this.playCue(slots[i], options);
   }
@@ -1027,15 +1037,8 @@ export class AudioEngine {
       return false;
     }
 
-    // Abort if superseded by a newer seek/pause/stop/dispose while el.play() was pending
-    if (this.disposed || !this.playing || gen !== this.playGeneration) {
-      try {
-        el.pause();
-      } catch {
-        // ignore
-      }
-      return false;
-    }
+    // A later seek may already be playing the same element.
+    if (this.disposed || !this.playing || gen !== this.playGeneration) return false;
 
     this.clock.startExternalMedia(targetMs, () => {
       if (!this.mediaEl || this.mediaEl.paused) return null;

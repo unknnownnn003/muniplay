@@ -20,10 +20,11 @@ export type SeCueSlot =
   | 'airHoldLoop'
   | 'airCrush'
   | 'flickAttack'
-  | 'mineOk'
   | 'count'
   | 'holdHit'
   | 'slideHit'
+  | 'holdAttack'
+  | 'slideAttack'
   | 'damageHit'
   | 'tapJustice'
   | 'tapAttack'
@@ -97,10 +98,11 @@ export const CUE_SLOT_FALLBACK: Readonly<Partial<Record<SeCueSlot, SeCueSlot>>> 
   airHoldLoop: 'holdLoop',
   airCrush: 'airAction',
   flickAttack: 'flick',
-  mineOk: 'tap',
   count: 'guideBar',
   holdHit: 'tap',
   slideHit: 'tap',
+  holdAttack: 'holdHit',
+  slideAttack: 'slideHit',
   damageHit: 'error',
   tapJustice: 'tap',
   tapAttack: 'tap',
@@ -363,6 +365,8 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
     case 'slideLoop':
     case 'holdHit':
     case 'slideHit':
+    case 'holdAttack':
+    case 'slideAttack':
       return resolveSeVolumeGain(options.slideHoldSeVolume);
     case 'airUp':
     case 'airDown':
@@ -378,7 +382,6 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
     case 'tapJustice':
     case 'tapAttack':
     case 'damageHit':
-    case 'mineOk':
     case 'error':
       return resolveSeVolumeGain(options.tapSeVolume);
     default:
@@ -410,6 +413,8 @@ export function getCueGainFromOptions(
       break;
     case 'holdHit':
     case 'slideHit':
+    case 'holdAttack':
+    case 'slideAttack':
       cueScale = 0.78;
       break;
     case 'holdLoop':

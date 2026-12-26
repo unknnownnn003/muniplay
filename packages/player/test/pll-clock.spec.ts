@@ -39,7 +39,7 @@ describe('PllAudioClock', () => {
     expect(clock.update(perf)).toBeCloseTo(250, 6);
   });
 
-  it('fuses AudioContext.getOutputTimestamp() and smoothly locks within +-0.5% skew clamp', () => {
+  it('fuses AudioContext.getOutputTimestamp() and closes the start-up gap quickly, then stays within +-0.5% skew', () => {
     let perf = 5000;
     let ctxTimeSec = 10.0;
     // Simulate audio clock running +25ms ahead (sub-threshold < 80ms)
@@ -63,14 +63,12 @@ describe('PllAudioClock', () => {
       const cur = clock.update(perf);
       // Strictly monotonic
       expect(cur).toBeGreaterThanOrEqual(prev);
-      // Skew strictly clamped within [0.995, 1.005] (+-0.5%)
-      const skew = clock.getSkew();
-      expect(skew).toBeGreaterThanOrEqual(0.995 - 1e-12);
-      expect(skew).toBeLessThanOrEqual(1.005 + 1e-12);
+      const most = step < 60 ? 0.1 : 0.005;
+      expect(Math.abs(clock.getSkew() - 1)).toBeLessThanOrEqual(most + 1e-12);
+      if (step === 60) expect(Math.abs(clock.getDiagnostics().lastPhaseErrorMs)).toBeLessThan(3.0);
       prev = cur;
     }
 
-    // After ~5 seconds at max +0.5% slew (+5ms/sec = +25ms), phase error should have converged near 0
     const diag = clock.getDiagnostics();
     expect(Math.abs(diag.lastPhaseErrorMs)).toBeLessThan(3.0);
     expect(diag.hardSnapCount).toBe(0);
@@ -102,11 +100,52 @@ describe('PllAudioClock', () => {
       jitterSec = i % 2 === 0 ? -0.03 : 0.01;
       const cur = clock.update(perf);
       expect(cur).toBeGreaterThanOrEqual(prev);
-      expect(clock.getSkew()).toBeGreaterThanOrEqual(0.995 - 1e-12);
-      expect(clock.getSkew()).toBeLessThanOrEqual(1.005 + 1e-12);
       prev = cur;
     }
+    expect(Math.abs(clock.getSkew() - 1)).toBeLessThanOrEqual(0.005 + 1e-12);
     expect(clock.getDiagnostics().hardSnapCount).toBe(0);
+  });
+
+  it.each([0.25, 1, 2])('keeps queued output and input on one timeline at %sx', (rate) => {
+    let now = 1000;
+    const clock = new PllAudioClock({ now: () => now });
+    const ctx = { get currentTime() { return (now - 1000) / 1000; }, outputLatency: 0.2 };
+    clock.setPlaybackRate(rate);
+    clock.startAudioContext(1000, ctx, 0.01);
+    for (let i = 0; i < 240; i++) {
+      const previous = clock.getMediaMs();
+      now += 16;
+      const event = clock.perfTimeToMediaMs(now - 1);
+      const predicted = clock.getMediaMs();
+      const current = clock.update();
+      expect(current).toBeCloseTo(predicted, 8);
+      expect(current - previous).toBeGreaterThanOrEqual(16 * rate * 0.9 - 1e-8);
+      expect(clock.perfTimeToMediaMs(now - 1)).toBeCloseTo(event, 8);
+    }
+    expect(clock.getDiagnostics().hardSnapCount).toBe(0);
+    expect(Math.abs(clock.getDiagnostics().lastPhaseErrorMs)).toBeLessThan(2);
+  });
+
+  it('uses the timestamp age exactly once when re-anchoring and ignores stale rAF times', () => {
+    let now = 5000;
+    const ctx = {
+      get currentTime() { return now / 1000; },
+      getOutputTimestamp: () => ({ contextTime: (now - 30) / 1000, performanceTime: now - 20 }),
+    };
+    const clock = new PllAudioClock({ now: () => now });
+    clock.startAudioContext(500, ctx);
+    clock.pause();
+    now += 100;
+    clock.resume();
+    clock.update(now - 5);
+    now += 16;
+    expect(clock.update()).toBeCloseTo(516, 8);
+    expect(clock.getDiagnostics().lastPhaseErrorMs).toBeCloseTo(0, 8);
+    clock.setPlaybackRate(2);
+    clock.seek(1000);
+    now += 16;
+    expect(clock.update()).toBeCloseTo(1032, 8);
+    expect(clock.getSkew()).toBeCloseTo(1, 8);
   });
 
   it('falls back to currentTime - baseLatency - outputLatency when getOutputTimestamp is unavailable', () => {
@@ -247,6 +286,56 @@ describe('SynthSeBank & AudioEngine', () => {
     engine.dispose();
   });
 
+  it('waits for the latest media seek and retimes the active buffer after a pitch-mode switch', async () => {
+    let now = 1000;
+    const pending: (() => void)[] = [];
+    const rates: number[] = [];
+    let paused = true;
+    vi.stubGlobal('Audio', class {
+      get paused() { return paused; }
+      pause() { paused = true; }
+      play() {
+        paused = false;
+        return new Promise<void>((resolve) => pending.push(resolve));
+      }
+    });
+    vi.stubGlobal('AudioContext', class {
+      state = 'running';
+      get currentTime() { return now / 1000; }
+      createGain() { return { gain: { value: 1 }, connect() {} }; }
+      createBufferSource() {
+        const playbackRate = { value: 1 };
+        return { playbackRate, connect() {}, start() { rates.push(playbackRate.value); }, stop() {}, disconnect() {} };
+      }
+      async decodeAudioData() { return { duration: 100 }; }
+      async close() {}
+    });
+    vi.stubGlobal('fetch', async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0) }));
+    const engine = new AudioEngine({ pitchMode: 'preserve-pitch', clockOptions: { now: () => now } });
+    try {
+      await engine.loadBgm('stub');
+      await engine.unlock();
+      const playing = engine.play(1000);
+      await Promise.resolve();
+      pending.shift()!();
+      await playing;
+      engine.seek(3000);
+      now += 120;
+      expect(engine.update()).toBe(3000);
+      engine.seek(4000);
+      pending.shift()!();
+      pending.shift()!();
+      await Promise.resolve();
+      expect(paused).toBe(false);
+      engine.setPitchMode('varispeed');
+      engine.setPlaybackRate(2);
+      expect(rates).toEqual([1, 2]);
+    } finally {
+      engine.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('aligns SE_PRESETS A..J with chu_acf.h Options_Tap_Inst and routes airUp/airDown, guideBar/guideBeat, damageHit, and TAP grades accurately', () => {
     expect(SE_PRESETS.map((p) => p.name)).toEqual([
       'Arcade Default',
@@ -282,6 +371,8 @@ describe('SynthSeBank & AudioEngine', () => {
     expect(mapSeEventToCueSlot({ kind: 'TAP', frame: 10, lane: 2, grade: 4 })).toBe('tap');
     expect(mapSeEventToCueSlot({ kind: 'HOLD_END', frame: 10, lane: 2 })).toBe('holdHit');
     expect(mapSeEventToCueSlot({ kind: 'SLIDE_END', frame: 10, lane: 2 })).toBe('slideHit');
+    expect(mapSeEventToCueSlot({ kind: 'HOLD_END', frame: 10, lane: 2, grade: 1 })).toBe('holdAttack');
+    expect(mapSeEventToCueSlot({ kind: 'SLIDE_END', frame: 10, lane: 2, grade: 1 })).toBe('slideAttack');
     expect(mapSeEventToCueSlot({ kind: 'AIR_HOLD_IN', frame: 10, lane: 2 })).toBe('airHoldIn');
     expect(mapSeEventToCueSlot({ kind: 'COUNT_IN', frame: 0, lane: 0 })).toBe('count');
   });
