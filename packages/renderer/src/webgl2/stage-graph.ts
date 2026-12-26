@@ -178,7 +178,16 @@ export class StageGraph {
       this.data[o + 9] = (surface?.environment ?? -1) + 1;
       // Negative values identify a separate RGB mask on a two-base material.
       this.data[o + 10] = surface?.highlightMap !== undefined ? -1 - surface.highlightMap : surface?.maskAlpha ? 1 : 0;
-      this.data[o + 11] = lightBits(meta, group);
+      let bits = lightBits(meta, group);
+      const map = meta.lightMap;
+      if (map) {
+        const flags = meta.slots[s].mapFlags ?? 0;
+        if (map.kind === 'reflection' ? flags & 1 : flags & 2) bits |= 2048;
+        const receives = map.kind === 'reflection' ? !(flags & 16) : (flags & 4) !== 0;
+        if ((map.mask & (1 << group)) && receives) bits |= 4096;
+        if (flags & 8) bits |= 8192;
+      }
+      this.data[o + 11] = bits;
       if (surface?.emissive) this.data.set(surface.emissive, o + 12);
       this.data[o + 15] = surface?.emissionMap ?? 0;
       if (surface?.edge) this.data.set(surface.edge, o + 16);
@@ -525,5 +534,149 @@ function scaleColumns(m: Float64Array, x: number, y: number, z: number): void {
     m[r] *= x;
     m[r + 1] *= y;
     m[r + 2] *= z;
+  }
+}
+
+type MapSource = { node: number; mask: number; width: number; height: number };
+type ShadowLight = MapSource & {
+  kind: 'shadow'; projection: number; softness: number; edgeHide: boolean; colorMode: number;
+  cascades: number; depths: number[]; length: number; bias: number; slope: number; alphaRef: number;
+  specular: number[]; shadowColor: number[];
+};
+export type StageLightMap = ShadowLight | (MapSource & {
+  kind: 'reflection'; divisor: number; refractive: number; hdr: boolean; clip: boolean;
+});
+
+declare module '../types.js' {
+  interface StageSceneMetadata { lightMap?: StageLightMap }
+  /** Visible to reflection, caster, receiver, double-sided and no environment override, in ascending bit order. */
+  interface StageSceneSlot { mapFlags?: number }
+}
+
+/** P V (I - 2 [n,0] plane^T), in column-major order. AllEnvMirror keeps the main eye. */
+function mirror(out: Float32Array, pv: Float32Array, plane: Float32Array): void {
+  for (let r = 0; r < 4; r++) {
+    const s = 2 * (pv[r] * plane[0] + pv[r + 4] * plane[1] + pv[r + 8] * plane[2]);
+    for (let c = 0; c < 4; c++) out[4 * c + r] = pv[4 * c + r] - s * plane[c];
+  }
+}
+
+/** Only allocated for scenes with a secondary camera. Matrices here exclude raster half-pixel offsets. */
+export class StageMapCamera {
+  readonly plane = new Float32Array(4);
+  readonly first = new Float32Array(16);
+  readonly second = new Float32Array(16);
+  private readonly bounds = new Float64Array(6);
+  private readonly radii = new Float32Array(2);
+
+  update(map: StageLightMap, world: Float64Array, eye: Float32Array, view: Float32Array,
+         proj: Float32Array, viewProj: Float32Array): void {
+    const i = map.node * 12;
+    const p = this.plane;
+    // 0x6cd309: Direction is the transformed local -Z.
+    const scale = -1 / (Math.hypot(world[i + 2], world[i + 6], world[i + 10]) || 1);
+    p[0] = world[i + 2] * scale;
+    p[1] = world[i + 6] * scale;
+    p[2] = world[i + 10] * scale;
+    p[3] = -(p[0] * world[i + 3] + p[1] * world[i + 7] + p[2] * world[i + 11]);
+    if (map.kind === 'reflection') {
+      mirror(this.first, viewProj, p);
+    } else {
+      this.cascade(this.first, 0, map, eye, view, proj);
+      this.cascade(this.second, 1, map, eye, view, proj);
+    }
+  }
+
+  private cascade(m: Float32Array, i: number, map: ShadowLight, eye: Float32Array,
+                  v: Float32Array, proj: Float32Array): void {
+    const a = map.depths[i], b = map.depths[i + 1];
+    const n = this.plane;
+    const fx = -v[2], fy = -v[6], fz = -v[10];
+    if (map.projection === 0) {
+      // Uniform (0x686c60). The camera clamps far before unprojecting the eight corners.
+      const far = Math.max(a + 0.0001, b);
+      const mid = (a + far) / 2;
+      const next = Math.hypot(far / proj[0], far / proj[5], far - mid);
+      // 0x686cf5..686d49 compares against the raw interval, before the camera clamp.
+      if (Math.abs(this.radii[i] - next) > 0.1 * (b - a)) this.radii[i] = next;
+      const radius = this.radii[i];
+      const cx = eye[0] + fx * mid, cy = eye[1] + fy * mid, cz = eye[2] + fz * mid;
+      const x = n[0] + 0.02, y = n[1] + 0.02, z = n[2] + 0.02;
+      const inv = 1 / Math.hypot(x, y, z);
+      const xy = Math.hypot(x, y);
+      const depth = 2 * radius + map.length;
+      // Up = +Z. Ortho width and height = 2r, depth range = [0, 4r + 2 length].
+      m[0] = -y / xy / radius; m[4] = x / xy / radius; m[8] = 0;
+      m[1] = -x * z * inv / xy / radius; m[5] = -y * z * inv / xy / radius; m[9] = xy * inv / radius;
+      m[2] = -x * inv / depth; m[6] = -y * inv / depth; m[10] = -z * inv / depth;
+      m[3] = m[7] = m[11] = 0; m[15] = 1;
+      // Project world origin and snap upwards to a texel (0x68715d, 0x68717b).
+      m[12] = Math.ceil(-(m[0] * cx + m[4] * cy) * map.width / 2) * 2 / map.width;
+      m[13] = Math.ceil(-(m[1] * cx + m[5] * cy + m[9] * cz) * map.height / 2) * 2 / map.height;
+      m[14] = -(m[2] * cx + m[6] * cy + m[10] * cz) - radius / depth;
+      return;
+    }
+
+    // LSPSM, non-parallel branch used by 000063 (0x686728). The up axis is the
+    // main forward vector projected onto the plane perpendicular to the light.
+    const cosine = -(fx * n[0] + fy * n[1] + fz * n[2]);
+    if (Math.abs(cosine) > 0.97) {
+      // 0x686775 exits before the warp. Its alternate orthographic fit isn't exported.
+      // Reject the cascade in both clip space and the receiver's diamond test.
+      m.fill(0);
+      m[12] = 2;
+      m[15] = 1;
+      return;
+    }
+    const sine = Math.sqrt(1 - cosine * cosine);
+    const ux = (fx + cosine * n[0]) / sine;
+    const uy = (fy + cosine * n[1]) / sine;
+    const uz = (fz + cosine * n[2]) / sine;
+    const rx = uy * n[2] - uz * n[1], ry = uz * n[0] - ux * n[2], rz = ux * n[1] - uy * n[0];
+    const near = cosine < 0 ? 0.1 + 0.4 * (1 - cosine) : 0.5;
+    // In this scene the lower bound on the extent exceeds the entire frustum.
+    const extent = 100000 + Math.max(0, 0.4 - cosine) * 1000000;
+    const k = near / sine;
+    const d = (k + Math.sqrt(k * (sine * extent + k))) / sine;
+    const scale = (d + extent) / extent;
+    // Light-view (x,y,z) -> (x, scale*(y-d), -z, y), 0x6868f5.
+    const shift = near + d;
+    m[0] = rx; m[4] = ry; m[8] = rz;
+    m[12] = -(rx * eye[0] + ry * eye[1] + rz * eye[2]);
+    m[3] = ux; m[7] = uy; m[11] = uz;
+    m[15] = shift - ux * eye[0] - uy * eye[1] - uz * eye[2];
+    m[1] = scale * ux; m[5] = scale * uy; m[9] = scale * uz;
+    m[13] = scale * (m[15] - d);
+    m[2] = -n[0]; m[6] = -n[1]; m[10] = -n[2];
+    m[14] = n[0] * eye[0] + n[1] * eye[1] + n[2] * eye[2];
+
+    // 0x68763f..687838: frustum faces plus near centre extruded towards the light.
+    const low = Math.max(0.0001, Math.min(a, b));
+    const high = Math.max(low + 0.0001, a, b);
+    const bounds = this.bounds;
+    for (let j = 0; j <= 8; j++) {
+      const z = j >= 4 && j < 8 ? high : low;
+      const x = j === 8 ? 0 : (j & 2 ? z : -z) / proj[0];
+      const y = j === 8 ? 0 : (j & 1 ? z : -z) / proj[5];
+      const h = j === 8 ? map.length : 0;
+      const px = fx * z + v[0] * x + v[1] * y + n[0] * h;
+      const py = fy * z + v[4] * x + v[5] * y + n[1] * h;
+      const pz = fz * z + v[8] * x + v[9] * y + n[2] * h;
+      const w = ux * px + uy * py + uz * pz + shift;
+      for (let r = 0; r < 3; r++) {
+        const t = r === 0 ? rx * px + ry * py + rz * pz :
+          r === 1 ? scale * (w - d) : -(n[0] * px + n[1] * py + n[2] * pz);
+        // 0x6835e7 seeds both extrema before division. The first corner also
+        // occurs on the side faces and participates in the divided bounds.
+        if (j === 0) bounds[r] = bounds[r + 3] = t;
+        bounds[r] = Math.min(bounds[r], t / w);
+        bounds[r + 3] = Math.max(bounds[r + 3], t / w);
+      }
+    }
+    // Crop after the perspective warp (0x683f30), converting Z to WebGL [-w,w].
+    for (let r = 0; r < 3; r++) {
+      const lo = bounds[r], hi = bounds[r + 3];
+      for (let c = 0; c < 16; c += 4) m[c + r] = (2 * m[c + r] - (hi + lo) * m[c + 3]) / (hi - lo);
+    }
   }
 }
