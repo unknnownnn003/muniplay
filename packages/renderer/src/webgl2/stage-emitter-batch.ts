@@ -5,6 +5,9 @@ import { SLOT_TEXELS, type StageGraph } from './stage-graph.js';
 
 export const SPRITE_BATCH = 16;
 
+// Eight fragment units, starting above the stage model and light map samplers.
+export const MIXED_BATCH = 8;
+const FIRST_UNIT = 6;
 const VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPosition;
@@ -14,14 +17,18 @@ uniform mat4 uViewProj;
 uniform bool uScreen;
 uniform vec4 uCell[${SPRITE_BATCH}];
 uniform ivec2 uRange[${SPRITE_BATCH}]; // exclusive vertex end, texture layer
+flat out highp int vBatch;
 out vec3 vUv;
 out vec4 vColor;
 void main() {
   int i = 0;
   while (i < ${SPRITE_BATCH - 1} && gl_VertexID >= uRange[i].x) i++;
-  vUv = vec3(aUv * uCell[i].xy + uCell[i].zw, float(uRange[i].y));
+  int layer = uRange[i].y;
+  vBatch = layer >> 16;
+  vUv = vec3(aUv * uCell[i].xy + uCell[i].zw, float(layer & 65535));
   vColor = aColor;
-  gl_Position = uScreen ? vec4(aPosition.x / 960.0 - 1.0, 1.0 - aPosition.y / 540.0, 0.0, 1.0) : uViewProj * vec4(aPosition, 1.0);
+  gl_Position = uScreen || (vBatch & 16) != 0
+    ? vec4(aPosition.x / 960.0 - 1.0, 1.0 - aPosition.y / 540.0, -1.0, 1.0) : uViewProj * vec4(aPosition, 1.0);
 }
 `;
 
@@ -33,6 +40,27 @@ uniform lowp sampler2DArray uImage;
 out vec4 fragColor;
 void main() {
   fragColor = texture(uImage, vUv) * vColor;
+}
+`;
+
+// Constant sampler subscripts are required by GLSL ES 3.00. Alpha and
+// additive particles share ONE, ONE_MINUS_SRC_ALPHA in their original order.
+const MIXED_FS = `#version 300 es
+precision highp float;
+in vec3 vUv;
+in vec4 vColor;
+flat in highp int vBatch;
+uniform lowp sampler2DArray uImages[${MIXED_BATCH}];
+out vec4 fragColor;
+void main() {
+  vec2 dx = dFdx(vUv.xy), dy = dFdy(vUv.xy);
+  vec4 c = vec4(0);
+  switch (vBatch & 7) {
+    ${Array.from({ length: MIXED_BATCH }, (_, i) =>
+      `case ${i}: c = textureGrad(uImages[${i}], vUv, dx, dy); break;`).join('\n    ')}
+  }
+  c *= vColor;
+  fragColor = vec4(c.rgb * c.a, (vBatch & 8) == 0 ? c.a : 0.0);
 }
 `;
 
@@ -85,6 +113,8 @@ export class StageEmitterBatch {
   private readonly uScreen: WebGLUniformLocation | null;
   private readonly uCell: WebGLUniformLocation | null;
   private readonly uRange: WebGLUniformLocation | null;
+  private readonly units = new Int32Array(MIXED_BATCH);
+  private readonly uImages: WebGLUniformLocation | null;
   private readonly cells = new Float32Array(SPRITE_BATCH * 4);
   private readonly ranges = new Int32Array(SPRITE_BATCH * 2);
   private first = 0;
@@ -100,6 +130,7 @@ export class StageEmitterBatch {
     meta: StageSceneMetadata,
     private readonly graph: StageGraph,
     cameraEye: Float32Array,
+    readonly mixed = false,
   ) {
     let words = 0;
     for (let i = 0; i < meta.sprites.length; i++) {
@@ -113,7 +144,8 @@ export class StageEmitterBatch {
     const bytes = new ArrayBuffer(words * 4);
     this.f32 = new Float32Array(bytes);
     this.u32 = new Uint32Array(bytes);
-    this.prog = createShaderProgram(gl, VS, FS, 'stageEmitter');
+    this.prog = createShaderProgram(gl, VS, mixed ? MIXED_FS : FS, 'stageEmitter');
+    this.uImages = mixed ? gl.getUniformLocation(this.prog, 'uImages[0]') : null;
     this.uViewProj = gl.getUniformLocation(this.prog, 'uViewProj');
     this.uScreen = gl.getUniformLocation(this.prog, 'uScreen');
     this.uCell = gl.getUniformLocation(this.prog, 'uCell[0]');
@@ -153,17 +185,45 @@ export class StageEmitterBatch {
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.f32, 0, words);
   }
 
+  capacity(index: number): number {
+    return this.bySprite[index].emitter.maxVertices;
+  }
+
+  /** Pack a lone emitter into the spare tail of the stage mesh. */
+  pack(index: number, dst: Float32Array, words: Uint32Array): number {
+    const source = this.bySprite[index], sprite = source.sprite;
+    const cell = (this.graph.slotBase + sprite.slot * SLOT_TEXELS) * 4 + 4;
+    const x = this.graph.data[cell], y = this.graph.data[cell + 1];
+    for (let i = 0, p = source.offset; i < source.count; ++i, p += EMITTER_VERTEX_WORDS) {
+      const q = i * 13;
+      dst[q] = this.f32[p];
+      dst[q + 1] = this.f32[p + 1];
+      dst[q + 2] = this.f32[p + 2];
+      dst[q + 4] = this.f32[p + 3] * sprite.uv[0] + x;
+      dst[q + 5] = this.f32[p + 4] * sprite.uv[1] + y;
+      words[q + 8] = this.u32[p + 5];
+    }
+    return source.count;
+  }
+
   visible(index: number): boolean {
     return this.bySprite[index].count > 0;
   }
 
-  append(index: number, at: number, layer: number): void {
+  append(index: number, at: number, layer: number, texture: WebGLTexture): void {
     const source = this.bySprite[index];
     const sprite = source.sprite;
     const cell = (this.graph.slotBase + sprite.slot * SLOT_TEXELS) * 4 + 4;
     const start = source.offset / EMITTER_VERTEX_WORDS;
     if (at === 0) this.first = start;
     this.ranges[at * 2] = start + source.count;
+    if (this.mixed) {
+      const gl = this.gl;
+      this.units[at] = FIRST_UNIT + at;
+      gl.activeTexture(gl.TEXTURE0 + FIRST_UNIT + at);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+      layer |= (at | (sprite.blend === 2 ? 8 : 0) | (sprite.emitter!.kind === 209 ? 16 : 0)) << 16;
+    }
     this.ranges[at * 2 + 1] = layer;
     this.cells[at * 4] = sprite.uv[0];
     this.cells[at * 4 + 1] = sprite.uv[1];
@@ -175,11 +235,16 @@ export class StageEmitterBatch {
     const gl = this.gl;
     gl.useProgram(this.prog);
     gl.uniformMatrix4fv(this.uViewProj, false, viewProj);
-    gl.uniform1i(this.uScreen, screen ? 1 : 0);
+    if (this.mixed) {
+      this.units.fill(FIRST_UNIT, count);
+      gl.uniform1iv(this.uImages, this.units);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+    gl.uniform1i(this.uScreen, screen && !this.mixed ? 1 : 0);
     gl.uniform4fv(this.uCell, this.cells, 0, count * 4);
     gl.uniform2iv(this.uRange, this.ranges, 0, count * 2);
     gl.disable(gl.CULL_FACE);
-    if (screen || noDepthTest) gl.disable(gl.DEPTH_TEST);
+    if ((screen && !this.mixed) || noDepthTest) gl.disable(gl.DEPTH_TEST);
     else gl.enable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.bindVertexArray(this.vao);

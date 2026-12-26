@@ -85,6 +85,12 @@ function pulseWave(now: number, period: number): number {
   const f = Math.fround;
   const degrees = f(f(f(now % period) / f(period)) * 360);
   const phase = Math.trunc(f(degrees * f(65536 / 360))) & 0xffff;
+  return turnSine(phase);
+}
+
+export function turnSine(turn: number): number {
+  const f = Math.fround;
+  const phase = turn & 0xffff;
   const quadrant = (phase + 8192) >> 14;
   const x = f((phase - quadrant * 16384) * f(TAU / 65536));
   const x2 = f(x * x);
@@ -143,6 +149,37 @@ class PatternRandom {
     this.lo = a ^ (leftLo << 2) ^ (rightHi << 30) ^ (rightLo >>> 2);
     this.hi = b ^ (rightHi >>> 2) ^ (leftLo >>> 30) ^ (leftHi << 2);
     return (this.lo & 0x7fffffff) % count;
+  }
+}
+
+// The same selection applies to all materials of an instance. Advance only
+// on entry to the relevant state, including a transition back to itself.
+class MotionSample {
+  private readonly rng = new PatternRandom();
+  private last = -1;
+  private value = 0;
+  constructor(private readonly play: StageTrackPlay) {}
+
+  frame(length: number, time: number, entry: number, states?: ArrayLike<number>): number {
+    const play = this.play;
+    if (play.s < 0) entry = 0;
+    if (this.last < 0 || entry < this.last) {
+      this.rng.lo = play.seed![0];
+      this.rng.hi = play.seed![1];
+      this.last = -1;
+    }
+    while (this.last < entry) {
+      this.last++;
+      if (states && play.s >= 0 && states[2 * this.last + 1] !== play.s) continue;
+      this.value = this.rng.next(play.starts?.length ?? 0x80000000);
+    }
+    const end = play.to < 0 ? length : play.to;
+    const first = play.starts ? play.starts[this.value] : Math.fround(Math.fround(this.value) * length / 0x80000000);
+    const at = first + time * play.speed;
+    const limit = play.starts ? first + end - play.from : end;
+    if (at <= limit || !play.loop) return Math.min(at, limit);
+    const span = limit - (play.fullLoop ? 0 : first);
+    return span > 0 ? at - Math.ceil((at - limit) / span) * span : limit;
   }
 }
 
@@ -343,6 +380,7 @@ export class StageGraph {
   private readonly vec = new Float64Array(3);
   private readonly rgba = new Float64Array(4);
   private readonly trs = new Float64Array(10);
+  private readonly motion = new Map<StageTrackPlay, MotionSample>();
   private readonly rolls = new Map<StageColorTrack, ColorRolls>();
   private entry = 0;
   private tail?: TimerTail;
@@ -357,7 +395,12 @@ export class StageGraph {
     this.filter.set(meta.filter);
     this.images = new Int32Array(meta.slots.length).fill(-1);
     const random = new PatternRandom();
+    const register = (play: StageTrackPlay) => {
+      if (play.seed) this.motion.set(play, new MotionSample(play));
+    };
+    for (const rig of meta.rigs) rig.plays.forEach(register);
     for (const slot of meta.slots) {
+      slot.clip?.plays.forEach(register);
       if (!slot.patternTextures || !slot.uv) continue;
       for (const track of slot.uv) {
         if (track.pattern) this.patterns.set(track, new TexturePattern(track, slot.patternTextures.length, random));
@@ -419,7 +462,7 @@ export class StageGraph {
     identity(local);
     if (node.ops) {
       this.enter(i, t);
-      for (let k = 0; k < node.ops.length; k++) {
+      for (let k = 0; k < (node.turnAt ?? node.ops.length); k++) {
         const op = node.ops[k];
         if (op.s >= 0 && op.s !== this.state) continue;
         this.applyOp(op, op.s < 0 ? this.elapsed : this.stateTime);
@@ -434,7 +477,7 @@ export class StageGraph {
         // 0x12e7cc5..0x12e7d16 resets the basis before applying local tracks.
         // MomTurnCamera mode 1 (0x14aeb1e..0x14aed81): retain up,
         // point Z towards the eye and normalize up cross Z for X.
-        if (node.faceEye !== undefined) {
+        if (node.faceEye !== undefined && node.turnCamera === undefined) {
           const eye = node.faceEye * 12;
           const x = w[eye + 3] - this.joints[j + 3];
           const y = w[eye + 7] - this.joints[j + 7];
@@ -460,6 +503,19 @@ export class StageGraph {
     else w.set(local, o);
     if (!node.locator && node.follow !== undefined && !node.turns) {
       for (let k = 3; k < 12; k += 4) w[o + k] += w[node.follow * 12 + k];
+    }
+    if (node.faceEye !== undefined && node.turnCamera !== undefined) {
+      const eye = node.faceEye * 12;
+      faceCamera(w, o, w[eye + 3] - w[o + 3], w[eye + 7] - w[o + 7], w[eye + 11] - w[o + 11],
+        node.turnCamera, this.op);
+      if (node.turnAt !== undefined && node.ops) {
+        for (let k = node.turnAt; k < node.ops.length; k++) {
+          const op = node.ops[k];
+          if (op.s >= 0 && op.s !== this.state) continue;
+          this.applyOp(op, op.s < 0 ? this.elapsed : this.stateTime);
+          multiply(w, o, w, o, this.op, 0);
+        }
+      }
     }
     const reset = node.reset;
     if (reset) {
@@ -619,7 +675,7 @@ export class StageGraph {
       if (slot.clip) {
         const play = this.activePlay(slot.clip.plays);
         if (play) {
-          const at = stageClipFrame(play, slot.clip.length, play.s < 0 ? this.elapsed : this.stateTime);
+          const at = this.clipFrame(slot.node, play, slot.clip.length);
           const [first, second] = slot.clip.layers;
           if (first) {
             if (first[0]) u0 += sampleStageCurve(first[0], at);
@@ -698,6 +754,13 @@ export class StageGraph {
     this.stateTime = this.elapsed - this.localFrame(node, states[lo * 2]);
   }
 
+  private clipFrame(node: number, play: StageTrackPlay, length: number): number {
+    const time = play.s < 0 ? this.elapsed : this.stateTime;
+    if (!play.seed) return stageClipFrame(play, length, time);
+    const states = this.tail?.histories[node] ?? this.meta.nodes[node].states;
+    return this.motion.get(play)!.frame(length, time, this.entry, states);
+  }
+
   private activePlay(plays: readonly StageTrackPlay[]): StageTrackPlay | null {
     for (let i = 0; i < plays.length; i++) if (plays[i].s < 0 || plays[i].s === this.state) return plays[i];
     return null;
@@ -711,6 +774,20 @@ export class StageGraph {
     if ((node.birth !== undefined && t < node.birth) || (node.stop !== undefined && t >= node.stop)) {
       out[3] = -1; // skip emitters and pictures, clip model vertices including depth passes
       return;
+    }
+    const zColor = node.zColor;
+    if (zColor && (zColor.s < 0 || zColor.s === this.state)) {
+      // 0x14b3650 clamps outside the first and last Z keys.
+      const keys = zColor.keys, z = this.world[index * 12 + 11];
+      let b = 0;
+      while (b + 5 < keys.length && z > keys[b]) b += 5;
+      const a = b && z < keys[b] ? b - 5 : b;
+      const u = a === b ? 0 : Math.fround((z - keys[a]) / (keys[b] - keys[a]));
+      for (let c = 0; c < 4; c++) {
+        const from = keys[a + c + 1], to = keys[b + c + 1];
+        out[c] = (from === to ? from : Math.trunc(Math.fround(Math.fround((1 - u) * from)
+          + Math.fround(u * to)))) / 255;
+      }
     }
     if (!node.colors) return;
     for (let i = 0; i < node.colors.length; i++) {
@@ -811,11 +888,16 @@ export class StageGraph {
       for (let i = 0; i < 3; i++) v[i] = p[i + 3] + (p[i] - p[i + 3]) * w;
     } else {
       v[0] = v[1] = v[2] = op.p === 2 ? 1 : 0;
-      let now = t;
+      let now = t, cycles = 0;
       if (op.loop) {
         let total = 0;
         for (let k = 3; k < p.length; k += 6) total += Math.max(0, p[k]);
-        if (total > 0) now %= total;
+        if (op.accumulate && total > 0) {
+          // 0x14a3b91 samples the endpoint, then 0x14a29a5 saves the
+          // composed matrix for the next update. AFNC time is in 60 Hz ticks.
+          cycles = Math.floor(now / (total + 1));
+          now -= cycles * (total + 1);
+        } else if (total > 0) now %= total;
       }
       for (let k = 0; k < p.length; k += 6) {
         const frames = p[k + 3];
@@ -823,6 +905,9 @@ export class StageGraph {
         for (let i = 0; i < 3; i++) v[i] += (p[k + i] - v[i]) * share;
         now -= Math.max(0, frames);
         if (now < 0) break;
+      }
+      if (cycles) {
+        for (let i = 0; i < 3; i++) v[i] += cycles * p[p.length - 6 + i];
       }
     }
     const m = this.op;
@@ -845,7 +930,7 @@ export class StageGraph {
     const start = this.rigStart[index];
     this.enter(rig.node, t);
     const play = this.activePlay(rig.plays);
-    const at = play ? stageClipFrame(play, rig.length, play.s < 0 ? this.elapsed : this.stateTime) : 0;
+    const at = play ? this.clipFrame(rig.node, play, rig.length) : 0;
     const trs = this.trs;
     const m = this.op;
     for (let j = 0; j < rig.joints.length; j++) {
@@ -871,6 +956,41 @@ export class StageGraph {
       }
     }
   }
+}
+
+// 0x14ae2f0 and 0x14ae8b0. All stage turn tracks have a zero distance offset.
+function faceCamera(w: Float64Array, o: number, x: number, y: number, z: number,
+                    mode: number, m: Float64Array): void {
+  if (mode === 1) {
+    const length = Math.hypot(x, y, z), horizontal = Math.hypot(x, z);
+    if (!horizontal) return;
+    w[o] = z / horizontal; w[o + 4] = 0; w[o + 8] = -x / horizontal;
+    w[o + 1] = 0; w[o + 5] = 1; w[o + 9] = 0;
+    w[o + 2] = x / length; w[o + 6] = y / length; w[o + 10] = z / length;
+    return;
+  }
+  // The direction is transformed by the inverse linear part before rotation.
+  const a = w[o], b = w[o + 1], c = w[o + 2];
+  const d = w[o + 4], e = w[o + 5], f = w[o + 6];
+  const g = w[o + 8], h = w[o + 9], i = w[o + 10];
+  const det = a * (e*i - f*h) + b * (f*g - d*i) + c * (d*h - e*g);
+  if (!det) return;
+  const u = ((e*i - f*h)*x + (c*h - b*i)*y + (b*f - c*e)*z) / det;
+  const v = ((f*g - d*i)*x + (a*i - c*g)*y + (c*d - a*f)*z) / det;
+  const r = ((d*h - e*g)*x + (b*g - a*h)*y + (a*e - b*d)*z) / det;
+  const length = Math.hypot(u, v, r);
+  if (!length) return;
+  x = u / length; y = v / length; z = r / length;
+  identity(m);
+  // Shortest arc from +Z. At the antipode the game turns half a revolution around Y.
+  if (Math.sqrt(2 + 2 * z) < 0.01) {
+    m[0] = m[10] = -1;
+  } else {
+    const inv = 1 / (1 + z);
+    m[0] = 1 - x*x*inv; m[1] = m[4] = -x*y*inv; m[5] = 1 - y*y*inv;
+    m[2] = x; m[6] = y; m[8] = -x; m[9] = -y; m[10] = z;
+  }
+  multiply(w, o, w, o, m, 0);
 }
 
 function identity(m: Float64Array): void {

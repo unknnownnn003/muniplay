@@ -275,6 +275,8 @@ export interface StageSceneRef {
 }
 
 export interface StageSceneBucket {
+  /** Defaults to opaque only for legacy scenes. Explicit AFNC overrides can write while blending. */
+  depthWrite?: boolean;
   blend: number; // 0 opaque, 1 alpha and additive (per vertex flag), 3 subtractive, 4 multiply
   twoSided: boolean;
   start: number;
@@ -293,6 +295,8 @@ export interface StageTransformOp {
   to?: number;
   /** Goals start over after the last one. */
   loop?: boolean;
+  /** Track 106 +20 keeps the completed translation as the base of the next cycle. */
+  accumulate?: boolean;
   channels?: (number[] | null)[];
 }
 
@@ -315,7 +319,11 @@ export interface StageSceneNode {
   parent: number;
   /** World joint of the parent model, optionally stripped of rotation and scale. */
   locator?: { rig: number; joint: number; translate: boolean };
-  /** Mode 1 of MomTurnCamera on a translated quad. */
+  /** MomTurnCamera. Mode 0 rotates local Z to the eye. Mode 1 keeps camera up. */
+  turnCamera?: 0 | 1;
+  turnAt?: number;
+  /** Interleaved world Z and RGBA bytes, MomMaterialInterlocked. */
+  zColor?: { s: number; keys: number[] };
   faceEye?: number;
   /** Node this one is carried along by, with its rotation if `turns`; it comes earlier in the list. */
   follow?: number;
@@ -340,6 +348,11 @@ export interface StageTrackPlay {
   speed: number;
   from: number;
   to: number; // -1: the clip's end
+  /** Isolated AFNC stream for random motion entry and negative start frame. */
+  seed?: number[];
+  starts?: number[];
+  randomStart?: boolean;
+  fullLoop?: boolean;
   loop: boolean;
 }
 
@@ -456,6 +469,12 @@ export interface StageSceneMetadata {
   sprites: StageSceneSprite[];
   buckets: StageSceneBucket[];
   /** With no camera node the scene keeps the last background view, including its clip planes. */
+  /** MomSendParam sine key [max, min, period, phase in degrees, end]. */
+  cameraRoll?: number[];
+  post?: { kind: 'mlaa'; threshold: number; size: number; beforeGlow: boolean }
+    | { kind: 'fxaa' }
+    | { kind: 'dof'; focus: number | null; nearRate: number; nearOffset: number;
+        farRate: number; farOffset: number; sky: number; divisor: number };
   camera: { eye: number; target: number; fov: number; near?: number; far?: number; inherit?: boolean };
   ambient: number | null;
   /** Parallel lights; `speculars` holds the highlight colour of each. */

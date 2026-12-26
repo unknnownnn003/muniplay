@@ -2,9 +2,10 @@ import type { AssetImageSource, StageSceneAsset, StageSceneMetadata, StageSceneS
 import { SKILL_GROUP } from '../hud/flow.js';
 import { offsetHalfPixel } from '../math.js';
 import { createShaderProgram, EFFECT_FRAGMENT } from './shaders.js';
-import { SPRITE_BATCH, StageEmitterBatch } from './stage-emitter-batch.js';
+import { MIXED_BATCH, SPRITE_BATCH, StageEmitterBatch } from './stage-emitter-batch.js';
+import { StagePost } from './stage-post.js';
 import { StageTonemapPass } from './stage-tonemap.js';
-import { POSE_TEXELS, SLOT_TEXELS, STAGE_DATA_WIDTH, StageGraph, StageMapCamera, type StageLightMap } from './stage-graph.js';
+import { POSE_TEXELS, SLOT_TEXELS, STAGE_DATA_WIDTH, StageGraph, StageMapCamera, turnSine, type StageLightMap } from './stage-graph.js';
 
 const SMALL_SIZE = 256;
 const LARGE_SIZE = 1024;
@@ -34,6 +35,8 @@ layout(location = 8) in uvec2 aLayers;
 uniform mat4 uViewProj;
 uniform highp sampler2D uData;
 uniform int uSlotBase;
+uniform ivec3 uInsert; // appended image layer, screen coordinates, additive
+uniform vec4 uInsertTint;
 uniform vec3 uCameraPos;
 uniform vec4 uFogParams; // far, visibility per unit, most and least visibility
 uniform vec3 uWindReach;
@@ -67,6 +70,13 @@ vec4 fetchData(int i) {
 }
 
 void main() {
+  if (aSlot == 65535u) {
+    vFlags = ivec3(-1, uInsert.x, uInsert.z);
+    vUv = aUv;
+    vColor = aColor * uInsertTint;
+    gl_Position = uInsert.y == 1 ? vec4(aPos.xy, -1.0, 1.0) : uViewProj * vec4(aPos, 1.0);
+    return;
+  }
   vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
   for (int k = 0; k < 4; k++) {
     float w = aWeights[k];
@@ -141,6 +151,7 @@ flat in vec4 vEmissive;
 flat in vec3 vEdge;
 in float vClear;
 
+uniform sampler2DArray uInsertedImage;
 uniform sampler2DArray uSmall;
 uniform sampler2DArray uLarge;
 uniform vec4 uSampling[${SAMPLING_LAYERS}]; // tile size, bias, last mip + packed address modes
@@ -266,6 +277,11 @@ void main() {
   // D3DRS_DEPTHBIAS is in normalized depth, unlike the units of polygonOffset.
   gl_FragDepth = clamp(gl_FragCoord.z + uBias.x + slope * uBias.y, 0.0, 1.0);
 #else
+  if (flags == -1) {
+    vec4 c = texture(uInsertedImage, vec3(vUv.xy, float(vFlags.y))) * vColor;
+    fragColor = vec4(c.rgb * c.a, vFlags.z != 0 ? 0.0 : c.a);
+    return;
+  }
   vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
   vec2 ux = dFdx(vUv.xy), uy = dFdy(vUv.xy);
 #ifdef MIRROR
@@ -563,7 +579,7 @@ void main() {
   vec3 c = texelFetch(uImage, ivec2(gl_FragCoord.xy), 0).rgb;
   vec3 glow = uGlowing == 0 ? vec3(0.0) : texture(uBloom, gl_FragCoord.xy / vec2(textureSize(uImage, 0))).rgb;
   if (uGlowing == 0) c = min(c, 1.0); // stages without a glow are drawn in 8 bits
-  c = uGlowing == 1 ? tone(c + glow) : tone(c) + glow;
+  c = uGlowing == 3 ? c + glow : uGlowing == 1 ? tone(c + glow) : tone(c) + glow;
   fragColor = vec4(c, 1.0);
 }
 `;
@@ -583,11 +599,11 @@ const VERTEX_LAYOUT: readonly (readonly [size: number, type: 'f' | 'b' | 'B' | '
 const STAGE_UNIFORMS = [
   'uViewProj', 'uView', 'uData', 'uSlotBase', 'uSmall', 'uLarge', 'uSampling[0]', 'uAmbient', 'uLightCount', 'uLightDir[0]',
   'uLightColor[0]', 'uLightSpecular[0]', 'uLightGround[0]', 'uRimCount', 'uRim[0]', 'uCameraPos', 'uFogColor', 'uFogParams', 'uPremultiply',
-  'uWindReach', 'uWindSpan', 'uWindSlow', 'uWindFast',
+  'uWindReach', 'uWindSpan', 'uWindSlow', 'uWindFast', 'uInsert', 'uInsertTint', 'uInsertedImage',
   'uPointCount', 'uPointPos[0]', 'uPointColor[0]', 'uPointSpecular[0]',
 ];
 
-type MapRun = { start: number; count: number; blend: number; strict: boolean };
+type MapRun = { start: number; count: number; blend: number; depthWrite: boolean; strict: boolean };
 type Pixels = { readonly x?: number; readonly y?: number; readonly width: number; readonly height: number };
 
 function mapProgram(gl: WebGL2RenderingContext, mode: 'MIRROR' | 'SHADOW' | 'CASTER'): WebGLProgram {
@@ -634,8 +650,9 @@ class StageMapPass {
         const strict = pass === 1 && i < lastOpaque;
         if (sorted) dst.set(src.subarray(b.start, b.start + b.count), start);
         const prev = this.runs[this.runs.length - 1];
-        if (prev && prev.blend === b.blend && prev.strict === strict) prev.count += b.count;
-        else this.runs.push({ start, count: b.count, blend: b.blend, strict });
+        const depthWrite = b.depthWrite ?? b.blend === 0;
+        if (prev && prev.blend === b.blend && prev.depthWrite === depthWrite && prev.strict === strict) prev.count += b.count;
+        else this.runs.push({ start, count: b.count, blend: b.blend, depthWrite, strict });
         start += b.count;
       }
     }
@@ -762,6 +779,7 @@ export class StageSceneRenderer {
   private glowTex: WebGLTexture[] = [];
   private readonly glowSize = new Int32Array(6);
   private readonly starWeights = new Float32Array(8);
+  private post: StagePost | null = null;
   private tonemap: StageTonemapPass | null = null;
   private emitters: StageEmitterBatch | null = null;
   private width = 0;
@@ -797,6 +815,10 @@ export class StageSceneRenderer {
   private camFov = 45;
   private camNear = 1;
   private camFar = 30000;
+  private inserts: Int32Array | null = null;
+  private drawOffsets: Uint32Array | null = null;
+  private extra: Float32Array | null = null;
+  private extraWords: Uint32Array | null = null;
   private readonly picture = new Float32Array(16);
   private readonly layers = new Int32Array(SPRITE_BATCH);
   private readonly corners = new Float32Array(16 * SPRITE_BATCH);
@@ -850,6 +872,7 @@ export class StageSceneRenderer {
     }
     if (scene === this.uploaded) return;
     this.upload(scene);
+    if (scene.meta.post) this.post = new StagePost(this.gl, scene.meta.post, this.colorFormat, FILTER_VS, COMPOSITE_VS, TONE);
     if (this.width > 0) this.allocateScene();
     if (!scene.meta.tonemap) {
       this.tonemap?.dispose();
@@ -894,6 +917,7 @@ export class StageSceneRenderer {
     this.smooth = !this.scene || this.scene.meta.buckets.length > 0 || this.scene.meta.sprites.some((s) => s.emitter);
     const samples = this.smooth ? this.samples : 0;
     this.mapPass?.resize(this.width, this.height);
+    this.post?.resize(this.width, this.height, this.screenFbo!);
     this.sceneFbo ??= gl.createFramebuffer()!;
     this.sceneColor ??= gl.createRenderbuffer()!;
     this.sceneDepth ??= gl.createRenderbuffer()!;
@@ -939,13 +963,7 @@ export class StageSceneRenderer {
         'uCapture', 'uMirror', 'uMirrorColor', 'uShadow0', 'uShadow1', 'uDepth0', 'uDepth1',
         'uShadowDir', 'uShadowDiffuse', 'uShadowSpec', 'uShadowColor', 'uColorMode']);
     }
-    const indexOffset = meta.vertexCount * VERTEX_STRIDE;
     gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(bin, 0, indexOffset), gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
-    const indices = this.mapPass ? this.mapPass.indices(meta, new Uint32Array(bin, indexOffset)) : new Uint8Array(bin, indexOffset);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     let smallLevels = 1, largeLevels = 1;
     // The table is constant until a stage switch. Old packs have full-size, stretched layers.
@@ -973,13 +991,100 @@ export class StageSceneRenderer {
     this.largeTex = uploadArray(gl, textures.large, LARGE_SIZE, LARGE_SIZE, largeLevels);
     this.uploadImages(textures.images);
     this.graph = new StageGraph(meta);
-    if (meta.sprites.some((s) => s.emitter)) this.emitters = new StageEmitterBatch(gl, meta, this.graph, this.camPos);
+    // Reserve 11 calls for the deck, field, counters, goal, sparks and notes.
+    const passes = (meta.bloom ? 4 : 1) + (meta.post ? 2 : 0);
+    const dense = meta.buckets.length + meta.sprites.length + passes > 14;
+    if (meta.sprites.some((s) => s.emitter)) {
+      const first = meta.sprites.find(s => s.emitter)!;
+      const mixed = dense && meta.sprites.some(s => s.emitter &&
+        (s.blend !== first.blend || this.images[s.image] !== this.images[first.image])) &&
+        meta.sprites.every(s => !s.emitter || s.blend === 1 || s.blend === 2);
+      this.emitters = new StageEmitterBatch(gl, meta, this.graph, this.camPos, mixed);
+    }
+    const indexOffset = meta.vertexCount * VERTEX_STRIDE;
+    let indices: Uint32Array = new Uint32Array(bin, indexOffset);
+    if (this.mapPass) indices = this.mapPass.indices(meta, indices);
+    else if (dense) indices = this.planInserts(meta, indices);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    const vertices = new Uint8Array(bin, 0, indexOffset);
+    if (this.extra) {
+      gl.bufferData(gl.ARRAY_BUFFER, indexOffset + this.extra.byteLength, gl.DYNAMIC_DRAW);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices);
+    } else gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
     this.dataTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, STAGE_DATA_WIDTH, this.graph.dataRows);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     this.uploaded = scene;
+  }
+
+  // An isolated picture or particle list between meshes can share the preceding
+  // premultiplied draw. Reserve indices for the maximum size at upload. Each
+  // draw only consumes the visible prefix. There is no change of triangle order.
+  private planInserts(meta: StageSceneMetadata, src: Uint32Array): Uint32Array {
+    const inserts = new Int32Array(meta.buckets.length).fill(-1);
+    const capacity = new Uint32Array(inserts.length);
+    let total = 0, max = 0;
+    for (let i = 0; i < meta.sprites.length; i++) {
+      const s = meta.sprites[i], b = s.bucket - 1;
+      const bucket = meta.buckets[b];
+      if (!bucket || bucket.blend !== 1 || bucket.depthWrite || !bucket.twoSided ||
+          (s.blend !== 1 && s.blend !== 2) || s.emitter?.kind === 209 || s.emitter?.noDepthTest ||
+          meta.sprites[i - 1]?.bucket === s.bucket || meta.sprites[i + 1]?.bucket === s.bucket) continue;
+      inserts[b] = i;
+      capacity[b] = s.emitter ? this.emitters!.capacity(i) : 6;
+      total += capacity[b];
+      max = Math.max(max, capacity[b]);
+    }
+    if (!total) return src;
+    this.inserts = inserts;
+    this.extra = new Float32Array(max * VERTEX_STRIDE / 4);
+    this.extraWords = new Uint32Array(this.extra.buffer);
+    for (let i = 0; i < max; ++i) this.extraWords[i * 13 + 12] = 65535;
+    const indices = new Uint32Array(src.length + total);
+    this.drawOffsets = new Uint32Array(inserts.length);
+    let off = 0;
+    for (let b = 0; b < inserts.length; ++b) {
+      const bucket = meta.buckets[b];
+      this.drawOffsets[b] = off;
+      indices.set(src.subarray(bucket.start, bucket.start + bucket.count), off);
+      off += bucket.count;
+      for (let i = 0; i < capacity[b]; ++i) indices[off++] = meta.vertexCount + i;
+    }
+    return indices;
+  }
+
+  private insert(meta: StageSceneMetadata, graph: StageGraph, index: number): number {
+    const s = meta.sprites[index], gl = this.gl, extra = this.extra!, words = this.extraWords!;
+    const image = graph.images[s.slot] < 0 ? s.image : graph.images[s.slot];
+    let count = 6;
+    if (s.emitter) {
+      count = this.emitters!.pack(index, extra, words);
+      if (!count) return 0;
+      gl.uniform4f(this.u.uInsertTint, 1, 1, 1, 1);
+    } else {
+      if (!this.visiblePicture(s, graph)) return 0;
+      for (let i = 0; i < 6; ++i) {
+        const q = i * 13, p = (i < 3 ? i : 6 - i) * 4;
+        extra[q] = this.picture[p];
+        extra[q + 1] = this.picture[p + 1];
+        extra[q + 4] = this.picture[p + 2];
+        extra[q + 5] = this.picture[p + 3];
+        words[q + 8] = 0xffffffff;
+      }
+      gl.uniform4fv(this.u.uInsertTint, graph.data, (graph.slotBase + s.slot * SLOT_TEXELS) * 4, 4);
+    }
+    gl.uniform3i(this.u.uInsert, this.imageLayers[image], s.emitter ? 0 : 1, s.blend === 2 ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE0 + 6);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.images[image]);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, meta.vertexCount * VERTEX_STRIDE, extra, 0, count * 13);
+    return count;
   }
 
   // Native-size layers keep repeat wrapping and linear filtering independent at the edges.
@@ -1007,6 +1112,14 @@ export class StageSceneRenderer {
   }
 
   private releaseScene(): void {
+    if (this.post?.config.kind === 'dof' && this.screenFbo) {
+      const gl = this.gl;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.screenFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, null, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    this.post?.dispose();
+    this.post = null;
     const gl = this.gl;
     for (const tex of [this.smallTex, this.largeTex, this.dataTex, ...new Set(this.images)]) if (tex) gl.deleteTexture(tex);
     this.smallTex = this.largeTex = this.dataTex = null;
@@ -1018,6 +1131,7 @@ export class StageSceneRenderer {
       this.prog = this.baseProg;
       this.u = this.baseU;
     }
+    this.inserts = this.drawOffsets = this.extra = this.extraWords = null;
     this.graph = null;
     this.emitters?.dispose();
     this.emitters = null;
@@ -1042,7 +1156,9 @@ export class StageSceneRenderer {
     const ey = camera.inherit ? this.camPos[1] : world[e + 7];
     const ez = camera.inherit ? this.camPos[2] : world[e + 11];
     let fx = this.camTarget[0] - ex, fy = this.camTarget[1] - ey, fz = this.camTarget[2] - ez;
-    const fl = Math.hypot(fx, fy, fz) || 1;
+    const distance = Math.hypot(fx, fy, fz);
+    this.post?.setCamera(this.camNear, this.camFar, distance);
+    const fl = distance || 1;
     fx /= fl; fy /= fl; fz /= fl;
     // right = forward x (0, 1, 0)
     let rx = -fz, rz = fx;
@@ -1057,6 +1173,21 @@ export class StageSceneRenderer {
     v[13] = -(ux * ex + uy * ey + uz * ez);
     v[14] = fx * ex + fy * ey + fz * ez;
     v[15] = 1;
+    const roll = meta.cameraRoll;
+    if (roll) {
+      // MomSendParam mode 3 and camera parameter 4 both truncate to 16-bit turns.
+      const time = Math.max(0, Math.min(this.frame, roll[4]));
+      const phase = Math.trunc(Math.fround(Math.fround(65536 / roll[2]) * time))
+        - Math.trunc(Math.fround(roll[3] * Math.fround(-65536 / 360)));
+      const degrees = (roll[0] + roll[1] + (roll[0] - roll[1]) * turnSine(phase)) * 0.5;
+      const turn = Math.trunc(Math.fround(Math.fround(degrees) * Math.fround(65536 / 360)));
+      const sin = turnSine(turn), cos = turnSine(turn + 16384);
+      for (let i = 0; i < 16; i += 4) {
+        const right = v[i], up = v[i + 1];
+        v[i] = right * cos + up * sin;
+        v[i + 1] = up * cos - right * sin;
+      }
+    }
 
     // 0x1475e13..33 truncates the camera FOV to a 16-bit turn.
     // 0x128b00a..29 converts that angle back to degrees for SGL.
@@ -1125,7 +1256,7 @@ export class StageSceneRenderer {
       for (let i = 0; i < pass.runs.length; i++) {
         const run = pass.runs[i];
         gl.depthFunc(run.strict ? gl.LESS : gl.LEQUAL);
-        gl.depthMask(run.blend === 0);
+        gl.depthMask(run.depthWrite);
         this.setBlend(run.blend);
         gl.uniform1i(u.uPremultiply, run.blend === 1 ? 1 : 0);
         if (run.blend === 1) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -1233,14 +1364,15 @@ export class StageSceneRenderer {
     let firstImage = 0;
     for (let i = 0; i < meta.sprites.length; i++) {
       const sprite = meta.sprites[i];
-      if (sprite.bucket !== bucket) continue;
+      if (sprite.bucket !== bucket || this.inserts?.[bucket - 1] === i) continue;
       if (sprite.emitter ? !this.emitters!.visible(i) : !this.visiblePicture(sprite, graph)) continue;
       const selected = graph.images[sprite.slot];
       const image = selected < 0 ? sprite.image : selected;
-      if (first && (count === SPRITE_BATCH || this.images[firstImage] !== this.images[image] ||
-          first.blend !== sprite.blend || !!first.emitter !== !!sprite.emitter ||
+      const mix = sprite.emitter && this.emitters!.mixed;
+      if (first && (count === (mix ? MIXED_BATCH : SPRITE_BATCH) || !!first.emitter !== !!sprite.emitter ||
           !!first.emitter?.noDepthTest !== !!sprite.emitter?.noDepthTest ||
-          (first.emitter?.kind === 209) !== (sprite.emitter?.kind === 209))) {
+          (!mix && (this.images[firstImage] !== this.images[image] || first.blend !== sprite.blend ||
+            (first.emitter?.kind === 209) !== (sprite.emitter?.kind === 209))))) {
         this.flushSprites(first, count, firstImage);
         calls++;
         count = 0;
@@ -1250,7 +1382,7 @@ export class StageSceneRenderer {
         firstImage = image;
       }
       const layer = this.imageLayers[image];
-      if (sprite.emitter) this.emitters!.append(i, count, layer);
+      if (sprite.emitter) this.emitters!.append(i, count, layer, this.images[image]);
       else {
         this.corners.set(this.picture, count * 16);
         this.layers[count] = layer;
@@ -1370,6 +1502,11 @@ export class StageSceneRenderer {
       gl.uniformMatrix4fv(u.uViewProj, false, this.viewProj);
       gl.uniformMatrix4fv(u.uView, false, this.view);
       gl.uniform1i(u.uData, 2);
+      gl.uniform1i(u.uInsertedImage, this.inserts ? 6 : 0);
+      if (this.inserts) {
+        gl.activeTexture(gl.TEXTURE0 + 6);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.smallTex);
+      }
       gl.uniform1i(u.uSlotBase, graph.slotBase);
       gl.uniform1i(u.uSmall, 0);
       gl.uniform1i(u.uLarge, 1);
@@ -1406,11 +1543,13 @@ export class StageSceneRenderer {
         const bucket = meta.buckets[b];
         if (bucket.twoSided) gl.disable(gl.CULL_FACE);
         else gl.enable(gl.CULL_FACE);
-        gl.depthMask(bucket.blend === 0);
+        gl.depthMask(bucket.depthWrite ?? bucket.blend === 0);
         this.setBlend(bucket.blend);
         gl.uniform1i(u.uPremultiply, bucket.blend === 1 ? 1 : 0);
         if (bucket.blend === 1) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        gl.drawElements(gl.TRIANGLES, bucket.count, gl.UNSIGNED_INT, bucket.start * 4);
+        const index = this.inserts?.[b] ?? -1;
+        const extra = index < 0 ? 0 : this.insert(meta, graph, index);
+        gl.drawElements(gl.TRIANGLES, bucket.count + extra, gl.UNSIGNED_INT, (this.drawOffsets?.[b] ?? bucket.start) * 4);
         calls++;
       }
       gl.depthMask(true);
@@ -1431,7 +1570,7 @@ export class StageSceneRenderer {
   }
 
   /** Writes the colour-filtered stage into `target`, which stays bound; returns the draw calls. */
-  applyFilter(target: WebGLFramebuffer | null, back?: BackEffects): number {
+  applyFilter(target: WebGLFramebuffer | null, back?: BackEffects, viewport?: Pixels): number {
     const meta = this.scene?.meta;
     if (!meta || !this.screenTex) return 0;
     const gl = this.gl;
@@ -1440,7 +1579,8 @@ export class StageSceneRenderer {
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.sceneFbo);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.screenFbo);
     gl.blitFramebuffer(
-      0, 0, this.width, this.height, 0, 0, this.width, this.height, gl.COLOR_BUFFER_BIT, gl.NEAREST,
+      0, 0, this.width, this.height, 0, 0, this.width, this.height,
+      gl.COLOR_BUFFER_BIT | (this.post?.config.kind === 'dof' ? gl.DEPTH_BUFFER_BIT : 0), gl.NEAREST,
     );
     if (meta.tonemap && this.tonemap) {
       return this.tonemap.render(this.screenTex, meta.tonemap, this.frame, meta.filter, target, this.width, this.height);
@@ -1453,6 +1593,16 @@ export class StageSceneRenderer {
     gl.bindVertexArray(this.emptyVao);
     const bloom = meta.bloom;
     const tone = this.graph!.filter;
+    const post = this.post;
+    const early = post?.config.kind === 'mlaa' && post.config.beforeGlow && !!bloom;
+    let calls = bloom ? 4 : 1;
+    if (early) {
+      // Equal filter orders follow the AFNC list. Resolve tone and MLAA before reduction.
+      calls += post.begin(this.screenTex, this.glowTex[2], 3, tone) + 1;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.screenFbo);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
+    }
     if (bloom) {
       gl.disable(gl.SCISSOR_TEST);
       for (let i = 0; i < 3; i++) {
@@ -1463,7 +1613,7 @@ export class StageSceneRenderer {
         gl.uniform1i(u.uImage, 0);
         if (i === 0) {
           gl.uniform2f(u.uSize, this.glowSize[0], this.glowSize[1]);
-          gl.uniform1i(u.uToneFirst, bloom.last ? 1 : 0);
+          gl.uniform1i(u.uToneFirst, bloom.last && !early ? 1 : 0);
           gl.uniform4fv(u.uTone, tone, 1, 4);
           gl.uniform4f(u.uMono, tone[5], tone[6], tone[7], tone[0]);
         } else if (i === 1) {
@@ -1491,20 +1641,33 @@ export class StageSceneRenderer {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.glowTex[2]);
     }
-    gl.useProgram(this.filterProg);
-    gl.uniform1i(this.uFilter.uImage, 0);
-    gl.uniform1i(this.uFilter.uBloom, 1);
-    gl.uniform1i(this.uFilter.uGlowing, bloom ? (bloom.last ? 2 : 1) : 0);
-    gl.uniform4fv(this.uFilter.uTone, tone, 1, 4);
-    gl.uniform4f(this.uFilter.uMono, tone[5], tone[6], tone[7], tone[0]);
+    const glowing = bloom ? (bloom.last ? 2 : 1) : 0;
+    let u = this.uFilter;
+    if (post && !early) {
+      calls += post.begin(this.screenTex, this.glowTex[2], glowing, tone);
+      u = post.finish.u;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.viewport(0, 0, this.width, this.height);
+      gl.enable(gl.SCISSOR_TEST);
+    } else {
+      gl.useProgram(this.filterProg);
+      gl.uniform1i(u.uImage, 0);
+      gl.uniform1i(u.uBloom, 1);
+      gl.uniform1i(u.uGlowing, early ? 3 : glowing);
+      gl.uniform4fv(u.uTone, tone, 1, 4);
+      gl.uniform4f(u.uMono, tone[5], tone[6], tone[7], tone[0]);
+    }
     if (back) {
+      // The stage reads framebuffer coordinates. The joined effects use the
+      // playfield viewport, also on letterboxed canvases.
+      if (viewport) gl.viewport(viewport.x ?? 0, viewport.y ?? 0, viewport.width, viewport.height);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, back.texture);
-      gl.uniform1i(this.uFilter.uTexture, 2);
-      gl.uniform4fv(this.uFilter.uGlowRect, back.glowRect);
-      gl.uniformMatrix4fv(this.uFilter.uViewProj, false, back.viewProj);
+      gl.uniform1i(u.uTexture, 2);
+      gl.uniform4fv(u.uGlowRect, back.glowRect);
+      gl.uniformMatrix4fv(u.uViewProj, false, back.viewProj);
       gl.bindVertexArray(back.vao);
       gl.drawElements(gl.TRIANGLES, back.count, gl.UNSIGNED_INT, 0);
     } else {
@@ -1512,7 +1675,7 @@ export class StageSceneRenderer {
     }
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
-    return bloom ? 4 : 1;
+    return calls;
   }
 
   dispose(): void {

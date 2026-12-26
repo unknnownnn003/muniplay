@@ -3,6 +3,7 @@ import { parseC2s, SimulationEngine } from '@muniplay/core';
 import { WebGL2FieldRenderer } from '../src/webgl2/renderer.js';
 import { StageGraph, SLOT_TEXELS, lightBits, stageClipFrame } from '../src/webgl2/stage-graph.js';
 import { StageSceneRenderer } from '../src/webgl2/stage-scene.js';
+import { mlaaAreas } from '../src/webgl2/stage-post.js';
 import type { StageSceneAsset, StageSceneMetadata, StageSceneNode } from '../src/types.js';
 
 function createMockGl() {
@@ -582,4 +583,161 @@ describe('AFNC node clocks and lifetime', () => {
     expect(graph.color(0, 36004)[0]).toBe(1);
     expect(graph.color(0, 36012)[0]).toBe(0);
   });
+});
+
+describe('AFNC filters and interlocked tracks', () => {
+  it('packs both sides and both channels of the MLAA area table', () => {
+    const pixels = mlaaAreas(33);
+    const at = (x: number, y: number) => (170 * y + x) * 2;
+    expect(pixels.length).toBe(170 * 170 * 2);
+    expect(pixels[at(1, 34) + 1]).toBe(64);
+    expect(pixels[at(34, 1) + 1]).toBe(64);
+    expect(pixels[at(34, 34) + 1]).toBe(64);
+    expect(pixels[at(1, 102)]).toBe(64);
+    expect(pixels[at(169, 169)]).toBe(0);
+    expect(pixels[at(169, 169) + 1]).toBe(0);
+  });
+
+  it('keeps filter resources across draws, seeks and a joined back-effects pass', () => {
+    const { gl, counts } = createMockGl();
+    const r = new StageSceneRenderer(gl);
+    r.resize(320, 180, 4);
+    const cases: [StageSceneMetadata['post'], number][] = [
+      [{ kind: 'mlaa', threshold: 0.1, size: 2, beforeGlow: false }, 5],
+      [{ kind: 'mlaa', threshold: 0.1, size: 2, beforeGlow: true }, 6],
+      [{ kind: 'fxaa' }, 5],
+      [{ kind: 'dof', focus: null, nearRate: 1000, nearOffset: 0, farRate: 1000, farOffset: 0,
+        divisor: 4, sky: 100000 }, 6],
+      [undefined, 4],
+    ];
+    const back = { vao: {} as WebGLVertexArrayObject, count: 9, viewProj: new Float32Array(16),
+      texture: {} as WebGLTexture, glowRect: new Float32Array(4) };
+    for (const [post, draws] of cases) {
+      r.setScene(tinyScene({ post }));
+      const { createProgram, createTexture, createFramebuffer, bufferData } = counts;
+      for (const time of [0, 40000, 1000]) {
+        const before = (counts.drawArrays ?? 0) + (counts.drawElements ?? 0) + (counts.drawArraysInstanced ?? 0);
+        expect(r.draw(time, 16 / 9)).toBe(2);
+        expect(r.applyFilter(null, time === 0 ? back : undefined)).toBe(draws);
+        expect(counts.drawArrays + counts.drawElements + counts.drawArraysInstanced - before).toBe(draws + 2);
+        expect(counts).toMatchObject({ createProgram, createTexture, createFramebuffer, bufferData });
+      }
+    }
+    r.dispose();
+    expect(counts.deleteTexture).toBe(counts.createTexture);
+    expect(counts.deleteProgram).toBe(counts.createProgram);
+    expect(counts.deleteFramebuffer).toBe(counts.createFramebuffer);
+  });
+
+  it('turns local Z towards the eye after translation, preserving scale and placement order', () => {
+    const color = [1, 1, 1, 1];
+    const graph = new StageGraph(tinyMeta([
+      { parent: -1, color, ops: [{ s: -1, k: 0, p: 0, v: [5, 0, 0] }] },
+      { parent: -1, color, faceEye: 0, turnCamera: 0, ops: [{ s: -1, k: 0, p: 2, v: [2, 2, 2] }] },
+      { parent: -1, color, faceEye: 0, turnCamera: 1 },
+      { parent: -1, color, faceEye: 0, turnCamera: 0, turnAt: 0, ops: [{ s: -1, k: 0, p: 0, v: [0, 0, 3] }] },
+    ]));
+    graph.evaluate(0);
+    expect(graph.world[14]).toBeCloseTo(2);
+    expect(graph.world[26]).toBeCloseTo(1);
+    expect(graph.world[39]).toBeCloseTo(3);
+    const m = new Float64Array(12);
+    graph.worldAt(graph.ancestry(3), 20, m, 0);
+    expect(m[3]).toBeCloseTo(3);
+  });
+
+  it('reads world Z after the parent and truncates interpolated bytes', () => {
+    const color = [1, 1, 1, 1];
+    const graph = new StageGraph(tinyMeta([
+      { color, parent: -1, ops: [{ s: -1, k: 0, p: 0, v: [0, 0, -60] }] },
+      { color, parent: 0, zColor: { s: 0, keys: [-70, 255, 255, 255, 0, -50, 255, 255, 255, 255] },
+        states: [0, 0, 10, 1] },
+    ]));
+    graph.evaluate(0);
+    expect(graph.color(1, 0)[3]).toBe(127 / 255);
+    expect(graph.color(1, 10)[3]).toBe(1);
+  });
+
+  it('replays a random UV start on state re-entry and seek', () => {
+    const play = { s: 0, speed: 0, from: 5, to: 6, loop: false, seed: [0, 0],
+      starts: [5, 15, 25, 35, 45, 55, 65, 75] };
+    const graph = new StageGraph(tinyMeta([{ parent: -1, states: [0, 0, 10, 0], color: [1, 1, 1, 1] }], {
+      slots: [{ node: 0, clip: { plays: [play], length: 100, layers: [[[0, 0, 0.01, 100, 1, 0.01], null], null] } }],
+    }));
+    const offset = graph.slotBase * 4 + 4;
+    graph.evaluate(10);
+    expect(graph.data[offset]).toBeCloseTo(0.65);
+    graph.evaluate(0);
+    expect(graph.data[offset]).toBeCloseTo(0.45);
+    graph.evaluate(10);
+    expect(graph.data[offset]).toBeCloseTo(0.65);
+  });
+
+  it('applies sine roll to the camera basis and returns to zero after half a turn', () => {
+    const r = new StageSceneRenderer(createMockGl().gl);
+    r.resize(320, 180, 4);
+    r.setScene(tinyScene({ cameraRoll: [10, -10, 1600, 0, 20000] }));
+    r.draw(-20 / 0.06, 16 / 9);
+    expect(r['view'][1]).toBeCloseTo(-Math.sin(Math.PI / 18), 3);
+    r.draw(380 / 0.06, 16 / 9);
+    expect(r['view'][1]).toBeCloseTo(0);
+    r.dispose();
+  });
+});
+
+it('appends a lone picture and an emitter to adjacent depth-read-only stage buckets', () => {
+  const { gl, counts } = createMockGl();
+  const r = new StageSceneRenderer(gl);
+  const picture = { node: 0, slot: 0, image: 0, blend: 1, rect: [0, 0, 100, 100], uv: [1, 1], bucket: 1 };
+  const emitter = { kind: 106 as const, blend: 4, baseColor: [], shape: 1, dimensions: [1, 1, 1],
+    alpha: [255, 255], uvMode: 0, reverseLayer: false };
+  const buckets = Array.from({ length: 9 }, (_, i) => ({ blend: 1, twoSided: true, start: 3 * i, count: 3 }));
+  const scene = tinyScene({ buckets, sprites: [picture, { ...picture, bucket: 2, emitter }] });
+  scene.meta.indexCount = 27;
+  scene.bin = new ArrayBuffer(3 * 52 + 27 * 4);
+  const elements: number[] = [];
+  gl.drawElements = (_, n) => { elements.push(n); };
+  r.resize(320, 180, 4);
+  r.setScene(scene);
+  const { createBuffer, bufferData } = counts;
+  expect(r.draw(100, 16 / 9)).toBe(9);
+  expect(elements.slice(0, 3)).toEqual([9, 39, 3]);
+  expect(counts).toMatchObject({ createBuffer, bufferData });
+  r.dispose();
+});
+
+it('retains the last translation on a cumulative 106 cycle and on seek', () => {
+  const graph = new StageGraph(tinyMeta([{
+    parent: -1, color: [1, 1, 1, 1],
+    ops: [{ k: 3, s: -1, p: 0, loop: true, accumulate: true, v: [
+      0, 0, -5, 120, 3, 0.5, 0, 0, -3000, 120, 3, 0.5, 0, 0, -100, 120, 3, 0.5,
+    ] }],
+  }]));
+  for (const [tick, length] of [[240, 3000], [360, 100], [361, 100], [481, 105], [601, 3100],
+    [722, 200], [4020, 1100 + 5 * Math.sqrt(49 / 120)], [360, 100], [0, 0]]) {
+    graph.evaluate(tick);
+    expect(graph.world[11]).toBeCloseTo(-length, 5);
+  }
+});
+
+it('passes the perspective depth coefficients and signed near/far equations to DoF', () => {
+  const { gl } = createMockGl();
+  const r = new StageSceneRenderer(gl);
+  r.resize(320, 180, 4);
+  r.setScene(tinyScene({
+    camera: { eye: 1, target: 2, fov: 45, near: 1, far: 3000 },
+    post: { kind: 'dof', focus: null, nearRate: 1000, nearOffset: 0, farRate: 1000,
+      farOffset: 0, divisor: 4, sky: 100000 },
+  }));
+  r.draw(0, 16 / 9);
+  const post = r['post']!;
+  const [z, w, sky] = post['planes'];
+  const [a, b, c, d] = post['coc'];
+  expect(w / (1 + z)).toBeCloseTo(3000.145, 2);
+  expect(w / (1 + z)).toBeLessThan(sky);
+  expect(a * 5 + b).toBeCloseTo(0, 6);
+  expect(c * 5 + d).toBeCloseTo(0, 6);
+  expect(a).toBeLessThan(0);
+  expect(c).toBeGreaterThan(0);
+  r.dispose();
 });

@@ -1561,8 +1561,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       this.effectBatcher.begin(this.camera.view);
       this.effectPool.emit(this.effectBatcher, EffectLayer.BACK, state.curFrame);
       const hasBack = this.effectBatcher.indexCount > 0;
-      const join = hasBack && liveStageCalls > 0 && this.stageSceneRenderer.canBatchBackEffects() &&
-        this.viewport.width === this.bufferWidth && this.viewport.height === this.bufferHeight;
+      const join = hasBack && liveStageCalls > 0 && this.stageSceneRenderer.canBatchBackEffects();
       if (hasBack) {
         this.batch.reset(join);
         this.batch.append(this.effectBatcher, Material.EFFECT);
@@ -1570,7 +1569,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         this.back.count = this.batch.indexCount;
       }
       if (liveStageCalls > 0) {
-        drawCalls += this.stageSceneRenderer.applyFilter(this.msaaFbo, join ? this.back : undefined);
+        drawCalls += this.stageSceneRenderer.applyFilter(this.msaaFbo, join ? this.back : undefined, this.viewport);
         gl.viewport(this.viewport.x, this.viewport.y, this.viewport.width, this.viewport.height);
         gl.enable(gl.BLEND);
       }
