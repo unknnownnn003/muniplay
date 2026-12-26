@@ -111,7 +111,7 @@ export interface MuniPlayStudioHandle {
   readonly store: StudioStore;
   readonly readyPromise: Promise<void>;
   loadDemo(id: DemoEntry['id'], format?: ChartFormat): Promise<ChartData>;
-  loadOfficial(musicId: string, diffId?: number): Promise<ChartData>;
+  loadOfficial(musicId: string, diffId?: number): Promise<ChartData | null>;
   getOfficialCatalog(): readonly OfficialChartMeta[];
   getAssetPack(): GameAssetPack | null;
   setMode(mode: SimulationMode, replay?: ReplayData): void;
@@ -377,12 +377,15 @@ function bootstrapStudio(): void {
   // --- Header & Bottom Dock ---
   let player!: MuniPlayer;
 
+  let wantedStageId: string | null = null;
   async function syncStageForChart(chartStageId?: string): Promise<void> {
     const override = store.getState().stageIdOverride;
     const targetStageId = override !== 'auto' ? override : chartStageId || DEFAULT_STAGE_ID;
+    wantedStageId = targetStageId;
     if (targetStageId === appliedStageId) return;
     if (assetPack) {
       await loadStageBackdropImage(assetPack, targetStageId);
+      if (wantedStageId !== targetStageId) return; // a later choice took over while loading
     }
     appliedStageId = targetStageId;
     applyPlayerStageId(player, targetStageId);
@@ -391,7 +394,25 @@ function bootstrapStudio(): void {
     }
   }
 
-  async function loadOfficialSong(
+  // One song at a time: music decodes slowly enough for two loads to mix chart and sound.
+  let songLoad: Promise<unknown> = Promise.resolve();
+  let songLoadToken = 0;
+
+  /** Resolves to null when another song was chosen before this one began to load. */
+  function loadOfficialSong(
+    song: OfficialChartMeta,
+    difficultyIndex: number,
+    attachedBgm?: File | null,
+  ): Promise<ChartData | null> {
+    const token = ++songLoadToken;
+    const load = songLoad.then(() =>
+      token === songLoadToken ? loadOfficialSongNow(song, difficultyIndex, attachedBgm) : null,
+    );
+    songLoad = load.catch(() => undefined);
+    return load;
+  }
+
+  async function loadOfficialSongNow(
     song: OfficialChartMeta,
     difficultyIndex: number,
     attachedBgm?: File | null,

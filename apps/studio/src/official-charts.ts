@@ -67,6 +67,23 @@ export function encodePcmToWavBlob(pcm: DemoAudioPcm): Blob {
 }
 
 /**
+ * Points songs without music in the asset pack at the local song folder, when the server has one
+ * (`MUNIPLAY_SONGS_DIR`). Its index knows which songs share a file.
+ */
+export async function fillLocalSongFiles(baseUrl: string, songs: OfficialChartMeta[]): Promise<void> {
+  try {
+    const resp = await fetch(resolveGameAssetUrl(baseUrl, 'songs/index.json'));
+    if (!resp.ok) return;
+    const { musicCatalog = [] } = (await resp.json()) as { musicCatalog?: { musicId: string; file?: string | null }[] };
+    // The server answers to the pack's `.audio.json` names, which download managers leave alone.
+    const files = new Map(musicCatalog.map((s) => [s.musicId, s.file?.replace(/\.mp3$/, '.audio.json')]));
+    for (const song of songs) song.bgmFile ||= files.get(song.musicId) ?? null;
+  } catch {
+    // No local songs: the guide track plays instead.
+  }
+}
+
+/**
  * Loads the official CHUNITHM MATE Showcase Gallery catalog from `/game-assets/manifest.json`
  * and each song's `charts/<musicId>/meta.json`. Gracefully returns `[]` if `/game-assets/` is absent.
  */
@@ -102,6 +119,7 @@ export async function loadOfficialChartCatalog(
               const i = featured.indexOf(id);
               return i < 0 ? featured.length : i;
             };
+            await fillLocalSongFiles(baseUrl, songs);
             songs.sort((a, b) => rank(a.musicId) - rank(b.musicId) || a.musicId.localeCompare(b.musicId));
             return songs;
           }
@@ -252,7 +270,7 @@ export async function loadOfficialChart(
   } else {
     // Fallback: BPM-timeline-locked Stereo DSP guide track (always decodable, < 60 ms).
     usedGuideAudio = true;
-    const parsed = parseC2s(c2sText);
+    const parsed = parseC2s(c2sText, { difficulty: diff.id });
     const cacheKey = `${songMeta.musicId}:${diff.id}`;
     let guide = guideAudioCache.get(cacheKey);
     if (!guide) {

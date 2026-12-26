@@ -169,7 +169,8 @@ export function resolveJudgeDetailToPlayOptions(
   let judgeDisplayMode: JudgeDisplayMode = 'ALL';
   if (!anyJudge && matrix.jcr === 'OFF' && matrix.jus === 'OFF' && matrix.atk === 'OFF') {
     judgeDisplayMode = 'OFF';
-  } else if (matrix.jcr === 'OFF' && (matrix.jus !== 'OFF' || matrix.atk !== 'OFF')) {
+  } else if (matrix.jcr === 'OFF' || matrix.jcr === 'FASTLATE') {
+    // Critical options 2 and 3 hide the main label. JHV has no timing side (0xc406bf).
     judgeDisplayMode = 'ERROR_ONLY';
   } else {
     judgeDisplayMode = 'ALL';
@@ -263,6 +264,8 @@ export class StudioStore {
     const playOptions = normalizePlayOptions({
       ...DEFAULT_PLAY_OPTIONS,
       ...(saved.playOptions ?? {}),
+      // Older Studio versions persisted ALL for a timing-only critical tier.
+      ...(saved.judgeDetail?.jcr === 'FASTLATE' ? resolveJudgeDetailToPlayOptions(judgeDetail) : {}),
     });
 
     const stagePalette =

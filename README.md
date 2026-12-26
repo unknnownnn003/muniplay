@@ -51,7 +51,7 @@ node scripts/verify-hdd-corpus.mjs \
 
 ### Optional: Local Game Assets
 
-The player and Studio run without game assets, using procedural geometry and synthesized audio. If a prepared asset pack exists in the git-ignored `apps/studio/public/game-assets/` directory, Studio loads it automatically. This repository ships neither game assets nor extraction tools. You can also attach your own audio per song in the Charts panel. See `docs/SPECIFICATION.md` section 6.
+The player and Studio run without game assets, using procedural geometry and synthesized audio. If a prepared asset pack exists in the git-ignored `apps/studio/public/game-assets/` directory, Studio loads it automatically. This repository ships neither game assets nor extraction tools. You can also attach your own audio per song in the Charts panel, or set `MUNIPLAY_SONGS_DIR` (for example in the git-ignored `apps/studio/.env.local`) to a folder with `<musicId>.mp3` files and their `index.json`; the dev and preview servers then load the music of every song by default. See `docs/SPECIFICATION.md` section 6.
 
 ---
 
