@@ -22,6 +22,7 @@ This document records the primary-source mechanics implemented in `@muniplay/cor
 ### 1.2 Reference Camera (`nf_gamecamera.afb` Motion 0)
 - `Eye = (0.0, 57.0, 44.0)`, `Target = (0.0, 3.0, -146.5)`, `Up = (0.0, 1.0, 0.0)`
 - `FovY = 27.5°`, `Aspect = 16 / 9`, `Near = 1.0`, `Far = 1500.0`
+- **Half-pixel offset**: the game runs on Direct3D 9, which samples pixels at their corner, so everything drawn in 3D (field, notes, effects, stage) lands half a pixel right and down of the values below. Footage confirms +0.50 / +0.50 px for lanes and stage and 0 for the 2D HUD. Renderers add it to the projection for drawing only (`offsetHalfPixel`); the landmarks are the ideal optics.
 - **1920×1080 Golden Pixel Landmarks**:
   - Judge Line Center `(0, 0, -65)` -> `(960.00, 1000.24)`
   - Judge Line Left / Right `(±32, 0, -65)` -> `(373.54, 1000.24)` / `(1546.46, 1000.24)`
@@ -72,7 +73,9 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
   - `Attack (1)`: Tap `[-5.0, +5.0)` HARD / `[-6.0, +6.0)` EASY (`50%` weight; **increments Combo**).
   - `Guilty (0)`: Miss (`0%` weight; **resets Combo to `0`**).
 - **ExTap (`CHR`, `HXD`, `SXD`/`SXC`)**: Promotes the entire active hit window (`±5.0f` HARD / `±6.0f` EASY, or clamped to `FAST_MIS..LATE_MIS` in `Lv1..Lv3` strict INI presets) to `JusticeHeaven` while maintaining `MINIMALIZE = 0` per-lane overlap cuts (`FIX = ±2.0f`).
-- **Hold / Slide (`JudgeKeepChecker`)**: Independent head tap check + release-gap tracking (`KEEP_JHV/JCR = 3.0f, JUS = 6.0f, ATK = 9.0f`, `AIRHOLD = 12/24/36f` with anti-camping `armed` latch). Narrow Slides expand hitbox width (`1 -> 1.9`, `2 -> 2.9`, `3 -> 3.9`, `4..16 -> w`).
+- **Hold / Slide (`JudgeKeepChecker`)**: Independent head tap check + release-gap tracking (`KEEP_JHV/JCR = 3.0f, JUS = 6.0f, ATK = 9.0f`, `AIRHOLD = 12/24/36f` with anti-camping `armed` latch). Narrow Slides expand hitbox width (`1 -> 1.9`, `2 -> 2.9`, `3 -> 3.9`, `4..16 -> w`). A body that was never held grades every tick `Guilty`; the release gap only counts after the first hold.
+- **EASY / HARD**: BASIC and ADVANCED use EASY, the rest HARD. The `DIFFICULT` header of official `.c2s` files is always `00`, so the difficulty comes from the file name slot (`<musicId>_<slot>.c2s`).
+- **AIR window**: `KEEPUP/KEEPDOWN` on Hold / Slide, `FLICKUP/FLICKDOWN` on Flick, `TAPUP/TAPDOWN` on Tap / ExTap. The three sets are in the exe; the choice by parent is inferred from their names and agrees with the miss timing of Tap and Flick AIRs in footage.
 - **Flick**: 2-stage `FLICK.TAP` + `FLICK.SLASH` centroid displacement (`WIDTH_MOVE = 0.5 .. 1.5` lanes) with outer-edge snap (`-0.5` / `16.5` on lanes `0`/`15`); unslashed taps degrade to `Attack (1)`.
 - **Exact Integer Score (`1,010,000` max)**:
   - `score = floor((101 * (JHV + JCR) + 100 * JUS + 50 * ATK) * 10000 / T_JUDGE_ALL)` (`NotesJudgeResultTableRecord` score weights `[0, 50, 100, 101, 101]`).
@@ -120,28 +123,31 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
 Primary-verified against `chusanApp.exe` (SDHD 2.50.00), `data/svo/*.svo` (`AVTS`/`YABX`), `data/dds/*.dds`, `data/uvc/*.uvc` (`CVU\0`), `data/acroarts/*.afb` (`AFRC`), `data/surfboard/texture/*.dds`, and `data/A000/{stage,ddsFieldWall,frame}`.
 
 ### 6.1 Note Models and Air Notes
-- All note families use one model per lane width `01..16` (no bucket scaling), packed in `atlases/notes-atlas.png` (`4096x3072`).
+- Note families have one model file per lane width `01..16`, packed in `atlases/notes-atlas.png` (`4096x3072`).
+- Texture filtering follows the material of each model: trilinear, `_lodBias` -1.5 on most note faces and 0 on arrows, ExTap light and lines, and only the mip levels stored in the DDS (three for note faces, none for arrows, AirCrush and lightning). The atlas keeps both per part (`lodBias`, `levels`) and the shader picks the level itself. Bar lines and most field lines use 16x anisotropic filtering.
 - **Texture aliases**: `ntt_extap_06 -> ntt_extap_06_sub1`, `ntt_dmg_06 -> ntt_dmg_06_sub2`, `ntt_ahsdw_06 -> ntt_ahsdw_06_sub1`.
 
 **Verified (exe / HDD data; items marked [F] also checked against footage)**
 
-- Models: every note family has its own model for each lane width 01..16, selected by width-1, scale 1. There are no width buckets.
+- Models: selected by width-1, then scaled in X by width / (lanes the model was built for, `ModelTableRecord` column 4). Those lanes are 1, 2, 3, 4, 6, 6, 8, 8, then 16 for widths 9..16; `ntt_slideend` has 1, 2, 3, 4, 5, 6, 8, 8, 10, 10, 12, 12, 14, 14, 16, 16. The exe's model ids are those of `ModelSetTableRecord`.
+- A TAP, Flick or ExTap keeps its colour under an AIR [F]. Only the end of a HOLD / SLIDE that carries an AIR, AirHold or AirSlide changes, to the green `ntt_ahtapend` [F]. `ntt_ahtap` is unused. Slide relays and ends use `ntt_slideend`.
 - Scroll clock: animFrame = 0.06 * (song ms integrated through SFL on timeline 0) (+216000, a multiple of every period). Texture V: arrows 5 cycles per 120 frames [F]; downward arrows use animFrame * 0.4; Air-Action bar glow 1 cycle per 20 frames; shadow wall 3 cycles per 60 frames; AirCrush bar glow 1 cycle per 20 frames.
 - Heights: node y = (h-1) * 3.8935; Air-Action bar y = node y + 0.15. The bar shadow model is scaled in Y by barY / 15.724.
-- Draw layers: ComboScore < ground notes < AirNotesShadow (far first) < AirNotes (arrows, upright lines, AirSlide and AirCrush joints; far first) < AirNotesRing (AirHold roof and roof line, action bars, AirCrush bars; near first).
+- Draw layers (`LayerTableRecord`): GoalLine 13 < ComboScore 14 < HoldJoint 15 < SlideJoint 16 < HoldEnd 17 < SlideEnd 18 < AirTapNotes 19 (`ntt_ahtapend`) < NormalNotesHold 20 (Hold and Slide heads) < FlickNotesHold 21 < ExTapNotesHold 22 < NormalNotes 23 < FlickNotes 24 < ExTapNotes 25 < MineNotesHold 26 < MineNotes 27 < AirNotesShadow 28 < AirNotesLeg 29 < AirNotes 30 < AirNotesRing 31. Sort mode of each model (`ModelSetTableRecord`): ground notes and AirNotesRing near first; arrows, upright lines and Air-Action shadows far first.
+- Hold and Slide bodies add their light onto the judge line; the Slide guide line covers it [F].
+- Parts with `_fillType` 0 are opaque and write depth (action bar core, AirCrush bar tops and frame); `_fillType` 2 parts blend and do not write depth. The glow of AirCrush bars is the product of two textures, each with its own UV set.
 - AirHold (AHD/AHX): upright line ntt_ahline at the start; ntt_ahroof_WW and ntt_ahlinetop stretched in Z over (zNear - zFar) / 4. No clipping at the judge line [F]. Roof alpha 27/255 waiting, 80/255 held [F], 3/255 lost; line alpha 1, lost 128/255.
 - AirSlide (ASD/ASC): ground shadow (black, alpha 64/255, half width = width * 2 * taper 0.75..0.65 by height); roof half width = width * 2 * 0.75, u = 0.5 + 1.3 * (edge lane - centre lane of the first node), same alpha states as AirHold; centre line half width 1.96; upright line at the first node. Only relay nodes carry bars.
 - AirCrush (ALD): line half width 1.96 for DEF, 0.98 for other colours, none for NON; not clipped at the judge line. Line texture V: DEF .156, RED .969, ORN .906, YEL .844, LIM .781, GRN .719, AQA .656, CYN .594, DGR .531, BLU .469, PPL .406, VLT .344, PNK .281, GRY .094, BLK .031. The first bar uses ntt_airladtop, the others ntt_airlad.
 
 **Verified on footage only**
 
-- The arrow blends over the upright line of its own hold.
+- Arrows lie over every line of the AirNotes layer: the upright line of their own hold and the lines and roofs of AirCrush and AirSlide that pass in front of them. The models agree: arrows have priority 255, lines 0.
 
 **Inferred / implementation choices**
 
-- Depth test and write for Air notes and rings (not for shadows) are inferred from the near-first ring order. The material alphaRef of 25 is not applied: footage shows the roof start fading in softly, which that threshold would cut. A 0.01 threshold only keeps invisible texels out of the depth buffer.
-- Lines are offset by 0.02 units to avoid depth fighting with the coplanar roof or arrow.
-- The two-texture additive glow of AirCrush bars is approximated by the mean of the second texture.
+- At the same distance and layer, narrower notes lie on top: priority 15 - (w-1) for Tap, ExTap, Flick and Mine, 30 - 2(w-1) for Hold heads, 31 - 2(w-1) for Slide heads. The numbers are from the exe, their use as draw order is inferred and agrees with footage.
+- The material alphaRef of 25 is not applied: footage shows the roof start fading in softly, which that threshold would cut.
 - A pink AirSlide / AirHold colour is supported but was not found in the 40 charts sampled.
 
 Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the shaders multiply by alpha themselves.
@@ -151,12 +157,18 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - **Non-Tiling Segment Stretch UV Laws**:
   - **JointHold** (`hold_joint`, `chu_notes_holdjoint_v10.dds`): spans `V: 1.0 -> 0.0` from head to tail (non-tiling).
   - **JointSlide** (`slide_joint`, `chu_notes_slidejoint_v10.dds`): spans `V: 0.0 -> 1.0` from head to tail (non-tiling); `SLC`/`SXC` chains accumulate continuous `V` across pre-tessellated linear segments.
+  - Nodes behind the judge line move on in real time; scroll changes only affect nodes ahead of it.
+  - **Slide**: the segment being played is split at the judge line, held or not. Lane and `V` at the split follow time, so the gradient keeps moving while scrolling is stopped [F]. A held Slide hides everything before the split.
+  - **Hold**: the body starts at the judge line only while held, or once its tail has scrolled past the line; `V` there is the share of time left. Otherwise it runs on past the line.
+  - Brightness is 1 until the head is judged, then 0.4 if missed; an unhit head stays bright through its late window [F].
+  - **AirSlide and AirCrush**: the segment being played is split at the judge line, with centre, width and height there following time (exe `0xC27DAE`, joint kinds 8 and 9). Both halves are always drawn, held or not. This shows where the two ends lie on different scroll timelines (YOUNITHM ULTIMA, bar 139); 2999 ULTIMA at 20.75 s confirms that the passed half keeps its slope [F].
 - AirHold, AirSlide and AirCrush joints are part of the note models (section 6.1).
-- **`NON` Hide Rule**: `NON` hides the AirCrush geometry and keeps every `ProgJudge` tick.
+- **`NON` Hide Rule**: `NON` hides only the AirCrush line; its bars are drawn [F] and every `ProgJudge` tick counts.
 
 ### 6.3 60fps `.uvc` Animation Curves
 - Extracted from all 8 `data/uvc/*.uvc` files into `uvc-curves.json` (60fps Hermite `f32`/`u16` and dense per-frame `lutF32`/`lutU16` tracks):
   - `chu_mark_number_countup_v10`: 11-frame one-shot combo count-up bounce (`translateY` peaking at `-4.0`, `scaleXY` peaking at `1.10`, `scaleZ` peaking at `1.15`).
+  - `ntt_dmg` models colour their sparks blue to violet through vertex colours; no other note model has coloured vertices.
   - `ntt_dmg`: 50-frame looping 8-step `sparkUOffset` (`0.0 .. 0.874969`, 3 frames per step) driving Damage note electric spark scrolling.
   - Remaining 6 curves: `chu_mark_number_v10`, `ntt_ahact`, `ntt_ahsdw`, `ntt_airlad`, `ntt_airup`, `ntt_extap_nml`.
 
@@ -172,15 +184,17 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
   - Air Action, not last: Tap_bomb at y 15.574 + AirAction text. Last: AirBounce_BombFin at y 15.574 + AirAction text. Each non-miss also plays airhold_section_XX at y 15.724 and AirBounce_KeyBeam (id 400, 25 f) at y -15.574.
   - Flick: Flick_bomb + Flick_reaction + Tap_text; FlickRight is mirrored in x; autoplay alternates, left first.
   - Air Crush: airlad_bombfin + plain Tap_text.
+  - Mine, avoided: Tap_bomb + Tap_reaction [F], no sound. The ordinary judgement path also requests Tap_text (MineNote 0xc433ab → 0xc43a60 → 0xc40e50 → 0xc404b0, NotesEffectTable row 17). Grade 4 uses the critical display option at 0xc406a4–0xc406d5. Option 2 or 3 changes the text grade to 5 with no timing side. No Mine-specific text suppression was found. A touched Mine plays the lightning of the Mine model (inferred, not in the recordings).
 - Width buckets are 1, 2, 3, 4, 6, 8, 16. Air bomb x scale = width / bucket. Section x scale for widths 1..16 = 1, 1, 1, 1, .8333, 1, .875, 1, .5625, .625, .6875, .75, .8125, .875, .9375, 1. Other effects are not scaled.
 - Judgement texts: every judgement including each tick starts its own; at most 24, oldest replaced. Position = note centre x, z = -65 + JudgePos + type offset (Air/AirDown -30; Air Hold start, Air Hold tick, Air Slide tick, middle Air Action, Mine -40; all others 0). The note's own height does not move the text.
-- Ground text, 25 f: alpha 0 -> 129/255 (3 f) -> 1 (17 f) -> 0 (5 f). Air text, 30 f: alpha 0 -> 1 (3 f), hold 24 f, -> 0 (3 f); text scale 0.8; badge 12 x 9 at scale 0.9, offset (0, +2.2, -0.1).
+- Ground text, 25 f: alpha 0 -> 129/255 (3 f) -> 1 (17 f) -> 0 (5 f). Air text, 30 f: alpha 0 -> 1 (3 f), hold 24 f, -> 0 (3 f); height 7 -> 13 over 8 f, rest, then 13 -> 19 over 10 f from frame 24 [F].
+- Air text layout (text scale / text offset / offset with FAST or LATE; badge 12 x 9, scale / offset): JUSTICE CRITICAL 0.8 / 0 / -0.4; JUSTICE 0.8 / +0.5 / 0; ATTACK 1 / +0.445 / -0.1; MISS 1 / +0.35; FAST or LATE alone 1.25 / +0.437. Badge 0.9 / +2.2, for MISS 0.7 / +1.7 [F]; badge z -0.1.
 - chu_ef_textset: v .266-.432 is LATE and .432-.598 FAST for JUSTICE and ATTACK; v .598-.799 is LATE and .799-1 FAST for JUSTICE CRITICAL.
 - Air sensor lights: Airhold_Float quad 130 x 5.366 flat at (0, 15.56, -65), colour (127,255,93); Airhold_Keep quad 64 x 5.366 flat at y 15.574, colour (255,210,108) x (53,189,255), 30 f fade; five 1820 x 65 beams in 1920 x 1080 pixels at x 50, y 804/754/704/654/604, coloured red (255,0,0), pink (255,72,125), pale green (214,255,210), blue (0,136,255), blue (0,0,255), 5 f fade. Autoplay lights only the red beam.
 - Effect manager limits: Bomb, Reaction and Text 24 each; ExTap background 4 with interval 5.0.
 
 **Inferred (fitted or assumed)**
-- Ease kind 5 is t^p: y = 18 * (t/25)^0.15 for ground text; y = 7 + 6 * (t/8)^0.4, then + 6 * ((t-8)/10)^0.4, for Air text. Fits the ground text to about 4 px; the formula itself was not found in the exe.
+- Ease kind 5 is t^p: y = 18 * (t/25)^0.15 for ground text; y = 7 + 6 * (t/8)^0.4, then + 6 * ((t-24)/10)^0.4 from frame 24, for Air text. Fits the ground text to about 4 px; the formula itself was not found in the exe.
 - The background interval 5.0 is in frames.
 - Autoplay shows hit effects and texts about 2 frames after the note time. Manual play uses no delay.
 - An emitter limited to n frames emits on n - 1 of them (from the Tap star count).
@@ -189,28 +203,61 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - The Keep glow's 30 f fade-in is fitted from footage.
 
 ### 6.5 Stages and Lane Deck
-- An asset pack stores the stage node graph (`scene.json` version 2, `scene.mesh.json`, `scene/tex_*.png`); `stage-graph.ts` evaluates it live and `StageSceneRenderer` draws it. Version 1 scenes are ignored and fall back to the still `backdrop.png`.
-- `field.multiply` marks decks that multiply the stage picture. `FieldColor` levels `0..-5` multiply the deck by `1 / 0.8 / 0.6 / 0.4 / 0.2 / 0`.
+- An asset pack stores the stage node graph (`scene.json` version 7, `scene.mesh.json`, `scene/*.png`); `stage-graph.ts` evaluates it live and `StageSceneRenderer` draws it. Older versions are ignored and fall back to the still `backdrop.png`.
+- Decks other than the plain two-colour one are baked into `deck.png`: result = stage x left half + right half, which covers every blend their layers use. `field.multiply` marks decks that multiply the stage picture. `FieldColor` levels `0..-5` multiply the deck by `1 / 0.8 / 0.6 / 0.4 / 0.2 / 0`.
 - `Stage.xml` `notesFieldLine` selects the field-line and barline textures.
 
 **Verified (asset data, Cg sources embedded in chusanApp.exe, or footage)**
 - Blend enum: 0 default, 1 zero, 2 one, 3 ratio (alpha), 4 addition, 5 subtraction, 6 modulation (multiply), 7 inversion. Most lane decks (nf_*.afb) use 6: deck colour multiplies the finished stage picture, then the guide lines are drawn over it.
+- Stage normals are transformed with the linear part of the world matrix, not its inverse transpose (`DefaultVSFunc.h` `calcOuputNormal`), which shows on unevenly scaled models such as the tunnel of 000510.
+- A colour track with one key: mode 0 applies the colour at once; mode 5 is a sine between the two colours of the key, `trunc((A + B + (A - B) sin θ) / 2)` per byte (`0x14b270e`, `0x14b27e2`).
 - The first integer of a track list entry is a state number (-1 = always), not a frame. Track 751 is the timer that switches states; when its high and low state differ, the next state is random.
 - Colour track 300: each key fades from the previous colour; a repeating track restarts from its last key. Matrix key modes 3 and 7 swing on a cosine between two values. Track 403 scrolls uv per texture layer; track 600 plays a .uvc clip (type 0 joints, 3 material).
-- Lighting: rgb = texture x diffuse x (ambient + sum of max(N.L, 0) x light) + rim. Rim = colour x intensity x (1 - |N.E|)^power, not multiplied by the texture. Materials with constant lighting skip both.
-- Fog (6001104: start, end, low, high): visible share = clamp((end - distance)/(end - start) + low, low, high). start > end fogs the near side.
+- Lighting: rgb = texture x diffuse x scale x (ambient + sum of max(N.L, 0) x light) + highlight + rim + environment + emission. Rim = colour x intensity x `seaRimLightRate` x (1 - |N.E|)^power, not multiplied by the texture. Materials with constant lighting skip all of it.
+- Every light colour (also rim and fog) is its rgb / max(alpha, 0.001), so alphas below 1 brighten it. A hemisphere light gives lerp(ground, sky, N.L x 0.5 + 0.5), ground being its second colour. Without an ambient node the ambient light is 0 when the stage has other lights, else white.
+- Normal maps are plain rgb x 2 - 1 on uv set 0, tangent along +u and bitangent along -v. Sphere maps are added in proportion to the luma of the highlight colour, or to the mask's alpha for `seaSpecularMapType` 2. Edge transparency: alpha -= (1 - |N.E|)^power x scale + bias.
+- Phong materials add pow(N.H, shininess) x light x material specular, times the specular map. Point lights fade as saturate((far - distance) / (far - near)).
+- Second base texture (`combineTexture`): `tsLayerBlendFunction` 0 adds and 2 multiplies second x source factor and first x destination factor. The data has three pairs: SRCALPHA / INVSRCALPHA (the second covers the first), ONE / ONE adding, ONE / ONE multiplying. Only the colour is combined; alpha stays that of the first.
+- Alpha test: the alpha of the first base texture alone against `_alphaRef` / 255. Environment type 8 is a sphere map read at (view normal).xy x 0.5 + 0.5; without the flag it is a six-face cube map read along the reflection. Point lights give highlights too, with their second colour. Track 403 `layer` picks base, second base, highlight or normal map (0-3, -1 all); track 6002003 exchanges a model's textures.
+- Not implemented: the planar reflections of 6001107 (stages 000500, 004401, 007101) and the shadow light 6001114 (000058, 000063).
+- Light groups: node 6001011 puts the models below it into group 0-9 (default 0), and node 6001012 limits the lights below it to the groups in its low ten bits (default all); an inner node replaces the outer one. Ambient, parallel, rim and point lights and fog act only on the groups they reach (exe `0x12B90D0`, `0x12B94C7`, `0x66D124`); 26 of the 125 stages use this. Within them fog does not depend on blending: additive surfaces take its colour too.
+- Fog (6001104: mode, near, far, min, max; min and max are amounts of fog). Mode 1: visible share = saturate((far - distance)/(far - near)). Mode 2: clamp((far - distance) x (max - min)/(far - near) + 1 - max, 1 - max, 1 - min). The share is computed per vertex and interpolated, which matters on the long triangles of tunnels.
+- `tsScatteringScale` at or near 0 switches fog off for a shape; `seaRimLightRate` at or near 0 switches its rim light off. The fog shader treats blended, additive and unlit surfaces alike.
+- Material `diffuse` multiplies the texture on lit materials; with `constant` lighting the game replaces it with white.
+- Skeleton and material clips (`.uvc`): the loop length is `_frameNumber`, one more than the last key. Channels without a curve take the clip's constants (translation +0x94, scale +0xA0 of the joint record), not the model's bind pose. Key interpolation 2 holds the value until the next key.
+- Colour track 300, key field +12 picks the source of the colour: 3 rolls every channel between the key's two colours, once per instance; 6 keeps the material's current colour, so the white stored in such a key is never shown.
+- `_blendFactorSrc/Dst` apply only when the shape is blended (fill type or node blend mode); an opaque shape with destination ONE is drawn opaque.
+- Glow 6001203, per channel, on a quarter picture A and a sixteenth picture B of 1080p: B1 = blur(max(B - 2 x range, 0)); A1 = blur(max(max(A - range, 0), B1)); result += intensity x A1 + star intensity x star. The blur has a one-texel step and sigma `Atten`; the star has four arms. Nothing is clamped in half-float buffers; stages without a glow are drawn in 8 bits and clamp at white.
+- Glow and colour filter have equal orders and run as listed in the file, so the filter comes first in some stages (`bloom.last`). The order is confirmed by the exe's stable sort and by footage of stage 000510, where the reverse is clearly overexposed.
+- Filter 6001213 (stages 000053, 000054, 001001, 001004): automatic exposure from the log-average luma of the picture's middle, four glow levels, streaks, and the Uncharted 2 tone curve, then the colour filter. See `stage-tonemap.ts`.
+- Emitter sheets (geometry +0xBC): columns, rows, mode (10 starts at a random cell), last cell or -1, frames per cell.
+- Emitter node kinds: 102 two-ended trail, 103 ribbon trail, 106 solid (0 sphere, 1 box, 3 cylinder band, 4 ring), 204 loose vertices, 205 particles, 209 screen particles, 6001016 time rate, 6001019 wind. Field tables and rules live in `stage-emitters.ts`. Trails keep one matrix per 60 fps frame; mode 1 resamples them with a cubic curve.
+- Wind moves materials with `seaVertexShake` in world space: reach x (1 - red vertex colour) x (sin(2 pi f1 t + p) + sin(2 pi f2 t + p) - 1), p = x y z / (span x span y span z). The vertex colour of these materials is no tint. Only stage 001001 uses it.
 - Colour filter 6001205 (saturation, brightness, contrast, gamma, power), per DefaultPEColor2: c = ((c+1)^power - 1)^gamma + brightness - 0.5; c = max(c x contrast + 0.5, 0); then mix with Rec.601 luma by saturation. It runs over the whole stage picture, before the lane deck and notes.
+- Deck layers blend from the lowest up. The plain quads 0.1 below the models tint the stage before the models multiply it (measured on the side rails of stage 000057). Multiplying ignores alpha, so rails with alpha 0 still darken the stage.
+- Pictures (kind 200): +4/+8 position and +16/+20 size in pixels, hung from the top left corner (+0 = 2: from the centre) and scaled about the middle. Without a texture they are plain colour.
+- Sheet track 401: +24 columns, +28 rows (0 = as many as columns), +32 frames per cell (-1 = stay on +48), +36 first and +40 last cell. Track 402 is a uv rectangle.
+- Track 250: the node is carried along by the node with id +12. It drives cameras, lights and models. Goal track 106 repeats when +16 is -1.
+- About 40 of the original stage select pictures show the real stage (the rest are dummies); they confirm the picture placement, cells and deck colours.
 - Goal line: chu_goalline_v10, 64 x 5.366 units centred on z = -65, alpha blended, with a gold halo on both sides of the white core.
 
 **Inferred (fitted or chosen from footage)**
+- The stage clock starts 420 frames before the song. Fitting all 75 pictures of the 3030 recording gives 422-423.
+- Which colours random tracks roll, and where the pale outlined particles of stage 000012 float, differ from game to game and cannot be matched.
+- A material without `tsScatteringScale` takes no fog (only 9 materials of stage 000010).
 - Parallel lights shine along the node's +Z, so L = -Z (sign chosen on stages 000010 and 000011).
-- Glow 6001203 (threshold, intensity): per channel max(c - 1.125 x threshold, 0) x intensity, blurred and added before the colour filter. The factor 1.125 and the blur widths come from stage 000011 only; the embedded DefaultPELumExt uses a luma threshold instead, which did not fit.
 - The stage is already running when the song starts: 376 frames in one song, 462 in another. MuniPlay uses 420.
-- Node flag 32 is treated as "not fogged".
+- Node flags 16 and 32 switch off depth writing and depth testing (from the state bits they clear).
+- Pictures and models draw by layer, then priority; unnumbered nodes (-1) follow the numbered layers.
+- Stage 000510 only: footage shows the rainbow cylinder `st_00510_bg` behind the vignette. Nothing in the node data explains it. The bright bands near the camera are more saturated here than in footage.
+- Filter 6001213: checked against the exe, not against footage. The exposure adapts per 60 fps frame and jumps to its target after a seek.
+- Emitters: unlit, unfogged and depth tested without writing depth; particles with +0xA0 = 0 lie in their node's plane; the random numbers differ from the game's. Vertex order and uv of spheres, boxes and rings, and the uv direction of trails, are not verified.
+- Track 250 +16: 0 passes the rotation on too, 1 only the position.
 - Random state changes are resolved to one fixed sequence, so later object choices can differ from a given arcade play.
 
 ### 6.6 Surfboard `1920×1080` HUD & Selectable Profile
 - Positions, sizes and text styles come from the Surfboard `.srd` layouts. Text uses the bitmap fonts `.rfz` (LZW) at 14, 18, 24 and 32 px, stored in `hud/layout.json`.
+- In ordinary map play, the area selects `MapDataAreaInfo.gaugeName.id` (0x1236ed0, 0x12372f5). The difficulty selects a row of `Gauge.xml` (0xbefd89). The player accepts `gaugeSetId` 31, 32 or 34 and defaults to 34. The start sequence, stock boxes and CLEAR use the same quota as the simulation. Older snapshots lack this field and retain the level-based approximation.
 - The gauge bar/stock boxes use the exact irregular 12-box point thresholds (section 4) via `computeGaugeVisualStateFromPoints`; legacy snapshots without `gaugePoints` fall back to the linear normalized helper.
 - HUD profile is selectable from the extracted catalogs: character bust/icon (`catalog/characters.json` + `catalog/chara/*`), Chuni Penguin wear/head/face/skin/item/front/back (`catalog/avatars.json` + `catalog/avatar/*_tex.png`), nameplate (`catalog/nameplates.json`), trophy text/rarity/custom plate (`catalog/trophies.json`), and skill icon family.
 - Without an asset pack the HUD and field use procedural fallbacks.
@@ -219,6 +266,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - The song start and end animations are Surfride layouts in `surfboard/play/musicInfo/CHU_UI_Playing_00_v10.srd` (VTBF chunks, 60 fps): `L_Playing_start` (`A_in`, then `A_out`) and `L_Playing_clear` (`A_perfect_action` = ALL JUSTICE, `A_fullcombo_action` = FULL COMBO, 190 frames each).
 - Keys are `frame, value, interpolation, in, out` (0 hold, 1 linear, 2 cubic Hermite with per-frame tangents). Tracks: 0/1 position, 5 rotation (65536 = 360 degrees), 6/7 scale, 9 colour, 10 display, 11 width, 13-16 vertex colours, 17 crop, 19 illumination, 20 second-texture window blend, 21 alpha. Colours are ARGB.
 - The HUD frame is an equippable item, `frame00000001`..`5` = NEW, SUN, LUMINOUS, VERSE, MATE.
+- The field checks the current combo (+0x304) against 5 for both regular and Mini counters (0xdda85d, 0xd65d34). Field Info 0 disables both. Mini requires mode 1, while the regular counter accepts any nonzero mode (0xd65d10–0xd65dcb). The separate CHAIN comparison is 20 (0xd6713a). HUD MAX COMBO (+0x308) counts from 1.
 - `chu_mark_number_countup_v10.uvc`: the combo digits peak at offset -4.0, scale XY 1.10, scale Z 1.15.
 
 **Measured (four official recordings, 30 fps, so about 2 frames of uncertainty)**
@@ -266,11 +314,17 @@ Method: the original song is aligned to official movies 005001-005004 and subtra
 | Count-in on the beats of bar 0 | `se_count` | first about +1.5, others -1 |
 | All Justice | `vo_system_003` (system voice line 0002) | about +2.5 after the final tick |
 
+- An avoided mine is silent, and visible Slide relay joints play a guide tone (recordings of 2999 and 3078 without any input). There guide tones start 11 ms after the note on average, spread over one frame.
 - Interior Hold/Slide/AirHold ticks are silent. There is no lane panning and no chord level normalisation.
 - Amplitude relative to the song at option step 5: guide .82, tap A .59, laser .48, Hold/Slide end .67, air up .58, AirHold in .48, AirHold beat .39, hold loop .30, AirHold loop .47, count .41, All Justice voice .60 (peak-based gains of the rendered cues; they include a common factor 0.9, and a further 0.82 for taps, fitted to the movies).
 
 **Verified in game data**
 
+- Cue per note type and grade: static tables in the executable (`0x1914dd0` type x grade -> row, `0x1c1e948` row -> `SoundCue0TableRecord`), called by the `projView` note classes:
+  - Tap, ExTap, Flick touch, Hold/Slide head: `se_touch_tap_jcritical` / `_critical` (JUSTICE) / `_attack`; these cues only trigger their `_action` cue.
+  - Flick: the tap cue at the touch, then `se_touch_flick_jcritical` / `_justice` (same wave and level) / `_attack` when the slash completes. Autoplay plays both together. A touch without a slash has no flick cue.
+  - Hold/Slide end, and Slide nodes that show a joint: `se_touch_{hold,slide}_jcritical` / `_critical` (same wave) / `_attack` by the keep grade at the cue; silent once the keep grade is a miss.
+  - Air: `se_air_cut_up` for upward directions, `se_air_cut_down` for downward ones, no grade variants. AirHold action `se_air_hold_beat`, Air Crush `se_air_cut_break`, mine hit `se_touch_nontap_miss`.
 - One-shot cues have a cue limit of 1 (a retrigger releases the old voice); loop cues have a limit of 4.
 - Volume options (Guide, Tap, ExTap, Slide/Hold, Air, Flick) have steps 0-10, default 5. AISAC values `[0,.1,.15,.2,.25,.3,.35,.4,.5,.6,.7]` map to amplitude `[0,.4,.55,.7,.85,1,1.1,1.2,1.35,1.45,1.55]` (linear interpolation between ACF graph points is assumed).
 - Tap timbres A-J: Default, Clap, Pop, Woodblock, Bell, Kick, Slap, Taiko, maimai, Ongeki.
@@ -278,8 +332,7 @@ Method: the original song is aligned to official movies 005001-005004 and subtra
 
 **Inferred, not heard in the movies**
 
-- Tap JUSTICE `se_touch_tap_critical_action`, ATTACK `se_touch_tap_attack_action`; Flick `se_touch_flick_jcritical` / `se_touch_flick_attack`; Air down `se_air_cut_down`; Air Crush `se_air_cut_break`; mine hit `se_touch_nontap_miss`; mine avoided `se_touch_nontap_jcritical`; error append `se_touch_tap_miss`; Full Combo `vo_system_002`.
-- Visible Slide relay joints play the Slide end cue and a guide tone.
+- Error append `se_touch_tap_miss`; Full Combo `vo_system_002`.
 - Count-in length uses the first meter's numerator. Biquad filter type numbering is inferred.
 
 **MuniPlay choices**: BGM and SE share a 0.6 headroom factor and equal default volumes, which keeps the arcade balance without clipping. Without an asset pack the procedural synth plays the same events at approximate levels.
