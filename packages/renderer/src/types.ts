@@ -771,6 +771,8 @@ export interface OpticalViewport {
 export interface IFieldRenderer {
   readonly backend: 'webgl2' | 'canvas2d';
   setChart(chart: ChartIR | null): void;
+  /** Explicit seek or restart, including sub-100 ms practice loops. */
+  resetTimeline?(): void;
   setAssetPack?(pack: GameAssetPack | null): void;
   setStageId?(stageId: string | null): void;
   setFieldWallId?(wallId: FieldWallId): void;

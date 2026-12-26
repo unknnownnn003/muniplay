@@ -170,25 +170,17 @@ const DEFAULT_STAGE_FIELD: StageFieldLook = {
   deck: null,
 };
 
-function getAirDirectionParams(dir: AirDirection | undefined): {
-  tiltRad: number;
-  flipY: number;
-} {
-  switch (dir) {
-    case 'AUR':
-      return { tiltRad: -0.44, flipY: 1 };
-    case 'AUL':
-      return { tiltRad: 0.44, flipY: 1 };
-    case 'ADW':
-      return { tiltRad: 0.0, flipY: -1 };
-    case 'ADR':
-      return { tiltRad: 0.44, flipY: -1 };
-    case 'ADL':
-      return { tiltRad: -0.44, flipY: -1 };
-    case 'AIR':
-    default:
-      return { tiltRad: 0.0, flipY: 1 };
-  }
+const AIR_DIRECTIONS = {
+  AUR: { tiltRad: -0.44, flipY: 1 },
+  AUL: { tiltRad: 0.44, flipY: 1 },
+  ADW: { tiltRad: 0, flipY: -1 },
+  ADR: { tiltRad: 0.44, flipY: -1 },
+  ADL: { tiltRad: -0.44, flipY: -1 },
+  AIR: { tiltRad: 0, flipY: 1 },
+} as const;
+
+function getAirDirectionParams(dir: AirDirection | undefined) {
+  return AIR_DIRECTIONS[dir ?? 'AIR'] ?? AIR_DIRECTIONS.AIR;
 }
 
 export class WebGL2FieldRenderer implements IFieldRenderer {
@@ -1001,6 +993,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   setChart(chart: ChartIR | null): void {
     this.chart = chart;
     this.arcadeNotes?.setChart(chart);
+    this.resetTimeline();
+  }
+
+  resetTimeline(): void {
+    this.arcadeNotes?.clearHits();
     this.judgePopupBatcher.clearPopups();
     this.particlePool.reset();
     this.flipbookPool?.reset();
@@ -1028,6 +1025,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     this.arcadeNotes?.setChart(this.chart);
     if (!pack) {
       this.hasStageBackdrop = false;
+      this.hasDeckTex = false;
+      this.stageParticles = null;
+      this.stageField = DEFAULT_STAGE_FIELD;
       this.stageSceneRenderer.setScene(null);
       return;
     }
@@ -1163,9 +1163,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     this.stageSceneRenderer.setScene(pack.stageScenes?.[stageId] ?? null);
     const backdrop = pack.stageImages[stageId];
+    this.hasStageBackdrop = !!backdrop;
     if (backdrop) {
       this.upload2DImage(this.texStageBackdrop, backdrop, false);
-      this.hasStageBackdrop = true;
     }
     const field = entry?.field;
     const deck = field?.deck ? pack.stageImages[field.deck] : undefined;
@@ -1908,7 +1908,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       gl.uniform1f(this.uNote.uWallFeather, SPACE.FIELD_WALL_FEATHER);
       gl.bindVertexArray(this.noteVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.noteInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.noteInstData.subarray(0, this.curGroundNoteCount * NOTE_INSTANCE_FLOATS));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.noteInstData, 0, this.curGroundNoteCount * NOTE_INSTANCE_FLOATS);
       gl.drawElementsInstanced(gl.TRIANGLES, this.noteIndexCount, gl.UNSIGNED_SHORT, 0, this.curGroundNoteCount);
       drawCalls++;
     }
@@ -1928,7 +1928,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       gl.uniform1f(this.uChevron.uWallFeather, SPACE.FIELD_WALL_FEATHER);
       gl.bindVertexArray(this.stemVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.stemInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.stemInstData.subarray(0, this.curStemCount * AIR_INSTANCE_FLOATS));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.stemInstData, 0, this.curStemCount * AIR_INSTANCE_FLOATS);
       gl.drawElementsInstanced(gl.TRIANGLES, this.stemIndexCount, gl.UNSIGNED_SHORT, 0, this.curStemCount);
       drawCalls++;
     }
@@ -1944,7 +1944,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       gl.uniform1f(this.uNote.uWallFeather, SPACE.FIELD_WALL_FEATHER);
       gl.bindVertexArray(this.noteVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.noteInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.airBarInstData.subarray(0, this.curAirBarCount * NOTE_INSTANCE_FLOATS));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.airBarInstData, 0, this.curAirBarCount * NOTE_INSTANCE_FLOATS);
       gl.drawElementsInstanced(gl.TRIANGLES, this.noteIndexCount, gl.UNSIGNED_SHORT, 0, this.curAirBarCount);
       drawCalls++;
     }
@@ -1957,7 +1957,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       gl.uniform1f(this.uChevron.uWallFeather, SPACE.FIELD_WALL_FEATHER);
       gl.bindVertexArray(this.chevronVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.chevronInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.chevronInstData.subarray(0, this.curChevronCount * AIR_INSTANCE_FLOATS));
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.chevronInstData, 0, this.curChevronCount * AIR_INSTANCE_FLOATS);
       gl.drawElementsInstanced(gl.TRIANGLES, this.chevronIndexCount, gl.UNSIGNED_SHORT, 0, this.curChevronCount);
       drawCalls++;
     }

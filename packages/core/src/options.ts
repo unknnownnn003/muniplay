@@ -219,3 +219,19 @@ export function getResolvedOptionsMetrics(options: PlayOptions) {
     timingPreset: JUDGE_TIMING_PRESETS[options.judgePreset],
   };
 }
+
+/** 5bab6ec exports the complete options but predates the skill-volume setting.
+ * Its judge clock was media + B, and its rank skips were advisory only. */
+export function replayOptions(raw?: Partial<PlayOptions>): PlayOptions {
+  if (!raw || raw.skillSeVolume !== undefined || raw.applyOffsetA === undefined ||
+      raw.inputRateHz === undefined || raw.trackSkipBestScore !== undefined) {
+    return normalizePlayOptions(raw);
+  }
+  const rank = raw.trackSkip;
+  return normalizePlayOptions({
+    ...raw,
+    offsetA: 0,
+    offsetB: -(raw.offsetB ?? 0) || 0,
+    trackSkip: typeof rank === 'string' && rank.startsWith('S') ? 'OFF' : rank,
+  });
+}

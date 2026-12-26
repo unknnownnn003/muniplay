@@ -792,10 +792,20 @@ export class StageSceneRenderer {
 
   setScene(scene: StageSceneAsset | null): void {
     this.scene = scene ?? null;
-    if (!scene || scene === this.uploaded) return;
+    if (!scene) {
+      this.releaseScene();
+      this.tonemap?.dispose();
+      this.tonemap = null;
+      return;
+    }
+    if (scene === this.uploaded) return;
     this.upload(scene);
     if (this.width > 0) this.allocateScene();
-    if (!scene.meta.tonemap) return;
+    if (!scene.meta.tonemap) {
+      this.tonemap?.dispose();
+      this.tonemap = null;
+      return;
+    }
     this.tonemap ??= new StageTonemapPass(this.gl, this.colorFormat);
     if (this.width > 0) this.tonemap.resize(this.width, this.height);
     this.tonemap.reset();

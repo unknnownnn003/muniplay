@@ -287,6 +287,7 @@ export class MuniPlayer {
   private resolutionQuery: MediaQueryList | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private sim: SimulationEngine | null = null;
+  private chartLoadId = 0;
   private baseChart: ChartData | null = null;
   private mode: SimulationMode;
   private playOptions: PlayOptions;
@@ -455,7 +456,9 @@ export class MuniPlayer {
           this.inputHub.drainEvents();
           this.lastSteppedFrame = loopStartMs / MS_PER_FRAME;
           this.sim.seek(this.lastSteppedFrame);
+          this.renderer.resetTimeline?.();
           this.wasFinished = this.sim.getSnapshot().finished;
+          this.sim.seedHeldLanes(this.inputHub.getLanesMask());
           this.recentJudges.length = 0;
         }
       },
@@ -521,6 +524,10 @@ export class MuniPlayer {
   ): Promise<ChartData> {
     this.assertNotDestroyed();
     this.pause();
+    const id = ++this.chartLoadId;
+    const checkCurrent = () => {
+      if (this.destroyed || id !== this.chartLoadId) throw new DOMException('Load superseded', 'AbortError');
+    };
 
     try {
       let chart: ChartData;
@@ -550,10 +557,13 @@ export class MuniPlayer {
         });
       }
 
+      checkCurrent();
       if (bgm !== undefined) {
         await this.audio.loadBgm(bgm);
+        checkCurrent();
       }
 
+      this.inputHub.releaseAll();
       this.baseChart = chart;
       this.sim = new SimulationEngine(chart, {
         mode: this.mode,
@@ -562,6 +572,7 @@ export class MuniPlayer {
         skill: this.skillInput,
         skillGrade: this.skillGrade,
       });
+      this.sim.reserveRecording(this.audio.getPlaybackRate());
       this.hudRenderer?.setSkill?.(this.sim.getSkill());
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
@@ -601,7 +612,9 @@ export class MuniPlayer {
     const gen = ++this.playGeneration;
     if (this.state === 'ended') {
       this.interruptMs = -1;
+      this.inputHub.releaseAll();
       this.sim.reset();
+      this.renderer.resetTimeline?.();
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
       this.lastSteppedFrame = -120;
@@ -663,6 +676,7 @@ export class MuniPlayer {
     this.inputHub.releaseAll();
     if (this.sim) {
       this.sim.reset();
+      this.renderer.resetTimeline?.();
       this.state = 'ready';
     } else {
       this.state = 'idle';
@@ -693,7 +707,9 @@ export class MuniPlayer {
     if (this.sim) {
       const targetFrame = targetMs / MS_PER_FRAME;
       this.sim.seek(targetFrame);
+      this.renderer.resetTimeline?.();
       this.lastSteppedFrame = targetFrame;
+      this.sim.seedHeldLanes(this.inputHub.getLanesMask());
       const snapshot = this.sim.getSnapshot();
       this.wasFinished = snapshot.finished;
       this.startCuePending = !!this.hudRenderer?.hasSkillIntro && targetFrame < SKILL_IN_FRAME;
@@ -742,11 +758,14 @@ export class MuniPlayer {
     this.assertNotDestroyed();
     if (this.interruptMs >= 0) this.seek(this.audio.getMediaMs());
     this.resetSequence();
+    // Discard edges from the previous simulation while retaining live sensors.
+    this.inputHub.drainEvents();
     this.mode = mode;
     if (this.sim) {
       this.sim.setMode(mode, replay);
+      this.hudRenderer?.setSkill?.(this.sim.getSkill());
       if (mode === 'replay' && replay) {
-        this.playOptions = normalizePlayOptions(replay.options);
+        this.playOptions = this.sim.getOptions();
       }
       this.renderer.setChart(this.sim.getChart());
       this.judgeHistory.length = 0;
@@ -754,11 +773,13 @@ export class MuniPlayer {
       this.wasFinished = false;
       if (this.state === 'playing' || this.state === 'paused') {
         const curMs = this.audio.getMediaMs();
-        this.sim.seek(curMs / MS_PER_FRAME);
+        this.lastSteppedFrame = curMs / MS_PER_FRAME;
+        this.sim.seek(this.lastSteppedFrame);
         this.wasFinished = this.sim.getSnapshot().finished;
       }
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+    this.sim?.seedHeldLanes(this.inputHub.getLanesMask());
     this.emit('modechange', { mode });
   }
 
@@ -786,6 +807,7 @@ export class MuniPlayer {
   setPlaybackRate(rate: number): void {
     this.assertNotDestroyed();
     this.audio.setPlaybackRate(rate);
+    this.sim?.reserveRecording(this.audio.getPlaybackRate());
     if (this.audio.getPlaybackRate() !== 1 && (this.state === 'playing' || this.state === 'paused')) {
       this.emit('practice', undefined);
     }

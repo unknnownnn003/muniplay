@@ -322,6 +322,7 @@ export class AudioEngine {
   private bgmBuffer: AudioBuffer | null = null;
   private bgmSourceUrl: string | null = null;
   private bgmObjectUrlOwned = false;
+  private bgmLoadId = 0;
   private bgmDurationMs = 0;
 
   // Varispeed AudioBufferSourceNode playback
@@ -535,6 +536,7 @@ export class AudioEngine {
 
   setMasterSeVolume(volume: number): void {
     this.masterSeVolume = clamp(Number.isFinite(volume) ? volume : 1.0, 0, 1.5);
+    if (this.masterSeVolume === 0) this.stopLoopVoices();
     if (this.seGainNode && this.ctx) {
       this.seGainNode.gain.setTargetAtTime(this.masterSeVolume * MIX_HEADROOM, this.ctx.currentTime, 0.01);
     }
@@ -544,59 +546,45 @@ export class AudioEngine {
    * Loads a BGM source (`AudioBuffer`, `ArrayBuffer`, `Blob`, URL string, or `null` for silent chart-only mode).
    */
   async loadBgm(source: AudioSourceInput | null): Promise<void> {
+    if (this.disposed) return;
+    const id = ++this.bgmLoadId;
     this.stop();
     this.clearBgm();
-
     if (!source) return;
 
+    let url = typeof source === 'string' ? source : null;
+    let blob = typeof Blob !== 'undefined' && source instanceof Blob ? source : null;
+    let buffer: AudioBuffer | null = null;
     if (typeof AudioBuffer !== 'undefined' && source instanceof AudioBuffer) {
-      this.bgmBuffer = source;
-      this.bgmDurationMs = source.duration * 1000;
-      return;
-    }
-
-    if (typeof Blob !== 'undefined' && source instanceof Blob) {
-      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-        this.bgmSourceUrl = URL.createObjectURL(source);
-        this.bgmObjectUrlOwned = true;
-      }
+      buffer = source;
+    } else {
       const ctx = this.ensureAudioContext();
       if (ctx) {
-        const ab = await source.arrayBuffer();
-        this.bgmBuffer = await ctx.decodeAudioData(ab.slice(0));
-        this.bgmDurationMs = this.bgmBuffer.duration * 1000;
-      }
-      return;
-    }
-
-    if (source instanceof ArrayBuffer) {
-      const ctx = this.ensureAudioContext();
-      if (ctx) {
-        this.bgmBuffer = await ctx.decodeAudioData(source.slice(0));
-        this.bgmDurationMs = this.bgmBuffer.duration * 1000;
-      }
-      return;
-    }
-
-    if (typeof source === 'string') {
-      this.bgmSourceUrl = source;
-      this.bgmObjectUrlOwned = false;
-      const ctx = this.ensureAudioContext();
-      if (ctx && typeof fetch === 'function') {
-        const resp = await fetch(source);
-        if (!resp.ok) {
-          throw new Error(`Failed to fetch BGM from ${source}: ${resp.status}`);
+        let bytes: ArrayBuffer | undefined;
+        if (url && typeof fetch === 'function') {
+          const resp = await fetch(url);
+          if (!resp.ok) throw new Error(`Failed to fetch BGM from ${url}: ${resp.status}`);
+          bytes = await resp.arrayBuffer();
+          if (this.disposed || id !== this.bgmLoadId) return;
+          if (typeof Blob !== 'undefined') blob = new Blob([bytes], { type: 'audio/mpeg' });
+        } else if (blob) {
+          bytes = await blob.arrayBuffer();
+        } else if (source instanceof ArrayBuffer) {
+          bytes = source.slice(0);
         }
-        const ab = await resp.arrayBuffer();
-        if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-          // The media element plays these bytes instead of requesting the address again.
-          this.bgmSourceUrl = URL.createObjectURL(new Blob([ab], { type: 'audio/mpeg' }));
-          this.bgmObjectUrlOwned = true;
-        }
-        this.bgmBuffer = await ctx.decodeAudioData(ab);
-        this.bgmDurationMs = this.bgmBuffer.duration * 1000;
+        if (this.disposed || id !== this.bgmLoadId) return;
+        if (bytes) buffer = await ctx.decodeAudioData(bytes);
       }
     }
+    // Commit all fields together. No owned URL exists while a request can fail or be superseded.
+    if (this.disposed || id !== this.bgmLoadId) return;
+    if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      url = URL.createObjectURL(blob);
+      this.bgmObjectUrlOwned = true;
+    }
+    this.bgmSourceUrl = url;
+    this.bgmBuffer = buffer;
+    this.bgmDurationMs = (buffer?.duration ?? 0) * 1000;
   }
 
   /** Starts or resumes playback from `startMs` (defaults to current paused position). */
@@ -726,7 +714,7 @@ export class AudioEngine {
       endMs === null ||
       !Number.isFinite(startMs) ||
       !Number.isFinite(endMs) ||
-      endMs <= startMs + 20
+      endMs <= Math.max(0, startMs) + 20
     ) {
       this.loopRange = null;
       if (this.bufferSource) {
@@ -738,13 +726,19 @@ export class AudioEngine {
     this.loopRange = { startMs: Math.max(0, startMs), endMs };
 
     if (this.playing && this.bufferSource && this.bgmBuffer) {
-      const startSec = this.loopRange.startMs / 1000;
-      const endSec = Math.min(this.bgmBuffer.duration, this.loopRange.endMs / 1000);
-      if (endSec > startSec + 0.02) {
-        this.bufferSource.loop = true;
-        this.bufferSource.loopStart = startSec;
-        this.bufferSource.loopEnd = endSec;
-      }
+      this.applyBufferLoop(this.bufferSource, this.bgmBuffer.duration);
+    }
+  }
+
+  private applyBufferLoop(source: AudioBufferSourceNode, duration: number): void {
+    const range = this.loopRange;
+    if (!range) return;
+    const start = Math.max(0, (range.startMs + this.musicOffsetMs) / 1000);
+    const end = Math.min(duration, (range.endMs + this.musicOffsetMs) / 1000);
+    source.loop = end > start + 0.02;
+    if (source.loop) {
+      source.loopStart = start;
+      source.loopEnd = end;
     }
   }
 
@@ -881,6 +875,7 @@ export class AudioEngine {
    */
   updateLoopVoices(state: LoopVoiceState, options: PlayOptions): void {
     if (!this.ctx || this.ctx.state !== 'running' || !this.seBank.isReady()) return;
+    if (this.masterSeVolume === 0) return;
     const holding = state.holdLoopActive || state.slideLoopActive;
     this.syncLoopVoices(
       this.holdVoices,
@@ -915,6 +910,13 @@ export class AudioEngine {
       const level = this.resolveCueLevel(slot, entry, options) * (ground?.holdLoopLevels?.[i] ?? 1);
       let v = 0;
       while (v < voices.length && voices[v].key !== key) v++;
+      if (level <= 0) {
+        if (v < voices.length) {
+          this.releaseVoice(voices[v]);
+          voices.splice(v, 1);
+        }
+        continue;
+      }
       if (v === voices.length) {
         const voice = this.startVoice(entry, level, true, key, 0);
         if (voice) voices.push(voice);
@@ -989,18 +991,7 @@ export class AudioEngine {
     src.buffer = this.bgmBuffer;
     src.playbackRate.value = this.playbackRate;
 
-    if (this.loopRange) {
-      const startSec = Math.max(0, (this.loopRange.startMs + this.musicOffsetMs) / 1000);
-      const endSec = Math.min(
-        this.bgmBuffer.duration,
-        (this.loopRange.endMs + this.musicOffsetMs) / 1000,
-      );
-      if (endSec > startSec + 0.02) {
-        src.loop = true;
-        src.loopStart = startSec;
-        src.loopEnd = endSec;
-      }
-    }
+    this.applyBufferLoop(src, this.bgmBuffer.duration);
 
     src.connect(this.bgmGainNode ?? ctx.destination);
 

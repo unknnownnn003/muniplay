@@ -500,10 +500,14 @@ export interface StepResult {
 }
 
 export interface ReplayData {
+  skill?: import('./skills.js').SkillRuntime | null;
+  gaugeConfig?: import('./simulation/score.js').ResolvedGaugeConfig;
   version: 1;
   chartId: string;
   options: PlayOptions;
   inputs: FrameInputEvent[];
+  /** Practice seek origin, in media frames. */
+  startFrame?: number;
   expectedScore: number;
   expectedMaxCombo: number;
   expectedCounts: JudgeGradeCounts;

@@ -177,6 +177,7 @@ export class ScoreTracker {
   private totalCount = 0;
   private totalGaugeWeight = 0;
   private judgedCount = 0;
+  private consumedGaugeWeight = 0;
   private weightedSum = 0;
   private weightedSumBig = 0n;
   private useBigInt = false;
@@ -290,6 +291,7 @@ export class ScoreTracker {
 
   reset(): void {
     this.judgedCount = 0;
+    this.consumedGaugeWeight = 0;
     this.weightedSum = 0;
     this.weightedSumBig = 0n;
     this.cachedScore = 0;
@@ -512,6 +514,7 @@ export class ScoreTracker {
   ): void {
     if (this.skillFailed) return;
     this.judgedCount++;
+    this.consumedGaugeWeight += gaugeWeight;
     const w = GRADE_WEIGHTS_NUM[grade] ?? 0;
     if (!this.useBigInt) {
       this.weightedSum += w;
@@ -840,7 +843,7 @@ export class ScoreTracker {
         // Unreachable clear threshold even with all remaining ticks at JCR.
         const remainingWeight =
           this.totalGaugeWeight > 0
-            ? Math.max(0, this.totalGaugeWeight - this.judgedGaugeWeight()) / this.totalGaugeWeight
+            ? Math.max(0, this.totalGaugeWeight - this.consumedGaugeWeight) / this.totalGaugeWeight
             : 0;
         const rate = this.skillEffectiveRate();
         return (
@@ -851,11 +854,6 @@ export class ScoreTracker {
       default:
         return false;
     }
-  }
-
-  private judgedGaugeWeight(): number {
-    // Approximate weight already consumed: proportional to judged count fraction.
-    return this.totalCount > 0 ? (this.totalGaugeWeight * this.judgedCount) / this.totalCount : 0;
   }
 
   private skillEffectiveRate(): number {

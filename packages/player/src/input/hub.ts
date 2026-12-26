@@ -342,6 +342,17 @@ export class InputHub {
    * Preserves any future-timestamped events (`ev.frame > curFrame`) in `eventQueue`.
    */
   sampleFrameInput(curFrame: number): FrameInputEvent {
+    const queue = this.eventQueue;
+    if (queue.length && queue[queue.length - 1].frame > curFrame) {
+      const due = this.drainEvents(curFrame);
+      const result = this.sampleCurrentState(curFrame);
+      for (const ev of due) {
+        result.touch.lanesMask |= ev.touch.lanesMask;
+        result.touch.pressMask |= ev.touch.pressMask;
+        result.air.irMask = (result.air.irMask ?? 0) | (ev.air.irMask ?? 0);
+      }
+      return result;
+    }
     const lanesMask = this.mergedLanesMask | this.latchedLanesMask;
     const pressMask = this.latchedPressMask;
     const airMask = (this.mergedAirMask | this.latchedAirMask) & 0x3f;

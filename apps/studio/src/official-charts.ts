@@ -254,13 +254,15 @@ export async function loadOfficialChart(
   if (options.attachedBgmFile) {
     try {
       loadedViaAudio = await loadWithAudio(options.attachedBgmFile);
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error;
       loadedViaAudio = null;
     }
   } else if (songMeta.bgmFile) {
     try {
       loadedViaAudio = await loadWithAudio(resolveGameAssetUrl(baseUrl, songMeta.bgmFile));
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error;
       loadedViaAudio = null;
     }
   }

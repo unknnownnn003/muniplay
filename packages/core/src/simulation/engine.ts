@@ -2,7 +2,7 @@ import { JUDGE_TIMING_PRESETS, type JudgeTimingPreset, MS_PER_FRAME } from '../c
 import { buildSlideContactAreas, touchesSlideArea } from '../kinematics.js';
 import { calcInterval, getBpmAtMsec, resTickToMsec } from '../parsers/c2s-time.js';
 import { transformChartMirror } from '../mirror.js';
-import { type PlayOptions, getPlayFrame, normalizePlayOptions } from '../options.js';
+import { type PlayOptions, getPlayFrame, normalizePlayOptions, replayOptions } from '../options.js';
 import {
   type SkillDefinition,
   type SkillRuntime,
@@ -335,12 +335,14 @@ export class SimulationEngine {
   private preset: JudgeTimingPreset;
   private mode: SimulationMode;
   private recordReplayEnabled: boolean;
+  private recordingRate = 1;
 
   private readonly scoreTracker: ScoreTracker;
   private skillRuntime: SkillRuntime | null = null;
   private skillGrade = 1;
   private skillCatalog: readonly SkillDefinition[] | Record<string, SkillDefinition> | null = null;
   private readonly gaugeConfig: GaugeConfig;
+  private appliedGauge?: GaugeConfig;
   private readonly arbiter = new LaneArbiter();
   private readonly airInput: AirInputProcessor;
 
@@ -362,6 +364,13 @@ export class SimulationEngine {
   private readonly checkpointIndex: Uint32Array;
   private readonly noteAirArmed: Uint8Array;
   private keepStepCounter = 0;
+  private readonly bodyOrder: number[] = [];
+  private readonly bodyStart: Float64Array;
+  private readonly bodyEnd: Float64Array;
+  private readonly activeBodies: Uint32Array;
+  private bodyCursor = 0;
+  private bodyCount = 0;
+  private bodyFrame = -Infinity;
 
   // Active scan cursor for O(active) per-frame work
   private activeScanStart = 0;
@@ -391,17 +400,9 @@ export class SimulationEngine {
   // Five numeric fields per recorded sample, materialized as objects on export.
   private readonly recordedInputs: number[] = [];
   private recordedLength = 0;
+  private recordingStart?: number;
   private replayData: ReplayData | null = null;
   private replayCursor = 0;
-  private lastReplayLanesMask = 0;
-  private lastReplayAirIrMask: number | undefined = undefined;
-  private lastReplayAirHeight: number | undefined = undefined;
-  private readonly replayInputScratch: FrameInputEvent = {
-    frame: 0,
-    touch: { lanesMask: 0, pressMask: 0 },
-    air: { irMask: undefined, height: undefined },
-  };
-
   // Reusable zero-GC scratch objects & output pools
   private readonly evalScratch: GradeEvaluation = {
     grade: JudgeGrade.GUILTY,
@@ -444,7 +445,7 @@ export class SimulationEngine {
     this.replayData = engineOptions?.replay ?? null;
 
     if (this.mode === 'replay' && this.replayData) {
-      this.options = normalizePlayOptions(this.replayData.options);
+      this.options = replayOptions(this.replayData.options);
       this.preset = JUDGE_TIMING_PRESETS[this.options.judgePreset];
     }
 
@@ -453,6 +454,9 @@ export class SimulationEngine {
 
     const tickCount = this.chart.judgeTicks.length;
     const noteCount = this.chart.notes.length;
+    this.bodyStart = new Float64Array(noteCount);
+    this.bodyEnd = new Float64Array(noteCount);
+    this.activeBodies = new Uint32Array(noteCount);
     this.airLoopStarted = new Uint8Array(noteCount);
     this.groundLoopStarted = new Uint8Array(noteCount);
     const firstWithStart = new Map<number, number>();
@@ -565,12 +569,30 @@ export class SimulationEngine {
     this.reset();
   }
 
+  /** Reserve a full 120 Hz recording outside step, including at practice speed. */
+  reserveRecording(playbackRate: number): void {
+    if (!(playbackRate > 0) || !Number.isFinite(playbackRate)) return;
+    this.recordingRate = playbackRate;
+    if (!this.recordReplayEnabled) return;
+    const frames = Math.ceil(this.chart.finalMsec / MS_PER_FRAME) + 120 + 45;
+    const capacity = Math.ceil(frames * 2 / Math.min(1, playbackRate)) * 5;
+    const prev = this.recordedInputs.length;
+    if (!(capacity > prev) || capacity > 0xffffffff) return;
+    this.recordedInputs.length = capacity;
+    this.recordedInputs.fill(Number.NaN, prev);
+  }
+
   getChart(): ChartData {
     return this.chart;
   }
 
   getOptions(): PlayOptions {
     return { ...this.options };
+  }
+
+  /** The hub retained these held lanes across a transport jump. They are not new presses. */
+  seedHeldLanes(mask: number): void {
+    if (this.mode === 'play') this.prevTouchMask = mask & 0xffff;
   }
 
   getMode(): SimulationMode {
@@ -584,13 +606,14 @@ export class SimulationEngine {
   setSkill(skill: SkillEngineInput, grade = 1): void {
     this.skillGrade = grade;
     this.skillRuntime = resolveEngineSkill(skill, grade, this.skillCatalog);
+    if (this.mode === 'replay' && this.replayData?.skill !== undefined) return;
     this.scoreTracker.setSkill(this.skillRuntime);
     this.trackSkipped = false;
     this.snapshotScratch.finishFrame = undefined;
   }
 
   getSkill(): SkillRuntime | null {
-    return this.skillRuntime;
+    return this.scoreTracker.getSkill();
   }
 
   setMode(mode: SimulationMode, replay?: ReplayData): void {
@@ -598,7 +621,7 @@ export class SimulationEngine {
     if (replay) {
       this.replayData = replay;
       if (mode === 'replay') {
-        this.updateOptions(replay.options);
+        this.updateOptions(replayOptions(replay.options));
       }
     }
     this.recordReplayEnabled = mode === 'play';
@@ -619,16 +642,58 @@ export class SimulationEngine {
   }
 
   private configureJudgement(): void {
+    this.bodyOrder.length = 0;
+    this.bodyFrame = Infinity;
+    const b = Math.fround(this.options.offsetB);
     for (let i = 0; i < this.chart.notes.length; i++) {
-      const nodes = this.chart.notes[i].slideNodes;
+      const note = this.chart.notes[i];
+      const ground = note.noteType === 1 || note.noteType === 2;
+      const air = isAirHoldNote(note) && note.airEndMsec !== undefined;
+      if (ground || air) {
+        // The existing tick scanner looks ahead 36 frames. Include early
+        // head presses and Air arming, then retain the final keep sample.
+        this.bodyStart[i] = frameAt(ground ? note.msec : note.endMsec) + b - 36;
+        const end = Math.max(note.endMsec, air ? note.airEndMsec! : note.endMsec);
+        this.bodyEnd[i] = Math.fround(frameAt(end) + b) + 1 -
+          Math.min(0, this.preset.AIRHOLD.OFFSET);
+        this.bodyOrder.push(i);
+      }
+      const nodes = note.slideNodes;
       if (nodes && nodes.length > 1) {
         this.slideAreas[i] = buildSlideContactAreas(nodes, this.preset, Math.fround(this.options.offsetB));
       }
     }
+    this.bodyOrder.sort((i, j) => this.bodyStart[i] - this.bodyStart[j]);
     this.arbiter.configure(this.chart.judgeTicks, this.chart.header.difficulty, this.preset, Math.fround(this.options.offsetB));
   }
 
+  private updateBodies(frame: number): void {
+    if (frame === this.bodyFrame) return;
+    if (frame < this.bodyFrame) this.bodyCursor = this.bodyCount = 0;
+    this.bodyFrame = frame;
+    const ids = this.activeBodies;
+    let n = 0;
+    for (let k = 0; k < this.bodyCount; k++) {
+      if (this.bodyEnd[ids[k]] >= frame) ids[n++] = ids[k];
+    }
+    while (this.bodyCursor < this.bodyOrder.length) {
+      const id = this.bodyOrder[this.bodyCursor];
+      if (this.bodyStart[id] > frame) break;
+      this.bodyCursor++;
+      if (this.bodyEnd[id] < frame) continue;
+      // Preserve chart order for shared voices and the four-channel cap.
+      let at = n++;
+      while (at && ids[at - 1] > id) {
+        ids[at] = ids[at - 1];
+        at--;
+      }
+      ids[at] = id;
+    }
+    this.bodyCount = n;
+  }
+
   reset(): void {
+    this.bodyFrame = Infinity;
     this.tickState.fill(TICK_PENDING);
     this.mineContact.fill(0);
     this.airBest.fill(0);
@@ -644,7 +709,21 @@ export class SimulationEngine {
     this.noteAirArmed.fill(0);
     this.keepStepCounter = 0;
 
-    this.scoreTracker.reset();
+    // The recorded runtime includes grade growth and custom catalog rules.
+    const recording = this.mode === 'replay' ? this.replayData : null;
+    const gauge = recording?.gaugeConfig ?? this.gaugeConfig;
+    if (this.appliedGauge !== gauge) {
+      this.appliedGauge = gauge;
+      this.scoreTracker.setGaugeConfig(gauge);
+      const { normGauge, maxGauge } = this.scoreTracker.getGaugeConfig();
+      const spec = this.snapshotScratch.gaugeSpec;
+      if (spec?.norm !== normGauge / 100 || spec.max !== maxGauge / 100) {
+        this.snapshotScratch.gaugeSpec = Object.freeze({ norm: normGauge / 100, max: maxGauge / 100 });
+      }
+    }
+    const skill = recording?.skill === undefined ? this.skillRuntime : recording.skill;
+    if (skill !== this.scoreTracker.getSkill()) this.scoreTracker.setSkill(skill);
+    else this.scoreTracker.reset();
     this.arbiter.reset();
     this.airInput.reset();
 
@@ -667,22 +746,15 @@ export class SimulationEngine {
     this.holdLoopLevels.fill(0);
     this.holdLoopKeys.fill(-1);
     this.recordedLength = 0;
-    if (this.recordReplayEnabled && !this.recordedInputs.length) {
-      // Reserve 120 Hz including the lead-in and replay verification tail.
-      const frames = Math.ceil(this.chart.finalMsec / MS_PER_FRAME) + 120 + 45;
-      if (Number.isFinite(frames) && frames > 0) {
-        this.recordedInputs.length = frames * 2 * 5;
-        this.recordedInputs.fill(Number.NaN);
-      }
-    }
+    this.recordingStart = undefined;
+    this.reserveRecording(this.recordingRate);
     this.replayCursor = 0;
-    this.lastReplayLanesMask = 0;
-    this.lastReplayAirIrMask = undefined;
-    this.lastReplayAirHeight = undefined;
     this.stepJudgeCount = 0;
     this.stepSeCount = 0;
     this.stepResultScratch.judgeEvents = this.emptyEvents;
     this.stepResultScratch.seEvents = this.emptyEvents;
+    const start = this.replayData?.startFrame;
+    if (this.mode === 'replay' && start !== undefined) this.restorePlayStart(start);
     this.syncSnapshot();
   }
 
@@ -695,14 +767,7 @@ export class SimulationEngine {
   seek(targetFrame: number): SimulationSnapshot {
     this.reset();
     if (this.mode === 'replay' && this.replayData) {
-      const inputs = this.replayData.inputs;
-      for (let i = 0; i < inputs.length; i++) {
-        if (inputs[i].frame > targetFrame) break;
-        this.step(inputs[i].frame);
-      }
-      if (this.curFrame < targetFrame) {
-        this.step(targetFrame);
-      }
+      this.step(targetFrame);
       return this.getSnapshot();
     }
 
@@ -734,6 +799,15 @@ export class SimulationEngine {
       return this.getSnapshot();
     }
 
+    this.recordingStart = targetFrame;
+    this.restorePlayStart(targetFrame);
+    this.syncSnapshot();
+    return this.getSnapshot();
+  }
+
+  private restorePlayStart(targetFrame: number): void {
+    const play = getPlayFrame(targetFrame, this.options);
+    const offset = Math.fround(this.options.offsetB);
     const at = Math.fround(play - offset);
     const airFrame = Math.fround(play - this.preset.AIRHOLD.OFFSET);
     for (let id = 0; id < this.checkpoints.length; id++) {
@@ -760,8 +834,6 @@ export class SimulationEngine {
     this.lastStepFrame = targetFrame;
     this.seekSeTimeline(targetFrame);
     this.updateActiveLoops(targetFrame, false);
-    this.syncSnapshot();
-    return this.getSnapshot();
   }
 
   /**
@@ -781,37 +853,24 @@ export class SimulationEngine {
       return this.stepResultScratch;
     }
 
-    // 1. Emit count-in and Guide / Answer SE cues at `-1.0` frame (`preset.OFFSET.ANSWER`)
-    if (!this.scoreTracker.isSkillFailed()) this.emitGuideCues(curFrame);
-
-    // 2. Dispatch by mode
-    if (this.mode === 'autoplay') {
-      this.stepAutoplay(curFrame);
-    } else if (this.mode === 'replay') {
-      const replayInput = this.consumeReplayInput(curFrame);
-      this.stepInteractive(curFrame, replayInput);
-    } else {
-      if (this.recordReplayEnabled && input) {
-        const effPressMask =
-          input.touch.pressMask || (input.touch.lanesMask & ~this.prevTouchMask);
-        const data = this.recordedInputs;
-        let p = this.recordedLength;
-        data[p++] = curFrame;
-        data[p++] = input.touch.lanesMask;
-        data[p++] = effPressMask;
-        data[p++] = input.air.irMask ?? Number.NaN;
-        data[p++] = input.air.height ?? Number.NaN;
-        this.recordedLength = p;
+    if (this.mode === 'replay' && this.replayData) {
+      // One display update may cover multiple samples, even identical timestamps.
+      // Do not feed extra display samples into the motion or contact history.
+      const inputs = this.replayData.inputs;
+      while (this.replayCursor < inputs.length && inputs[this.replayCursor].frame <= curFrame) {
+        const sample = inputs[this.replayCursor++];
+        this.curFrame = sample.frame;
+        this.advanceSample(sample.frame, sample);
+        this.syncSnapshot();
+        if (this.scoreTracker.isSkillFailed()) break;
       }
-      this.stepInteractive(curFrame, input);
+      if (!this.scoreTracker.isSkillFailed() && this.replayCursor === inputs.length && this.lastStepFrame < curFrame) {
+        this.advanceSample(curFrame);
+      }
+    } else {
+      this.advanceSample(curFrame, input);
     }
-
-    if (!this.scoreTracker.isSkillFailed()) this.emitTailCues(curFrame, this.mode === 'autoplay');
-    this.lastStepFrame = curFrame;
-    if (!this.trackSkipped && !this.scoreTracker.isSkillFailed() && this.scoreTracker.isTrackSkipped(this.options.trackSkip, this.options.trackSkipBestScore)) {
-      this.trackSkipped = true;
-    }
-
+    this.curFrame = curFrame;
     this.syncSnapshot();
     if (this.stepJudgeCount) this.judgeEvents.length = this.stepJudgeCount;
     if (this.stepSeCount) this.seEvents.length = this.stepSeCount;
@@ -916,32 +975,34 @@ export class SimulationEngine {
     this.updateActiveLoops(curFrame, true);
   }
 
-  private consumeReplayInput(curFrame: number): FrameInputEvent | undefined {
-    if (!this.replayData) return undefined;
-    const inputs = this.replayData.inputs;
-    if (this.replayCursor >= inputs.length) return undefined;
+  private advanceSample(curFrame: number, input?: FrameInputEvent): void {
+    // 1. Emit count-in and Guide / Answer SE cues at `-1.0` frame (`preset.OFFSET.ANSWER`)
+    if (!this.scoreTracker.isSkillFailed()) this.emitGuideCues(curFrame);
 
-    // Exact 1-to-1 match when stepping directly on a recorded frame (preserves same-frame sub-events)
-    if (Math.abs(inputs[this.replayCursor].frame - curFrame) <= 1e-6) {
-      return inputs[this.replayCursor++];
+    // 2. Dispatch by mode
+    if (this.mode === 'autoplay') {
+      this.stepAutoplay(curFrame);
+    } else {
+      if (this.mode === 'play' && this.recordReplayEnabled) {
+        const effPressMask =
+          input ? input.touch.pressMask || (input.touch.lanesMask & ~this.prevTouchMask) : 0;
+        const data = this.recordedInputs;
+        let p = this.recordedLength;
+        data[p++] = curFrame;
+        data[p++] = input?.touch.lanesMask ?? 0;
+        data[p++] = effPressMask;
+        data[p++] = input?.air.irMask ?? Number.NaN;
+        data[p++] = input?.air.height ?? Number.NaN;
+        this.recordedLength = p;
+      }
+      this.stepInteractive(curFrame, input);
     }
 
-    let matched = false;
-    let mergedPress = 0;
-    let last: FrameInputEvent | undefined;
-    while (this.replayCursor < inputs.length && inputs[this.replayCursor].frame <= curFrame + 1e-6) {
-      last = inputs[this.replayCursor++];
-      mergedPress |= last.touch.pressMask;
-      matched = true;
+    if (!this.scoreTracker.isSkillFailed()) this.emitTailCues(curFrame, this.mode === 'autoplay');
+    this.lastStepFrame = curFrame;
+    if (!this.trackSkipped && !this.scoreTracker.isSkillFailed() && this.scoreTracker.isTrackSkipped(this.options.trackSkip, this.options.trackSkipBestScore)) {
+      this.trackSkipped = true;
     }
-    if (!matched || !last) return undefined;
-
-    this.replayInputScratch.frame = last.frame;
-    this.replayInputScratch.touch.lanesMask = last.touch.lanesMask;
-    this.replayInputScratch.touch.pressMask = mergedPress;
-    this.replayInputScratch.air.irMask = last.air.irMask;
-    this.replayInputScratch.air.height = last.air.height;
-    return this.replayInputScratch;
   }
 
   private stepInteractive(
@@ -951,40 +1012,12 @@ export class SimulationEngine {
     const playFrame = getPlayFrame(curFrame, this.options);
     const offset = Math.fround(this.options.offsetB);
     const judgeFrame = Math.fround(playFrame - offset);
-    let lanesMask: number;
-    let pressMask: number;
-    let airIrMask: number | undefined;
-    let airHeightInput: number | undefined;
-
-    if (this.mode === 'replay') {
-      if (input) {
-        lanesMask = input.touch.lanesMask;
-        pressMask = input.touch.pressMask;
-        airIrMask = input.air.irMask;
-        airHeightInput = input.air.height;
-        this.lastReplayLanesMask = lanesMask;
-        this.lastReplayAirIrMask = airIrMask;
-        this.lastReplayAirHeight = airHeightInput;
-      } else if (this.replayData && this.replayCursor < this.replayData.inputs.length) {
-        // Stepping between recorded replay timestamps: hold prior state without fabricating presses
-        lanesMask = this.lastReplayLanesMask;
-        pressMask = 0;
-        airIrMask = this.lastReplayAirIrMask;
-        airHeightInput = this.lastReplayAirHeight;
-      } else {
-        lanesMask = 0;
-        pressMask = 0;
-        airIrMask = undefined;
-        airHeightInput = undefined;
-      }
-    } else {
-      lanesMask = input ? input.touch.lanesMask : 0;
-      pressMask = input
-        ? input.touch.pressMask || (lanesMask & ~this.prevTouchMask)
-        : 0;
-      airIrMask = input?.air.irMask;
-      airHeightInput = input?.air.height;
-    }
+    const lanesMask = input?.touch.lanesMask ?? 0;
+    const pressMask = this.mode === 'replay'
+      ? input?.touch.pressMask ?? 0
+      : input ? input.touch.pressMask || (lanesMask & ~this.prevTouchMask) : 0;
+    const airIrMask = input?.air.irMask;
+    const airHeightInput = input?.air.height;
     this.prevTouchMask = lanesMask;
 
     // Push Air IR input sample
@@ -1025,7 +1058,9 @@ export class SimulationEngine {
     }
     const stepStamp = this.keepStepCounter;
 
-    for (let i = 0; i < notes.length; i++) {
+    this.updateBodies(playFrame);
+    for (let k = 0; k < this.bodyCount; k++) {
+      const i = this.activeBodies[k];
       const note = notes[i];
       if (isAirHoldNote(note) && note.airEndMsec !== undefined) {
         const start = frameAt(note.endMsec);
@@ -1257,7 +1292,9 @@ export class SimulationEngine {
     const tailDue = this.tailDueFrame(curFrame);
     const isAuto = this.mode === 'autoplay';
 
-    for (let i = 0; i < notes.length; i++) {
+    this.updateBodies(play);
+    for (let k = 0; k < this.bodyCount; k++) {
+      const i = this.activeBodies[k];
       const n = notes[i];
       if (this.groundLoopStarted[i] && tailDue < Math.fround(frameAt(n.endMsec) + offset)) {
         // The flags mean a finger is on the note; the voices also cover lapses.
@@ -1416,7 +1453,7 @@ export class SimulationEngine {
     s.cleared = this.scoreTracker.isCleared();
     s.skillFailed = this.scoreTracker.isSkillFailed();
     s.trackSkipped = this.trackSkipped;
-    const skill = this.skillRuntime;
+    const skill = this.scoreTracker.getSkill();
     s.startSkillCount = skill ? skill.rules.length + skill.keeps.length + skill.guards.length + skill.deathPenalties.length : 0;
     const afterCount = this.scoreTracker.getAfterSkillCount();
     if (afterCount !== s.afterSkillCount) {
@@ -1456,6 +1493,8 @@ export class SimulationEngine {
     return {
       version: 1,
       chartId: this.chartId,
+      skill: this.scoreTracker.getSkill(),
+      gaugeConfig: this.scoreTracker.getGaugeConfig(),
       options: { ...this.options },
       inputs: Array.from({ length: this.recordedLength / 5 }, (_, i) => {
         const p = i * 5;
@@ -1469,6 +1508,7 @@ export class SimulationEngine {
           },
         };
       }),
+      startFrame: this.recordingStart,
       expectedScore: this.snapshotScratch.score,
       expectedMaxCombo: this.snapshotScratch.maxCombo,
       expectedCounts: { ...this.countsScratch },
