@@ -81,8 +81,8 @@ function range(a: number, b: number): number {
   return a + (b - a) * random();
 }
 
-/** x, y, z, half width, half height, rotation, r, g, b, a of the particle evaluated last. */
-const particle = new Float64Array(10);
+/** x, y, z, half width, half height, rotation, r, g, b, a, sheet column, sheet row of the particle evaluated last. */
+const particle = new Float64Array(12);
 
 /**
  * Evaluates particle `p` of an emitter at `age` frames into `particle`. `o` is the record of the
@@ -143,6 +143,16 @@ function evalParticle(e: EffectEmitter, r: Float32Array, o: number, seed: number
 
   const mix = random();
   for (let c = 0; c < 4; c++) out[6 + c] = particleColor(e.colors, c, age, mix);
+
+  out[10] = 0;
+  out[11] = 0;
+  if (e.cells) {
+    const [cols, , count, step, shuffled] = e.cells;
+    const first = shuffled ? Math.floor(random() * count) : 0;
+    const cell = (first + Math.floor(age / step)) % count;
+    out[10] = cell % cols;
+    out[11] = Math.floor(cell / cols);
+  }
 }
 
 function compileEmitter(data: EffectEmitterData, frames: number): EffectEmitter {
@@ -382,6 +392,8 @@ export class EffectBatcher {
       const pg = cg * alpha * particle[7];
       const pb = cb * alpha * particle[8];
 
+      const cellW = e.cells ? 1 / e.cells[0] : 1;
+      const cellH = e.cells ? 1 / e.cells[1] : 1;
       const out = this.vertices;
       let w = this.vertexCount * EFFECT_VERTEX_FLOATS;
       for (let c = 0; c < 4; c++) {
@@ -390,8 +402,8 @@ export class EffectBatcher {
         out[w++] = wx + ax * sx + bx * sy;
         out[w++] = wy + ay * sx + by * sy;
         out[w++] = wz + az * sx + bz * sy;
-        out[w++] = c & 1;
-        out[w++] = c >> 1;
+        out[w++] = (particle[10] + (c & 1)) * cellW;
+        out[w++] = (particle[11] + (c >> 1)) * cellH;
         w = this.writeStyle(w, leaf.rect, pr, pg, pb);
       }
       const base = this.vertexCount;
@@ -509,9 +521,11 @@ export class FlipbookPool {
       dst[w++] = this.data[o + 2] + sheet.yOffset;
       dst[w++] = this.data[o + 3];
       dst[w++] = sheet.worldSize;
-      dst[w++] = layer;
-      dst[w++] = cell % sheet.cols;
-      dst[w++] = Math.floor(cell / sheet.cols);
+      const first = sheet.firstLayer;
+      const separate = first !== undefined;
+      dst[w++] = separate ? first + cell : layer;
+      dst[w++] = separate ? 0 : cell % sheet.cols;
+      dst[w++] = separate ? 0 : Math.floor(cell / sheet.cols);
       dst[w] = this.mirrored[i];
     }
     return live;
@@ -600,10 +614,12 @@ export class StageParticles {
         dst[o++] = particle[5];
         dst[o++] = additive;
         o += 2;
-        dst[o++] = rect[0];
-        dst[o++] = rect[1];
-        dst[o++] = rect[2];
-        dst[o++] = rect[3];
+        const cellW = (rect[2] - rect[0]) / (e.cells ? e.cells[0] : 1);
+        const cellH = (rect[3] - rect[1]) / (e.cells ? e.cells[1] : 1);
+        dst[o++] = rect[0] + particle[10] * cellW;
+        dst[o++] = rect[1] + particle[11] * cellH;
+        dst[o++] = rect[0] + (particle[10] + 1) * cellW;
+        dst[o++] = rect[1] + (particle[11] + 1) * cellH;
         dst[o++] = record[14] * particle[6];
         dst[o++] = record[15] * particle[7];
         dst[o++] = record[16] * particle[8];

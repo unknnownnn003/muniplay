@@ -12,6 +12,12 @@ const FAMILY = {
   ntt_ahroof: 0.4,
   ntt_ahact: 0.5,
   ntt_ahsdw: 0.6,
+  ntt_tap: 0.11,
+  ntt_ahtapend: 0.12,
+  ntt_hold: 0.13,
+  ntt_slide: 0.14,
+  ntt_slideend: 0.15,
+  ntt_holdend: 0.16,
 };
 const RECT = { air_roof: 0.7, air_line: 0.8, air_shadow: 0.85, air_ladder_line: 0.9 };
 
@@ -36,7 +42,7 @@ function createPack(): GameAssetPack {
   return { notesAtlas: { meshes, rects } } as unknown as GameAssetPack;
 }
 
-function collect(chart: ChartData, ms: number) {
+function collect(chart: ChartData, ms: number, batch: 'airModels' | 'groundModels' = 'airModels', autoplay = true) {
   const notes = new ArcadeNoteCollector(createPack());
   notes.setChart(chart);
   const f = createArcadeFrame();
@@ -44,9 +50,9 @@ function collect(chart: ChartData, ms: number) {
   f.visualFrame = f.curFrame = ms * 0.06;
   f.timeSec = ms / 1000;
   f.speedValue = 0.8;
-  f.isAutoplay = true;
+  f.isAutoplay = autoplay;
   notes.collect(chart, f);
-  const { vertices, vertexCount } = notes.airModels;
+  const { vertices, vertexCount } = notes[batch];
   return (u0: number): number[][] => {
     const found: number[][] = [];
     for (let i = 0; i < vertexCount; i++) {
@@ -62,9 +68,68 @@ const V = 4;
 const ALPHA = 9;
 const parse = (...lines: string[]) => parseC2s(['BPM\t0\t0\t120', ...lines].join('\n'));
 
+describe('ArcadeNoteCollector ground notes', () => {
+  const ground = (...lines: string[]) => collect(parse(...lines), 1500, 'groundModels');
+
+  it('keeps a Tap red under an Air note and turns the end of a long note green', () => {
+    const tap = ground('TAP\t1\t0\t4\t4', 'ASD\t1\t0\t4\t4\tTAP\t5.0\t96\t4\t4\t5.0\tDEF');
+    expect(tap(FAMILY.ntt_tap)).toHaveLength(3);
+    expect(tap(FAMILY.ntt_ahtapend)).toHaveLength(0);
+
+    const slide = ground('SLD\t1\t0\t4\t4\t48\t4\t4\tSLD', 'AHD\t1\t48\t4\t4\tSLD\t96\tDEF');
+    expect(slide(FAMILY.ntt_ahtapend)).toHaveLength(3);
+    expect(slide(FAMILY.ntt_slideend)).toHaveLength(0);
+  });
+
+  it('marks the nodes inside a Slide with the end model', () => {
+    const slide = ground('SLD\t1\t0\t4\t4\t48\t4\t4\tSLD', 'SLD\t1\t48\t4\t4\t48\t8\t4\tSLD');
+    expect(slide(FAMILY.ntt_slide)).toHaveLength(3);
+    expect(slide(FAMILY.ntt_slideend)).toHaveLength(6);
+  });
+
+  it('draws a Tap over the start of a Hold in the same place', () => {
+    const chart = parse('TAP\t1\t0\t4\t4', 'HLD\t1\t0\t4\t4\t96');
+    const notes = new ArcadeNoteCollector(createPack());
+    notes.setChart(chart);
+    const f = createArcadeFrame();
+    f.speedValue = 0.8;
+    f.visualMs = 1500;
+    notes.collect(chart, f);
+    const { vertices, vertexCount } = notes.groundModels;
+    const last = vertices[(vertexCount - 1) * NOTE_MODEL_VERTEX_FLOATS + 5];
+    expect(last).toBeCloseTo(FAMILY.ntt_tap, 5);
+  });
+});
+
 describe('ArcadeNoteCollector Air notes', () => {
   // 120 BPM: one bar lasts 2000 ms, so the hold spans 2000..4000 ms.
   const hold = parse('TAP\t1\t0\t4\t4', 'AHD\t1\t0\t4\t4\tTAP\t384\tDEF');
+
+  it('splits an AirSlide at the judge line by time when its ends scroll at different speeds', () => {
+    // The start scrolls 1000 times as fast as the end, which an SLA area puts on timeline 1.
+    const slide = parse(
+      'SLP\t1\t0\t384\t1000\t0', 'SLP\t1\t0\t384\t1\t1', 'SLA\t1\t380\t0\t2\t10\t1',
+      'TAP\t1\t0\t0\t16', 'ASD\t1\t0\t0\t16\tTAP\t5.0\t384\t0\t2\t5.0\tDEF',
+    );
+    const nodes = slide.notes.find((n) => n.airSlideNodes)!.airSlideNodes!;
+    expect(nodes.map((n) => n.timelineId)).toEqual([0, 1]);
+    const width = (ms: number, autoplay = true) => {
+      const roof = collect(slide, ms, 'airModels', autoplay)(RECT.air_roof).filter(
+        (v) => Math.abs(v[Z] - SPACE.Z_JUDGE) < 1e-3,
+      );
+      expect(roof.length).toBeGreaterThan(0);
+      const x = roof.map((v) => v[0]);
+      return (Math.max(...x) - Math.min(...x)) / (0.75 * SPACE.LANE_WIDTH);
+    };
+    expect(width(2100)).toBeCloseTo(15.3, 3);
+    expect(width(3000)).toBeCloseTo(9, 3);
+    expect(width(3000, false)).toBeCloseTo(9, 3);
+    // The passed half stays, held or not, and keeps widening towards its start.
+    for (const autoplay of [true, false]) {
+      const x = collect(slide, 3000, 'airModels', autoplay)(RECT.air_roof).filter((v) => v[Z] > SPACE.Z_JUDGE + 1).map((v) => v[0]);
+      expect((Math.max(...x) - Math.min(...x)) / (0.75 * SPACE.LANE_WIDTH)).toBeCloseTo(16, 3);
+    }
+  });
 
   it('keeps the AirHold roof running past the judge line and brightens it while held', () => {
     const before = collect(hold, 1000)(FAMILY.ntt_ahroof);
@@ -109,6 +174,7 @@ describe('ArcadeNoteCollector Air notes', () => {
     const width = (color: string) => {
       const chart = parse(`ALD\t1\t0\t4\t4\t0\t5.0\t192\t4\t4\t5.0\t${color}`);
       const quad = collect(chart, 1000)(RECT.air_ladder_line);
+      if (quad.length) expect(quad[0][10]).toBe(4); // wrap, level zero only
       return quad.length === 0 ? 0 : quad[1][0] - quad[0][0];
     };
     expect(width('DEF')).toBeCloseTo(3.92, 4);

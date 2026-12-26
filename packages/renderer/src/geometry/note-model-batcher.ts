@@ -2,18 +2,25 @@ import type { NoteAirColor, NoteModelPartData, NotesAtlasMetadata } from '../typ
 
 /** x, y, z, u, v, alpha per vertex of a decoded model part. */
 const MODEL_VERTEX_FLOATS = 6;
-/** x, y, z, u, v, rect (u0, v0, u1, v1), alpha, mode per batched vertex. */
-export const NOTE_MODEL_VERTEX_FLOATS = 11;
+/** x, y, z, u, v, rect (u0, v0, u1, v1), alpha, mode, colour (0xBBGGRR), layer u, v per batched vertex. */
+export const NOTE_MODEL_VERTEX_FLOATS = 14;
+const WHITE = 0xffffff;
 
 const MODE_ALPHA = 0;
 const MODE_ADDITIVE = 1;
 const MODE_MULTIPLY = 2;
 /** Added to the mode when the texture coordinates repeat inside the atlas rect. */
 const MODE_WRAP = 4;
+/** Added to the mode when the second texture multiplies the first one. */
+const MODE_LAYERED = 8;
+/** The material moves the mip level by -1.5 for a sharper picture. */
+const MODE_SHARP = 16;
+/** The texture has three mip levels; the others have only the full picture. */
+const MODE_MIPPED = 32;
 
 /** Only parts with a repeating texture take part in the scroll animation. */
 export function isScrollingPart(part: NoteModelPart): boolean {
-  return part.mode >= MODE_WRAP;
+  return (part.mode & MODE_WRAP) !== 0;
 }
 
 export interface NoteModelPart {
@@ -22,6 +29,10 @@ export interface NoteModelPart {
   readonly indices: Uint16Array;
   readonly rect: readonly [number, number, number, number];
   readonly mode: number;
+  /** 0xBBGGRR per vertex, or null for white. */
+  readonly tint: Float32Array | null;
+  readonly opaque: boolean;
+  readonly layerUv: Float32Array | null;
 }
 
 export interface NoteModel {
@@ -29,17 +40,44 @@ export interface NoteModel {
   readonly parts: readonly NoteModelPart[];
 }
 
-/** Draw layers of the game, back to front. Shadows never hide what lies behind them. */
-export const NOTE_LAYER = { SHADOW: 0, NOTE: 1, RING: 2 } as const;
-const LAYER_COUNT = 3;
+/** Draw layers of the Air notes, back to front. Only the opaque parts of the rings hide what comes later. */
+export const NOTE_LAYER = { SHADOW: 0, LINE: 1, ARROW: 2, RING_SOLID: 3, RING: 4 } as const;
+/** Draw layers of the ground notes, back to front. */
+export const GROUND_LAYER = {
+  HOLD_END: 0,
+  SLIDE_END: 1,
+  AIR_TAP_END: 2,
+  LONG_HEAD: 3,
+  TAP: 4,
+  FLICK: 5,
+  EXTAP: 6,
+  DAMAGE: 7,
+} as const;
+
+export interface NoteLayerPlan {
+  readonly count: number;
+  /** Layers from this one on run near to far, the ones below far to near. */
+  readonly nearFirstFrom: number;
+}
+export const AIR_LAYERS: NoteLayerPlan = { count: 5, nearFirstFrom: NOTE_LAYER.RING_SOLID };
+export const GROUND_LAYERS: NoteLayerPlan = { count: 8, nearFirstFrom: 0 };
 
 /** Models of one family, indexed by lane width 1..16. */
 export type NoteModelFamily = readonly (NoteModel | null)[];
 
 const SCROLLING_ROLES = new Set(['cha_eff', 'eff', 'effEx', 'ring_wall', 'biri04', 'birief01']);
 
+function packTint(rgb: readonly number[]): Float32Array {
+  const out = new Float32Array(rgb.length / 3);
+  for (let i = 0; i < out.length; i++) {
+    for (let c = 2; c >= 0; c--) out[i] = out[i] * 256 + Math.round(rgb[i * 3 + c] * 255);
+  }
+  return out;
+}
+
 function compilePart(part: NoteModelPartData): NoteModelPart {
   const verts = Float32Array.from(part.verts);
+  if (part.opaque) for (let i = 5; i < verts.length; i += MODEL_VERTEX_FLOATS) verts[i] = 1;
   let wrap = SCROLLING_ROLES.has(part.role);
   for (let i = 3; i < verts.length && !wrap; i += MODEL_VERTEX_FLOATS) {
     wrap = verts[i] < 0 || verts[i] > 1 || verts[i + 1] < 0 || verts[i + 1] > 1;
@@ -50,17 +88,33 @@ function compilePart(part: NoteModelPartData): NoteModelPart {
     verts,
     indices: Uint16Array.from(part.indices),
     rect: part.rect,
-    mode: blend + (wrap ? MODE_WRAP : 0),
+    mode:
+      blend +
+      (wrap ? MODE_WRAP : 0) +
+      (part.layerUv ? MODE_LAYERED : 0) +
+      ((part.lodBias ?? 0) < 0 ? MODE_SHARP : 0) +
+      ((part.levels ?? 3) > 1 ? MODE_MIPPED : 0),
+    tint: part.tint ? packTint(part.tint) : null,
+    opaque: part.opaque === true,
+    layerUv: part.layerUv ? Float32Array.from(part.layerUv) : null,
   };
 }
+
+/**
+ * Lanes the model drawn for each lane width was made for (index 1..16). The files of the other widths
+ * repeat one of these; the game squeezes the model along X by width / lanes.
+ */
+const MODEL_LANES = [0, 1, 2, 3, 4, 6, 6, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16] as const;
+const SLIDE_END_LANES = [0, 1, 2, 3, 4, 5, 6, 8, 8, 10, 10, 12, 12, 14, 14, 16, 16] as const;
 
 function compileFamily(atlas: NotesAtlasMetadata, family: string): NoteModelFamily {
   const buckets = Object.entries(atlas.meshes?.[family] ?? {})
     .map(([key, parts]) => ({ baseLaneWidth: Number(key), parts: parts.map(compilePart) }))
     .sort((a, b) => a.baseLaneWidth - b.baseLaneWidth);
+  const lanes = family === MODEL_FAMILIES.slideEnd ? SLIDE_END_LANES : MODEL_LANES;
   const byWidth: (NoteModel | null)[] = [null];
   for (let width = 1; width <= 16; width++) {
-    byWidth.push(buckets.find((b) => b.baseLaneWidth >= width) ?? buckets[buckets.length - 1] ?? null);
+    byWidth.push(buckets.find((b) => b.baseLaneWidth >= lanes[width]) ?? buckets[buckets.length - 1] ?? null);
   }
   return byWidth;
 }
@@ -77,7 +131,6 @@ const MODEL_FAMILIES = {
   holdEnd: 'ntt_holdend',
   slide: 'ntt_slide',
   slideEnd: 'ntt_slideend',
-  airTap: 'ntt_ahtap',
   airTapEnd: 'ntt_ahtapend',
   airUp: 'ntt_airup',
   airUpPink: 'ntt_airup_pnk',
@@ -98,6 +151,16 @@ const MODEL_FAMILIES = {
   airCrush: 'ntt_airlad',
   airCrushTop: 'ntt_airladtop',
 } as const;
+
+/** Atlas area of the second texture; all layered models share one. */
+export function findLayerRect(atlas: NotesAtlasMetadata): readonly [number, number, number, number] | null {
+  for (const name of [MODEL_FAMILIES.airCrushTop, MODEL_FAMILIES.airCrush]) {
+    for (const parts of Object.values(atlas.meshes?.[name] ?? {})) {
+      for (const part of parts) if (part.layerRect) return part.layerRect;
+    }
+  }
+  return null;
+}
 
 export function compileNoteModels(atlas: NotesAtlasMetadata): NoteModelSet {
   const set = {} as Record<NoteModelFamilyName, NoteModelFamily>;
@@ -130,13 +193,17 @@ function createQuadPart(): QuadPart {
     verts: new Float32Array(4 * MODEL_VERTEX_FLOATS),
     indices: QUAD_INDICES,
     rect: [0, 0, 0, 0],
+    // The AirSlide roof, shadow and lines and the AirCrush line have only level zero.
     mode: MODE_ALPHA + MODE_WRAP,
+    tint: null,
+    opaque: false,
+    layerUv: null,
   };
 }
 
 /**
  * Collects model parts for one frame and expands them into one premultiplied-alpha triangle
- * list, layer by layer. Shadows and notes run far to near, rings near to far like the game.
+ * list, layer by layer and by distance; at the same distance the higher priority comes last.
  * All storage is allocated up front; parts beyond the capacity are dropped.
  */
 export class NoteModelBatcher {
@@ -144,8 +211,8 @@ export class NoteModelBatcher {
   readonly indices: Uint32Array;
   vertexCount = 0;
   indexCount = 0;
-  /** Leading part of `indexCount` that belongs to `NOTE_LAYER.SHADOW`. */
-  shadowIndexCount = 0;
+  /** Position in `indices` where each layer starts, closed by `indexCount`. */
+  readonly layerStart: Int32Array;
 
   private readonly maxItems: number;
   private itemCount = 0;
@@ -156,10 +223,17 @@ export class NoteModelBatcher {
   private readonly itemLayer: Uint8Array;
   private readonly quads: QuadPart[];
   private quadCount = 0;
-  private readonly binHead = new Int32Array(Z_BINS * LAYER_COUNT);
-  private readonly binTail = new Int32Array(Z_BINS * LAYER_COUNT);
+  private readonly itemPriority: Uint8Array;
+  private readonly plan: NoteLayerPlan;
+  private readonly binHead: Int32Array;
+  private readonly binTail: Int32Array;
 
-  constructor(maxItems: number, maxVertices: number, maxQuads = 0) {
+  constructor(maxItems: number, maxVertices: number, maxQuads = 0, plan: NoteLayerPlan = AIR_LAYERS) {
+    this.plan = plan;
+    this.layerStart = new Int32Array(plan.count + 1);
+    this.binHead = new Int32Array(Z_BINS * plan.count);
+    this.binTail = new Int32Array(Z_BINS * plan.count);
+    this.itemPriority = new Uint8Array(maxItems);
     this.quads = Array.from({ length: maxQuads }, createQuadPart);
     this.itemLayer = new Uint8Array(maxItems);
     this.maxItems = maxItems;
@@ -175,7 +249,7 @@ export class NoteModelBatcher {
     this.quadCount = 0;
     this.vertexCount = 0;
     this.indexCount = 0;
-    this.shadowIndexCount = 0;
+    this.layerStart.fill(0);
   }
 
   push(
@@ -189,9 +263,11 @@ export class NoteModelBatcher {
     alpha: number,
     uOffset: number,
     vOffset: number,
-    layer: number = NOTE_LAYER.NOTE,
+    layer: number = NOTE_LAYER.ARROW,
+    priority = 0,
   ): void {
     if (this.itemCount >= this.maxItems) return;
+    this.itemPriority[this.itemCount] = priority;
     this.itemLayer[this.itemCount] = layer;
     this.itemParts[this.itemCount] = part;
     const d = this.itemData;
@@ -236,20 +312,48 @@ export class NoteModelBatcher {
   }
 
   build(): void {
+    const { count, nearFirstFrom } = this.plan;
     this.binHead.fill(-1);
     for (let i = 0; i < this.itemCount; i++) {
-      const bin = this.itemLayer[i] * Z_BINS + Math.max(0, Math.min(Z_BINS - 1, ((this.itemData[i * 9 + 2] - Z_BIN_ORIGIN) * Z_BIN_SCALE) | 0));
-      this.next[i] = -1;
-      if (this.binHead[bin] < 0) this.binHead[bin] = i;
-      else this.next[this.binTail[bin]] = i;
-      this.binTail[bin] = i;
+      const layer = this.itemLayer[i];
+      const depth = Math.max(0, Math.min(Z_BINS - 1, ((this.itemData[i * 9 + 2] - Z_BIN_ORIGIN) * Z_BIN_SCALE) | 0));
+      this.insert(i, layer * Z_BINS + (layer >= nearFirstFrom ? Z_BINS - 1 - depth : depth), layer >= nearFirstFrom);
     }
-    for (let bin = 0; bin < Z_BINS * LAYER_COUNT; bin++) {
-      if (bin === Z_BINS) this.shadowIndexCount = this.indexCount;
-      const ring = bin >= NOTE_LAYER.RING * Z_BINS;
-      const ordered = ring ? (LAYER_COUNT + NOTE_LAYER.RING) * Z_BINS - 1 - bin : bin;
-      for (let i = this.binHead[ordered]; i >= 0; i = this.next[i]) this.expand(i);
+    for (let bin = 0; bin < Z_BINS * count; bin++) {
+      if (bin % Z_BINS === 0) this.layerStart[bin / Z_BINS] = this.indexCount;
+      for (let i = this.binHead[bin]; i >= 0; i = this.next[i]) this.expand(i);
     }
+    this.layerStart[count] = this.indexCount;
+  }
+
+  /** Keeps every bin sorted; items that compare equal stay in the order they were pushed. */
+  private insert(item: number, bin: number, nearFirst: boolean): void {
+    const tail = this.binTail[bin];
+    this.next[item] = -1;
+    if (this.binHead[bin] < 0) {
+      this.binHead[bin] = item;
+      this.binTail[bin] = item;
+    } else if (!this.isBefore(item, tail, nearFirst)) {
+      this.next[tail] = item;
+      this.binTail[bin] = item;
+    } else {
+      let previous = -1;
+      let at = this.binHead[bin];
+      while (!this.isBefore(item, at, nearFirst)) {
+        previous = at;
+        at = this.next[at];
+      }
+      this.next[item] = at;
+      if (previous < 0) this.binHead[bin] = item;
+      else this.next[previous] = item;
+    }
+  }
+
+  private isBefore(a: number, b: number, nearFirst: boolean): boolean {
+    const za = this.itemData[a * 9 + 2];
+    const zb = this.itemData[b * 9 + 2];
+    if (za !== zb) return za > zb === nearFirst;
+    return this.itemPriority[a] < this.itemPriority[b];
   }
 
   private expand(item: number): void {
@@ -267,6 +371,9 @@ export class NoteModelBatcher {
     const o = item * 9;
     const out = this.vertices;
     const rect = part.rect;
+    const tint = part.tint;
+    const layerUv = part.layerUv;
+    let v = 0;
     let w = base * NOTE_MODEL_VERTEX_FLOATS;
     for (let r = 0; r < src.length; r += MODEL_VERTEX_FLOATS) {
       out[w++] = d[o] + src[r] * d[o + 3];
@@ -280,6 +387,10 @@ export class NoteModelBatcher {
       out[w++] = rect[3];
       out[w++] = src[r + 5] * d[o + 6];
       out[w++] = part.mode;
+      out[w++] = tint ? tint[v] : WHITE;
+      out[w++] = layerUv ? layerUv[v * 2] : 0;
+      out[w++] = layerUv ? layerUv[v * 2 + 1] : 0;
+      v++;
     }
     const idx = part.indices;
     for (let k = 0; k < idx.length; k++) this.indices[this.indexCount++] = base + idx[k];

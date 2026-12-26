@@ -1,12 +1,17 @@
-import type { AssetImageSource, StageSceneAsset, StageSceneMetadata } from '../types.js';
+import type { AssetImageSource, StageSceneAsset, StageSceneMetadata, StageSceneSprite } from '../types.js';
+import { offsetHalfPixel } from '../math.js';
 import { createShaderProgram } from './shaders.js';
+import { SPRITE_BATCH, StageEmitterBatch } from './stage-emitter-batch.js';
+import { StageTonemapPass } from './stage-tonemap.js';
 import { POSE_TEXELS, SLOT_TEXELS, STAGE_DATA_WIDTH, StageGraph } from './stage-graph.js';
 
 const SMALL_SIZE = 256;
 const LARGE_SIZE = 1024;
+const SAMPLING_LAYERS = 128 + 24; // 7-bit small index, at most 24 large layers
 const VERTEX_STRIDE = 52;
 const NEAR = 0.5;
 const FAR = 40000;
+const NO_POINTS: NonNullable<StageSceneMetadata['points']> = [];
 
 /**
  * Frames (60 fps) a stage has been running when the song starts. The arcade starts the stage while
@@ -28,15 +33,28 @@ layout(location = 7) in uint aSlot;
 layout(location = 8) in uvec2 aLayers;
 
 uniform mat4 uViewProj;
-uniform mat4 uView;
 uniform highp sampler2D uData;
 uniform int uSlotBase;
+uniform vec3 uCameraPos;
+uniform vec4 uFogParams; // far, visibility per unit, most and least visibility
+uniform vec3 uWindReach;
+uniform vec3 uWindSpan;
+uniform vec3 uWindSlow; // phases
+uniform vec3 uWindFast;
 
 out vec4 vUv;
+out vec2 vNormalUv;
 out vec4 vColor;
 out vec3 vNormal;
 out vec3 vWorld;
 flat out ivec3 vFlags; // flags, base layer, second layer
+flat out vec4 vSpecular; // colour, exponent
+flat out float vRim;
+flat out float vAlphaRef;
+flat out ivec4 vMaps; // normal map and environment map (layer + 1), environment weighed by the mask's alpha
+flat out vec4 vEmissive; // w: signed layer + 1, negative for UV1
+flat out vec3 vEdge; // scale, bias, power
+out float vClear; // the game computes fog per vertex, which matters on long triangles
 
 vec4 fetchData(int i) {
   return texelFetch(uData, ivec2(i % ${STAGE_DATA_WIDTH}, i / ${STAGE_DATA_WIDTH}), 0);
@@ -54,24 +72,37 @@ void main() {
   }
   vec4 local = vec4(aPos, 1.0);
   vec3 world = vec3(dot(r0, local), dot(r1, local), dot(r2, local));
-  // Cofactors of the 3x3 part, so that unevenly scaled models keep perpendicular normals.
-  vec3 normal = vec3(
-    dot(cross(r1.xyz, r2.xyz), aNormal),
-    dot(cross(r2.xyz, r0.xyz), aNormal),
-    dot(cross(r0.xyz, r1.xyz), aNormal));
+  vec4 color = aColor;
   int slot = uSlotBase + int(aSlot) * ${SLOT_TEXELS};
+  vec4 edge = fetchData(slot + 6);
+  if (edge.w > 0.5) {
+    float phase = (world.x / uWindSpan.x) * (world.y / uWindSpan.y) * (world.z / uWindSpan.z);
+    world += uWindReach * (1.0 - aColor.r) * (sin(uWindSlow + phase) + sin(uWindFast + phase) - 1.0);
+    color.rgb = vec3(1.0);
+  }
+  // DefaultVSFunc.h transforms normals with the same linear part as positions, even under uneven scale.
+  vec3 normal = vec3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));
   vec4 offset = fetchData(slot + 1);
   int flags = int(aFlags);
   vFlags = ivec3(flags, int(aLayers.x), int(aLayers.y));
+  vec4 maps = fetchData(slot + 7);
+  if ((flags & 6) == 4) offset.zw = maps.xy;
+  vNormalUv = aUv.xy + maps.zw;
   vUv = aUv + offset;
-  if ((flags & 8) != 0) {
-    vec3 facing = normalize(mat3(uView) * normal);
-    vUv.xy = facing.xy * vec2(0.5, -0.5) + 0.5;
-  }
-  vColor = aColor * fetchData(slot);
+  vColor = color * fetchData(slot);
   vNormal = normal;
   vWorld = world;
+  vSpecular = fetchData(slot + 2);
+  vec4 surface = fetchData(slot + 3);
+  vRim = surface.x;
+  vAlphaRef = surface.w;
+  vColor.rgb *= surface.z;
+  vMaps = ivec4(fetchData(slot + 4));
+  vEmissive = fetchData(slot + 5);
+  vEdge = edge.xyz;
+  vClear = clamp((uFogParams.x - length(uCameraPos - world)) * uFogParams.y + uFogParams.w, uFogParams.w, uFogParams.z);
   gl_Position = uViewProj * vec4(world, 1.0);
+  if (surface.y > 0.5) gl_Position.z = -gl_Position.w;
 }
 `;
 
@@ -80,89 +111,207 @@ precision highp float;
 precision highp int;
 precision highp sampler2DArray;
 in vec4 vUv;
+in vec2 vNormalUv;
 in vec4 vColor;
 in vec3 vNormal;
 in vec3 vWorld;
 flat in ivec3 vFlags;
+flat in vec4 vSpecular;
+flat in float vRim;
+flat in float vAlphaRef;
+flat in ivec4 vMaps; // normal, environment, mask alpha, lights of the group
+flat in vec4 vEmissive;
+flat in vec3 vEdge;
+in float vClear;
 
 uniform sampler2DArray uSmall;
 uniform sampler2DArray uLarge;
+uniform vec4 uSampling[${SAMPLING_LAYERS}]; // tile size, bias, last mip + packed address modes
+uniform mat4 uView;
 uniform vec3 uAmbient;
 uniform int uLightCount;
 uniform vec3 uLightDir[4];
 uniform vec3 uLightColor[4];
+uniform vec3 uLightSpecular[4];
+uniform vec4 uLightGround[4]; // a: hemisphere light
 uniform int uRimCount;
 uniform vec4 uRim[2];
 uniform vec3 uCameraPos;
-uniform vec4 uFogColor; // a: enabled
-uniform vec4 uFogParams;
+uniform int uPointCount;
+uniform vec3 uPointSpecular[2];
+uniform vec4 uPointPos[2]; // w: distance where the light ends
+uniform vec4 uPointColor[2]; // w: falloff per unit
+uniform vec3 uFogColor;
 uniform bool uPremultiply;
 
 out vec4 fragColor;
 
+vec4 readLayer(vec2 texels, int layer, float lod) {
+  float side = layer > 127 ? ${LARGE_SIZE}.0 : ${SMALL_SIZE}.0;
+  vec3 coord = vec3(texels / side, float(layer & 127));
+  return layer > 127 ? textureLod(uLarge, coord, lod) : textureLod(uSmall, coord, lod);
+}
+
+// Clamp to texel centres separately at each level of the trilinear blend.
+vec4 edgeSample(vec2 xy, vec2 size, bvec2 bounded, int layer, float lod) {
+  vec2 edge = min(0.5 * size, vec2(0.5 * exp2(lod)));
+  return readLayer(mix(xy, clamp(xy, edge, size - edge), bounded), layer, lod);
+}
+
 vec4 sampleLayer(vec2 uv, int layer) {
-  vec4 a = texture(uSmall, vec3(uv, float(layer & 127)));
-  vec4 b = texture(uLarge, vec3(uv, float(layer & 127)));
-  return layer > 127 ? b : a;
+  vec4 state = uSampling[layer];
+  vec2 dx = dFdx(uv) * state.xy, dy = dFdy(uv) * state.xy;
+  int mode = int(state.w) >> 4;
+  float last = float(int(state.w) & 15);
+  float lod = 0.0;
+  if (last > 0.0) {
+    float rho2 = max(dot(dx, dx), dot(dy, dy));
+    lod = clamp(0.5 * log2(max(rho2, 1e-8)) + state.z, 0.0, last);
+  }
+  if (mode == 0) return readLayer(uv * state.xy, layer, lod);
+  ivec2 wrap = ivec2(mode & 3, mode >> 2);
+  vec2 mirrored = 1.0 - abs(mod(uv, 2.0) - 1.0);
+  vec2 xy = mix(uv, mirrored, equal(wrap, ivec2(1))) * state.xy;
+  bvec2 bounded = notEqual(wrap, ivec2(0));
+  vec4 lo = edgeSample(xy, state.xy, bounded, layer, floor(lod));
+  if (fract(lod) == 0.0) return lo;
+  return mix(lo, edgeSample(xy, state.xy, bounded, layer, ceil(lod)), fract(lod));
+}
+
+// Tangent frame from the screen derivatives; the binormal runs against v.
+vec3 bump(vec3 n, vec3 dx, vec3 dy, vec2 ux, vec2 uy) {
+  float side = sign(ux.x * uy.y - uy.x * ux.y);
+  vec3 t = (dx * uy.y - dy * ux.y) * side;
+  t -= n * dot(n, t);
+  vec3 b = (dx * uy.x - dy * ux.x) * side;
+  b -= n * dot(n, b);
+  float size = min(dot(t, t), dot(b, b));
+  if (size < 1e-20) return n;
+  vec3 m = sampleLayer(vNormalUv, vMaps.x - 1).xyz * 2.0 - 1.0;
+  return normalize(normalize(t) * m.x + normalize(b) * m.y + n * m.z);
+}
+
+// DDS face orientation, with v increasing down the image.
+vec3 sampleCubeFaces(vec3 r, int first) {
+  vec3 a = abs(r);
+  vec2 uv;
+  int face;
+  if (a.x >= a.y && a.x >= a.z) {
+    face = r.x >= 0.0 ? 0 : 1;
+    uv = vec2(-sign(r.x) * r.z, -r.y) / a.x;
+  } else if (a.y >= a.z) {
+    face = r.y >= 0.0 ? 2 : 3;
+    uv = vec2(r.x, sign(r.y) * r.z) / a.y;
+  } else {
+    face = r.z >= 0.0 ? 4 : 5;
+    uv = vec2(sign(r.z) * r.x, -r.y) / a.z;
+  }
+  return sampleLayer(uv * 0.5 + 0.5, first + face).rgb;
 }
 
 void main() {
   int flags = vFlags.x;
+  vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
+  vec2 ux = dFdx(vUv.xy), uy = dFdy(vUv.xy);
   if ((flags & 128) != 0 && !gl_FrontFacing) discard;
   vec4 base = sampleLayer(vUv.xy, vFlags.y);
   vec4 second = sampleLayer(vUv.zw, vFlags.z);
   vec3 rgb = vColor.rgb;
-  vec3 glow = vec3(0.0);
+  vec3 glow = vEmissive.rgb;
+  if (vEmissive.w != 0.0) {
+    vec2 uv = vEmissive.w < 0.0 ? vUv.zw : vUv.xy;
+    glow += sampleLayer(uv, int(abs(vEmissive.w)) - 1).rgb;
+  }
+  float edge = 0.0;
   if ((flags & 1) != 0) {
     vec3 n = normalize(vNormal);
-    vec3 light = uAmbient;
-    for (int i = 0; i < uLightCount; i++) light += max(dot(n, uLightDir[i]), 0.0) * uLightColor[i];
-    rgb *= light;
-    float facing = clamp(abs(dot(n, normalize(uCameraPos - vWorld))), 0.0, 1.0);
-    for (int i = 0; i < uRimCount; i++) glow += pow(1.0 - facing, uRim[i].a) * uRim[i].rgb;
-  }
-  float alpha = vColor.a * base.a;
-  if ((flags & 16) != 0 && alpha < 25.0 / 255.0) discard;
-  rgb *= base.rgb;
-  if ((flags & 2) != 0) {
-    if ((flags & 4) != 0) {
-      rgb *= second.rgb;
-      alpha *= second.a;
-    } else {
-      rgb += second.rgb * second.a;
+    if (vMaps.x > 0) n = bump(n, dx, dy, ux, uy);
+    vec3 light = (vMaps.w & 256) != 0 ? uAmbient : vec3((vMaps.w & 1024) != 0 ? 1.0 : 0.0);
+    vec3 toEye = normalize(uCameraPos - vWorld);
+    vec3 shiny = vSpecular.rgb * ((flags & 6) == 4 ? second.rgb : vec3(1.0));
+    if (vMaps.z < 0) shiny *= sampleLayer(vUv.xy, -1 - vMaps.z).rgb;
+    for (int i = 0; i < uLightCount; i++) {
+      if ((vMaps.w & 1 << i) == 0) continue;
+      float lambert = dot(n, uLightDir[i]);
+      if (uLightGround[i].a > 0.5) {
+        light += mix(uLightGround[i].rgb, uLightColor[i], lambert * 0.5 + 0.5);
+        continue;
+      }
+      if (lambert <= 0.0) continue;
+      light += lambert * uLightColor[i];
+      if (vSpecular.a > 0.0) {
+        float shine = max(dot(n, normalize(uLightDir[i] + toEye)), 0.0);
+        glow += pow(shine, vSpecular.a) * uLightSpecular[i] * shiny;
+      }
     }
+    for (int i = 0; i < uPointCount; i++) {
+      if ((vMaps.w & 64 << i) == 0) continue;
+      vec3 to = uPointPos[i].xyz - vWorld;
+      float dist = length(to);
+      if (dist == 0.0) continue;
+      vec3 dir = to / dist;
+      float lambert = dot(n, dir);
+      if (lambert <= 0.0) continue;
+      float attn = clamp((uPointPos[i].w - dist) * uPointColor[i].w, 0.0, 1.0);
+      light += lambert * uPointColor[i].rgb * attn;
+      if (vSpecular.a > 0.0) {
+        float shine = max(dot(n, normalize(dir + toEye)), 0.0);
+        glow += pow(shine, vSpecular.a) * uPointSpecular[i] * shiny * attn;
+      }
+    }
+    rgb *= light;
+    if (vMaps.y < 0) {
+      float mask = vMaps.z > 0 && (flags & 6) == 4 ? second.a : dot(shiny, vec3(0.299, 0.587, 0.114));
+      glow += sampleCubeFaces(reflect(-toEye, n), -vMaps.y - 1) * mask;
+    }
+    if (vMaps.y > 0) {
+      float mask = vMaps.z > 0 && (flags & 6) == 4 ? second.a : dot(shiny, vec3(0.299, 0.587, 0.114));
+      glow += sampleLayer((mat3(uView) * n).xy * 0.5 + 0.5, vMaps.y - 1).rgb * mask;
+    }
+    float facing = clamp(abs(dot(n, toEye)), 0.0, 1.0);
+    for (int i = 0; i < uRimCount; i++) if ((vMaps.w & 16 << i) != 0) glow += pow(1.0 - facing, uRim[i].a) * uRim[i].rgb * vRim;
+    if (vEdge.z > 0.0) edge = pow(1.0 - facing, vEdge.z) * vEdge.x + vEdge.y;
   }
+  float alpha = clamp(vColor.a * base.a - edge, 0.0, 1.0);
+  if ((flags & 16) != 0 && base.a < vAlphaRef) discard;
+  // The second texture multiplies the first, adds to it or covers it by its own alpha; alone, flag 4 marks a highlight mask.
+  if ((flags & 6) == 6) base.rgb *= second.rgb;
+  else if ((flags & 10) == 10) base.rgb += second.rgb;
+  else if ((flags & 2) != 0) base.rgb = mix(base.rgb, second.rgb, second.a);
+  rgb *= base.rgb;
   rgb += glow;
-  if ((flags & 32) != 0 && uFogColor.a > 0.5) {
-    float clear = (uFogParams.y - length(uCameraPos - vWorld)) / (uFogParams.y - uFogParams.x) + uFogParams.z; // start > end fogs the near side
-    rgb = mix(uFogColor.rgb, rgb, clamp(clear, uFogParams.z, uFogParams.w));
-  }
+  if ((flags & 32) != 0 && (vMaps.w & 512) != 0) rgb = mix(uFogColor, rgb, vClear);
   // Alpha blended and additive surfaces share a draw call: premultiplied, the latter without coverage.
-  if (uPremultiply) fragColor = vec4(min(rgb, 1.0) * alpha, (flags & 64) != 0 ? 0.0 : alpha);
+  if (uPremultiply) fragColor = vec4(rgb * alpha, (flags & 64) != 0 ? 0.0 : alpha);
   else fragColor = vec4(rgb, alpha);
 }
 `;
 
+const GLOW_HEIGHT = 270;
+
 const SPRITE_VS = `#version 300 es
 precision highp float;
-uniform mat4 uCorners; // NDC xy + uv per corner
-out vec2 vUv;
+uniform mat4 uCorners[${SPRITE_BATCH}]; // NDC xy + uv per corner
+uniform vec4 uColor[${SPRITE_BATCH}];
+uniform int uLayer[${SPRITE_BATCH}];
+out vec3 vUv;
+flat out vec4 vColor;
 void main() {
-  vec4 c = uCorners[gl_VertexID];
-  vUv = c.zw;
+  vec4 c = uCorners[gl_InstanceID][gl_VertexID];
+  vUv = vec3(c.zw, float(uLayer[gl_InstanceID]));
+  vColor = uColor[gl_InstanceID];
   gl_Position = vec4(c.xy, 0.0, 1.0);
 }
 `;
 
 const SPRITE_FS = `#version 300 es
 precision highp float;
-in vec2 vUv;
-uniform sampler2D uImage;
-uniform vec4 uColor;
-uniform vec2 uOffset;
+in vec3 vUv;
+flat in vec4 vColor;
+uniform lowp sampler2DArray uImage;
 out vec4 fragColor;
 void main() {
-  fragColor = texture(uImage, vUv + uOffset) * uColor;
+  fragColor = texture(uImage, vUv) * vColor;
 }
 `;
 
@@ -172,20 +321,96 @@ void main() {
 }
 `;
 
-/** Channel value where the glow of a stage with threshold 1 would start, fitted on footage of stage 11. */
-const BLOOM_THRESHOLD = 1.125;
+const TONE = `
+uniform vec4 uTone; // brightness, contrast, gamma, power
+uniform float uSaturation;
+vec3 tone(vec3 c) {
+  c = pow(max(pow(max(c, 0.0) + 1.0, vec3(uTone.w)) - 1.0, 0.0), vec3(uTone.z)) + uTone.x - 0.5;
+  c = max(c * uTone.y + 0.5, 0.0);
+  return mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, uSaturation);
+}
+`;
 
-const BLOOM_FS = `#version 300 es
+/** Quarter of a 1080p picture, after the colour filter when that runs first. */
+const GLOW_SOURCE_FS = `#version 300 es
 precision highp float;
 uniform sampler2D uImage;
-uniform vec2 uGlow; // threshold, intensity
+uniform vec2 uSize;
+uniform bool uToneFirst;
 out vec4 fragColor;
+${TONE}
 void main() {
-  vec2 px = 1.0 / vec2(textureSize(uImage, 0));
-  vec2 uv = gl_FragCoord.xy * 4.0 * px;
-  vec3 c = texture(uImage, uv - px).rgb + texture(uImage, uv + px).rgb
-    + texture(uImage, uv + vec2(px.x, -px.y)).rgb + texture(uImage, uv + vec2(-px.x, px.y)).rgb;
-  fragColor = vec4(max(c * 0.25 - uGlow.x, 0.0) * uGlow.y, 1.0);
+  vec3 sum = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    vec2 at = gl_FragCoord.xy + vec2(float(i & 1), float(i >> 1)) * 0.5 - 0.25;
+    vec3 c = texture(uImage, at / uSize).rgb;
+    sum += uToneFirst ? tone(c) : c;
+  }
+  fragColor = vec4(sum * 0.25, 1.0);
+}
+`;
+
+/** Wide part of the glow: a sixteenth of the picture above twice the threshold, blurred over 5x5 texels. */
+const GLOW_WIDE_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uImage;
+uniform float uRange;
+out vec4 fragColor;
+const float W[3] = float[3](0.402620, 0.244201, 0.054489);
+void main() {
+  vec2 size = vec2(textureSize(uImage, 0));
+  vec3 sum = vec3(0.0);
+  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+    vec2 at = (gl_FragCoord.xy + vec2(x, y)) * 4.0;
+    if (any(lessThan(at, vec2(0.0))) || any(greaterThan(at, size))) continue;
+    vec3 c = texture(uImage, (at + vec2(-1.0, -1.0)) / size).rgb + texture(uImage, (at + vec2(1.0, -1.0)) / size).rgb
+      + texture(uImage, (at + vec2(-1.0, 1.0)) / size).rgb + texture(uImage, (at + vec2(1.0, 1.0)) / size).rgb;
+    sum += W[abs(x)] * W[abs(y)] * max(c * 0.25 - 2.0 * uRange, 0.0);
+  }
+  fragColor = vec4(sum, 1.0);
+}
+`;
+
+/** Blurred light above the threshold plus four star arms; both are finished here so that one lookup adds them. */
+const GLOW_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uImage;
+uniform sampler2D uWide;
+uniform vec2 uGlow; // threshold, intensity
+uniform vec4 uStar; // threshold, intensity, first arm (radians), length in texels
+uniform float uStarWeight[8];
+out vec4 fragColor;
+const float W[3] = float[3](0.402620, 0.244201, 0.054489);
+vec3 star(vec2 at, vec2 size) {
+  if (any(lessThan(at, vec2(0.0))) || any(greaterThan(at, size))) return vec3(0.0);
+  return max(textureLod(uImage, at / size, 0.0).rgb - uStar.x, 0.0);
+}
+void main() {
+  ivec2 last = textureSize(uImage, 0) - 1;
+  vec2 size = vec2(last + 1);
+  ivec2 here = ivec2(gl_FragCoord.xy);
+  vec3 sum = vec3(0.0);
+  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+    ivec2 at = here + ivec2(x, y);
+    if (any(lessThan(at, ivec2(0))) || any(greaterThan(at, last))) continue;
+    vec3 c = max(texelFetch(uImage, at, 0).rgb - uGlow.x, textureLod(uWide, (vec2(at) + 0.5) / size, 0.0).rgb);
+    sum += W[abs(x)] * W[abs(y)] * max(c, 0.0);
+  }
+  sum *= uGlow.y;
+  if (uStar.w == 0.0) {
+    float all = 0.0;
+    for (int k = 0; k < 8; k++) all += uStarWeight[k];
+    sum += 4.0 * all * uStar.y * star(gl_FragCoord.xy, size);
+  } else if (uStar.y > 0.0) {
+    for (int arm = 0; arm < 4; arm++) {
+      float angle = uStar.z + float(arm) * 1.5707963;
+      vec2 step1 = vec2(sin(angle), cos(angle)) * uStar.w;
+      for (int k = 0; k < 7; k++) for (int j = 0; j < 8; j++) {
+        sum += star(gl_FragCoord.xy - step1 * float(k * 8 + j), size) * uStarWeight[k] * 0.125 * uStar.y;
+      }
+    }
+  }
+  fragColor = vec4(sum, 1.0);
 }
 `;
 
@@ -193,24 +418,15 @@ const FILTER_FS = `#version 300 es
 precision highp float;
 uniform sampler2D uImage;
 uniform sampler2D uBloom;
-uniform bool uGlowing;
-uniform vec4 uTone; // brightness, contrast, gamma, power
-uniform float uSaturation;
+uniform int uGlowing; // 0 none, 1 before the colour filter, 2 after it
 out vec4 fragColor;
+${TONE}
 void main() {
   vec3 c = texelFetch(uImage, ivec2(gl_FragCoord.xy), 0).rgb;
-  if (uGlowing) {
-    vec2 uv = gl_FragCoord.xy / vec2(textureSize(uImage, 0));
-    for (int i = 0; i < 4; i++) {
-      vec2 d = 0.5 / vec2(textureSize(uBloom, i));
-      c += 0.0625 * (textureLod(uBloom, uv - d, float(i)).rgb + textureLod(uBloom, uv + d, float(i)).rgb
-        + textureLod(uBloom, uv + vec2(d.x, -d.y), float(i)).rgb + textureLod(uBloom, uv + vec2(-d.x, d.y), float(i)).rgb);
-    }
-    c = min(c, 1.0);
-  }
-  c = pow(max(pow(c + 1.0, vec3(uTone.w)) - 1.0, 0.0), vec3(uTone.z)) + uTone.x - 0.5;
-  c = max(c * uTone.y + 0.5, 0.0);
-  fragColor = vec4(mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, uSaturation), 1.0);
+  vec3 glow = uGlowing == 0 ? vec3(0.0) : texture(uBloom, gl_FragCoord.xy / vec2(textureSize(uImage, 0))).rgb;
+  if (uGlowing == 0) c = min(c, 1.0); // stages without a glow are drawn in 8 bits
+  c = uGlowing == 1 ? tone(c + glow) : tone(c) + glow;
+  fragColor = vec4(c, 1.0);
 }
 `;
 
@@ -234,31 +450,21 @@ function uniforms(gl: WebGL2RenderingContext, prog: WebGLProgram, names: readonl
   return out;
 }
 
-function uploadArray(gl: WebGL2RenderingContext, images: readonly AssetImageSource[], size: number): WebGLTexture {
+function uploadArray(gl: WebGL2RenderingContext, images: readonly AssetImageSource[], width: number, height = width, levels = 1): WebGLTexture {
   const tex = gl.createTexture()!;
-  const edge = images.length > 0 ? size : 1;
+  if (!images.length) width = height = levels = 1;
   gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, Math.log2(edge) + 1, gl.RGBA8, edge, edge, Math.max(1, images.length));
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, width, height, Math.max(1, images.length));
   for (let i = 0; i < images.length; i++) {
     const image = images[i] as TexImageSource;
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, edge, edge, 1, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, width, height, 1, gl.RGBA, gl.UNSIGNED_BYTE, image);
   }
-  gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
-  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, levels - 1);
+  if (levels > 1) gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
-  return tex;
-}
-
-function uploadImage(gl: WebGL2RenderingContext, image: AssetImageSource): WebGLTexture {
-  const tex = gl.createTexture()!;
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image as TexImageSource);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
   return tex;
 }
 
@@ -274,22 +480,35 @@ export class StageSceneRenderer {
   private readonly prog: WebGLProgram;
   private readonly spriteProg: WebGLProgram;
   private readonly filterProg: WebGLProgram;
-  private readonly bloomProg: WebGLProgram;
+  private readonly glowProgs: WebGLProgram[];
   private readonly u: Uniforms;
   private readonly uSprite: Uniforms;
   private readonly uFilter: Uniforms;
-  private readonly uBloomPass: Uniforms;
+  private readonly uGlowPass: Uniforms[];
 
   private readonly vao: WebGLVertexArrayObject;
   private readonly vbo: WebGLBuffer;
   private readonly ibo: WebGLBuffer;
   private readonly emptyVao: WebGLVertexArrayObject;
+  /** Colours beyond white survive until the filter, so dark overlays tint overlapping lights instead of greying them. */
+  private readonly colorFormat: number;
+  private sceneFbo: WebGLFramebuffer | null = null;
+  private sceneColor: WebGLRenderbuffer | null = null;
+  private sceneDepth: WebGLRenderbuffer | null = null;
   private screenFbo: WebGLFramebuffer | null = null;
   private screenTex: WebGLTexture | null = null;
-  private bloomFbo: WebGLFramebuffer | null = null;
-  private bloomTex: WebGLTexture | null = null;
+  /** Quarter picture, wide glow and finished glow. */
+  private readonly glowFbo: WebGLFramebuffer[] = [];
+  private glowTex: WebGLTexture[] = [];
+  private readonly glowSize = new Int32Array(6);
+  private readonly starWeights = new Float32Array(8);
+  private tonemap: StageTonemapPass | null = null;
+  private emitters: StageEmitterBatch | null = null;
   private width = 0;
   private height = 0;
+  private samples = 0;
+  private smooth = true;
+  private frame = 0;
 
   private scene: StageSceneAsset | null = null;
   private uploaded: StageSceneAsset | null = null;
@@ -297,15 +516,25 @@ export class StageSceneRenderer {
   private dataTex: WebGLTexture | null = null;
   private smallTex: WebGLTexture | null = null;
   private largeTex: WebGLTexture | null = null;
-  private images: WebGLTexture[] = [];
+  private readonly images: WebGLTexture[] = [];
+  private readonly imageLayers: number[] = [];
 
   private readonly lightDir = new Float32Array(4 * 3);
   private readonly lightCol = new Float32Array(4 * 3);
+  private readonly lightSpec = new Float32Array(4 * 3);
+  private readonly lightGround = new Float32Array(4 * 4);
   private readonly rim = new Float32Array(2 * 4);
   private readonly ambient = new Float32Array(3);
-  private readonly fogColor = new Float32Array(4);
+  private readonly pointPos = new Float32Array(2 * 4);
+  private readonly pointCol = new Float32Array(2 * 4);
+  private readonly pointSpec = new Float32Array(2 * 3);
+  private readonly fogColor = new Float32Array(3);
+  private readonly fogParams = new Float32Array(4);
   private readonly camPos = new Float32Array(3);
-  private readonly corners = new Float32Array(16);
+  private readonly picture = new Float32Array(16);
+  private readonly layers = new Int32Array(SPRITE_BATCH);
+  private readonly corners = new Float32Array(16 * SPRITE_BATCH);
+  private readonly tints = new Float32Array(4 * SPRITE_BATCH);
   private readonly proj = new Float32Array(16);
   /** Column-major matrices of the stage's own camera for the last drawn frame. */
   readonly view = new Float32Array(16);
@@ -313,17 +542,24 @@ export class StageSceneRenderer {
 
   constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
+    this.colorFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.RGBA8;
     this.prog = createShaderProgram(gl, STAGE_VS, STAGE_FS, 'stageScene');
     this.spriteProg = createShaderProgram(gl, SPRITE_VS, SPRITE_FS, 'stageSprite');
     this.filterProg = createShaderProgram(gl, FILTER_VS, FILTER_FS, 'stageFilter');
-    this.bloomProg = createShaderProgram(gl, FILTER_VS, BLOOM_FS, 'stageBloom');
+    this.glowProgs = [GLOW_SOURCE_FS, GLOW_WIDE_FS, GLOW_FS].map((fs, i) =>
+      createShaderProgram(gl, FILTER_VS, fs, `stageGlow${i}`),
+    );
     this.u = uniforms(gl, this.prog, [
-      'uViewProj', 'uView', 'uData', 'uSlotBase', 'uSmall', 'uLarge', 'uAmbient', 'uLightCount', 'uLightDir[0]',
-      'uLightColor[0]', 'uRimCount', 'uRim[0]', 'uCameraPos', 'uFogColor', 'uFogParams', 'uPremultiply',
+      'uViewProj', 'uView', 'uData', 'uSlotBase', 'uSmall', 'uLarge', 'uSampling[0]', 'uAmbient', 'uLightCount', 'uLightDir[0]',
+      'uLightColor[0]', 'uLightSpecular[0]', 'uLightGround[0]', 'uRimCount', 'uRim[0]', 'uCameraPos', 'uFogColor', 'uFogParams', 'uPremultiply',
+      'uWindReach', 'uWindSpan', 'uWindSlow', 'uWindFast',
+      'uPointCount', 'uPointPos[0]', 'uPointColor[0]', 'uPointSpecular[0]',
     ]);
-    this.uSprite = uniforms(gl, this.spriteProg, ['uCorners', 'uImage', 'uColor', 'uOffset']);
+    this.uSprite = uniforms(gl, this.spriteProg, ['uCorners[0]', 'uImage', 'uColor[0]', 'uLayer[0]']);
     this.uFilter = uniforms(gl, this.filterProg, ['uImage', 'uBloom', 'uGlowing', 'uTone', 'uSaturation']);
-    this.uBloomPass = uniforms(gl, this.bloomProg, ['uImage', 'uGlow']);
+    this.uGlowPass = this.glowProgs.map((prog) =>
+      uniforms(gl, prog, ['uImage', 'uWide', 'uSize', 'uToneFirst', 'uTone', 'uSaturation', 'uRange', 'uGlow', 'uStar', 'uStarWeight[0]']),
+    );
 
     this.emptyVao = gl.createVertexArray()!;
     this.vao = gl.createVertexArray()!;
@@ -343,34 +579,69 @@ export class StageSceneRenderer {
 
   setScene(scene: StageSceneAsset | null): void {
     this.scene = scene ?? null;
-    if (scene && scene !== this.uploaded) this.upload(scene);
+    if (!scene || scene === this.uploaded) return;
+    this.upload(scene);
+    if (this.width > 0) this.allocateScene();
+    if (!scene.meta.tonemap) return;
+    this.tonemap ??= new StageTonemapPass(this.gl, this.colorFormat);
+    if (this.width > 0) this.tonemap.resize(this.width, this.height);
+    this.tonemap.reset();
   }
 
   hasScene(): boolean {
     return this.scene !== null;
   }
 
-  /** Allocates the picture the colour filter reads; call with the size of the framebuffer drawn into. */
-  resize(width: number, height: number): void {
+  /** Allocates the buffers of the stage picture; call with the size of the framebuffer drawn into. */
+  resize(width: number, height: number, samples: number): void {
     if (width === this.width && height === this.height) return;
     const gl = this.gl;
     this.width = width;
     this.height = height;
     if (this.screenTex) gl.deleteTexture(this.screenTex);
-    if (this.bloomTex) gl.deleteTexture(this.bloomTex);
+    for (const tex of this.glowTex) gl.deleteTexture(tex);
     this.screenFbo ??= gl.createFramebuffer()!;
-    this.bloomFbo ??= gl.createFramebuffer()!;
-    this.screenTex = this.target(this.screenFbo, width, height, 1);
-    this.bloomTex = this.target(this.bloomFbo, Math.max(8, width >> 2), Math.max(8, height >> 2), 4);
+    this.screenTex = this.target(this.screenFbo, width, height);
+    // Glow widths are texels of a 1080p picture, so its buffers keep that size on every canvas.
+    const wide = Math.max(8, Math.round((GLOW_HEIGHT * width) / Math.max(1, height)));
+    this.glowTex = [1, 4, 1].map((shrink, i) => {
+      this.glowFbo[i] ??= gl.createFramebuffer()!;
+      this.glowSize[i * 2] = Math.ceil(wide / shrink);
+      this.glowSize[i * 2 + 1] = Math.ceil(GLOW_HEIGHT / shrink);
+      return this.target(this.glowFbo[i], this.glowSize[i * 2], this.glowSize[i * 2 + 1]);
+    });
+    this.tonemap?.resize(width, height);
+    this.samples = samples;
+    this.allocateScene();
+  }
+
+  /** Pictures have no edges to smooth, so only stages with models pay for multisampling. */
+  private allocateScene(): void {
+    const gl = this.gl;
+    this.smooth = !this.scene || this.scene.meta.buckets.length > 0 || this.scene.meta.sprites.some((s) => s.emitter);
+    const samples = this.smooth ? this.samples : 0;
+    this.sceneFbo ??= gl.createFramebuffer()!;
+    this.sceneColor ??= gl.createRenderbuffer()!;
+    this.sceneDepth ??= gl.createRenderbuffer()!;
+    const supported = gl.getInternalformatParameter(gl.RENDERBUFFER, this.colorFormat, gl.SAMPLES) as Int32Array | null;
+    const count = Math.min(samples < 2 ? 0 : samples, supported?.[0] ?? 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.sceneColor);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, count, this.colorFormat, this.width, this.height);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, this.sceneColor);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.sceneDepth);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, count, gl.DEPTH_COMPONENT24, this.width, this.height);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.sceneDepth);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  private target(fbo: WebGLFramebuffer, width: number, height: number, levels: number): WebGLTexture {
+  private target(fbo: WebGLFramebuffer, width: number, height: number): WebGLTexture {
     const gl = this.gl;
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, levels, gl.RGBA8, width, height);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_NEAREST : gl.LINEAR);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, this.colorFormat, width, height);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -390,10 +661,29 @@ export class StageSceneRenderer {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(bin, indexOffset), gl.STATIC_DRAW);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    this.smallTex = uploadArray(gl, textures.small, SMALL_SIZE);
-    this.largeTex = uploadArray(gl, textures.large, LARGE_SIZE);
-    this.images = textures.images.map((image) => uploadImage(gl, image));
+    let smallLevels = 1, largeLevels = 1;
+    // The table is constant until a stage switch. Old packs have full-size, stretched layers.
+    const sampling = new Float32Array(SAMPLING_LAYERS * 4);
+    for (let layer = 0; layer < SAMPLING_LAYERS; layer++) {
+      const s = meta.sampling?.[layer];
+      const side = layer < 128 ? SMALL_SIZE : LARGE_SIZE;
+      sampling[layer * 4] = s?.width ?? side;
+      sampling[layer * 4 + 1] = s?.height ?? side;
+      sampling[layer * 4 + 2] = s?.lodBias ?? 0;
+      const count = layer < 128 ? textures.small.length : textures.large.length;
+      const used = (layer & 127) < count && layer !== 0;
+      const last = used ? Math.min(Math.log2(side), (s?.levels ?? Infinity) - 1) : 0;
+      if (layer < 128) smallLevels = Math.max(smallLevels, last + 1);
+      else largeLevels = Math.max(largeLevels, last + 1);
+      sampling[layer * 4 + 3] = last + ((s?.wrapU ?? 0) << 4) + ((s?.wrapV ?? 0) << 6);
+    }
+    gl.useProgram(this.prog);
+    gl.uniform4fv(this.u['uSampling[0]'], sampling);
+    this.smallTex = uploadArray(gl, textures.small, SMALL_SIZE, SMALL_SIZE, smallLevels);
+    this.largeTex = uploadArray(gl, textures.large, LARGE_SIZE, LARGE_SIZE, largeLevels);
+    this.uploadImages(textures.images);
     this.graph = new StageGraph(meta);
+    if (meta.sprites.some((s) => s.emitter)) this.emitters = new StageEmitterBatch(gl, meta, this.graph, this.camPos);
     this.dataTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, STAGE_DATA_WIDTH, this.graph.dataRows);
@@ -402,12 +692,38 @@ export class StageSceneRenderer {
     this.uploaded = scene;
   }
 
+  // Native-size layers keep repeat wrapping and linear filtering independent at the edges.
+  private uploadImages(images: readonly AssetImageSource[]): void {
+    const groups = new Map<string, { width: number; height: number; indices: number[] }>();
+    for (let i = 0; i < images.length; i++) {
+      const image = images[i];
+      const width = (image as HTMLImageElement).naturalWidth || image.width;
+      const height = (image as HTMLImageElement).naturalHeight || image.height;
+      const key = `${width}x${height}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = { width, height, indices: [] };
+        groups.set(key, group);
+      }
+      group.indices.push(i);
+    }
+    for (const { width, height, indices } of groups.values()) {
+      const tex = uploadArray(this.gl, indices.map((i) => images[i]), width, height);
+      for (let i = 0; i < indices.length; i++) {
+        this.images[indices[i]] = tex;
+        this.imageLayers[indices[i]] = i;
+      }
+    }
+  }
+
   private releaseScene(): void {
     const gl = this.gl;
-    for (const tex of [this.smallTex, this.largeTex, this.dataTex, ...this.images]) if (tex) gl.deleteTexture(tex);
+    for (const tex of [this.smallTex, this.largeTex, this.dataTex, ...new Set(this.images)]) if (tex) gl.deleteTexture(tex);
     this.smallTex = this.largeTex = this.dataTex = null;
-    this.images = [];
+    this.images.length = this.imageLayers.length = 0;
     this.graph = null;
+    this.emitters?.dispose();
+    this.emitters = null;
     this.uploaded = null;
   }
 
@@ -466,66 +782,107 @@ export class StageSceneRenderer {
     else gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
   }
 
-  private drawSprites(meta: StageSceneMetadata, graph: StageGraph, front: boolean): number {
-    const gl = this.gl;
-    let calls = 0;
+  private visiblePicture(sprite: StageSceneSprite, graph: StageGraph): boolean {
+    const d = graph.data;
+    const o = (graph.slotBase + sprite.slot * SLOT_TEXELS) * 4;
+    const r = sprite.rect;
+    const x = r[0], y = r[1], w = r[2], h = r[3];
+    const n = sprite.node * 12;
+    const m = graph.world;
+    const c = this.picture;
+    if (d[o + 3] <= 0) return false;
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    for (let k = 0; k < 4; k++) {
+      const u = k & 1;
+      const v = k >> 1;
+      const du = (u - 0.5) * w;
+      const dv = (v - 0.5) * h;
+      const px = sprite.full ? u * 1920 : x + m[n + 3] + 0.5 * w + m[n] * du + m[n + 1] * dv;
+      const py = sprite.full ? v * 1080 : y + m[n + 7] + 0.5 * h + m[n + 4] * du + m[n + 5] * dv;
+      left = Math.min(left, px);
+      right = Math.max(right, px);
+      top = Math.min(top, py);
+      bottom = Math.max(bottom, py);
+      const q = k * 4;
+      c[q] = px / 960 - 1;
+      c[q + 1] = 1 - py / 540;
+      c[q + 2] = u * sprite.uv[0] + d[o + 4];
+      c[q + 3] = v * sprite.uv[1] + d[o + 5];
+    }
+    return right > 0 && left < 1920 && bottom > 0 && top < 1080;
+  }
+
+  private drawSprites(meta: StageSceneMetadata, graph: StageGraph, bucket: number): number {
+    let calls = 0, count = 0;
+    let first: StageSceneSprite | null = null;
     for (let i = 0; i < meta.sprites.length; i++) {
       const sprite = meta.sprites[i];
-      if (sprite.front !== front) continue;
-      if (calls === 0) {
-        gl.useProgram(this.spriteProg);
-        gl.bindVertexArray(this.emptyVao);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.uniform1i(this.uSprite.uImage, 0);
-        gl.disable(gl.DEPTH_TEST);
+      if (sprite.bucket !== bucket) continue;
+      if (sprite.emitter ? !this.emitters!.visible(i) : !this.visiblePicture(sprite, graph)) continue;
+      if (first && (count === SPRITE_BATCH || this.images[first.image] !== this.images[sprite.image] ||
+          first.blend !== sprite.blend || !!first.emitter !== !!sprite.emitter ||
+          (first.emitter?.kind === 209) !== (sprite.emitter?.kind === 209))) {
+        this.flushSprites(first, count);
+        calls++;
+        count = 0;
       }
-      const d = graph.data;
-      const o = (graph.slotBase + sprite.slot * SLOT_TEXELS) * 4;
-      const [x, y, w, h] = sprite.rect;
-      const n = sprite.node * 12;
-      const m = graph.world;
-      const c = this.corners;
-      const full = w >= 1920 && h >= 1080;
-      for (let k = 0; k < 4; k++) {
-        const u = k & 1;
-        const v = k >> 1;
-        // Full-screen pictures stay put; smaller ones follow their node in screen pixels.
-        const px = full ? u * 1920 : x + m[n + 3] + m[n] * (u - 0.5) * w + m[n + 1] * (v - 0.5) * h;
-        const py = full ? v * 1080 : y + m[n + 7] + m[n + 4] * (u - 0.5) * w + m[n + 5] * (v - 0.5) * h;
-        c[k * 4] = px / 960 - 1;
-        c[k * 4 + 1] = 1 - py / 540;
-        c[k * 4 + 2] = u;
-        c[k * 4 + 3] = v;
+      if (count === 0) first = sprite;
+      const layer = this.imageLayers[sprite.image];
+      if (sprite.emitter) this.emitters!.append(i, count, layer);
+      else {
+        this.corners.set(this.picture, count * 16);
+        this.layers[count] = layer;
+        const o = (graph.slotBase + sprite.slot * SLOT_TEXELS) * 4;
+        for (let k = 0; k < 4; k++) this.tints[count * 4 + k] = graph.data[o + k];
       }
-      this.setBlend(sprite.blend);
-      gl.bindTexture(gl.TEXTURE_2D, this.images[sprite.image]);
-      gl.uniformMatrix4fv(this.uSprite.uCorners, false, c);
-      gl.uniform4f(this.uSprite.uColor, d[o], d[o + 1], d[o + 2], d[o + 3]);
-      gl.uniform2f(this.uSprite.uOffset, d[o + 4], d[o + 5]);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      count++;
+    }
+    if (first) {
+      this.flushSprites(first, count);
       calls++;
     }
     return calls;
   }
 
+  private flushSprites(first: StageSceneSprite, count: number): void {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.images[first.image]);
+    this.setBlend(first.blend);
+    if (first.emitter) {
+      this.emitters!.draw(count, first.emitter.kind === 209, this.viewProj);
+      return;
+    }
+    gl.useProgram(this.spriteProg);
+    gl.bindVertexArray(this.emptyVao);
+    gl.uniform1i(this.uSprite.uImage, 0);
+    gl.disable(gl.DEPTH_TEST);
+    gl.uniform1iv(this.uSprite['uLayer[0]'], this.layers);
+    gl.uniformMatrix4fv(this.uSprite['uCorners[0]'], false, this.corners);
+    gl.uniform4fv(this.uSprite['uColor[0]'], this.tints);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  }
+
   /**
-   * Draws the unfiltered stage into the bound framebuffer and returns the number of draw calls (0
-   * without a scene). Follow with `applyFilter` once everything that belongs to the stage is drawn.
+   * Draws the unfiltered stage into its own framebuffer, which stays bound, and returns the number of
+   * draw calls (0 without a scene). Follow with `applyFilter` once everything of the stage is drawn.
    */
-  draw(curMs: number, aspect: number): number {
+  draw(curMs: number, aspect: number, pixels?: { readonly width: number; readonly height: number }): number {
     const scene = this.scene;
     const graph = this.graph;
     if (!scene || !graph || this.uploaded !== scene) return 0;
     const meta = scene.meta;
     const gl = this.gl;
     const frame = curMs * 0.06 + STAGE_LEAD_FRAMES;
+    this.frame = frame;
     graph.evaluate(frame);
     this.computeCamera(meta, graph.world, aspect);
+    if (pixels) offsetHalfPixel(this.viewProj, pixels.width, pixels.height);
+    this.emitters?.update(frame, this.view);
 
-    this.ambient.fill(1);
     if (meta.ambient !== null) {
-      const c = graph.color(meta.ambient, frame);
-      for (let i = 0; i < 3; i++) this.ambient[i] = c[i] * c[3];
+      const c = graph.light(meta.ambient, frame);
+      for (let i = 0; i < 3; i++) this.ambient[i] = c[i];
     }
     for (let l = 0; l < meta.lights.length; l++) {
       const n = meta.lights[l];
@@ -534,28 +891,52 @@ export class StageSceneRenderer {
       this.lightDir[l * 3] = x * s;
       this.lightDir[l * 3 + 1] = y * s;
       this.lightDir[l * 3 + 2] = z * s;
-      const c = graph.color(n, frame);
-      for (let i = 0; i < 3; i++) this.lightCol[l * 3 + i] = c[i] * c[3];
+      const c = graph.light(n, frame);
+      const spec = meta.speculars?.[l];
+      const ground = meta.grounds?.[l];
+      this.lightGround[l * 4 + 3] = ground ? 1 : 0;
+      for (let i = 0; i < 3; i++) {
+        if (ground) this.lightGround[l * 4 + i] = ground[i];
+        this.lightCol[l * 3 + i] = c[i];
+        this.lightSpec[l * 3 + i] = spec ? spec[i] : 0;
+      }
     }
     for (let r = 0; r < meta.rims.length; r++) {
-      const c = graph.color(meta.rims[r].node, frame);
-      for (let i = 0; i < 3; i++) this.rim[r * 4 + i] = c[i] * c[3] * meta.rims[r].intensity;
+      const c = graph.light(meta.rims[r].node, frame);
+      for (let i = 0; i < 3; i++) this.rim[r * 4 + i] = c[i] * meta.rims[r].intensity;
       this.rim[r * 4 + 3] = meta.rims[r].power;
     }
-    this.fogColor[3] = 0;
+    const points = meta.points ?? NO_POINTS;
+    for (let p = 0; p < points.length; p++) {
+      const { node, near, far, specular } = points[p];
+      const c = graph.light(node, frame);
+      for (let i = 0; i < 3; i++) {
+        this.pointPos[p * 4 + i] = graph.world[node * 12 + 3 + i * 4];
+        this.pointCol[p * 4 + i] = c[i];
+        this.pointSpec[p * 3 + i] = specular?.[i] ?? 0;
+      }
+      this.pointPos[p * 4 + 3] = far;
+      this.pointCol[p * 4 + 3] = 1 / Math.max(0.001, far - near);
+    }
     if (meta.fog) {
-      const c = graph.color(meta.fog.node, frame);
+      const c = graph.light(meta.fog.node, frame);
       for (let i = 0; i < 3; i++) this.fogColor[i] = c[i];
-      this.fogColor[3] = 1;
+      const p = meta.fog.params; // near, far, least and most fog
+      const banded = meta.fog.mode !== 1; // mode 1 runs from clear to full fog and ignores the limits
+      this.fogParams[0] = p[1];
+      this.fogParams[1] = (banded ? p[3] - p[2] : 1) / (Math.abs(p[1] - p[0]) < 0.001 ? 0.001 : p[1] - p[0]);
+      this.fogParams[2] = banded ? 1 - p[2] : 1;
+      this.fogParams[3] = banded ? 1 - p[3] : 0;
     }
 
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, STAGE_DATA_WIDTH, graph.dataRows, gl.RGBA, gl.FLOAT, graph.data);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    let calls = this.drawSprites(meta, graph, false);
-
+    let calls = 0;
     if (meta.buckets.length > 0) {
       const u = this.u;
       gl.useProgram(this.prog);
@@ -569,19 +950,42 @@ export class StageSceneRenderer {
       gl.uniform1i(u.uLightCount, meta.lights.length);
       gl.uniform3fv(u['uLightDir[0]'], this.lightDir);
       gl.uniform3fv(u['uLightColor[0]'], this.lightCol);
+      gl.uniform3fv(u['uLightSpecular[0]'], this.lightSpec);
+      gl.uniform4fv(u['uLightGround[0]'], this.lightGround);
       gl.uniform1i(u.uRimCount, meta.rims.length);
       gl.uniform4fv(u['uRim[0]'], this.rim);
       gl.uniform3fv(u.uCameraPos, this.camPos);
-      gl.uniform4fv(u.uFogColor, this.fogColor);
-      if (meta.fog) gl.uniform4fv(u.uFogParams, meta.fog.params);
+      gl.uniform3fv(u.uFogColor, this.fogColor);
+      gl.uniform4fv(u.uFogParams, this.fogParams);
+      const wind = meta.wind;
+      if (wind) {
+        const { reach, span, slow, fast } = wind;
+        const turn = (Math.PI * 2 * frame) / 60;
+        gl.uniform3f(u.uWindReach, reach[0], reach[1], reach[2]);
+        gl.uniform3f(u.uWindSpan, span[0], span[1], span[2]);
+        gl.uniform3f(u.uWindSlow, slow[0] * turn, slow[1] * turn, slow[2] * turn);
+        gl.uniform3f(u.uWindFast, fast[0] * turn, fast[1] * turn, fast[2] * turn);
+      } else {
+        gl.uniform3f(u.uWindReach, 0, 0, 0);
+        gl.uniform3f(u.uWindSpan, 1, 1, 1);
+      }
+      gl.uniform1i(u.uPointCount, points.length);
+      gl.uniform4fv(u['uPointPos[0]'], this.pointPos);
+      gl.uniform4fv(u['uPointColor[0]'], this.pointCol);
+      gl.uniform3fv(u['uPointSpecular[0]'], this.pointSpec);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.largeTex);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.smallTex);
-      gl.bindVertexArray(this.vao);
-      gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
       for (let b = 0; b < meta.buckets.length; b++) {
+        const sprites = this.drawSprites(meta, graph, b);
+        calls += sprites;
+        if (b === 0 || sprites > 0) {
+          gl.useProgram(this.prog);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.smallTex);
+          gl.bindVertexArray(this.vao);
+          gl.enable(gl.DEPTH_TEST);
+        }
         const bucket = meta.buckets[b];
         if (bucket.twoSided) gl.disable(gl.CULL_FACE);
         else gl.enable(gl.CULL_FACE);
@@ -597,64 +1001,85 @@ export class StageSceneRenderer {
       gl.disable(gl.DEPTH_TEST);
     }
 
-    calls += this.drawSprites(meta, graph, true);
+    calls += this.drawSprites(meta, graph, meta.buckets.length);
 
     gl.bindVertexArray(null);
     gl.blendEquation(gl.FUNC_ADD);
     gl.disable(gl.BLEND);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
     return calls;
   }
 
-  /** Replaces the picture in `target` with its colour-filtered version; returns the draw calls. */
+  /** Writes the colour-filtered stage into `target`, which stays bound; returns the draw calls. */
   applyFilter(target: WebGLFramebuffer | null): number {
     const meta = this.scene?.meta;
     if (!meta || !this.screenTex) return 0;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
-    if (target) {
-      gl.disable(gl.SCISSOR_TEST);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.screenFbo);
-      gl.blitFramebuffer(
-        0, 0, this.width, this.height, 0, 0, this.width, this.height, gl.COLOR_BUFFER_BIT, gl.NEAREST,
-      );
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-      gl.enable(gl.SCISSOR_TEST);
-      gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
-    } else {
-      gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
-      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.width, this.height);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.sceneFbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.screenFbo);
+    gl.blitFramebuffer(
+      0, 0, this.width, this.height, 0, 0, this.width, this.height, gl.COLOR_BUFFER_BIT, gl.NEAREST,
+    );
+    if (meta.tonemap && this.tonemap) {
+      return this.tonemap.render(this.screenTex, meta.tonemap, this.frame, meta.filter, target, this.width, this.height);
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(this.emptyVao);
-    const glowing = meta.bloom !== null && meta.bloom[0] * BLOOM_THRESHOLD < 1;
-    if (glowing) {
+    const bloom = meta.bloom;
+    const [saturation, brightness, contrast, gamma, power] = meta.filter;
+    if (bloom) {
       gl.disable(gl.SCISSOR_TEST);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbo);
-      gl.viewport(0, 0, Math.max(8, this.width >> 2), Math.max(8, this.height >> 2));
-      gl.useProgram(this.bloomProg);
-      gl.uniform1i(this.uBloomPass.uImage, 0);
-      gl.uniform2f(this.uBloomPass.uGlow, meta.bloom![0] * BLOOM_THRESHOLD, meta.bloom![1]);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      for (let i = 0; i < 3; i++) {
+        const u = this.uGlowPass[i];
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.glowFbo[i]);
+        gl.viewport(0, 0, this.glowSize[i * 2], this.glowSize[i * 2 + 1]);
+        gl.useProgram(this.glowProgs[i]);
+        gl.uniform1i(u.uImage, 0);
+        if (i === 0) {
+          gl.uniform2f(u.uSize, this.glowSize[0], this.glowSize[1]);
+          gl.uniform1i(u.uToneFirst, bloom.last ? 1 : 0);
+          gl.uniform4f(u.uTone, brightness, contrast, gamma, power);
+          gl.uniform1f(u.uSaturation, saturation);
+        } else if (i === 1) {
+          gl.bindTexture(gl.TEXTURE_2D, this.glowTex[0]);
+          gl.uniform1f(u.uRange, bloom.range);
+        } else {
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.glowTex[1]);
+          gl.activeTexture(gl.TEXTURE0);
+          const star = bloom.star;
+          for (let k = 0; k < 7; k++) {
+            this.starWeights[k] = Math.exp((-k * k) / (2 * star.sigma * star.sigma)) / (Math.sqrt(2 * Math.PI) * star.sigma);
+          }
+          gl.uniform1i(u.uWide, 1);
+          gl.uniform2f(u.uGlow, bloom.range, bloom.intensity);
+          gl.uniform4f(u.uStar, star.range, star.intensity, (star.angle * Math.PI) / 180, star.length);
+          gl.uniform1fv(u['uStarWeight[0]'], this.starWeights);
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, target);
       gl.viewport(0, 0, this.width, this.height);
       gl.enable(gl.SCISSOR_TEST);
+      gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.bloomTex);
-      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.bindTexture(gl.TEXTURE_2D, this.glowTex[2]);
     }
     gl.useProgram(this.filterProg);
     gl.uniform1i(this.uFilter.uImage, 0);
     gl.uniform1i(this.uFilter.uBloom, 1);
-    gl.uniform1i(this.uFilter.uGlowing, glowing ? 1 : 0);
-    gl.uniform4f(this.uFilter.uTone, meta.filter[1], meta.filter[2], meta.filter[3], meta.filter[4]);
-    gl.uniform1f(this.uFilter.uSaturation, meta.filter[0]);
+    gl.uniform1i(this.uFilter.uGlowing, bloom ? (bloom.last ? 2 : 1) : 0);
+    gl.uniform4f(this.uFilter.uTone, brightness, contrast, gamma, power);
+    gl.uniform1f(this.uFilter.uSaturation, saturation);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
-    return glowing ? 2 : 1;
+    return bloom ? 4 : 1;
   }
 
   dispose(): void {
@@ -663,17 +1088,22 @@ export class StageSceneRenderer {
     gl.deleteProgram(this.prog);
     gl.deleteProgram(this.spriteProg);
     gl.deleteProgram(this.filterProg);
-    gl.deleteProgram(this.bloomProg);
+    for (const prog of this.glowProgs) gl.deleteProgram(prog);
     gl.deleteBuffer(this.vbo);
     gl.deleteBuffer(this.ibo);
     gl.deleteVertexArray(this.vao);
     gl.deleteVertexArray(this.emptyVao);
+    gl.deleteFramebuffer(this.sceneFbo);
+    gl.deleteRenderbuffer(this.sceneColor);
+    gl.deleteRenderbuffer(this.sceneDepth);
     gl.deleteFramebuffer(this.screenFbo);
     if (this.screenTex) gl.deleteTexture(this.screenTex);
     this.screenTex = null;
-    gl.deleteFramebuffer(this.bloomFbo);
-    if (this.bloomTex) gl.deleteTexture(this.bloomTex);
-    this.bloomTex = null;
+    for (const fbo of this.glowFbo) gl.deleteFramebuffer(fbo);
+    for (const tex of this.glowTex) gl.deleteTexture(tex);
+    this.glowTex.length = 0;
+    this.tonemap?.dispose();
+    this.tonemap = null;
     this.scene = null;
   }
 }

@@ -17,6 +17,7 @@ import {
 } from '@muniplay/core';
 import {
   BORDER_TARGETS,
+  COMBO_SHOWN_FROM,
   GRADE_GUILTY,
   GlyphQuadBatcher,
   createGlyphAtlas,
@@ -184,6 +185,10 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
     computeOpticalViewport(w, h, this.aspectMode, this.viewport);
     updateCameraMatrices(this.camera, this.viewport.aspect);
+  }
+
+  getViewportPixels(): Readonly<OpticalViewport> {
+    return this.viewport;
   }
 
   unprojectPointer(normX: number, normY: number): PointerUnprojection {
@@ -439,7 +444,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       let fillStyle = 'rgba(235, 248, 255, 0.72)';
       ctx.font = `800 ${Math.round(vp.height * 0.052)}px system-ui, sans-serif`;
       let txt = '';
-      if (fiMode === 'COMBO' && state.snapshot.combo > 0) {
+      if (fiMode === 'COMBO' && state.snapshot.combo >= COMBO_SHOWN_FROM) {
         const isAjPace =
           state.snapshot.lamp === 'AJC' ||
           state.snapshot.lamp === 'AJ' ||
@@ -529,14 +534,14 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
           const isHeld = inProg && (isAutoplay || state.snapshot.holdLoopActive);
           this.groundRibbonBatcher.emitGroundHold(
             chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
-            isHeld, glowPhase, visualMs >= note.msec, zClipMin,
+            isHeld, glowPhase, isHeld, zClipMin,
           );
         } else if (note.noteType === 2) {
           const inProg = visualMs >= note.msec && visualMs <= note.endMsec;
           const isHeld = inProg && (isAutoplay || state.snapshot.slideLoopActive);
           this.groundRibbonBatcher.emitGroundSlide(
             chart, note, visualFrame, visualMs, speedValue, opts.applyOffsetA, opts.applyDcm,
-            isHeld, glowPhase, visualMs >= note.msec, zClipMin,
+            isHeld, glowPhase, isHeld, zClipMin,
           );
         } else if (note.noteType === 9) {
           const railZMax = visualMs >= note.msec ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
@@ -584,7 +589,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         const note = chart.notes[i];
         if (note.noteType === 9) continue;
 
-        const df = getEffectiveDeltaFrame(chart, note.timelineId, visualMs, note.msec, true);
+        const df = getEffectiveDeltaFrame(chart, note.timelineId, visualMs, note.msec);
         const z = calcPosZ(df, speedValue, getDcmMultiplier(chart, visualFrame, df, opts.applyOffsetA, opts.applyDcm));
         const inProgress = (note.noteType === 1 || note.noteType === 2) && visualMs >= note.msec && visualMs <= note.endMsec;
 
@@ -606,7 +611,6 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
             else if (note.noteType === 11) fam = 'ntt_dmg';
             else if (note.noteType === 1) fam = 'ntt_hold';
             else if (note.noteType === 2) fam = 'ntt_slide';
-            else if (note.airType === 5 || note.airType === 8) fam = 'ntt_ahtap';
             drewTex = this.drawTexturedNoteRect(pack, fam, drawLane, drawWidth, zHeadDraw, zMinOff, zMaxOff);
           }
           if (!drewTex) {
@@ -627,7 +631,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
         // Hold / Slide tail cap
         if (note.noteType === 1 || note.noteType === 2) {
-          const dfT = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec, true);
+          const dfT = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec);
           const zT = calcPosZ(dfT, speedValue, getDcmMultiplier(chart, visualFrame, dfT, opts.applyOffsetA, opts.applyDcm));
           if (zT >= SPACE.VISIBILITY_Z_MIN && zT <= singleNoteZMax && (!wallEnabled || zT >= wallZ)) {
             let drewTail = false;
@@ -667,7 +671,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
               const span = Math.max(1, b.resTick - a.resTick);
               const u = Math.max(0, Math.min(1, (rt - a.resTick) / span));
               const tMs = a.msec + (b.msec - a.msec) * u;
-              const tDf = getEffectiveDeltaFrame(chart, a.timelineId, visualMs, tMs, true);
+              const tDf = getEffectiveDeltaFrame(chart, a.timelineId, visualMs, tMs);
               const tz = calcPosZ(tDf, speedValue, getDcmMultiplier(chart, visualFrame, tDf, opts.applyOffsetA, opts.applyDcm));
               if (tz < SPACE.VISIBILITY_Z_MIN || tz > singleNoteZMax || (wallEnabled && tz < wallZ)) continue;
               const lane = a.lane + (b.lane - a.lane) * u;
@@ -684,7 +688,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         }
 
         if (note.airType !== 0) {
-          const dfA = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec, true);
+          const dfA = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec);
           const zA = calcPosZ(dfA, speedValue, getDcmMultiplier(chart, visualFrame, dfA, opts.applyOffsetA, opts.applyDcm));
           if (zA >= SPACE.VISIBILITY_Z_MIN && zA <= singleNoteZMax && (!wallEnabled || zA >= wallZ)) {
             const cx = calcPosXCenter(note.endLane, note.endWidth);
@@ -739,14 +743,14 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
               for (let j = 0; j < note.airHoldNodes.length; j++) {
                 const ahn = note.airHoldNodes[j];
                 if (!ahn.hasAction) continue;
-                const dfAct = getEffectiveDeltaFrame(chart, ahn.timelineId, visualMs, ahn.msec, true);
+                const dfAct = getEffectiveDeltaFrame(chart, ahn.timelineId, visualMs, ahn.msec);
                 const zAct = calcPosZ(dfAct, speedValue, getDcmMultiplier(chart, visualFrame, dfAct, opts.applyOffsetA, opts.applyDcm));
                 if (zAct < SPACE.VISIBILITY_Z_MIN || zAct > singleNoteZMax || (wallEnabled && zAct < wallZ)) continue;
                 this.fillWorldQuad(xL, yBar, zAct + 2.0, xR, yBar, zAct + 2.0, xL, yBar, zAct - 2.0, xR, yBar, zAct - 2.0, css);
               }
             }
             if (note.airEndAction) {
-              const dfE = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.airEndMsec, true);
+              const dfE = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.airEndMsec);
               const zE = calcPosZ(dfE, speedValue, getDcmMultiplier(chart, visualFrame, dfE, opts.applyOffsetA, opts.applyDcm));
               if (zE >= SPACE.VISIBILITY_Z_MIN && zE <= singleNoteZMax && (!wallEnabled || zE >= wallZ)) {
                 this.fillWorldQuad(xL, yBar, zE + 2.0, xR, yBar, zE + 2.0, xL, yBar, zE - 2.0, xR, yBar, zE - 2.0, css);
@@ -766,7 +770,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
             for (let j = 1; j < nodes.length; j++) {
               const asn = nodes[j];
               if (!asn.isRelay) continue;
-              const dfAct = getEffectiveDeltaFrame(chart, asn.timelineId, visualMs, asn.msec, true);
+              const dfAct = getEffectiveDeltaFrame(chart, asn.timelineId, visualMs, asn.msec);
               const zAct = calcPosZ(dfAct, speedValue, getDcmMultiplier(chart, visualFrame, dfAct, opts.applyOffsetA, opts.applyDcm));
               if (zAct < SPACE.VISIBILITY_Z_MIN || zAct > singleNoteZMax || (wallEnabled && zAct < wallZ)) continue;
               const xL = calcPosXEdge(asn.lane);

@@ -266,7 +266,7 @@ export function createCameraMatrices(aspect: number = CAMERA_MOTION_0.aspect): C
   return cam;
 }
 
-export function updateCameraMatrices(cam: CameraMatrices, aspect: number): void {
+export function updateCameraMatrices(cam: CameraMatrices, aspect: number, pixels?: Pick<OpticalViewport, 'width' | 'height'>): void {
   const safeAspect = Number.isFinite(aspect) && aspect > 0.1 ? aspect : CAMERA_MOTION_0.aspect;
   cam.aspect = safeAspect;
   mat4LookAtRH(CAMERA_MOTION_0.eye, CAMERA_MOTION_0.target, CAMERA_MOTION_0.up, cam.view);
@@ -277,8 +277,20 @@ export function updateCameraMatrices(cam: CameraMatrices, aspect: number): void 
     CAMERA_MOTION_0.far,
     cam.proj,
   );
+  if (pixels) offsetHalfPixel(cam.proj, pixels.width, pixels.height);
   mat4Multiply(cam.proj, cam.view, cam.viewProj);
   mat4Invert(cam.viewProj, cam.invViewProj);
+}
+
+/**
+ * Moves a projection half a pixel right and down. Direct3D 9 samples pixels at their corner, so
+ * everything the game draws in 3D sits there, and vertical lines at x = 0 fall on one pixel column.
+ */
+export function offsetHalfPixel(viewProj: Float32Array, width: number, height: number): void {
+  for (let c = 0; c < 16; c += 4) {
+    viewProj[c] += viewProj[c + 3] / width;
+    viewProj[c + 1] -= viewProj[c + 3] / height;
+  }
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { StageGraph, SLOT_TEXELS, stageClipFrame } from '../src/webgl2/stage-graph.js';
+import { StageGraph, SLOT_TEXELS, lightBits, stageClipFrame } from '../src/webgl2/stage-graph.js';
 import { StageSceneRenderer } from '../src/webgl2/stage-scene.js';
 import type { StageSceneAsset, StageSceneMetadata, StageSceneNode } from '../src/types.js';
 
@@ -38,7 +38,7 @@ function createMockGl() {
 function tinyMeta(nodes: StageSceneNode[], over: Partial<StageSceneMetadata> = {}): StageSceneMetadata {
   const eye = nodes.length;
   return {
-    version: 2,
+    version: 7,
     vertexCount: 3,
     indexCount: 3,
     textures: { small: ['a.png'], large: [], images: ['b.png'] },
@@ -46,7 +46,7 @@ function tinyMeta(nodes: StageSceneNode[], over: Partial<StageSceneMetadata> = {
     poses: [{ node: 0 }],
     rigs: [],
     slots: [{ node: 0 }],
-    sprites: [{ node: 0, slot: 0, image: 0, blend: 1, rect: [0, 0, 1920, 1080], front: false }],
+    sprites: [{ node: 0, slot: 0, image: 0, blend: 1, rect: [0, 0, 1920, 1080], uv: [1, 1], bucket: 0 }],
     buckets: [{ blend: 0, twoSided: false, start: 0, count: 3 }],
     camera: { eye, target: eye + 1, fov: 60 },
     ambient: null,
@@ -54,7 +54,7 @@ function tinyMeta(nodes: StageSceneNode[], over: Partial<StageSceneMetadata> = {
     rims: [],
     fog: null,
     filter: [1, 0, 1, 1, 1],
-    bloom: [0.6, 1.5],
+    bloom: { range: 0.6, intensity: 1.5, last: true, star: { angle: 45, range: 1, intensity: 1, length: 1, sigma: 1.8 } },
     ...over,
   };
 }
@@ -64,15 +64,34 @@ function tinyScene(over: Partial<StageSceneMetadata> = {}): StageSceneAsset {
   return { meta, bin: new ArrayBuffer(3 * 52 + 12), textures: { small: [{} as never], large: [], images: [{} as never] } };
 }
 
+describe('light groups', () => {
+  const node: StageSceneNode = { parent: -1, color: [1, 1, 1, 1] };
+  const fog = { node: 0, params: [500, 1000, 0.2, 0.8], mode: 1 };
+  const rims = [{ node: 0, power: 20, intensity: 0.1 }];
+
+  it('gives each group only the lights whose mask names it (stage 000500)', () => {
+    const masks = { ambient: 0x3ff, lights: [0x87], rims: [0x8a], points: [], fog: 0x84 };
+    const meta = tinyMeta([node], { ambient: 0, lights: [0], rims, fog, masks });
+    expect(lightBits(meta, 0)).toBe(256 | 1);
+    expect(lightBits(meta, 1)).toBe(256 | 1 | 16);
+    expect(lightBits(meta, 2)).toBe(256 | 1 | 512);
+  });
+
+  it('lets every light reach everything without masks, and leaves models without light white', () => {
+    expect(lightBits(tinyMeta([node], { lights: [0], rims, fog }), 0)).toBe(1 | 16 | 512);
+    expect(lightBits(tinyMeta([node], { fog }), 3)).toBe(512 | 1024);
+  });
+});
+
 describe('StageSceneRenderer: live 3D stage draw path', () => {
   it('uploads once per stage and allocates nothing while drawing', () => {
     const { gl, counts } = createMockGl();
     const renderer = new StageSceneRenderer(gl);
-    renderer.resize(64, 36);
+    renderer.resize(64, 36, 4);
     renderer.setScene(tinyScene());
     expect(renderer.hasScene()).toBe(true);
     expect(renderer.draw(1000, 16 / 9)).toBe(2); // one bucket, one sprite
-    expect(renderer.applyFilter(null)).toBe(2); // glow, colour filter
+    expect(renderer.applyFilter(null)).toBe(4); // three glow passes, colour filter
     const { createTexture, bufferData, texStorage2D, texStorage3D, createFramebuffer } = counts;
     expect(renderer.draw(1250, 16 / 9)).toBe(2);
     renderer.applyFilter(null);
@@ -82,17 +101,122 @@ describe('StageSceneRenderer: live 3D stage draw path', () => {
     expect(renderer.draw(1500, 16 / 9)).toBe(0);
     expect(renderer.applyFilter(null)).toBe(0);
     renderer.dispose();
-    expect(counts.deleteProgram).toBe(4);
-    expect(counts.deleteFramebuffer).toBe(2);
+    expect(counts.deleteProgram).toBe(6);
+    expect(counts.deleteFramebuffer).toBe(5);
   });
 
-  it('skips the glow pass when no 8-bit colour can reach the threshold', () => {
+  it('limits array mip chains by source and restores full chains for old scenes', () => {
+    const { gl } = createMockGl();
+    const levels: number[] = [];
+    gl.texStorage3D = (_, count) => { levels.push(count); };
+    const renderer = new StageSceneRenderer(gl);
+    const scene = tinyScene({
+      sampling: {
+        1: { width: 128, height: 64, levels: 1, lodBias: 0, wrapU: 0, wrapV: 0 },
+        128: { width: 512, height: 512, levels: 3, lodBias: -1, wrapU: 0, wrapV: 0 },
+      },
+    });
+    scene.textures.small.push({} as never);
+    scene.textures.large.push({} as never);
+    renderer.setScene(scene);
+    expect(levels).toEqual([1, 3, 1]);
+    renderer.setScene({ ...scene, meta: { ...scene.meta, sampling: undefined } });
+    expect(levels.slice(3)).toEqual([9, 11, 1]);
+    renderer.dispose();
+  });
+
+  it('shares a draw call between pictures of one image and leaves hidden ones out', () => {
+    const { gl, counts } = createMockGl();
+    const renderer = new StageSceneRenderer(gl);
+    renderer.resize(64, 36, 0);
+    const picture = { node: 0, slot: 0, image: 0, blend: 1, rect: [0, 0, 100, 100], uv: [1, 1], bucket: 1 };
+    const sprites = [...Array.from({ length: 20 }, () => picture), { ...picture, rect: [1920, 0, 100, 100] }, { ...picture, blend: 2 }];
+    renderer.setScene(tinyScene({ sprites }));
+    expect(renderer.draw(0, 16 / 9)).toBe(4); // one bucket, 16 + 4 pictures, one additive picture
+    expect(counts.drawArraysInstanced).toBe(3);
+  });
+
+  it('keeps native image sizes and picture order across hidden layers', () => {
+    const { gl, counts } = createMockGl();
+    const renderer = new StageSceneRenderer(gl);
+    const picture = { node: 0, slot: 0, image: 0, blend: 1, rect: [0, 0, 100, 100], uv: [1, 1], bucket: 0 };
+    const scene = tinyScene({ buckets: [], sprites: [
+      picture, { ...picture, image: 1, rect: [1920, 0, 100, 100] }, { ...picture, image: 2 },
+      picture, { ...picture, image: 1 }, { ...picture, image: 2 }, { ...picture, blend: 2 },
+    ] });
+    scene.textures.images = [512, 256, 512].map((width) => ({ width, height: 512 } as ImageBitmap));
+    const layers: number[] = [];
+    gl.uniform1iv = (_, data) => { layers.push(...Array.from(data).slice(0, 3)); };
+    renderer.setScene(scene);
+    expect(renderer.draw(0, 16 / 9)).toBe(4);
+    expect(counts.drawArraysInstanced).toBe(4);
+    expect(layers.slice(0, 3)).toEqual([0, 1, 0]);
+    renderer.dispose();
+    expect(counts.deleteTexture).toBe(counts.createTexture);
+  });
+
+  it('makes the glow in three passes before the colour filter', () => {
     const renderer = new StageSceneRenderer(createMockGl().gl);
-    renderer.resize(64, 36);
-    for (const bloom of [[1, 1], null] as const) {
-      renderer.setScene(tinyScene({ bloom: bloom as [number, number] | null }));
-      expect(renderer.applyFilter(null)).toBe(1);
-    }
+    renderer.resize(64, 36, 0);
+    renderer.setScene(tinyScene());
+    expect(renderer.applyFilter(null)).toBe(4);
+    renderer.setScene(tinyScene({ bloom: null }));
+    expect(renderer.applyFilter(null)).toBe(1);
+  });
+
+  it('draws neighbouring emitters of one look together and hidden ones not at all', () => {
+    const { gl, counts } = createMockGl();
+    const renderer = new StageSceneRenderer(gl);
+    renderer.resize(64, 36, 0);
+    const emitter = { kind: 106, blend: 4, baseColor: [255, 255, 255, 255], shape: 1, dimensions: [1, 1, 1], alpha: [255, 255], uvMode: 0, reverseLayer: false } as const;
+    const place = { image: 0, blend: 2, rect: [0, 0, 0, 0], uv: [1, 1], bucket: 0, emitter: { ...emitter, baseColor: [], dimensions: [1, 1, 1], alpha: [255, 255] } };
+    const nodes = [{ parent: -1, color: [1, 1, 1, 1] }, { parent: -1, color: [1, 1, 1, 0] }];
+    const meta = tinyMeta(nodes, { buckets: [], slots: [{ node: 0 }, { node: 1 }], sprites: [{ ...place, node: 0, slot: 0 }, { ...place, node: 0, slot: 0 }] });
+    const files = { bin: new ArrayBuffer(3 * 52 + 12), textures: { small: [{} as never], large: [], images: [{} as never] } };
+    renderer.setScene({ meta, ...files });
+    expect(renderer.draw(0, 16 / 9)).toBe(1);
+    const buffers = counts.bufferData;
+    expect(renderer.draw(16, 16 / 9)).toBe(1);
+    expect(counts.bufferData).toBe(buffers);
+    renderer.setScene({ meta: { ...meta, sprites: [{ ...place, node: 1, slot: 1 }] }, ...files });
+    expect(renderer.draw(0, 16 / 9)).toBe(0);
+  });
+
+  it('batches adjacent emitter cells with distinct UV tracks and layers in vertex order', () => {
+    const { gl } = createMockGl();
+    const renderer = new StageSceneRenderer(gl);
+    const emitter = { kind: 106 as const, blend: 4, baseColor: [], shape: 1, dimensions: [1, 1, 1], alpha: [255, 255], uvMode: 0, reverseLayer: false };
+    const place = { node: 0, slot: 0, image: 0, blend: 2, rect: [], uv: [1, 1], bucket: 0, emitter };
+    const scene = tinyScene({
+      buckets: [],
+      slots: [{ node: 0 }, { node: 0, uv: [{ s: -1, k: 1, v: [0.25, 0.5] }] }],
+      sprites: [{ ...place, blend: 1 }, place, { ...place, slot: 1, image: 1, uv: [0.5, 1] }],
+    });
+    scene.textures.images = [0, 1].map(() => ({ width: 512, height: 512 } as ImageBitmap));
+    const draws: number[][] = [];
+    let cells: number[] = [], ranges: number[] = [];
+    gl.uniform2iv = (_, data) => { ranges = Array.from(data).slice(0, 4); };
+    gl.uniform4fv = (_, data) => { cells = Array.from(data).slice(0, 8); };
+    gl.drawArrays = (_, first, count) => { draws.push([first, count]); };
+    renderer.setScene(scene);
+    expect(renderer.draw(0, 16 / 9)).toBe(2);
+    expect(draws).toEqual([[0, 36], [36, 72]]);
+    expect(ranges).toEqual([72, 0, 108, 1]);
+    expect(cells).toEqual([1, 1, 0, 0, 0.5, 1, 0.25, 0.5]);
+    renderer.dispose();
+  });
+
+  it('hands stages with a tone curve to their own five passes', () => {
+    const renderer = new StageSceneRenderer(createMockGl().gl);
+    renderer.resize(64, 36, 0);
+    const tonemap = {
+      bloomRetinaRatio: 0.1, bloomRange: 0.2, bloomLevelRange: 0, bloomIntensity: 0.7, bloomOffset: 0.1,
+      starCount: 1, starAngle: 45, starLength: 0.35, starRetinaRatio: 0.1, starRange: 0.01, starIntensity: 0.5, starOffset: 0,
+      toneRetinaRatio: 0.5, toneRetinaSpeed: 0.2, toneMiddleGray: 0.5, curve: [0.22, 0.3, 0.1, 0.2, 0.01, 0.3, 11.2],
+    };
+    renderer.setScene(tinyScene({ bloom: null, tonemap }));
+    renderer.draw(0, 16 / 9);
+    expect(renderer.applyFilter(null)).toBe(5);
   });
 });
 
@@ -113,12 +237,37 @@ describe('StageGraph', () => {
     expect(at(graph, 1)).toEqual([10, 0, 60]);
   });
 
+  it('tells where a node was at another frame without moving the current one', () => {
+    const nodes: StageSceneNode[] = [
+      { parent: -1, color: [1, 1, 1, 1], ops: [{ s: -1, k: 1, p: 1, v: [0, 0, 3, 0, 0, 0] }] },
+      { parent: -1, color: [1, 1, 1, 1], ops: [{ s: -1, k: 1, p: 0, v: [0, 1, 0, 0, 0, 0] }] },
+      { parent: 0, follow: 1, turns: false, color: [1, 1, 1, 1], ops: [{ s: -1, k: 0, p: 0, v: [2, 0, 0] }] },
+    ];
+    const graph = new StageGraph(tinyMeta(nodes));
+    const past = new StageGraph(tinyMeta(nodes));
+    graph.evaluate(50);
+    const now = at(graph, 2);
+    past.evaluate(20);
+    const out = new Float64Array(24);
+    graph.worldAt(graph.ancestry(2), 20, out, 12);
+    expect(Array.from(out.subarray(12))).toEqual(Array.from(past.world.subarray(24, 36)));
+    expect(at(graph, 2)).toEqual(now);
+  });
+
   it('swings between two ends on a cosine', () => {
     const graph = new StageGraph(tinyMeta([{ parent: -1, color: [1, 1, 1, 1], ops: [{ s: -1, k: 2, p: 0, v: [4, 0, 0, -2, 0, 0], period: 120 }] }]));
     for (const [frame, x] of [[0, 4], [30, 1], [60, -2], [120, 4]]) {
       graph.evaluate(frame);
       expect(at(graph, 0)[0]).toBeCloseTo(x, 9);
     }
+  });
+
+  it('rounds the mode-5 wave in float32 before truncating each masked byte', () => {
+    const track = { s: -1, mask: 1, keys: [1, 1, 1, 1, 0, 300], pulseFrom: [114 / 255, 0, 0, 0] };
+    const graph = new StageGraph(tinyMeta([{ parent: -1, color: [0, 1, 1, 1], colors: [track] }]));
+    expect(graph.color(0, 113.78125)[0]).toBe(233 / 255);
+    expect(graph.color(0, 263.78125)[0]).toBe(135 / 255);
+    expect(graph.color(0, 225)[1]).toBe(1);
   });
 
   it('fades every colour key from the previous one and repeats from the last', () => {
@@ -128,6 +277,34 @@ describe('StageGraph', () => {
     expect(graph.color(0, 150)[3]).toBeCloseTo(0.5, 9);
     expect(graph.color(0, 250)[3]).toBeCloseTo(0.5, 9);
     expect(graph.color(0, 300)[3]).toBeCloseTo(0, 9);
+  });
+
+  it('repeats goals and carries nodes along with the one they follow', () => {
+    const graph = new StageGraph(tinyMeta([
+      { parent: -1, color: [1, 1, 1, 1], ops: [
+        { s: -1, k: 3, p: 0, v: [0, 0, 0, 0, 0, 1, 100, 0, 0, 100, 0, 1], loop: true },
+        { s: -1, k: 0, p: 1, v: [0, 0, 90] },
+      ] },
+      { parent: -1, color: [1, 1, 1, 1], follow: 0, ops: [{ s: -1, k: 0, p: 0, v: [5, 0, 0] }] },
+      { parent: -1, color: [1, 1, 1, 1], follow: 0, turns: true, ops: [{ s: -1, k: 0, p: 0, v: [5, 0, 0] }] },
+    ]));
+    graph.evaluate(130);
+    expect(at(graph, 0)[0]).toBeCloseTo(30, 9);
+    expect(at(graph, 1)[0]).toBeCloseTo(35, 9);
+    expect(at(graph, 2)[0]).toBeCloseTo(30, 9);
+    expect(at(graph, 2)[1]).toBeCloseTo(5, 9);
+  });
+
+  it('plays the cells of a sheet from the first to the last', () => {
+    const graph = new StageGraph(tinyMeta(
+      [{ parent: -1, color: [1, 1, 1, 1] }],
+      { slots: [{ node: 0, uv: [{ s: -1, k: 0, v: [4, 2, 10, 5, 6] }] }] },
+    ));
+    const o = graph.slotBase * 4;
+    for (const [frame, u] of [[0, 0.25], [10, 0.5], [20, 0.25]]) {
+      graph.evaluate(frame);
+      expect([...graph.data.slice(o + 4, o + 6)]).toEqual([u, 0.5]);
+    }
   });
 
   it('holds, loops and reverses clips', () => {
@@ -145,7 +322,7 @@ describe('StageGraph', () => {
     ));
     graph.evaluate(125);
     const o = graph.slotBase * 4;
-    expect(SLOT_TEXELS).toBe(2);
+    expect(SLOT_TEXELS).toBe(8);
     expect([...graph.data.slice(o, o + 8)].map((x) => +x.toFixed(5))).toEqual([0.5, 1, 1, 0.25, 0.25, 0, 0, 0.5]);
   });
 });

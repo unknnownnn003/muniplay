@@ -81,6 +81,7 @@ function loadMockAssetPack(): GameAssetPack {
       },
     },
     stageImages: {},
+    stageScenes: {},
     officialCharts: [],
   };
 }
@@ -237,6 +238,25 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       else expect(batcher.quadCount).toBeGreaterThan(0);
     }
 
+    for (const [combo, shown] of [[4, false], [5, true]] as const) {
+      batcher.reset();
+      batcher.emitArcadeFieldInfo(pack, 'COMBO', { ...snap, combo }, 125, 120);
+      expect(batcher.quadCount > 0).toBe(shown);
+    }
+
+    // The Mine passes JHV to the common text path with no timing side.
+    batcher.ingestJudges([{
+      tickId: 10, noteId: 10, category: 'MINE', grade: GRADE_JHV, timingSide: 'NONE',
+      deltaFrame: 0, frame: 100, lane: 4, width: 2, height: 0,
+    }], 1000, { ...DEFAULT_PLAY_OPTIONS, judgePosIndex: 0 });
+    for (const judgeDisplayMode of ['ALL', 'NO_JHV', 'ERROR_ONLY', 'OFF'] as const) {
+      batcher.reset();
+      batcher.emitArcadeJudgePopups(pack, 1100, { ...DEFAULT_PLAY_OPTIONS, judgeDisplayMode, judgePosIndex: 0 });
+      expect(batcher.quadCount).toBe(judgeDisplayMode === 'ALL' ? 1 : 0);
+      if (judgeDisplayMode === 'ALL') expect(batcher.vertices[2]).toBe(-105);
+    }
+    batcher.clearPopups();
+
     // Arcade judge popups: rainbow JHV (suppressing FAST), ground JUS_LATE, and bracketed AIR
     batcher.ingestJudges(
       [
@@ -343,6 +363,13 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       FRAMEBUFFER: 36160,
       getContextAttributes: () => ({ antialias: false, alpha: true }),
       getParameter: () => 0,
+      getExtension: () => null,
+      getInternalformatParameter: () => null,
+      createRenderbuffer: () => ({}),
+      bindRenderbuffer: noop,
+      renderbufferStorageMultisample: noop,
+      framebufferRenderbuffer: noop,
+      deleteRenderbuffer: noop,
       createShader: () => ({}),
       shaderSource: noop,
       compileShader: noop,
@@ -377,6 +404,8 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       deleteTexture: noop,
       activeTexture: noop,
       bindTexture: noop,
+      createSampler: () => ({}),
+      samplerParameteri: noop, bindSampler: noop, deleteSampler: noop,
       texParameteri: noop,
       texImage2D: noop,
       texImage3D: noop,
@@ -396,6 +425,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       viewport: noop,
       scissor: noop,
       clearColor: noop,
+      colorMask: noop,
       clear: noop,
       useProgram: noop,
       uniform1i: noop,

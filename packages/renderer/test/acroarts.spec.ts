@@ -148,6 +148,17 @@ describe('acroarts effect runtime', () => {
     expect(pool.instanceData[7]).toBe(1);
   });
 
+  it('addresses native flipbook frames by layer across repeated and blank frames', () => {
+    const sheet = { file: '', firstLayer: 12, width: 512, height: 1024, cols: 1, sequence: [1, 1, -1, 0], worldSize: 20, yOffset: 4 };
+    const pool = new FlipbookPool([sheet]);
+    pool.spawn(0, 0, 1, 2, -65, true);
+    expect(pool.update(1)).toBe(1);
+    expect(Array.from(pool.instanceData.slice(4, 8))).toEqual([13, 0, 0, 1]);
+    expect(pool.update(2)).toBe(0);
+    expect(pool.update(3)).toBe(1);
+    expect(pool.instanceData[4]).toBe(12);
+  });
+
   it('keeps endless stage emitters populated, projected and within their budget', () => {
     const projection = [1, 0, 0, 0, 0, 2, 0, 0, 0, 0, -1, -1, 0, 0, -1, 0];
     const make = (data: EffectEmitterData, z: number) =>
@@ -169,6 +180,16 @@ describe('acroarts effect runtime', () => {
     expect(out[3]).toBeCloseTo(0.2, 5);
     expect(out[5]).toBe(1);
     expect(out[15]).toBeCloseTo(0.5, 5);
+
+    const count = make(emitter({ life: 60, cells: [3, 3, 9, 1e5, 1] }), -10).pack(0, out);
+    const cells = new Set<string>();
+    for (let p = 0; p < count; p++) {
+      const [u0, v0, u1, v1] = out.subarray(p * STAGE_PARTICLE_FLOATS + 8, p * STAGE_PARTICLE_FLOATS + 12);
+      expect(u1 - u0).toBeCloseTo(1 / 3, 5);
+      expect(v1 - v0).toBeCloseTo(1 / 3, 5);
+      cells.add(`${Math.round(u0 * 3)},${Math.round(v0 * 3)}`);
+    }
+    expect(cells.size).toBeGreaterThan(4); // each particle picks its own cell of the sheet
 
     expect(make(emitter(), 10).pack(0, out)).toBe(0); // behind the camera
     const dense = make(emitter({ interval: 1, count: 120, life: 60, max: 10000 }), -10).pack(1, out);

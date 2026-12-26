@@ -1,4 +1,4 @@
-import { GAUGE_BOX_CUMULATIVE, type SimulationSnapshot } from '@muniplay/core';
+import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, type SimulationSnapshot } from '@muniplay/core';
 import type { GameAssetPack } from '../types.js';
 import { HudBitmapFont, HudTextField, createSurface } from './bitmap-font.js';
 import { createHudClips, type HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
@@ -266,9 +266,8 @@ function sway(frame: number, k1: number, v1: number, k2: number, v2: number, per
 }
 
 /**
- * Picks the gauge quota the arcade shows for a chart. `Gauge.xml` defines sets 31 (2 boxes to
- * clear) and 32 (3 boxes), each with 9 boxes up to EXPERT and 10 from MASTER. Footage shows set 32
- * up to level 12+ and set 31 from 13+.
+ * Legacy approximation for snapshots that predate gaugeSpec. Current runs get their
+ * quota from the map area's gauge set and chart difficulty.
  */
 export function resolveGaugeSpec(difficultyId: number, level: number): GaugeSpec {
   const master = difficultyId >= 3;
@@ -314,8 +313,7 @@ export function computeGaugeVisualStateFromPoints(
   out: ClearGaugeVisualState,
 ): ClearGaugeVisualState {
   const p = !Number.isFinite(points) || points <= 0 ? 0 : points;
-  let filled = 0;
-  while (filled < spec.max && p >= GAUGE_BOX_CUMULATIVE[filled + 1]) filled++;
+  const filled = Math.min(gaugeStockBoxes(p), Math.floor(spec.max));
   let frac = 0;
   if (filled < spec.max) {
     const base = GAUGE_BOX_CUMULATIVE[filled];
@@ -338,7 +336,9 @@ function resolveSnapshotGaugeState(
   out: ClearGaugeVisualState,
 ): ClearGaugeVisualState {
   if (typeof snapshot.gaugePoints === 'number' && Number.isFinite(snapshot.gaugePoints)) {
-    return computeGaugeVisualStateFromPoints(snapshot.gaugePoints, snapshot.cleared, spec, out);
+    computeGaugeVisualStateFromPoints(snapshot.gaugePoints, snapshot.cleared, spec, out);
+    if (snapshot.gaugeSpec) out.isCleared = snapshot.cleared;
+    return out;
   }
   return computeGaugeState(snapshot.gauge, snapshot.cleared, spec, out);
 }
@@ -444,6 +444,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   /** Tinted copies of the judge / stock digit strips, built once per asset pack. */
   private judgeDigits: Array<CanvasImageSource | null> = [];
   private stockDigits: Array<CanvasImageSource | null> = [];
+  private gaugeGlow: CanvasImageSource | null = null;
   private ratingStrip: CanvasImageSource | null = null;
   private ratingStripTint: string | null = null;
 
@@ -597,6 +598,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       if (data) this.fonts[size] = new HudBitmapFont(data);
     }
     const playing00 = this.assetPack?.hudTextures.playing_00;
+    // C_gauge_eff_00 has ARGB (255, 255, 255, 93). The last channel tints blue.
+    this.gaugeGlow = playing00 ? tintedCopy(playing00, 1592, 45, 82, 4, '#ffff5d') : null;
     this.judgeDigits = JUDGE_COUNTER_COLORS.map((c) =>
       playing00 ? tintedCopy(playing00, 1187, 41, 138, 14, c) : null,
     );
@@ -701,7 +704,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     const params = this.clipParams;
     params.difficulty = resolveDifficultyIndex(song.difficultyId, song.difficultyName);
     params.track = song.trackNumber ?? 1;
-    params.norm = resolveGaugeSpec(song.difficultyId, song.level).norm;
+    params.norm = state.snapshot.gaugeSpec?.norm ?? resolveGaugeSpec(song.difficultyId, song.level).norm;
     this.avatarState = state;
     if (banner >= 0) {
       const clip = allJustice ? this.clips.allJustice : this.clips.fullCombo;
@@ -750,18 +753,22 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
     // Gauge bar, drawn before the theme frame so that it shows through its cut-out. The fill
     // texture is anchored to the leading edge.
-    const spec = resolveGaugeSpec(song.difficultyId, song.level);
+    const spec = snapshot.gaugeSpec ?? resolveGaugeSpec(song.difficultyId, song.level);
     const gauge = resolveSnapshotGaugeState(snapshot, spec, this.gaugeScratch);
     ctx.fillStyle = '#1e1e1e';
     ctx.fillRect(660, 60, 600, 80);
     const fillW = 544 * gauge.cellFrac;
     if (fillW >= 0.5) {
       ctx.drawImage(playing00, 1734 - fillW, gauge.isCleared ? 293 : 231, fillW, 58, 689, 70, fillW, 58);
-      const glowW = Math.min(83, fillW);
+    }
+    if (fillW > 0) {
+      // A_gauge_up, tracks 0 and 6. The 83px glow expands to full size at key 147.
+      const f = gauge.cellFrac * 1000;
+      const glowW = 83 * Math.min(1, f / 147);
+      const glowX = 982 + (f < 147 ? -293 - 3 * f / 147 : -296 + 464 * (f - 147) / 853);
       ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = 0.36;
-      ctx.drawImage(playing00, 1592, 45, 82, 4, 689 + fillW - glowW, 70, glowW, 58);
-      ctx.globalAlpha = 1;
+      if (this.gaugeGlow) ctx.drawImage(this.gaugeGlow, glowX, 70, glowW, 58);
+      else ctx.drawImage(playing00, 1592, 45, 82, 4, glowX, 70, glowW, 58);
       ctx.globalCompositeOperation = 'source-over';
     }
 
@@ -891,20 +898,24 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       this.drawMarquee(ctx, this.trophyText, 152, 40, 392, 73, 0.7, 32, true, curMs);
     }
 
-    // Player name: full-width glyphs, squeezed from eight characters on so that the guest name fits
+    // T_player_name shows eight full-width cells in the 226 px guest field (32 pt).
+    // The observed guest string continues beyond the right clip. Keep custom names unchanged.
     const name = profile?.playerName ?? GUEST_NAME;
+    const guest = name === GUEST_NAME;
     if (name !== this.playerName) {
       this.playerName = name;
       this.playerNameWide = toFullWidth(name);
       const n = this.playerNameWide.length;
       this.playerNameSpacing = n >= 8 ? Math.max(-8, Math.min(-4, Math.floor(224 / n) - 32)) : -1;
     }
-    this.nameText.set(ctx, this.playerNameWide, this.fonts[32], this.playerNameSpacing);
+    this.nameText.set(ctx, this.playerNameWide, this.fonts[32], guest ? 0 : this.playerNameSpacing);
     ctx.save();
     ctx.beginPath();
     ctx.rect(229, 90, 226, 50);
     ctx.clip();
-    this.nameText.draw(ctx, 232, 129);
+    ctx.translate(232, 129);
+    if (guest && this.fonts[32]) ctx.scale(226 / (8 * 32), 1);
+    this.nameText.draw(ctx, 0, 0);
     ctx.restore();
 
     if (tex.common_01) ctx.drawImage(tex.common_01, 384, 75, 88, 88, 465, 84, 88, 88);
@@ -1296,7 +1307,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.strokeRect(579.5, 37.5, 761, 137);
 
     // Recessed gauge cavity
-    const gaugeSpec = resolveGaugeSpec(song.difficultyId, song.level);
+    const gaugeSpec = snapshot.gaugeSpec ?? resolveGaugeSpec(song.difficultyId, song.level);
     const gaugeState = resolveSnapshotGaugeState(snapshot, gaugeSpec, this.gaugeScratch);
     ctx.fillStyle = '#141923';
     ctx.fillRect(688, 70, 544, 58);
@@ -1354,7 +1365,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
 
     // Dual-height stock boxes
-    for (let i = 0; i < gaugeSpec.max; i++) {
+    for (let i = 0; i < Math.min(TOTAL_GAUGE_STOCK_BOXES, gaugeSpec.max); i++) {
       const cx = 741 + 37 * i;
       const isClearBox = i >= gaugeSpec.norm - 1;
       const bh = isClearBox ? 32 : 22;

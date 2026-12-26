@@ -318,6 +318,33 @@ describe('ArcadeHudRenderer: gauge box math, marquee scroll & difficulty/avatar 
 });
 
 describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-alloc rendering', () => {
+  it('masks zero counts including their labels and combines JHV and JCR before drawing', () => {
+    const mock = createMockCanvas2D(1920, 1080);
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    const covers: number[][] = [];
+    mock.ctx.fillRect = (x, y, w, h) => {
+      if (y === 13 && h === 14) covers.push([x, w]);
+    };
+    const counts = { jhv: 0, jcr: 0, jus: 0, atk: 0, mis: 0, fast: 0, late: 0 };
+    const snapshot = createBaseSnapshot({ counts, gaugePoints: 0 });
+    const state = createBaseFrameState({ snapshot });
+    hud.render(state);
+    expect(covers).toEqual([[580, 250], [845, 150], [1017, 150], [1190, 150]]);
+    expect(mock.drawCalls.some(c => c.img === tags.playing_00 && c.args[1] === 231)).toBe(false);
+    covers.length = 0;
+    counts.jhv = 1;
+    counts.jcr = 2;
+    hud.render(state);
+    expect(covers).toEqual([[845, 150], [1017, 150], [1190, 150]]);
+    covers.length = 0;
+    counts.jhv = counts.jcr = 0;
+    counts.mis = 1;
+    hud.render(state);
+    expect(covers).toEqual([[580, 250], [845, 150], [1017, 150]]);
+    hud.dispose();
+  });
+
   it('defaults visible = true when assetPack is set, hides when null unless explicitly enabled, and clears on hide', () => {
     const mock = createMockCanvas2D(1280, 720);
     const { pack } = createMockAssetPack();
@@ -356,6 +383,24 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
     expect(mock.fillTexts.some((t) => t.text === 'MASTER')).toBe(true);
     expect(mock.fillTexts.some((t) => t.text === 'CREDIT(S) : 0')).toBe(true);
 
+    hud.dispose();
+  });
+
+  it('uses the map quota for the CLEAR flag, locks and banner at identical level and points', () => {
+    const mock = createMockCanvas2D(1920, 1080);
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    for (const [norm, max] of [[2, 10], [3, 10], [4, 12]]) {
+      mock.resetCounts();
+      const snapshot = createBaseSnapshot({
+        gaugeSpec: { norm, max }, gaugePoints: 24_000, cleared: norm === 2,
+      });
+      hud.render(createBaseFrameState({ snapshot }));
+      const calls = mock.drawCalls.filter(c => c.img === tags.playing_00);
+      expect(calls.filter(c => c.args[0] === 1446 && c.args[1] === 179)).toHaveLength(12 - max);
+      expect(calls.find(c => c.args[0] === 1377 && c.args[1] === 157)?.args[4]).toBe(724.5 + 37 * (norm - 1));
+      expect(calls.filter(c => c.args[0] >= 1682 && c.args[1] === 2)).toHaveLength(norm === 2 ? 5 : 0);
+    }
     hud.dispose();
   });
 
@@ -488,6 +533,22 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
       expect(mock.fillTexts.some((t) => t.text === text)).toBe(false);
     }
 
+    hud.dispose();
+  });
+
+  it('samples A_gauge_up at zero, the scale key and the middle of its position ramp', () => {
+    const mock = createMockCanvas2D(1920, 1080);
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    const glow = (f: number) => {
+      mock.resetCounts();
+      hud.render(createBaseFrameState({ snapshot: createBaseSnapshot({ gaugePoints: f * 12 }) }));
+      return mock.drawCalls.find(c => c.img === tags.playing_00 && c.args[0] === 1592)?.args;
+    };
+    expect(glow(0)).toBeUndefined();
+    expect(glow(73.5)?.slice(4)).toEqual([687.5, 70, 41.5, 58]);
+    expect(glow(147)?.slice(4)).toEqual([686, 70, 83, 58]);
+    expect(glow(573.5)?.slice(4)).toEqual([918, 70, 83, 58]);
     hud.dispose();
   });
 

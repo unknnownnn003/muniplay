@@ -307,6 +307,8 @@ const FIELD_LABEL_Z = -165.5;
 const COMBO_DIGIT_Z = -136.5;
 const NUMBER_ROW_Z = -131.5;
 const NUMBER_ROW_STEP = 8.4;
+/** The field shows no combo below this count. */
+export const COMBO_SHOWN_FROM = 5;
 /** Centre of the ones digit and digit spacing for 1..5 combo digits. */
 const COMBO_ONES_X = [0, 9, 17, 24, 30];
 const COMBO_STEP = [18, 18, 17, 16, 15];
@@ -351,9 +353,9 @@ function judgeTextAlpha(age: number): number {
   return Math.max(0, (25 - age) / 5);
 }
 
-/** Height of an Air judgement text, `CHU_EF_Tap_textAirAction`. */
+/** Height of an Air judgement text, `CHU_EF_Tap_textAirAction`: it rises, rests, and rises again from frame 24. */
 function airTextY(age: number): number {
-  return 7 + 6 * Math.pow(Math.min(1, age / 8), 0.4) + 6 * Math.pow(Math.min(1, Math.max(0, age - 8) / 10), 0.4);
+  return 7 + 6 * Math.pow(Math.min(1, age / 8), 0.4) + 6 * Math.pow(Math.min(1, Math.max(0, age - 24) / 10), 0.4);
 }
 
 function airTextAlpha(age: number): number {
@@ -404,6 +406,21 @@ const JUDGE_SPRITES: Readonly<Record<JudgePopupDecision['mainKey'], Partial<Reco
     FAST: judgeSprite(5.46, 1.88, -1.85, 0.238, 0.477, 0.596, 0.68),
     LATE: judgeSprite(5.46, 1.88, -1.85, 0, 0.238, 0.596, 0.68),
   },
+};
+/** Text scale, text offset, badge scale and badge offset of each `CHU_EF_Tap_textAirAction` variant. */
+interface AirTextLayout {
+  scale: number;
+  offsetY: number;
+  sideOffsetY: number;
+  badgeScale: number;
+  badgeOffsetY: number;
+}
+const AIR_TEXT_LAYOUTS: Readonly<Record<JudgePopupDecision['mainKey'], AirTextLayout>> = {
+  CRITICAL: { scale: 0.8, offsetY: 0, sideOffsetY: -0.4, badgeScale: 0.9, badgeOffsetY: 2.2 },
+  JUSTICE: { scale: 0.8, offsetY: 0.5, sideOffsetY: 0, badgeScale: 0.9, badgeOffsetY: 2.2 },
+  ATTACK: { scale: 1, offsetY: 0.445, sideOffsetY: -0.1, badgeScale: 0.9, badgeOffsetY: 2.2 },
+  MISS: { scale: 1, offsetY: 0.35, sideOffsetY: 0.35, badgeScale: 0.7, badgeOffsetY: 1.7 },
+  '': { scale: 1.25, offsetY: 0.437, sideOffsetY: 0.437, badgeScale: 0.9, badgeOffsetY: 2.2 },
 };
 const HEAVEN_SPRITE = judgeSprite(12, 3.537, 0.06, 0, 1, 0.02, 0.96);
 const AIR_BADGES: Readonly<Record<JudgePopupDecision['mainKey'], JudgeSprite | null>> = {
@@ -705,7 +722,7 @@ export class GlyphQuadBatcher {
     const valueZ = -195.0;
 
     if (mode === 'COMBO') {
-      if (snapshot.combo <= 0) return;
+      if (snapshot.combo < COMBO_SHOWN_FROM) return;
       // Live mid-song pace coloring: luminous gold on AJ/AJC pace, cyan on FC pace, white otherwise
       let r = 0.92, g = 0.97, b = 1.0;
       const isAjPace =
@@ -998,7 +1015,7 @@ export class GlyphQuadBatcher {
     const { combo_digits: comboDigits, white_digits: white, red_digits: red, comma } = glyphs;
 
     if (mode === 'COMBO') {
-      if (snapshot.combo <= 0) return;
+      if (snapshot.combo < COMBO_SHOWN_FROM) return;
       this.emitTrackSprite(glyphs.combo_text, 0, FIELD_LABEL_Z, 37, 17);
       const count = this.splitDigits(snapshot.combo, 1);
       const layout = Math.min(count, COMBO_ONES_X.length) - 1;
@@ -1066,7 +1083,7 @@ export class GlyphQuadBatcher {
       sheet.u0 + sprite.u1 * du,
       sheet.v0 + sprite.v1 * dv,
       cx,
-      cy + sprite.offsetY * scale,
+      cy,
       cz,
       sprite.w * scale,
       sprite.h * scale,
@@ -1101,19 +1118,23 @@ export class GlyphQuadBatcher {
       const side = dec.showSub ? dec.subKey : '';
       const alpha = isAir ? airTextAlpha(age) : judgeTextAlpha(age);
       const y = isAir ? airTextY(age) : judgeTextY(age);
-      const scale = isAir ? 0.8 : 1;
+      const air = isAir ? AIR_TEXT_LAYOUTS[dec.showMain ? dec.mainKey : ''] : null;
+      const scale = air ? air.scale : 1;
 
-      if (isAir) {
+      if (air) {
         const badge = dec.showMain ? AIR_BADGES[dec.mainKey] : dec.subKey === 'FAST' ? AIR_BADGES.CRITICAL : AIR_BADGES.JUSTICE;
         const badgeSheet = dec.showMain ? glyphs.air_action_text : glyphs.air_action_fl;
-        if (badge && badgeSheet) this.emitJudgeSprite(badgeSheet, badge, 0.9, p.worldX, y + 2.2, p.worldZ - 0.1, alpha);
+        if (badge && badgeSheet) this.emitJudgeSprite(badgeSheet, badge, air.badgeScale, p.worldX, y + air.badgeOffsetY, p.worldZ - 0.1, alpha);
       }
       if (dec.showMain && dec.isHeaven && options.showJusticeHeaven && glyphs.judge_heaven) {
-        this.emitJudgeSprite(glyphs.judge_heaven, HEAVEN_SPRITE, scale, p.worldX, y, p.worldZ, alpha);
+        this.emitJudgeSprite(glyphs.judge_heaven, HEAVEN_SPRITE, scale, p.worldX, y + (air ? air.offsetY : HEAVEN_SPRITE.offsetY), p.worldZ, alpha);
         continue;
       }
       const sprite = JUDGE_SPRITES[dec.showMain ? dec.mainKey : ''][side];
-      if (sprite) this.emitJudgeSprite(sheet, sprite, scale, p.worldX, y, p.worldZ, alpha);
+      if (sprite) {
+        const offsetY = air ? (side ? air.sideOffsetY : air.offsetY) : sprite.offsetY;
+        this.emitJudgeSprite(sheet, sprite, scale, p.worldX, y + offsetY, p.worldZ, alpha);
+      }
     }
   }
 }

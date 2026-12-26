@@ -1,4 +1,6 @@
 import type { ChartData, JudgeEvent, PlayOptions, SimulationSnapshot } from '@muniplay/core';
+import type { StageEmitterSpec } from './webgl2/stage-emitters.js';
+import type { StageTonemap } from './webgl2/stage-tonemap.js';
 
 /** Alias for `@muniplay/core`'s ChartData IR to match the shared renderer contract. */
 export type ChartIR = ChartData;
@@ -42,6 +44,16 @@ export interface NoteModelPartData {
   rect: [number, number, number, number];
   verts: number[];
   indices: number[];
+  /** r, g, b per vertex of models with coloured vertices. */
+  tint?: number[];
+  /** Drawn without blending and before the other parts; hides what lies behind it. */
+  opaque?: boolean;
+  /** Sampling of the texture as its material sets it: mip offset and number of mip levels. */
+  lodBias?: number;
+  levels?: number;
+  /** Second texture that multiplies the first one, with its own u, v per vertex. */
+  layerRect?: [number, number, number, number];
+  layerUv?: number[];
 }
 
 export interface NotesAtlasMetadata {
@@ -63,6 +75,10 @@ export interface RibbonLayerEntry {
   source: string;
   origWidth: number;
   origHeight: number;
+  /** One tile has origWidth by origHeight texels in the array. */
+  tiled?: boolean;
+  /** Centre of the nontransparent column of the eight-division guide, in array UV. */
+  guide8U?: number;
 }
 
 export interface AirLadderColorEntry {
@@ -83,6 +99,8 @@ export interface RibbonLayerMap {
 }
 
 export interface FlipbookSheetMeta {
+  /** First array layer of a vertical strip of native frames. Absent on legacy square sheets. */
+  firstLayer?: number;
   file: string;
   width: number;
   height: number;
@@ -126,6 +144,8 @@ export interface EffectEmitterData {
   max: number;
   interval: number;
   count: number;
+  /** Sheet of cells: columns, rows, cells played, frames per cell, 1 when a random cell comes first. */
+  cells?: [number, number, number, number, number] | null;
   /** Frames the emitter stays active, or -1. */
   emitFrames: number;
   /** Particle lifetime, or -1. */
@@ -225,6 +245,7 @@ export interface StageFieldLook {
   sideTint: [number, number, number];
   mainTint: [number, number, number];
   deck: string | null;
+  deckMipmaps?: boolean;
   /** The deck darkens the stage behind it instead of hiding it (all but a few stages; default true). */
   multiply?: boolean;
 }
@@ -270,6 +291,8 @@ export interface StageTransformOp {
   period?: number;
   from?: number;
   to?: number;
+  /** Goals start over after the last one. */
+  loop?: boolean;
   channels?: (number[] | null)[];
 }
 
@@ -278,12 +301,17 @@ export interface StageColorTrack {
   mask: number;
   /** [r, g, b, a, frames, pulse period] per key; every key fades from the colour before it. */
   keys: number[];
+  /** Second endpoint of a single mode-5 key. Omitted in older packs. */
+  pulseFrom?: number[];
   loop?: boolean;
   init?: number[];
 }
 
 export interface StageSceneNode {
   parent: number;
+  /** Node this one is carried along by, with its rotation if `turns`; it comes earlier in the list. */
+  follow?: number;
+  turns?: boolean;
   /** [frame, state] pairs in time order. */
   states?: number[];
   ops?: StageTransformOp[];
@@ -322,11 +350,43 @@ export interface StageScenePose {
 
 export interface StageSceneSlot {
   node: number;
+  /** Light group, 0 when absent; see `masks`. */
+  group?: number;
   uv?: { s: number; k: number; layer?: number; v: number[] }[];
+  /** Layers 2 and 3 of `uv` scroll the highlight and normal map on their own. */
+  mapScroll?: boolean;
   clip?: {
     plays: StageTrackPlay[];
     length: number;
     layers: [(number[] | null)[] | null, (number[] | null)[] | null];
+  };
+  /** Material constants; the defaults are no highlight and full rim light. */
+  surface?: {
+    /** Highlight colour and exponent. */
+    specular?: number[];
+    /** Share of the rim lights. */
+    rim?: number;
+    /** Drawn regardless of the depth buffer. */
+    overlay?: boolean;
+    /** Factor of the lit colour. */
+    scale?: number;
+    /** Light of its own, added last. */
+    emissive?: number[];
+    /** Texture layer of a tangent space normal map. */
+    normal?: number;
+    /** Texture layer of a sphere map, added in proportion to the highlight colour or the alpha of its mask; below 0: minus the first of six cube faces, less one. */
+    environment?: number;
+    maskAlpha?: boolean;
+    /** Highlight mask of a surface that already uses both base textures. */
+    highlightMap?: number;
+    /** Texture layer of its own light plus one, negative on the second uv set. */
+    emissionMap?: number;
+    /** Alpha below which an alpha tested surface is cut away, of 255; default 25. */
+    alphaRef?: number;
+    /** Scale, bias and power of the transparency towards grazing angles. */
+    edge?: number[];
+    /** Moves in the wind; the red vertex colour is the share of it a vertex withstands. */
+    sways?: boolean;
   };
 }
 
@@ -335,10 +395,16 @@ export interface StageSceneSprite {
   slot: number;
   image: number;
   blend: number;
-  /** x, y, width, height on a 1920x1080 screen. */
+  /** Top left corner, width and height on a 1920x1080 screen. */
   rect: number[];
-  /** Drawn over the 3D scene instead of behind it. */
-  front: boolean;
+  /** Part of the image covered, e.g. one cell of a sheet. */
+  uv: number[];
+  /** Fills the screen whatever its node does. */
+  full?: boolean;
+  /** Particles, a trail or a solid in this place instead of a picture; `rect` is unused. */
+  emitter?: StageEmitterSpec;
+  /** Drawn before this mesh bucket; `buckets.length` puts it over the whole 3D scene. Ascending. */
+  bucket: number;
 }
 
 export interface StageSceneMetadata {
@@ -346,6 +412,10 @@ export interface StageSceneMetadata {
   vertexCount: number;
   indexCount: number;
   textures: { small: string[]; large: string[]; images: string[] };
+  /** Indexed by mesh layer, including the large array's offset of 128. */
+  sampling?: Record<number, {
+    width: number; height: number; levels: number; lodBias: number; wrapU: number; wrapV: number;
+  }>;
   /** Parents come before their children. */
   nodes: StageSceneNode[];
   poses: StageScenePose[];
@@ -355,13 +425,31 @@ export interface StageSceneMetadata {
   buckets: StageSceneBucket[];
   camera: { eye: number; target: number; fov: number };
   ambient: number | null;
+  /** Parallel lights; `speculars` holds the highlight colour of each. */
   lights: number[];
+  speculars?: number[][];
+  /** Colour from below of each hemisphere light, null for a parallel one. */
+  grounds?: (number[] | null)[];
   rims: { node: number; power: number; intensity: number }[];
-  fog: { node: number; params: number[] } | null;
+  /** Point lights: full strength up to `near`, dark from `far`. */
+  points?: { node: number; near: number; far: number; specular?: number[] }[];
+  /** params: near, far, least and most fog; mode 1 ignores the last two. */
+  fog: { node: number; params: number[]; mode?: number } | null;
+  /** Groups that each light reaches, one bit per group; without it every light reaches everything. */
+  masks?: { ambient?: number; lights: number[]; rims: number[]; points: number[]; fog?: number };
   /** Saturation, brightness, contrast, gamma, power. */
   filter: number[];
-  /** Threshold and intensity of the glow. */
-  bloom: [number, number] | null;
+  /** Glow; `last`: it follows the colour filter. Star angle in degrees, length in quarter-size texels. */
+  bloom: {
+    range: number;
+    intensity: number;
+    last: boolean;
+    star: { angle: number; range: number; intensity: number; length: number; sigma: number };
+  } | null;
+  /** Exposure, tone curve and glow of the few stages that have them; replaces `bloom`. */
+  tonemap?: StageTonemap;
+  /** Per axis: how far it moves models, the distance over which its phase changes, two frequencies in Hz. */
+  wind?: { reach: number[]; span: number[]; slow: number[]; fast: number[] };
 }
 
 /** Decoded live stage scene ready for GPU upload. */
@@ -684,6 +772,8 @@ export interface IFieldRenderer {
   setStageId?(stageId: string | null): void;
   setFieldWallId?(wallId: FieldWallId): void;
   resize(widthCssPx: number, heightCssPx: number, dpr?: number): void;
+  /** Optical rectangle in canvas buffer pixels, measured from the top left. */
+  getViewportPixels?(): Readonly<OpticalViewport>;
   render(state: RenderFrameState): void;
   unprojectPointer(normX: number, normY: number): PointerUnprojection;
   getTelemetry(): RendererTelemetry;

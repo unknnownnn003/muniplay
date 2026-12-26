@@ -1,8 +1,11 @@
 import type { StageSceneMetadata, StageTrackPlay, StageTransformOp } from '../types.js';
 
-/** Texels of one pose (rows of a 3x4 matrix) and of one slot (colour, texture offsets). */
+/**
+ * Texels of one pose (rows of a 3x4 matrix) and of one slot: colour; texture offsets; highlight; rim, overlay, scale;
+ * normal map, environment map (layer + 1), alpha mask; emission; grazing transparency.
+ */
 export const POSE_TEXELS = 3;
-export const SLOT_TEXELS = 2;
+export const SLOT_TEXELS = 8; // last texel: independent specular and normal scroll
 export const STAGE_DATA_WIDTH = 768;
 
 const DEG = Math.PI / 180;
@@ -75,6 +78,27 @@ function sampleParametric(keys: readonly number[], frame: number): number {
   return keys[keys.length - 5];
 }
 
+// MomMaterial mode 5 (0x14b280a) and the octant reduction at 0x126a8a0.
+// The polynomial and float rounding affect the final byte at a truncation boundary.
+function pulseWave(now: number, period: number): number {
+  if (period <= 1e-7) return 0;
+  const f = Math.fround;
+  const degrees = f(f(f(now % period) / f(period)) * 360);
+  const phase = Math.trunc(f(degrees * f(65536 / 360))) & 0xffff;
+  const quadrant = (phase + 8192) >> 14;
+  const x = f((phase - quadrant * 16384) * f(TAU / 65536));
+  const x2 = f(x * x);
+  let wave: number;
+  if (quadrant & 1) {
+    const term = f(f(1 / 24) - f(x2 * f(1 / 720)));
+    wave = f(1 + f(x2 * f(f(x2 * term) - 0.5)));
+  } else {
+    const term = f(f(1 / 6) - f(x2 * f(1 / 120)));
+    wave = f(x * f(1 - f(x2 * term)));
+  }
+  return (quadrant & 2) ? -wave : wave;
+}
+
 function ease(t: number, kind: number, p: number): number {
   if (kind === 1) return Math.sin((Math.PI * t) / 2);
   if (kind === 2) return 1 - Math.cos((Math.PI * t) / 2);
@@ -92,6 +116,19 @@ export function stageClipFrame(play: StageTrackPlay, length: number, t: number):
   return play.speed < 0 ? play.from - at : play.from + at;
 }
 
+/** Lights that reach a group: parallel (bits 0-3), rim (4-5), point (6-7), ambient (8), fog (9); 10: none, so plain white. */
+export function lightBits(meta: StageSceneMetadata, group: number): number {
+  const { masks } = meta;
+  const reaches = (mask: number | undefined): boolean => mask === undefined || (mask >> group & 1) === 1;
+  let bits = 0;
+  meta.lights.forEach((_, i) => { if (reaches(masks?.lights[i])) bits |= 1 << i; });
+  meta.rims.forEach((_, i) => { if (reaches(masks?.rims[i])) bits |= 16 << i; });
+  meta.points?.forEach((_, i) => { if (reaches(masks?.points[i])) bits |= 64 << i; });
+  if (meta.ambient !== null && reaches(masks?.ambient)) bits |= 256;
+  if (meta.fog && reaches(masks?.fog)) bits |= 512;
+  return (bits & 0x1cf) === 0 ? bits | 1024 : bits;
+}
+
 /**
  * Evaluates a stage's exported scene graph (node transforms with their state timers, joint clips,
  * colours and texture offsets) for one frame into preallocated buffers.
@@ -107,6 +144,7 @@ export class StageGraph {
   private readonly meta: StageSceneMetadata;
   private readonly rigStart: number[] = [];
   private readonly joints: Float64Array;
+  private readonly past: Float64Array;
   private readonly local = new Float64Array(12);
   private readonly op = new Float64Array(12);
   private readonly vec = new Float64Array(3);
@@ -118,6 +156,7 @@ export class StageGraph {
   constructor(meta: StageSceneMetadata) {
     this.meta = meta;
     this.world = new Float64Array(meta.nodes.length * 12);
+    this.past = new Float64Array(this.world.length);
     let joints = 0;
     for (const rig of meta.rigs) {
       this.rigStart.push(joints);
@@ -128,27 +167,73 @@ export class StageGraph {
     const texels = this.slotBase + meta.slots.length * SLOT_TEXELS;
     this.dataRows = Math.max(1, Math.ceil(texels / STAGE_DATA_WIDTH));
     this.data = new Float32Array(this.dataRows * STAGE_DATA_WIDTH * 4);
+    meta.slots.forEach(({ surface, group = 0 }, s) => {
+      const o = (this.slotBase + s * SLOT_TEXELS + 2) * 4;
+      if (surface?.specular) this.data.set(surface.specular, o);
+      this.data[o + 4] = surface?.rim ?? 1;
+      this.data[o + 5] = surface?.overlay ? 1 : 0;
+      this.data[o + 6] = surface?.scale ?? 1;
+      this.data[o + 7] = Math.max(0.0001, (surface?.alphaRef ?? 25) / 255);
+      this.data[o + 8] = (surface?.normal ?? -1) + 1;
+      this.data[o + 9] = (surface?.environment ?? -1) + 1;
+      // Negative values identify a separate RGB mask on a two-base material.
+      this.data[o + 10] = surface?.highlightMap !== undefined ? -1 - surface.highlightMap : surface?.maskAlpha ? 1 : 0;
+      this.data[o + 11] = lightBits(meta, group);
+      if (surface?.emissive) this.data.set(surface.emissive, o + 12);
+      this.data[o + 15] = surface?.emissionMap ?? 0;
+      if (surface?.edge) this.data.set(surface.edge, o + 16);
+      this.data[o + 19] = surface?.sways ? 1 : 0;
+    });
+  }
+
+  private place(i: number, t: number, w: Float64Array): void {
+    const node = this.meta.nodes[i];
+    const local = this.local;
+    identity(local);
+    if (node.ops) {
+      this.enter(i, t);
+      for (let k = 0; k < node.ops.length; k++) {
+        const op = node.ops[k];
+        if (op.s >= 0 && op.s !== this.state) continue;
+        this.applyOp(op, op.s < 0 ? t : this.stateTime);
+        multiply(local, 0, local, 0, this.op, 0);
+      }
+    }
+    const o = i * 12;
+    if (node.follow !== undefined && node.turns) multiply(w, o, w, node.follow * 12, local, 0);
+    else if (node.parent >= 0) multiply(w, o, w, node.parent * 12, local, 0);
+    else w.set(local, o);
+    if (node.follow !== undefined && !node.turns) {
+      for (let k = 3; k < 12; k += 4) w[o + k] += w[node.follow * 12 + k];
+    }
+  }
+
+  /** The nodes that decide where `node` is, itself last. */
+  ancestry(node: number): Uint16Array {
+    const found = new Set<number>();
+    const visit = (i: number): void => {
+      if (i < 0 || found.has(i)) return;
+      const { parent, follow } = this.meta.nodes[i];
+      visit(parent);
+      visit(follow ?? -1);
+      found.add(i);
+    };
+    visit(node);
+    return Uint16Array.from(found);
+  }
+
+  /** Writes the world matrix the last node of an `ancestry` has at any frame; `world` stays as it is. */
+  worldAt(chain: Uint16Array, frame: number, out: Float64Array, offset: number): void {
+    const past = this.past;
+    for (let i = 0; i < chain.length; i++) this.place(chain[i], frame, past);
+    const o = chain[chain.length - 1] * 12;
+    for (let k = 0; k < 12; k++) out[offset + k] = past[o + k];
   }
 
   evaluate(frame: number): void {
     const { nodes, rigs, poses, slots } = this.meta;
     const t = Math.max(0, frame);
-    for (let i = 0; i < nodes.length; i++) {
-      const node = nodes[i];
-      const local = this.local;
-      identity(local);
-      if (node.ops) {
-        this.enter(i, t);
-        for (let k = 0; k < node.ops.length; k++) {
-          const op = node.ops[k];
-          if (op.s >= 0 && op.s !== this.state) continue;
-          this.applyOp(op, op.s < 0 ? t : this.stateTime);
-          multiply(local, 0, local, 0, this.op, 0);
-        }
-      }
-      if (node.parent >= 0) multiply(this.world, i * 12, this.world, node.parent * 12, local, 0);
-      else this.world.set(local, i * 12);
-    }
+    for (let i = 0; i < nodes.length; i++) this.place(i, t, this.world);
 
     for (let r = 0; r < rigs.length; r++) this.evaluateRig(r, t);
 
@@ -182,6 +267,8 @@ export class StageGraph {
       data[o + 2] = this.rgba[2];
       data[o + 3] = this.rgba[3];
       let u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+      let us = 0, vs = 0, un = 0, vn = 0;
+      const split = slot.mapScroll === true;
       if (slot.uv) {
         for (let k = 0; k < slot.uv.length; k++) {
           const track = slot.uv[k];
@@ -189,13 +276,23 @@ export class StageGraph {
           const now = track.s < 0 ? t : this.stateTime;
           const v = track.v;
           if (track.k === 0) {
-            const cell = Math.floor(now / v[1]) % (v[2] + 1);
+            // Columns, rows, frames per cell, first and last cell.
+            const cell = v[3] + (Math.floor(now / v[2]) % (v[4] - v[3] + 1));
             u0 = u1 = (cell % v[0]) / v[0];
-            v0 = v1 = Math.floor(cell / v[0]) / v[0];
+            v0 = v1 = Math.floor(cell / v[0]) / v[1];
           } else if (track.k === 1) {
             u0 = u1 = v[0];
             v0 = v1 = v[1];
           } else {
+            if (split) {
+              const du = v[0] * now, dv = v[1] * now;
+              const layer = track.layer ?? -1;
+              if (layer < 0 || layer === 0) { u0 += du; v0 += dv; }
+              if (layer < 0 || layer === 1) { u1 += du; v1 += dv; }
+              if (layer < 0 || layer === 2) { us += du; vs += dv; }
+              if (layer < 0 || layer === 3) { un += du; vn += dv; }
+              continue;
+            }
             if (track.layer !== 1) {
               u0 += v[0] * now;
               v0 += v[1] * now;
@@ -227,6 +324,10 @@ export class StageGraph {
       data[o + 5] = v0 % 1;
       data[o + 6] = u1 % 1;
       data[o + 7] = v1 % 1;
+      data[o + 28] = (split ? us : u1) % 1;
+      data[o + 29] = (split ? vs : v1) % 1;
+      data[o + 30] = (split ? un : u0) % 1;
+      data[o + 31] = (split ? vn : v0) % 1;
     }
   }
 
@@ -234,6 +335,14 @@ export class StageGraph {
   color(node: number, frame: number): Float64Array {
     this.nodeColor(node, Math.max(0, frame));
     return this.rgba;
+  }
+
+  /** Colour of a light or fog node: alpha divides the channels, so a low alpha is a light beyond white. */
+  light(node: number, frame: number): Float64Array {
+    const c = this.color(node, frame);
+    const scale = 1 / Math.max(0.001, c[3]);
+    for (let i = 0; i < 3; i++) c[i] *= scale;
+    return c;
   }
 
   private enter(node: number, t: number): void {
@@ -269,6 +378,17 @@ export class StageGraph {
       const keys = track.keys;
       const last = keys.length - 6;
       let now = track.s < 0 ? t : this.stateTime;
+      if (track.pulseFrom) {
+        // MomMaterial uses a 16-bit angle and truncates each interpolated byte.
+        const wave = pulseWave(now, keys[5]);
+        for (let c = 0; c < 4; c++) {
+          if (!((track.mask >> c) & 1)) continue;
+          const a = Math.round(track.pulseFrom[c] * 255);
+          const b = Math.round(keys[c] * 255);
+          out[c] = Math.trunc(Math.fround((a + b) * 0.5 + Math.fround((b - a) * 0.5 * wave))) / 255;
+        }
+        continue;
+      }
       let total = 0;
       for (let k = 4; k < keys.length; k += 6) total += keys[k];
       const wrapped = track.loop === true && total > 0 && now >= total;
@@ -324,6 +444,11 @@ export class StageGraph {
     } else {
       v[0] = v[1] = v[2] = op.p === 2 ? 1 : 0;
       let now = t;
+      if (op.loop) {
+        let total = 0;
+        for (let k = 3; k < p.length; k += 6) total += Math.max(0, p[k]);
+        if (total > 0) now %= total;
+      }
       for (let k = 0; k < p.length; k += 6) {
         const frames = p[k + 3];
         const share = frames <= 0 ? 1 : ease(Math.min(1, now / frames), p[k + 4], p[k + 5]);

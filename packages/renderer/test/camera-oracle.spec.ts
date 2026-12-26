@@ -33,6 +33,7 @@ import {
   mat4PerspectiveFovRH,
   projectWorldToScreen,
   unprojectPointer,
+  updateCameraMatrices,
   type FieldInfoMode,
 } from '@muniplay/renderer';
 
@@ -81,6 +82,15 @@ describe('camera-oracle: 1920x1080 CAMERA_MOTION_0 golden landmarks & pointer un
     expect(Math.abs(wallLeft.y - 175.71)).toBeLessThanOrEqual(0.01);
     expect(Math.abs(wallRight.x - 1101.11)).toBeLessThanOrEqual(0.01);
     expect(Math.abs(wallRight.y - 175.71)).toBeLessThanOrEqual(0.01);
+  });
+
+  it.each([320, 1920, 3840])('inverts the raster offset at a %s px lane and row boundary', (width) => {
+    const height = width * 9 / 16;
+    const c = createCameraMatrices();
+    updateCameraMatrices(c, 16 / 9, { width, height });
+    const p = projectWorldToScreen(-0.006, 0, -65.012, width, height, c.viewProj);
+    expect(p.x).toBeGreaterThan(width / 2);
+    expect(unprojectPointer(p.x / width, p.y / height, c.invViewProj)).toMatchObject({ lane: 7, row: 0 });
   });
 
   it('verifies exact RH LookAt + PerspectiveFovRH matrix formulas (WebGL2 Z in [-1, 1])', () => {

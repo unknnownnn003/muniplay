@@ -18,6 +18,8 @@ import { evalAirLadderColorV, evalDmgSparkU } from '../assets/asset-pack.js';
 import { GRADE_GUILTY } from '../geometry/glyph-atlas.js';
 import {
   NoteModelBatcher,
+  GROUND_LAYER,
+  GROUND_LAYERS,
   NOTE_LAYER,
   compileNoteModels,
   isScrollingPart,
@@ -53,9 +55,15 @@ const AIR_ROOF_LOST_ALPHA = 3 / 255;
 const AIR_LINE_LOST_ALPHA = 128 / 255;
 /** Depth of the AirHold roof model, which is stretched over the whole hold. */
 const AIR_ROOF_MODEL_LENGTH = 4;
-/** Separates the line from the coplanar roof (line on top) and Air arrow (line behind). */
-const AIR_LINE_LIFT = 0.02;
+/** The AirHold centre line goes under the roof that covers it. */
+const AIR_ROOF_PRIORITY = 255;
 type AtlasRect = readonly [number, number, number, number];
+/** Priority of a note one lane wide; it falls by 1 per extra lane, for long notes by 2. */
+const SINGLE_NOTE_PRIORITY = 15;
+const HOLD_PRIORITY = 30;
+const SLIDE_PRIORITY = 31;
+const HOLD_END_PRIORITY = 31;
+const SLIDE_END_PRIORITY = 30;
 const DAMAGE_ARC_FRAMES = 49;
 /** Unhit notes keep scrolling until they leave the bottom of the screen. */
 const PASSED_NOTE_Z_MAX = 20;
@@ -64,6 +72,9 @@ const HEAD_HIT = 1;
 const AIR_HIT = 2;
 /** The latest tick of the Air joint was hit. */
 const AIR_JOINT_HIT = 4;
+const HEAD_JUDGED = 8;
+/** Longest late window of a head plus both timing offsets; after a seek no judgement arrives for what lies behind it. */
+const HEAD_WINDOW_MS = 10 * MS_PER_FRAME;
 
 export const HeldKind = { HOLD: 0, SLIDE: 1, AIR: 2 } as const;
 export const HELD_SPAN_FLOATS = 5;
@@ -124,7 +135,7 @@ function isStripVisible(z0: number, z1: number): boolean {
 /** Turns the chart into the original note models and joint ribbons for the current frame. */
 export class ArcadeNoteCollector {
   readonly groundRibbons = new RibbonBatcher(8192);
-  readonly groundModels = new NoteModelBatcher(4096, 24576);
+  readonly groundModels = new NoteModelBatcher(4096, 24576, 0, GROUND_LAYERS);
   readonly airModels = new NoteModelBatcher(8192, 49152, 2048);
 
   /** Spans held at the judge line this frame: lane, width, air height, HeldKind, start frame. */
@@ -177,6 +188,7 @@ export class ArcadeNoteCollector {
   /** Remembers which notes were hit so that they disappear at the judge line. */
   markJudge(ev: JudgeEvent): void {
     if (ev.noteId < 0 || ev.noteId >= this.hits.length) return;
+    if (ev.category === 'HOLD_HEAD' || ev.category === 'SLIDE_HEAD') this.hits[ev.noteId] |= HEAD_JUDGED;
     if (ev.grade === GRADE_GUILTY) {
       this.hits[ev.noteId] &= ~AIR_JOINT_HIT;
       return;
@@ -212,7 +224,12 @@ export class ArcadeNoteCollector {
 
     let visible = 0;
     const notes = chart.notes;
+    // Slide ribbons lie over hold ribbons.
     for (let i = 0; i < notes.length; i++) {
+      if (notes[i].noteType === 1) visible += this.groundNote(chart, notes[i], i, f);
+    }
+    for (let i = 0; i < notes.length; i++) {
+      if (notes[i].noteType === 1) continue;
       visible += notes[i].noteType === 9 ? this.airCrush(chart, notes[i], f) : this.groundNote(chart, notes[i], i, f);
     }
     this.groundModels.build();
@@ -220,8 +237,9 @@ export class ArcadeNoteCollector {
     return visible;
   }
 
+  /** Scroll changes stop acting on a node once its time has passed; bar lines are the exception (exe 0xC38AD0). */
   private posZ(chart: ChartData, timelineId: number, msec: number, f: ArcadeFrame): number {
-    const df = getEffectiveDeltaFrame(chart, timelineId, f.visualMs, msec, true);
+    const df = getEffectiveDeltaFrame(chart, timelineId, f.visualMs, msec);
     return calcPosZ(df, f.speedValue, getDcmMultiplier(chart, f.visualFrame, df, f.applyOffset, f.applyDcm));
   }
 
@@ -241,11 +259,16 @@ export class ArcadeNoteCollector {
     this.heldSpans[o + 4] = startMs / MS_PER_FRAME;
   }
 
-  private groundModel(family: NoteModelFamily, lane: number, width: number, z: number, f: ArcadeFrame): void {
+  /** Of notes that overlap at the same distance in one layer, the narrower one is drawn on top. */
+  private groundModel(
+    family: NoteModelFamily, layer: number, topPriority: number, lane: number, width: number, z: number, f: ArcadeFrame,
+  ): void {
     const model = family[Math.max(1, Math.min(16, Math.round(width)))];
     if (!model) return;
     const x = calcPosXCenter(lane, width);
     const sx = width / model.baseLaneWidth;
+    const step = topPriority > SINGLE_NOTE_PRIORITY ? 2 : 1;
+    const priority = Math.max(0, topPriority - step * (Math.round(width) - 1));
     for (let p = 0; p < model.parts.length; p++) {
       const part = model.parts[p];
       let u = 0;
@@ -254,8 +277,12 @@ export class ArcadeNoteCollector {
       else if (part.role === 'biri04') u = (f.curFrame / DAMAGE_ARC_FRAMES) % 1;
       else if (part.role === 'birief01') u = evalDmgSparkU(f.curFrame, this.pack);
       const flat = part.role === 'base';
-      this.groundModels.push(part, x, 0, z, sx, 1, flat ? f.thickness : 1, 1, u, v);
+      this.groundModels.push(part, x, 0, z, sx, 1, flat ? f.thickness : 1, 1, u, v, layer, priority);
     }
+  }
+
+  private exTapModel(note: NoteData, z: number, f: ArcadeFrame): void {
+    this.groundModel(this.models.exTap, GROUND_LAYER.EXTAP, SINGLE_NOTE_PRIORITY, note.lane, note.width, z, f);
   }
 
   private scroll(cyclesPerFrame: number): number {
@@ -281,7 +308,10 @@ export class ArcadeNoteCollector {
     const scroll = this.scroll(cyclesPerFrame);
     for (let p = 0; p < model.parts.length; p++) {
       const part = model.parts[p];
-      this.airModels.push(part, x, y, z, sx, scaleY, 1, 1, 0, isScrollingPart(part) ? scroll : 0, layer);
+      this.airModels.push(
+        part, x, y, z, sx, scaleY, 1, 1, 0, isScrollingPart(part) ? scroll : 0,
+        layer === NOTE_LAYER.RING && part.opaque ? NOTE_LAYER.RING_SOLID : layer,
+      );
     }
   }
 
@@ -302,9 +332,9 @@ export class ArcadeNoteCollector {
     if (!rect || !isStripVisible(z0, z1)) return;
     this.airModels.pushStrip(
       rect,
-      x0 - half, x0 + half, y0 + AIR_LINE_LIFT, z0, 0, 1,
-      x1 - half, x1 + half, y1 + AIR_LINE_LIFT, z1, 0, 1,
-      v, alpha, NOTE_LAYER.NOTE,
+      x0 - half, x0 + half, y0, z0, 0, 1,
+      x1 - half, x1 + half, y1, z1, 0, 1,
+      v, alpha, NOTE_LAYER.LINE,
     );
   }
 
@@ -327,7 +357,19 @@ export class ArcadeNoteCollector {
         const x = calcPosXCenter(node.lane, node.width);
         const y = airHeightToWorldY(node.height);
         const z = this.posZ(chart, node.timelineId, node.msec, f);
-        if (i > 0) this.airLine(this.ladderRect, half, colorV, 1, x0, y0, z0, x, y, z);
+        if (i > 0) {
+          const prev = nodes[i - 1];
+          if (prev.msec < f.visualMs && node.msec > f.visualMs) {
+            const t = (f.visualMs - prev.msec) / (node.msec - prev.msec);
+            const xs = x0 + (x - x0) * t;
+            const ys = y0 + (y - y0) * t;
+            this.airLine(this.ladderRect, half, colorV, 1, x0, y0, z0, xs, ys, SPACE.Z_JUDGE);
+            x0 = xs;
+            y0 = ys;
+            z0 = SPACE.Z_JUDGE;
+          }
+          this.airLine(this.ladderRect, half, colorV, 1, x0, y0, z0, x, y, z);
+        }
         x0 = x;
         y0 = y;
         z0 = z;
@@ -364,36 +406,38 @@ export class ArcadeNoteCollector {
     const zHead = this.posZ(chart, note.timelineId, note.msec, f);
     const zTail = note.endMsec !== note.msec ? this.posZ(chart, note.endTimelineId, note.endMsec, f) : zHead;
     const hit = this.hits[index];
+    // A long note being played always reaches the judge line, wherever reversed scrolling puts its ends.
+    const playing = f.visualMs >= note.msec && f.visualMs < note.endMsec;
 
     if (
-      Math.min(zHead, zTail) <= SPACE.RIBBON_CLIP_Z_MAX &&
-      Math.max(zHead, zTail) >= SPACE.RIBBON_CLIP_Z_MIN
+      playing ||
+      (Math.min(zHead, zTail) <= SPACE.RIBBON_CLIP_Z_MAX && Math.max(zHead, zTail) >= SPACE.RIBBON_CLIP_Z_MIN)
     ) {
       const m = this.models;
       const headDrawable = this.isDrawable(zHead, note.msec, (hit & HEAD_HIT) !== 0, f);
       switch (note.noteType) {
         case 0:
           if (headDrawable) {
-            const carriesAirHold = note.airType === 5 || note.airType === 8;
-            this.groundModel(note.isEx ? m.exTap : carriesAirHold ? m.airTap : m.tap, note.lane, note.width, zHead, f);
+            if (note.isEx) this.exTapModel(note, zHead, f);
+            else this.groundModel(m.tap, GROUND_LAYER.TAP, SINGLE_NOTE_PRIORITY, note.lane, note.width, zHead, f);
             visible++;
           }
           break;
         case 4:
           if (headDrawable) {
-            this.groundModel(m.flick, note.lane, note.width, zHead, f);
+            this.groundModel(m.flick, GROUND_LAYER.FLICK, SINGLE_NOTE_PRIORITY, note.lane, note.width, zHead, f);
             visible++;
           }
           break;
         case 11:
           if (headDrawable) {
-            this.groundModel(m.damage, note.lane, note.width, zHead, f);
+            this.groundModel(m.damage, GROUND_LAYER.DAMAGE, SINGLE_NOTE_PRIORITY, note.lane, note.width, zHead, f);
             visible++;
           }
           break;
         case 1:
         case 2:
-          visible += this.longNote(chart, note, headDrawable, zHead, zTail, f);
+          visible += this.longNote(chart, note, hit, headDrawable, zHead, zTail, f);
           break;
         default:
           break;
@@ -407,6 +451,7 @@ export class ArcadeNoteCollector {
   private longNote(
     chart: ChartData,
     note: NoteData,
+    hit: number,
     headDrawable: boolean,
     zHead: number,
     zTail: number,
@@ -433,9 +478,10 @@ export class ArcadeNoteCollector {
           : isHold ? f.holdLoopActive : f.slideLoopActive));
     if (held) this.addHeld(lane, width, 0, isHold ? HeldKind.HOLD : HeldKind.SLIDE, note.msec);
 
-    // Only a held body is consumed at the judge line; a dropped one scrolls on, dimmed.
+    // Only a held body is consumed at the judge line; any other scrolls on, dimmed once its head is judged.
     const clip = held || (f.isAutoplay && started);
-    const dropped = started && !clip;
+    const headJudged = (hit & HEAD_JUDGED) !== 0 || f.visualMs > note.msec + HEAD_WINDOW_MS;
+    const dropped = started && !clip && headJudged;
     if (isHold) {
       this.groundRibbons.emitGroundHold(
         chart, note, f.visualFrame, f.visualMs, f.speedValue, f.applyOffset, f.applyDcm, held, f.glowPhase, clip,
@@ -449,7 +495,9 @@ export class ArcadeNoteCollector {
     }
 
     if (headDrawable) {
-      this.groundModel(note.isEx ? m.exTap : isHold ? m.hold : m.slide, note.lane, note.width, zHead, f);
+      if (note.isEx) this.exTapModel(note, zHead, f);
+      else if (isHold) this.groundModel(m.hold, GROUND_LAYER.LONG_HEAD, HOLD_PRIORITY, note.lane, note.width, zHead, f);
+      else this.groundModel(m.slide, GROUND_LAYER.LONG_HEAD, SLIDE_PRIORITY, note.lane, note.width, zHead, f);
       visible++;
     }
 
@@ -459,13 +507,21 @@ export class ArcadeNoteCollector {
         const node = nodes[j];
         if (!node.isRelay || (held && node.msec < f.visualMs)) continue;
         const z = this.posZ(chart, node.timelineId, node.msec, f);
-        if (this.isDrawable(z, node.msec, false, f)) this.groundModel(m.slide, node.lane, node.width, z, f);
+        if (this.isDrawable(z, node.msec, false, f)) {
+          this.groundModel(m.slideEnd, GROUND_LAYER.SLIDE_END, SLIDE_END_PRIORITY, node.lane, node.width, z, f);
+        }
       }
     }
 
     if (this.isDrawable(zTail, note.endMsec, false, f)) {
-      const family = note.airType !== 0 ? m.airTapEnd : isHold ? m.holdEnd : m.slideEnd;
-      this.groundModel(family, note.endLane, note.endWidth, zTail, f);
+      const { endLane, endWidth } = note;
+      if (note.airType !== 0) {
+        this.groundModel(m.airTapEnd, GROUND_LAYER.AIR_TAP_END, SLIDE_END_PRIORITY, endLane, endWidth, zTail, f);
+      } else if (isHold) {
+        this.groundModel(m.holdEnd, GROUND_LAYER.HOLD_END, HOLD_END_PRIORITY, endLane, endWidth, zTail, f);
+      } else {
+        this.groundModel(m.slideEnd, GROUND_LAYER.SLIDE_END, SLIDE_END_PRIORITY, endLane, endWidth, zTail, f);
+      }
     }
     return visible;
   }
@@ -493,7 +549,7 @@ export class ArcadeNoteCollector {
         : swapped ? m.airUpPink : m.airUp;
     const mirror = direction === 'AUL' || direction === 'ADR' ? -1 : 1;
     const cycles = isDown ? AIR_DOWN_ARROW_CYCLES : AIR_ARROW_CYCLES;
-    this.airModel(family, note.endLane, note.endWidth, 0, z, mirror, 1, cycles, NOTE_LAYER.NOTE);
+    this.airModel(family, note.endLane, note.endWidth, 0, z, mirror, 1, cycles, NOTE_LAYER.ARROW);
   }
 
   private airJoints(chart: ChartData, note: NoteData, z: number, hit: number, f: ArcadeFrame): void {
@@ -558,22 +614,26 @@ export class ArcadeNoteCollector {
     const width = Math.max(1, Math.min(16, Math.round(note.endWidth)));
     const x = calcPosXCenter(note.endLane, note.endWidth);
     const upright = (pink ? m.airHoldLinePink : m.airHoldLine)[1];
-    if (upright) this.airModels.push(upright.parts[0], x, 0, zStart - AIR_LINE_LIFT, 1, 1, 1, lineAlpha, 0, 0);
+    if (upright) this.airModels.push(upright.parts[0], x, 0, zStart, 1, 1, 1, lineAlpha, 0, 0, NOTE_LAYER.LINE);
     const scaleZ = (zNear - zFar) / AIR_ROOF_MODEL_LENGTH;
     const roof = (pink ? m.airHoldRoofPink : m.airHoldRoof)[width];
     if (roof) {
       const scaleX = note.endWidth / roof.baseLaneWidth;
-      this.airModels.push(roof.parts[0], x, 0, zNear, scaleX, 1, scaleZ, roofAlpha, 0, 0, NOTE_LAYER.RING);
+      this.airModels.push(roof.parts[0], x, 0, zNear, scaleX, 1, scaleZ, roofAlpha, 0, 0, NOTE_LAYER.RING, AIR_ROOF_PRIORITY);
     }
     const line = (pink ? m.airHoldRoofLinePink : m.airHoldRoofLine)[1];
     if (line) {
-      this.airModels.push(line.parts[0], x, AIR_LINE_LIFT, zNear, 1, 1, scaleZ, lineAlpha, 0, 0, NOTE_LAYER.RING);
+      this.airModels.push(line.parts[0], x, 0, zNear, 1, 1, scaleZ, lineAlpha, 0, 0, NOTE_LAYER.RING);
     }
   }
 
+  /**
+   * The segment being played is split at the judge line, its shape there following time (exe 0xC27DAE).
+   * Held or not, both halves are drawn.
+   */
   private airSlideJoints(
-    chart: ChartData, note: NoteData, nodes: readonly AirSlideNode[], roofAlpha: number, lineAlpha: number,
-    f: ArcadeFrame,
+    chart: ChartData, note: NoteData, nodes: readonly AirSlideNode[],
+    roofAlpha: number, lineAlpha: number, f: ArcadeFrame,
   ): void {
     const pink = note.airColor === 'PNK';
     const roofRect = pink ? this.roofPinkRect : this.roofRect;
@@ -584,14 +644,28 @@ export class ArcadeNoteCollector {
     let z0 = 0;
     let lane0 = 0;
     let width0 = 0;
-    for (let i = 0; i < nodes.length; i++) {
-      const { lane, width } = nodes[i];
+    const first = nodes[0];
+    const firstX = calcPosXCenter(first.lane, first.width);
+    const firstZ = this.posZ(chart, first.timelineId, first.msec, f);
+    this.airLine(
+      lineRect, AIR_LINE_HALF_WIDTH, 0.5, lineAlpha,
+      firstX, 0, firstZ, firstX, airHeightToWorldY(first.height), firstZ,
+    );
+    // The split is one more point, right after the last node already passed.
+    let split = -1;
+    if (f.visualMs > first.msec && f.visualMs < nodes[nodes.length - 1].msec) {
+      split = 1;
+      while (nodes[split].msec <= f.visualMs) split++;
+      sampleAirSlideStateInto(nodes, f.visualMs, this.airSlideSample);
+    }
+    const count = nodes.length + (split > 0 ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      const node = nodes[split > 0 && i >= split ? i - 1 : i];
+      const { lane, width, height } = i === split ? this.airSlideSample : node;
       const x = calcPosXCenter(lane, width);
-      const y = airHeightToWorldY(nodes[i].height);
-      const z = this.posZ(chart, nodes[i].timelineId, nodes[i].msec, f);
-      if (i === 0) {
-        this.airLine(lineRect, AIR_LINE_HALF_WIDTH, 0.5, lineAlpha, x, 0, z, x, y, z);
-      } else if (isStripVisible(z0, z)) {
+      const y = airHeightToWorldY(height);
+      const z = i === split ? SPACE.Z_JUDGE : this.posZ(chart, node.timelineId, node.msec, f);
+      if (i > 0 && isStripVisible(z0, z)) {
         const half0 = width0 * SPACE.LANE_WIDTH * 0.5;
         const half = width * SPACE.LANE_WIDTH * 0.5;
         if (this.shadowRect) {
@@ -611,7 +685,7 @@ export class ArcadeNoteCollector {
             roofRect,
             x0 - r0, x0 + r0, y0, z0, u0, u0 + width0 * AIR_SLIDE_ROOF_U_PER_LANE,
             x - r1, x + r1, y, z, u1, u1 + width * AIR_SLIDE_ROOF_U_PER_LANE,
-            0.5, roofAlpha, NOTE_LAYER.NOTE,
+            0.5, roofAlpha, NOTE_LAYER.LINE,
           );
         }
         this.airLine(lineRect, AIR_LINE_HALF_WIDTH, 0.5, lineAlpha, x0, y0, z0, x, y, z);

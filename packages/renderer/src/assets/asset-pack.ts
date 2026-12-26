@@ -19,7 +19,7 @@ import type {
 export const DEFAULT_STAGE_ID = '000012';
 
 /** Format of `scene.json`; older packs fall back to the still. */
-const STAGE_SCENE_VERSION = 2;
+const STAGE_SCENE_VERSION = 7;
 
 export const FLIPBOOK_SHEET_ORDER: readonly FlipbookSheetName[] = [
   'tap_atk',
