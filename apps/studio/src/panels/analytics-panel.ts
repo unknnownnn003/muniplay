@@ -202,7 +202,7 @@ export class AnalyticsPanel {
         const deltaFrames = this.latestMeanMs / MS_PER_FRAME;
         const next = Math.max(
           -2.0,
-          Math.min(2.0, Math.round((this.callbacks.getOffsetB() - deltaFrames) * 10) / 10),
+          Math.min(2.0, Math.round((this.callbacks.getOffsetB() + deltaFrames) * 10) / 10),
         );
         this.callbacks.onApplyOffsetB(next);
       },
