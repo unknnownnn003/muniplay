@@ -10,9 +10,9 @@ MuniPlay is a TypeScript implementation targeting 1:1 arcade reproduction, verif
 
 | Package | Role | Runtime Dependencies |
 | :--- | :--- | :--- |
-| **`@muniplay/core`** (`packages/core`) | Headless parsers (`.c2s`, `.sus`, `.ugc` v8, `Music.xml`), IEEE-754 `float32` timing & `ProgJudge` engine, multi-timeline `SFL`/`SLP`/`SLA` & `DCM` scroll kinematics, 6 `JudgeTiming` presets, overlap `CUT`/`MINIMALIZE`/`FIX` & FIFO arbiter, exact 64-bit `1,010,000` scoring, non-uniform Clear Gauge, mirror involution, and deterministic replay verification. | None (`0` DOM / WebGL / WebAudio) |
-| **`@muniplay/renderer`** (`packages/renderer`) | 120fps+ zero-GC WebGL2 3D perspective field renderer (exact right-handed `nf_gamecamera` optics, 9-slice beveled 3D notes, piecewise-linear ribbons with reverse-scroll winding flip, 16-color `ALD` Air-Crush rails, `FieldWall` 3D shutter, Layer 14 `FieldInfo`, 3D world-Z `JudgePos` popups) + `Canvas2DFallbackRenderer`. | `@muniplay/core` |
-| **`@muniplay/player`** (`packages/player`) | Embeddable imperative `MuniPlayer` controller, `<muni-player>` Shadow DOM Custom Element, 2nd-order PI `PllAudioClock`, 10 procedural WebAudio SE presets (`A..J`), and `InputHub` (multi-touch canvas, 16×2 capacitive slider + 6-IR touch deck, keyboard, Brokenithm WebSocket, WebHID, WebUSB, WebSerial). | `@muniplay/core`, `@muniplay/renderer` |
+| **`@muniplay/core`** (`packages/core`) | Headless parsers (`.c2s`, `.sus`, `.ugc` v8, `Music.xml`), IEEE-754 `float32` timing & `ProgJudge` engine, multi-timeline `SFL`/`SLP`/`SLA` & `DCM` scroll kinematics, 6 `JudgeTiming` presets, overlap `CUT`/`MINIMALIZE`/`FIX` & FIFO arbiter, exact 64-bit `1,010,000` scoring, exact 60,000-point Clear Gauge + `Skill.xml` modifiers (Boost / Combo / Death Penalty / end bonuses), mirror involution, and deterministic replay verification. | None (`0` DOM / WebGL / WebAudio) |
+| **`@muniplay/renderer`** (`packages/renderer`) | 120fps+ zero-GC WebGL2 3D perspective field renderer with live 3D animated stage replay (`StageSceneRenderer`), (exact right-handed `nf_gamecamera` optics, 9-slice beveled 3D notes, piecewise-linear ribbons with reverse-scroll winding flip, 16-color `ALD` Air-Crush rails, `FieldWall` 3D shutter, Layer 14 `FieldInfo`, 3D world-Z `JudgePos` popups) + `Canvas2DFallbackRenderer`. | `@muniplay/core` |
+| **`@muniplay/player`** (`packages/player`) | Embeddable imperative `MuniPlayer` controller, `<muni-player>` Shadow DOM Custom Element, 2nd-order PI `PllAudioClock`, 10 procedural WebAudio SE presets (`A..J`) + extracted CRI HCA SE/voice playback, and `InputHub` (multi-touch canvas, 16×2 capacitive slider + 6-IR touch deck, keyboard, Brokenithm WebSocket, WebHID, WebUSB, WebSerial). | `@muniplay/core`, `@muniplay/renderer` |
 | **`@muniplay/studio`** (`apps/studio`) | Standalone browser workbench with 3 built-in showcase charts, deterministic stereo DSP music synthesizer, live Play Options inspector, multi-difficulty folder/file drag-and-drop loader, 2ms timing histogram analytics, and replay verifier. | Workspace packages only |
 
 ---
@@ -48,6 +48,10 @@ node scripts/verify-hdd-corpus.mjs \
   --hdd-path "E:/path/to/HDD/data/A000/music" \
   --hdd-path "E:/path/to/option"
 ```
+
+### Optional: Local Game Assets
+
+The player and Studio run without game assets, using procedural geometry and synthesized audio. If a prepared asset pack exists in the git-ignored `apps/studio/public/game-assets/` directory, Studio loads it automatically. This repository ships neither game assets nor extraction tools. You can also attach your own audio per song in the Charts panel. See `docs/SPECIFICATION.md` section 6.
 
 ---
 
