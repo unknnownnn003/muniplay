@@ -1,4 +1,4 @@
-import { type PlayOptions, SE_VOLUME_GAIN } from '@muniplay/core';
+import { type PlayOptions, SE_VOLUME_GAIN, TAP_VOLUME_GAIN } from '@muniplay/core';
 
 export type SePresetId = 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J';
 
@@ -35,7 +35,11 @@ export type SeCueSlot =
   | 'skillStartDanger'
   | 'skillStartDefence'
   | 'skillStartSupport'
+  | 'skillIn'
+  | 'skillAfter'
+  | 'resultSuccess'
   | 'skillAction'
+  | 'skillActionDanger'
   | 'skillPenalty'
   | 'resultFailed'
   | 'resultScore'
@@ -103,6 +107,7 @@ export const CUE_SLOT_FALLBACK: Readonly<Partial<Record<SeCueSlot, SeCueSlot>>> 
   slideHit: 'tap',
   holdAttack: 'holdHit',
   slideAttack: 'slideHit',
+  skillActionDanger: 'error', // compatibility with packs predating the separate skill cue
   damageHit: 'error',
   tapJustice: 'tap',
   tapAttack: 'tap',
@@ -375,6 +380,9 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
     case 'airHoldLoop':
     case 'airCrush':
       return resolveSeVolumeGain(options.airSeVolume);
+    case 'skillAction':
+    case 'skillActionDanger':
+      return resolveSeVolumeGain(options.skillSeVolume ?? 5);
     case 'flick':
     case 'flickAttack':
       return resolveSeVolumeGain(options.flickSeVolume);
@@ -383,7 +391,7 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
     case 'tapAttack':
     case 'damageHit':
     case 'error':
-      return resolveSeVolumeGain(options.tapSeVolume);
+      return TAP_VOLUME_GAIN[Math.max(0, Math.min(10, Math.round(options.tapSeVolume)))] ?? 0;
     default:
       return 1;
   }

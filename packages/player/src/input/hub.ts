@@ -144,6 +144,21 @@ export class InputHub {
     return Array.from(this.slots.keys());
   }
 
+  /** Sweep across the lower beams when a virtual pointer skips them in one event.
+   * Physical controllers already report sampled beams and must retain their raw masks. */
+  setPointerState(
+    slotId: string, groundMask: number, airMask: number,
+    timestampPerfMs: number, pointers: readonly PointerTouchSample[],
+  ): void {
+    const prev = this.slots.get(slotId)?.airMask ?? 0;
+    // Cumulative masks 0/1 and 15/31/63 can be over 50 units apart.
+    // Cross height 110 in both directions, including on a top-edge release.
+    if ((prev <= 1 && airMask >= 15) || (prev >= 15 && airMask <= 1)) {
+      this.setSlotState(slotId, groundMask, 0b000111, undefined, timestampPerfMs, pointers);
+    }
+    this.setSlotState(slotId, groundMask, airMask, undefined, timestampPerfMs, pointers);
+  }
+
   /**
    * Updates an isolated adapter slot and recomputes the bitwise-OR merged state.
    * Automatically registers the slot if not yet registered.

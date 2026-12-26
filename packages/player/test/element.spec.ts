@@ -504,6 +504,38 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     el.remove();
   });
 
+  it.each([false, true])('stops on skill failure outside practice loops (loop=%s)', async practice => {
+    const player = createMuniPlayer(document.createElement('div'), {
+      mode: 'play', enableKeyboard: false, enableCanvasPointer: false,
+    });
+    let tick: FrameRequestCallback;
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { tick = cb; return 1; });
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    try {
+      player.setSkill('104003');
+      const taps = Array.from({ length: 12 }, (_, i) => 'TAP\t' + (i + 1) + '\t0\t0\t4');
+      await player.load(SAMPLE_C2S.slice(0, SAMPLE_C2S.indexOf('TAP\t')) + taps.join('\n'));
+      if (practice) player.setLoopRange(0, 23000);
+      const audio = player.getAudioEngine();
+      const cue = vi.spyOn(audio, 'playCue');
+      const ended = vi.fn();
+      player.on('ended', ended);
+      await player.play();
+      const pause = vi.spyOn(audio, 'pause');
+      const now = performance.now();
+      audio.getClock().startWallClock(20000, now);
+      tick!(now + 200);
+      expect(player.getSnapshot()).toMatchObject({ skillFailed: true, judgedCount: 10 });
+      expect(pause).toHaveBeenCalledTimes(practice ? 0 : 1);
+      expect(ended).toHaveBeenCalledTimes(practice ? 0 : 1);
+      expect(player.getState()).toBe(practice ? 'playing' : 'ended');
+      expect(cue.mock.calls.some(([slot]) => slot === 'resultAllJustice' || slot === 'resultFullCombo')).toBe(false);
+    } finally {
+      player.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('triggers resultAllJustice fanfare once when snapshot.finished transitions false -> true during playback', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -573,4 +605,20 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     expect(await leadFor(false)).toBe(0);
     expect(await leadFor(true, true)).toBe(0);
   });
+});
+
+it('keeps a field-info choice made before connection and follows later attributes', () => {
+  defineMuniPlayer();
+  const el = document.createElement('muni-player') as MuniPlayerElement;
+  el.setFieldInfoMode('BORDER_SS');
+  document.body.appendChild(el);
+  try {
+    expect(el.player!.getFieldInfoMode()).toBe('BORDER_SS');
+    el.setAttribute('field-info', 'score_minus');
+    expect(el.player!.getFieldInfoMode()).toBe('SCORE_MINUS');
+    el.removeAttribute('field-info');
+    expect(el.player!.getFieldInfoMode()).toBe('COMBO');
+  } finally {
+    el.remove();
+  }
 });

@@ -94,7 +94,11 @@ const MANIFEST_KEY_TO_SLOT: Readonly<Record<string, SeCueSlot>> = Object.freeze(
   skillstartdanger: 'skillStartDanger',
   skillstartdefence: 'skillStartDefence',
   skillstartsupport: 'skillStartSupport',
+  skillin: 'skillIn',
+  skillafter: 'skillAfter',
+  resultsuccess: 'resultSuccess',
   skillaction: 'skillAction',
+  skillactiondanger: 'skillActionDanger',
   skillpenalty: 'skillPenalty',
   resultfailed: 'resultFailed',
   resultscore: 'resultScore',
@@ -161,6 +165,17 @@ function resolveManifestAssetUrl(manifestUrl: string, assetPath: string, explici
   return trimmed;
 }
 
+// ACF categories 10, 22 and 20 each admit one cue. The answer tone has one cue ID.
+function voiceGroup(slot: SeCueSlot): SeCueSlot {
+  switch (slot) {
+    case 'tapJustice': return 'tap';
+    case 'slideHit': return 'holdHit';
+    case 'slideAttack': return 'holdAttack';
+    case 'guideBar': return 'guideBeat';
+    default: return slot;
+  }
+}
+
 function tapSlot(ev: SeEvent): SeCueSlot {
   if (ev.grade === GRADE_JUSTICE) return 'tapJustice';
   return ev.grade === GRADE_ATTACK ? 'tapAttack' : 'tap';
@@ -203,10 +218,14 @@ export function mapSeEventToCueSlot(ev: SeEvent): SeCueSlot | null {
       return ev.grade === GRADE_ATTACK ? 'slideAttack' : 'slideHit';
     case 'COUNT_IN':
       return 'count';
+    case 'TAP_MISS':
+      return 'error';
     case 'MINE_HIT':
       return 'damageHit';
+    case 'SKILL_PENALTY':
+      return 'skillPenalty';
     case 'ERROR_APPEND':
-      return 'error';
+      return 'skillActionDanger';
     default:
       return null;
   }
@@ -278,6 +297,9 @@ export interface LoopVoiceState {
   readonly slideLoopActive: boolean;
   readonly airHoldLoopActive: boolean;
   readonly holdLoopKeys?: ArrayLike<number>;
+  readonly holdLoopSlides?: ArrayLike<number>;
+  readonly holdLoopLevels?: ArrayLike<number>;
+  readonly airHoldLoopKeys?: ArrayLike<number>;
 }
 
 const HOLD_KEY_FALLBACK: ArrayLike<number> = [0];
@@ -308,11 +330,11 @@ export class AudioEngine {
   private mediaEl: HTMLAudioElement | null = null;
   private mediaElNode: MediaElementAudioSourceNode | null = null;
 
-  // Hold / Slide loop voices (one per start time) and the single AirHold loop voice
+  // Independent ground and AirHold loop owners.
   private readonly holdVoices: SeVoice[] = [];
-  private airHoldVoice: SeVoice | null = null;
+  private readonly airHoldVoices: SeVoice[] = [];
 
-  // Every gameplay cue has a CRI cue limit of 1: a retrigger releases the sounding voice
+  // Retriggers share a voice across aliases and limited ACF categories.
   private readonly cueVoices = new Map<SeCueSlot, SeVoice>();
   private readonly batchSlots: SeCueSlot[] = [];
 
@@ -772,14 +794,25 @@ export class AudioEngine {
     for (let i = 0; i < events.length; i++) {
       const slot = mapSeEventToCueSlot(events[i]);
       if (!slot) continue;
-      if (!slots.includes(slot)) slots.push(slot);
+      this.queueSlot(slot);
       // The ExTap cue is an accent on top of the tap cue.
       if (slot === 'extap') {
-        const tap = tapSlot(events[i]);
-        if (!slots.includes(tap)) slots.push(tap);
+        this.queueSlot(tapSlot(events[i]));
       }
     }
+    // Keep one start per group. The last requested slot wins ties within the batch.
     for (let i = 0; i < slots.length; i++) this.playCue(slots[i], options);
+  }
+
+  private queueSlot(slot: SeCueSlot): void {
+    const slots = this.batchSlots;
+    const group = voiceGroup(slot);
+    for (let i = 0; i < slots.length; i++) {
+      if (voiceGroup(slots[i]) !== group) continue;
+      slots[i] = slot;
+      return;
+    }
+    slots.push(slot);
   }
 
   /** Plays a single SE cue at the volume of its option (also UI preview and result voice). */
@@ -843,41 +876,51 @@ export class AudioEngine {
   }
 
   /**
-   * Follows the Hold / Slide loop keys and the AirHold flag of the snapshot. A new key starts its
-   * own voice from the attack; a key that disappears releases its voice.
+   * Follow each loop owner independently. Older snapshots only expose activity flags.
    */
   updateLoopVoices(state: LoopVoiceState, options: PlayOptions): void {
     if (!this.ctx || this.ctx.state !== 'running' || !this.seBank.isReady()) return;
-
     const holding = state.holdLoopActive || state.slideLoopActive;
-    const keys = holding ? (state.holdLoopKeys ?? HOLD_KEY_FALLBACK) : NO_KEYS;
-    for (let v = this.holdVoices.length - 1; v >= 0; v--) {
-      const voice = this.holdVoices[v];
-      let alive = false;
-      for (let i = 0; i < keys.length; i++) if (keys[i] === voice.key) alive = true;
-      if (alive) continue;
-      this.releaseVoice(voice);
-      this.holdVoices.splice(v, 1);
+    this.syncLoopVoices(
+      this.holdVoices,
+      state.holdLoopKeys ?? (holding ? HOLD_KEY_FALLBACK : NO_KEYS),
+      options,
+      state,
+    );
+    this.syncLoopVoices(this.airHoldVoices,
+      state.airHoldLoopActive ? state.airHoldLoopKeys ?? HOLD_KEY_FALLBACK : NO_KEYS, options);
+  }
+
+  private syncLoopVoices(
+    voices: SeVoice[],
+    keys: ArrayLike<number>,
+    options: PlayOptions,
+    ground?: LoopVoiceState,
+  ): void {
+    for (let v = voices.length - 1; v >= 0; v--) {
+      let i = 0;
+      while (i < keys.length && keys[i] !== voices[v].key) i++;
+      if (i < keys.length) continue;
+      this.releaseVoice(voices[v]);
+      voices.splice(v, 1);
     }
     for (let i = 0; i < keys.length; i++) {
-      let sounding = keys[i] < 0;
-      for (let v = 0; v < this.holdVoices.length; v++) {
-        if (this.holdVoices[v].key === keys[i]) sounding = true;
+      const key = keys[i];
+      if (key < 0) continue;
+      const slide = ground?.holdLoopSlides ? ground.holdLoopSlides[i] !== 0 : !ground?.holdLoopActive;
+      const slot = !ground ? 'airHoldLoop' : slide ? 'slideLoop' : 'holdLoop';
+      const entry = this.seBank.getCueEntry(slot);
+      if (!entry) continue;
+      const level = this.resolveCueLevel(slot, entry, options) * (ground?.holdLoopLevels?.[i] ?? 1);
+      let v = 0;
+      while (v < voices.length && voices[v].key !== key) v++;
+      if (v === voices.length) {
+        const voice = this.startVoice(entry, level, true, key, 0);
+        if (voice) voices.push(voice);
+      } else if (voices[v].level !== level) {
+        voices[v].level = level;
+        voices[v].gain.gain.setValueAtTime(level, this.ctx!.currentTime);
       }
-      if (sounding) continue;
-      const voice = this.startLoopVoice(
-        state.holdLoopActive ? 'holdLoop' : 'slideLoop',
-        keys[i],
-        options,
-      );
-      if (voice) this.holdVoices.push(voice);
-    }
-
-    if (state.airHoldLoopActive) {
-      this.airHoldVoice ??= this.startLoopVoice('airHoldLoop', 0, options);
-    } else if (this.airHoldVoice) {
-      this.releaseVoice(this.airHoldVoice);
-      this.airHoldVoice = null;
     }
   }
 
@@ -1095,11 +1138,12 @@ export class AudioEngine {
     delaySec: number,
   ): void {
     if (!this.seBank.isReady() || level <= 0.0005) return;
-    const previous = this.cueVoices.get(slot);
+    const group = voiceGroup(slot);
+    const previous = this.cueVoices.get(group);
     const voice = this.startVoice(entry, level, false, -1, delaySec);
     if (!voice) return;
     if (previous) this.releaseVoice(previous);
-    this.cueVoices.set(slot, voice);
+    this.cueVoices.set(group, voice);
   }
 
   private stopResultVoices(): void {
@@ -1108,16 +1152,6 @@ export class AudioEngine {
       if (voice) this.releaseVoice(voice);
       this.cueVoices.delete(slot);
     }
-  }
-
-  private startLoopVoice(
-    slot: 'holdLoop' | 'slideLoop' | 'airHoldLoop',
-    key: number,
-    options: PlayOptions,
-  ): SeVoice | null {
-    const entry = this.seBank.getCueEntry(slot);
-    if (!entry) return null;
-    return this.startVoice(entry, this.resolveCueLevel(slot, entry, options), true, key, 0);
   }
 
   private startVoice(
@@ -1161,8 +1195,8 @@ export class AudioEngine {
   private stopLoopVoices(): void {
     for (const voice of this.holdVoices) this.releaseVoice(voice);
     this.holdVoices.length = 0;
-    if (this.airHoldVoice) this.releaseVoice(this.airHoldVoice);
-    this.airHoldVoice = null;
+    for (const voice of this.airHoldVoices) this.releaseVoice(voice);
+    this.airHoldVoices.length = 0;
   }
 
   private clearBgm(): void {

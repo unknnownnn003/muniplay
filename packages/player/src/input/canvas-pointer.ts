@@ -214,11 +214,10 @@ export class CanvasPointerAdapter {
       });
     }
 
-    this.hub.setSlotState(
+    this.hub.setPointerState(
       this.slotId,
       groundMask >>> 0,
       airMask & 0x3f,
-      undefined,
       timestampPerfMs,
       pointerSamples,
     );

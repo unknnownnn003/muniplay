@@ -246,12 +246,29 @@ describe('SynthSeBank & AudioEngine', () => {
     expect(getCueOptionGain('tap', opts)).toBeCloseTo(1.35, 6);
     expect(getCueOptionGain('extap', opts)).toBe(1);
     expect(getCueOptionGain('airUp', { ...opts, airSeVolume: 0 })).toBe(0);
+    for (const slot of ['tap', 'tapJustice', 'tapAttack', 'damageHit', 'error'] as const) {
+      expect(getCueOptionGain(slot, DEFAULT_PLAY_OPTIONS)).toBeCloseTo(0.996, 6);
+      expect(getCueOptionGain(slot, { ...opts, tapSeVolume: 6 })).toBeCloseTo(1.0975, 6);
+      expect(getCueOptionGain(slot, { ...opts, tapSeVolume: 7 })).toBeCloseTo(1.199, 6);
+    }
     expect(getCueOptionGain('count', opts)).toBe(1);
 
     const bank = new SynthSeBank();
     await bank.buildPreset('C');
     expect(bank.getPreset()).toBe('C');
     expect(bank.isReady()).toBe(true);
+  });
+
+  it('routes error append through the skill action volume independently of ordinary misses', () => {
+    const muted = { ...DEFAULT_PLAY_OPTIONS, skillSeVolume: 0 };
+    const event: SeEvent = { kind: 'ERROR_APPEND', frame: 0, grade: 2, lane: 0 };
+    expect(mapSeEventToCueSlot({ ...event, kind: 'SKILL_PENALTY' })).toBe('skillPenalty');
+    expect(mapSeEventToCueSlot(event)).toBe('skillActionDanger');
+    expect(getCueOptionGain('skillActionDanger', muted)).toBe(0);
+    expect(getCueOptionGain('skillAction', muted)).toBe(0);
+    expect(getCueOptionGain('skillPenalty', muted)).toBe(1);
+    expect(getCueOptionGain('error', muted)).toBeGreaterThan(0);
+    expect(getCueOptionGain('skillActionDanger', { ...muted, skillSeVolume: 10 })).toBe(1.55);
   });
 
   it('supports wall-clock playback, playbackRate clamping, and seamless A-B practice loops', async () => {
@@ -363,6 +380,7 @@ describe('SynthSeBank & AudioEngine', () => {
     expect(mapSeEventToCueSlot({ kind: 'GUIDE', frame: 30, lane: 0, isBarDownbeat: false })).toBe('guideBeat');
     expect(mapSeEventToCueSlot({ kind: 'GUIDE', frame: 60, lane: 0 })).toBe('guideBeat');
 
+    expect(mapSeEventToCueSlot({ kind: 'TAP_MISS', frame: 0, lane: 1, grade: 0 })).toBe('error');
     // MINE_HIT -> damageHit; TAP grades JUSTICE(2) -> tapJustice, ATTACK(1) -> tapAttack, JCR(3)/JHV(4) -> tap
     expect(mapSeEventToCueSlot({ kind: 'MINE_HIT', frame: 10, lane: 2 })).toBe('damageHit');
     expect(mapSeEventToCueSlot({ kind: 'TAP', frame: 10, lane: 2, grade: 2 })).toBe('tapJustice');
@@ -513,6 +531,8 @@ describe('SynthSeBank & AudioEngine', () => {
 
       await engine.loadCustomSePack({
         tap: { source: bufTap, gain: 0.5, releaseSec: 0.5 },
+        holdHit: bufTap,
+        slideHit: bufTap,
         error: bufError,
         airUp: bufAirUp,
         airDown: bufAirDown,
@@ -571,7 +591,7 @@ describe('SynthSeBank & AudioEngine', () => {
       expect(createdSources.length).toBe(2);
       expect(createdSources[0].stopped).toBe(true);
       expect(createdSources[1].buffer?.tag).toBe('tap');
-      expect(createdGains[0].gain.values[0]).toBeCloseTo(0.5 * 1.2, 6);
+      expect(createdGains[0].gain.values[0]).toBeCloseTo(0.5 * 1.199, 6);
 
       // Simultaneous distinct cues keep their full level
       mockTimeSec += 0.1;
@@ -590,7 +610,29 @@ describe('SynthSeBank & AudioEngine', () => {
         'airUp',
         'guideBar',
       ]);
-      expect(createdGains[0].gain.values[0]).toBeCloseTo(0.5, 6);
+      expect(createdGains[0].gain.values[0]).toBeCloseTo(0.5 * 0.996, 6);
+
+      // ACF shared limits operate across slots, including on the next step.
+      createdSources.length = 0;
+      engine.playSeEvents([
+        { kind: 'TAP', grade: 2, frame: 62, lane: 0 },
+        { kind: 'TAP', grade: 4, frame: 62, lane: 1 },
+        { kind: 'TAP', grade: 1, frame: 62, lane: 2 },
+        { kind: 'GUIDE', frame: 62, lane: 0 },
+        { kind: 'GUIDE', frame: 62, lane: 1, isBarDownbeat: true },
+      ], DEFAULT_PLAY_OPTIONS);
+      expect(createdSources).toHaveLength(3);
+      engine.playCue('tapJustice', DEFAULT_PLAY_OPTIONS);
+      expect(createdSources[0].stopped).toBe(true);
+      expect(createdSources[1].stopped).toBe(false);
+      createdSources.length = 0;
+      engine.playSeEvents([
+        { kind: 'HOLD_END', grade: 2, frame: 63, lane: 1 },
+        { kind: 'SLIDE_END', grade: 3, frame: 63, lane: 2 },
+        { kind: 'HOLD_END', grade: 1, frame: 63, lane: 3 },
+        { kind: 'SLIDE_END', grade: 1, frame: 63, lane: 4 },
+      ], DEFAULT_PLAY_OPTIONS);
+      expect(createdSources).toHaveLength(2);
 
       // A second hold adds a voice, a released one fades out, both stop on pause
       createdSources.length = 0;
@@ -598,6 +640,15 @@ describe('SynthSeBank & AudioEngine', () => {
       expect(createdSources.length).toBe(1);
       engine.updateLoopVoices({ ...holding, holdLoopKeys: [3, -1, -1, -1] }, DEFAULT_PLAY_OPTIONS);
       expect(createdSources[0].stopped).toBe(true);
+
+      createdSources.length = 0;
+      engine.updateLoopVoices({
+        ...holding, slideLoopActive: true, holdLoopKeys: [3, 7], holdLoopSlides: [0, 1],
+        airHoldLoopKeys: [0, 1],
+      }, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources.map(s => s.buffer?.tag)).toEqual(['slideLoop', 'airHoldLoop']);
+      engine.updateLoopVoices(holding, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources.every(s => s.stopped)).toBe(true);
 
       // loadSePackManifest handles 404 gracefully and parses structured cue loop points
       const origFetch = globalThis.fetch;
@@ -612,6 +663,10 @@ describe('SynthSeBank & AudioEngine', () => {
             status: 200,
             json: async () => ({
               cues: {
+                skillin: 'audio/se/se_skill_in.audio.json',
+                skillafter: 'audio/se/se_skill_after.audio.json',
+                resultsuccess: 'audio/se/se_result_success.audio.json',
+                skillactiondanger: 'audio/se/se_skill_action_danger.audio.json',
                 hold_loop: {
                   file: 'audio/se/hold.wav',
                   loopStartSec: 2.0475,
@@ -636,6 +691,9 @@ describe('SynthSeBank & AudioEngine', () => {
       try {
         expect(await engine.loadSePackManifest('/game-assets/missing.json')).toBe(false);
         expect(await engine.loadSePackManifest('/game-assets/audio/se-manifest.json')).toBe(true);
+        for (const slot of ['skillIn', 'skillAfter', 'resultSuccess', 'skillActionDanger'] as const) {
+          expect(engine.getSeBank().getCueEntry(slot)?.buffer != null).toBe(true);
+        }
         const holdEntry = engine.getSeBank().getCueEntry('holdLoop');
         expect(holdEntry?.loopStartSec).toBeCloseTo(2.0475, 4);
         expect(holdEntry?.loopEndSec).toBeCloseTo(2.9044, 4);

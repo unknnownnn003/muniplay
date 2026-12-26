@@ -289,6 +289,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
   // Pre-connect / mirrored state for JS API methods
   private currentLocale: PlayerLocale = 'en';
   private pendingAssetPack: GameAssetPack | null = null;
+  private pendingFieldInfo?: FieldInfoMode;
   private pendingArcadeHudVisible?: boolean;
   private pendingHudSongInfo?: Partial<ArcadeHudSongInfo>;
   private pendingHudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
@@ -501,6 +502,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
     newValue: string | null,
   ): void {
     if (oldValue === newValue) return;
+    if (name === 'field-info') {
+      const mode = (newValue ?? 'COMBO').trim().toUpperCase() as FieldInfoMode;
+      if (VALID_FIELD_INFO.has(mode)) this.setFieldInfoMode(mode);
+      return;
+    }
     if (!this.playerInstance) return;
 
     const p = this.playerInstance;
@@ -563,11 +569,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
       case 'judge-pos': {
         const v = parseNumberAttr(newValue);
         if (v !== undefined) p.setPlayOptions({ judgePosIndex: v });
-        break;
-      }
-      case 'field-info': {
-        const fi = (newValue ?? '').trim().toUpperCase() as FieldInfoMode;
-        if (VALID_FIELD_INFO.has(fi)) p.setFieldInfoMode(fi);
         break;
       }
       case 'playback-rate': {
@@ -635,6 +636,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
   }
 
   setFieldInfoMode(mode: FieldInfoMode): void {
+    this.pendingFieldInfo = mode;
     this.playerInstance?.setFieldInfoMode(mode);
   }
 
@@ -754,7 +756,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     const mode: SimulationMode = VALID_MODES.has(modeAttr) ? modeAttr : 'play';
 
     const fiAttr = (this.getAttribute('field-info') ?? '').trim().toUpperCase() as FieldInfoMode;
-    const fieldInfoMode: FieldInfoMode = VALID_FIELD_INFO.has(fiAttr) ? fiAttr : 'COMBO';
+    const fieldInfoMode: FieldInfoMode = this.pendingFieldInfo ?? (VALID_FIELD_INFO.has(fiAttr) ? fiAttr : 'COMBO');
 
     const noteThickness = parseNumberAttr(this.getAttribute('note-thickness'));
     const playbackRate = parseNumberAttr(this.getAttribute('playback-rate'));

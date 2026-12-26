@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { AirInputProcessor, JUDGE_TIMING_PRESETS } from '@muniplay/core';
+import { AirInputProcessor, JUDGE_TIMING_PRESETS, JudgeGrade, SimulationEngine, parseC2s } from '@muniplay/core';
 import { describe, expect, it, vi } from 'vitest';
 import {
   BrokenithmWebSocketAdapter,
@@ -455,5 +455,48 @@ describe('Hardware Controller Protocol Parsers', () => {
     expect(oframes.length).toBe(1);
     expect(oframes[0].airMask).toBe(0b010101);
     expect(oframes[0].groundMask).toBe(1 << 7);
+  });
+});
+
+describe('AIR input through the timestamped player path', () => {
+  it.each(['keyboard', 'deck', 'canvas', 'controller'])('raises, sustains and accents with %s', source => {
+    const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t4\nAHD\t1\t0\t4\t4\tTAP\t192\tDEF');
+    const sim = new SimulationEngine(chart, { mode: 'play' });
+    let frame = 100;
+    const hub = new InputHub({ perfTimeToFrame: () => frame });
+    const pad = document.createElement('div');
+    pad.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 120 }) as DOMRect;
+    const adapter = source === 'keyboard' ? new KeyboardAdapter(hub, { target: pad })
+      : source === 'deck' ? new VirtualTouchDeckAdapter(pad, hub, { airElement: pad })
+      : source === 'canvas' ? new CanvasPointerAdapter(pad, hub, {
+          unprojectPointer: () => ({ rawLane: 4, lane: 4, row: 1, airZone: 6 }),
+        }) : null;
+    adapter?.attach();
+    const grades: Array<[string, number]> = [];
+    const sample = (input: ReturnType<InputHub['sampleCurrentState']>) => {
+      for (const e of sim.step(frame, input).judgeEvents) {
+        if (e.category !== 'TAP') grades.push([e.category, e.grade]);
+      }
+    };
+    for (; frame <= 205; frame++) {
+      if (frame === 120 || frame === 180) {
+        const up = frame === 120;
+        if (source === 'keyboard') {
+          pad.dispatchEvent(new KeyboardEvent('keydown', { code: up ? 'Space' : 'ShiftLeft' }));
+        } else if (source === 'controller') {
+          const raw = new Uint8Array(36);
+          raw[3] = up ? 2 : 8;
+          const report = parseTasollerUsbPacket(new DataView(raw.buffer));
+          hub.setSlotState('usb', report.groundMask, report.airMask, report.pressure);
+        } else {
+          pad.dispatchEvent(makePointerEvent(up ? 'pointerdown' : 'pointerup', { clientY: 5 }));
+        }
+      }
+      for (const input of hub.drainEvents(frame)) sample(input);
+      sample(hub.sampleCurrentState(frame));
+    }
+    adapter?.dispose();
+    expect(grades).toEqual(['AIR', 'AIR_HOLD_TICK', 'AIR_HOLD_TICK', 'AIR_ACTION']
+      .map(kind => [kind, JudgeGrade.JUSTICE_HEAVEN]));
   });
 });

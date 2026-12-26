@@ -993,7 +993,7 @@ export class MuniPlayer {
       this.audio.seek(Math.max(0, curMs));
     }
     if (render) {
-      this.renderCurrentFrame(curMs);
+      this.renderCurrentFrame(curMs, res.snapshot);
     }
     this.emit('snapshot', res.snapshot);
     return res;
@@ -1151,6 +1151,7 @@ export class MuniPlayer {
 
     if (this.sim) {
       const prevFinished = this.wasFinished;
+      let snap: SimulationSnapshot;
 
       // Drain sub-frame timestamped events in play mode, then step steady-state curFrame
       if (this.mode === 'play') {
@@ -1166,44 +1167,47 @@ export class MuniPlayer {
         const res = this.sim.step(curFrame, frameInput);
         this.lastSteppedFrame = curFrame;
         this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
-        this.audio.updateLoopVoices(res.snapshot, this.playOptions);
+        snap = res.snapshot;
       } else {
         const res = this.sim.step(curFrame);
         this.lastSteppedFrame = curFrame;
         this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
-        this.audio.updateLoopVoices(res.snapshot, this.playOptions);
+        snap = res.snapshot;
       }
 
-      const snap = this.sim.getSnapshot();
+      this.audio.updateLoopVoices(snap, this.playOptions);
       // FC / AJ system voice, 3 frames after the final judgement
       if (!prevFinished && snap.finished) {
         this.wasFinished = true;
-        if (snap.lamp === 'AJC' || snap.lamp === 'AJ') {
+        if (!snap.skillFailed && (snap.lamp === 'AJC' || snap.lamp === 'AJ')) {
           this.audio.playCue('resultAllJustice', this.playOptions, RESULT_VOICE_DELAY_SEC);
-        } else if (snap.lamp === 'FC') {
+        } else if (!snap.skillFailed && snap.lamp === 'FC') {
           this.audio.playCue('resultFullCombo', this.playOptions, RESULT_VOICE_DELAY_SEC);
         }
       }
 
       // Prune expired recent judge popups
       this.pruneRecentJudges(curFrame);
-      this.renderCurrentFrame(curMs);
-
-      if (nowPerfMs - this.lastSnapshotEmitPerfMs >= 50) {
-        this.lastSnapshotEmitPerfMs = nowPerfMs;
-        this.emit('snapshot', snap);
-      }
+      this.renderCurrentFrame(curMs, snap);
 
       const chartEndMs = Math.max(
         this.sim.getChart().finalMsec + END_SEQUENCE_MS,
         this.audio.getDurationMs(),
       );
-      if (snap.finished && !this.audio.getLoopRange() && curMs >= chartEndMs) {
+      // PlayFinish stops PlayMusic0/1 on skill failure (0xdd29fd). Leave practice loops alone.
+      if (snap.finished && !this.audio.getLoopRange() && (snap.skillFailed || curMs >= chartEndMs)) {
         this.audio.pause();
         this.state = 'ended';
-        this.emit('snapshot', snap);
-        this.emit('ended', { snapshot: snap });
+        const final = this.sim.getSnapshot();
+        this.emit('snapshot', final);
+        this.emit('ended', { snapshot: final });
         return;
+      }
+
+      // Renderer consumes the pooled step state. Only listeners need a durable copy.
+      if (nowPerfMs - this.lastSnapshotEmitPerfMs >= 50 && this.listeners.get('snapshot')?.size) {
+        this.lastSnapshotEmitPerfMs = nowPerfMs;
+        this.emit('snapshot', this.sim.getSnapshot());
       }
     } else {
       this.renderCurrentFrame(curMs);
@@ -1262,13 +1266,13 @@ export class MuniPlayer {
     }
   }
 
-  private renderCurrentFrame(curMs: number): void {
+  private renderCurrentFrame(curMs: number, snapshot?: SimulationSnapshot): void {
     if (this.contextLost || this.destroyed) return;
     const f = this.renderFrameScratch;
     f.curMs = curMs;
     f.curFrame = curMs / MS_PER_FRAME;
     f.options = this.playOptions;
-    f.snapshot = this.sim ? this.sim.getSnapshot() : createEmptySnapshot(this.mode);
+    f.snapshot = snapshot ?? (this.sim ? this.sim.getSnapshot() : createEmptySnapshot(this.mode));
     f.input = this.inputHub.getVisualState();
     f.stagePalette = this.stagePalette;
     f.fieldInfoMode = this.fieldInfoMode;

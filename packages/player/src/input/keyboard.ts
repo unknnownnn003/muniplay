@@ -33,7 +33,7 @@ export interface KeyboardAdapterOptions {
  *   A(0) Z(1) S(2) X(3) D(4) C(5) F(6) V(7) G(8) B(9) H(10) N(11) J(12) M(13) K(14) Comma(15)
  * - Number row (`Digit1..Digit8`) and Upper row (`KeyQ..KeyI`) map 8 comfortable 2-lane-wide zones
  *   for effortless 8-key arcade play alongside 16-lane precision.
- * - `Space` holds/raises Air IR beams (arming Air & AirHold at mid-band height 155, releasing smoothly).
+ * - `Space` holds/raises Air IR beams (arming Air & AirHold at the second beam).
  * - `ArrowUp` / `ArrowDown` step/cycle Air IR beams 0..5 to trigger real AirUp / AirDown / AirAction gestures.
  */
 export const DEFAULT_KEYBOARD_BINDINGS: Readonly<KeyboardBindingConfig> = Object.freeze({
@@ -109,7 +109,6 @@ export class KeyboardAdapter {
 
   /** Stepped Air IR beam level 0..6 (0 = ground/none, 1..6 = beams 0..5 active). */
   private steppedAirLevel = 0;
-  private pulseToggleHigh = false;
   private attached = false;
 
   constructor(hub: InputHub, options?: KeyboardAdapterOptions) {
@@ -191,7 +190,6 @@ export class KeyboardAdapter {
     this.heldLaneCodes.clear();
     this.heldAirCodes.clear();
     this.steppedAirLevel = 0;
-    this.pulseToggleHigh = false;
     this.hub.clearSlot(this.slotId);
   }
 
@@ -232,7 +230,6 @@ export class KeyboardAdapter {
       } else if (airAction === 'hold-raise') {
         changed = true;
       } else if (airAction === 'pulse-action') {
-        this.pulseToggleHigh = !this.pulseToggleHigh;
         changed = true;
       }
     }
@@ -290,20 +287,17 @@ export class KeyboardAdapter {
       }
     }
 
-    // Compute 6-bit Air IR beam mask from stepped level + active hold-raise/pulse keys
+    // One hand at a time. The three steps decode to 110, 150 and 185.
+    // Space returns to the low side of the curtain on release.
     let level = this.steppedAirLevel;
+    let pulse = false;
     for (const code of this.heldAirCodes) {
       const action = this.bindings.air[code];
-      if (action === 'hold-raise') {
-        // Level 4 -> beams 0..3 active -> highest bit 3 -> height 155 (center of AirHold band 75..205)
-        level = Math.max(level, 4);
-      } else if (action === 'pulse-action') {
-        // Alternates between level 3 (height 125) and level 6 (height 215) to trigger AirAction swings
-        level = this.pulseToggleHigh ? 6 : 3;
-      }
+      if (action === 'hold-raise') level = Math.max(level, 2);
+      if (action === 'pulse-action') pulse = true;
     }
-
-    const airMask = level > 0 ? ((1 << Math.min(6, level)) - 1) & 0x3f : 0;
+    if (pulse) level = level === 0 || level === 4 ? 2 : 4;
+    const airMask = level === 6 ? 0b110000 : level === 4 ? 0b001000 : level === 2 ? 0b000010 : 0;
 
     this.hub.setSlotState(
       this.slotId,
