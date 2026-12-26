@@ -14,14 +14,20 @@ import {
   type AirDirection,
   type AirSlideSample,
   type ChartData,
+  type JudgeEvent,
   type NoteData,
   type SlideSample,
 } from '@muniplay/core';
+import { DEFAULT_STAGE_ID, loadStageBackdropImage } from '../assets/asset-pack.js';
 import {
   GLYPH_VERTEX_FLOATS,
+  GRADE_ATTACK,
   GRADE_GUILTY,
+  GRADE_JCR,
+  GRADE_JUSTICE,
   GlyphQuadBatcher,
   createGlyphAtlas,
+  isLastAirAction,
 } from '../geometry/glyph-atlas.js';
 import {
   NOTE_STYLE,
@@ -31,6 +37,7 @@ import {
   buildAirStemMesh,
   buildNote9SliceMesh,
 } from '../geometry/note-mesh.js';
+import { NOTE_MODEL_VERTEX_FLOATS, type NoteModelBatcher } from '../geometry/note-model-batcher.js';
 import {
   RIBBON_VERTEX_FLOATS,
   RibbonBatcher,
@@ -49,28 +56,59 @@ import {
 } from '../math.js';
 import type {
   AspectMode,
+  AssetImageSource,
   ChartIR,
   FieldRendererOptions,
+  FieldWallId,
+  GameAssetPack,
   IFieldRenderer,
   OpticalViewport,
   PointerUnprojection,
   RenderFrameState,
   RendererTelemetry,
+  StageFieldLook,
 } from '../types.js';
+import {
+  EFFECT_VERTEX_FLOATS,
+  type CompiledEffect,
+  EffectBatcher,
+  EffectLayer,
+  EffectLibrary,
+  EffectPool,
+  FLIPBOOK_CAPACITY,
+  FLIPBOOK_INSTANCE_FLOATS,
+  FlipbookPool,
+  MAX_STAGE_PARTICLES,
+  STAGE_PARTICLE_FLOATS,
+  StageParticles,
+} from './acroarts.js';
+import { ArcadeNoteCollector, HELD_SPAN_FLOATS, HeldKind, createArcadeFrame } from './arcade-notes.js';
 import { getStagePalette } from './palettes.js';
-import { MAX_PARTICLES, PARTICLE_INSTANCE_FLOATS, ParticlePool } from './particles.js';
+import { StageSceneRenderer } from './stage-scene.js';
+import {
+  PARTICLE_INSTANCE_FLOATS,
+  ParticlePool,
+} from './particles.js';
 import {
   BACKDROP_FS,
   BACKDROP_VS,
   BARLINE_FS,
   BARLINE_VS,
+  STAGE_PARTICLE_FS,
+  STAGE_PARTICLE_VS,
+  EFFECT_FS,
+  EFFECT_VS,
   CHEVRON_FS,
   CHEVRON_VS,
   FIELD_DECK_FS,
   FIELD_DECK_VS,
+  FLIPBOOK_FS,
+  FLIPBOOK_VS,
   GLYPH_FS,
   GLYPH_VS,
   NOTE_FS,
+  NOTE_MODEL_FS,
+  NOTE_MODEL_VS,
   NOTE_VS,
   PARTICLE_FS,
   PARTICLE_VS,
@@ -86,26 +124,71 @@ const MAX_NOTE_INSTANCES = 4096;
 const MAX_AIR_INSTANCES = 2048;
 const NOTE_INSTANCE_FLOATS = 12;
 const AIR_INSTANCE_FLOATS = 12;
+const NOTE_MODEL_MAX_VERTICES = 49152;
+const GOAL_LINE_LAYER = 16;
+const GOAL_LINE_HALF_DEPTH = 2.6829;
+const BARLINE_HALF_DEPTH = 1.45;
+/** Keeps invisible texels of Air notes out of the depth buffer. */
+const NOTE_ALPHA_REF = 0.01;
+
+const RIBBON_LAYER_WIDTH = 256;
+const RIBBON_LAYER_HEIGHT = 256;
+const RIBBON_LAYER_COUNT = 39;
+const FLIPBOOK_SIZE = 1280;
+const FLIPBOOK_COLS = 5;
+const EFFECT_MAX_VERTICES = 24576;
+const BACKGROUND_INTERVAL_FRAMES = 5;
+/** Frames from a note's time to its hit effects and text in autoplay footage. */
+const AUTOPLAY_EFFECT_DELAY = 2;
+const AIR_BEAM_COUNT = 5;
+const AIR_BEAM_FADE_FRAMES = 5;
+const AIR_KEEP_FADE_FRAMES = 30;
+/** Bit i lights beam i, by the highest Air sensor a hand reaches (`docs/SPECIFICATION.md`). */
+const AIR_BEAMS_BY_SENSOR = [0b00001, 0b00010, 0b00110, 0b01100, 0b01000, 0b10000] as const;
+const AIR_SECTION_Y = 15.724;
+const FLIPBOOK_COUNT = 6;
+/** Sheet layers by critical / justice / attack. */
+const TAP_SHEETS = [1, 2, 0] as const;
+const FLICK_SHEETS = [5, 3, 4] as const;
+
+const STAGE_LINE_RGB: Readonly<Record<string, readonly [number, number, number]>> = {
+  orange: [1.0, 0.72, 0.28],
+  skyblue: [0.35, 0.85, 1.0],
+  blue: [0.28, 0.58, 1.0],
+  white: [0.9, 0.94, 1.0],
+  green: [0.3, 0.95, 0.55],
+  red: [1.0, 0.35, 0.38],
+  purple: [0.76, 0.42, 1.0],
+  yellow: [1.0, 0.92, 0.32],
+  navy: [0.32, 0.45, 0.85],
+  olive: [0.74, 0.82, 0.38],
+};
+
+/** Deck colours of the Mate stage, used when a stage carries no deck model data. */
+const DEFAULT_STAGE_FIELD: StageFieldLook = {
+  sideTint: [172 / 255, 114 / 255, 42 / 255],
+  mainTint: [40 / 255, 40 / 255, 40 / 255],
+  deck: null,
+};
 
 function getAirDirectionParams(dir: AirDirection | undefined): {
   tiltRad: number;
   flipY: number;
-  isDown: boolean;
 } {
   switch (dir) {
     case 'AUR':
-      return { tiltRad: -0.44, flipY: 1, isDown: false };
+      return { tiltRad: -0.44, flipY: 1 };
     case 'AUL':
-      return { tiltRad: 0.44, flipY: 1, isDown: false };
+      return { tiltRad: 0.44, flipY: 1 };
     case 'ADW':
-      return { tiltRad: 0.0, flipY: -1, isDown: true };
+      return { tiltRad: 0.0, flipY: -1 };
     case 'ADR':
-      return { tiltRad: 0.44, flipY: -1, isDown: true };
+      return { tiltRad: 0.44, flipY: -1 };
     case 'ADL':
-      return { tiltRad: -0.44, flipY: -1, isDown: true };
+      return { tiltRad: -0.44, flipY: -1 };
     case 'AIR':
     default:
-      return { tiltRad: 0.0, flipY: 1, isDown: false };
+      return { tiltRad: 0.0, flipY: 1 };
   }
 }
 
@@ -119,6 +202,18 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private defaultStagePalette: number;
 
   private chart: ChartIR | null = null;
+  private assetPack: GameAssetPack | null = null;
+  private stageId: string = DEFAULT_STAGE_ID;
+  private fieldWallId: FieldWallId = '0001';
+  private hasStageBackdrop = false;
+  private stageFieldLineLayer = 28; // field_line_orange (default Mate stage 000012)
+  private stageBarlineLayer = 27; // barline_orange (default Mate stage 000012)
+  private stageRailTint: readonly [number, number, number] = STAGE_LINE_RGB.orange;
+  private stageField: StageFieldLook = DEFAULT_STAGE_FIELD;
+  private hasDeckTex = false;
+  private arcadeNotes: ArcadeNoteCollector | null = null;
+  private readonly arcadeFrame = createArcadeFrame();
+
   private bufferWidth = 1280;
   private bufferHeight = 720;
   private readonly viewport: OpticalViewport = { x: 0, y: 0, width: 1280, height: 720, aspect: 16 / 9 };
@@ -131,29 +226,52 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private msaaDepthRb: WebGLRenderbuffer | null = null;
 
   // Shader programs
+  private readonly stageSceneRenderer: StageSceneRenderer;
   private readonly backdropProg: WebGLProgram;
+  private readonly stageParticleProg: WebGLProgram;
   private readonly deckProg: WebGLProgram;
   private readonly barlineProg: WebGLProgram;
   private readonly ribbonProg: WebGLProgram;
   private readonly noteProg: WebGLProgram;
+  private readonly noteModelProg: WebGLProgram;
   private readonly chevronProg: WebGLProgram;
   private readonly wallProg: WebGLProgram;
   private readonly glyphProg: WebGLProgram;
+  private readonly flipbookProg: WebGLProgram;
+  private readonly effectProg: WebGLProgram;
   private readonly particleProg: WebGLProgram;
 
   // Cached uniform locations
   private readonly uBackdrop: Record<string, WebGLUniformLocation | null>;
+  private readonly uStageParticle: Record<string, WebGLUniformLocation | null>;
   private readonly uDeck: Record<string, WebGLUniformLocation | null>;
   private readonly uBarline: Record<string, WebGLUniformLocation | null>;
   private readonly uRibbon: Record<string, WebGLUniformLocation | null>;
   private readonly uNote: Record<string, WebGLUniformLocation | null>;
+  private readonly uNoteModel: Record<string, WebGLUniformLocation | null>;
   private readonly uChevron: Record<string, WebGLUniformLocation | null>;
   private readonly uWall: Record<string, WebGLUniformLocation | null>;
   private readonly uGlyph: Record<string, WebGLUniformLocation | null>;
+  private readonly uEffect: Record<string, WebGLUniformLocation | null>;
+  private readonly uFlipbook: Record<string, WebGLUniformLocation | null>;
   private readonly uParticle: Record<string, WebGLUniformLocation | null>;
+
+  // Pre-allocated SDHD game-asset textures (ZERO post-init gl.createTexture()!)
+  private readonly texStageBackdrop: WebGLTexture;
+  private readonly texFieldWall: WebGLTexture;
+  private readonly texDeck: WebGLTexture;
+  private readonly texStageParticles: WebGLTexture;
+  private readonly texNotesAtlas: WebGLTexture;
+  private readonly texRibbonArray: WebGLTexture;
+  private readonly texFlipbookArray: WebGLTexture;
+  private readonly texFxSprites: WebGLTexture;
+  private readonly texArcadeGlyphs: WebGLTexture;
 
   // VAOs & VBOs
   private readonly emptyVao: WebGLVertexArrayObject;
+  private readonly stageParticleVao: WebGLVertexArrayObject;
+  private readonly stageParticleVbo: WebGLBuffer;
+
   private readonly deckVao: WebGLVertexArrayObject;
   private readonly deckVbo: WebGLBuffer;
   private readonly wallVao: WebGLVertexArrayObject;
@@ -174,6 +292,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private readonly noteInstVbo: WebGLBuffer;
   private readonly noteIndexCount: number;
 
+  // Original note models, expanded on the CPU
+  private readonly noteModelVao: WebGLVertexArrayObject;
+  private readonly noteModelVbo: WebGLBuffer;
+  private readonly noteModelIbo: WebGLBuffer;
+
   private readonly chevronVao: WebGLVertexArrayObject;
   private readonly chevronMeshVbo: WebGLBuffer;
   private readonly chevronMeshIbo: WebGLBuffer;
@@ -191,18 +314,25 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private readonly glyphIbo: WebGLBuffer;
   private readonly glyphTexture: WebGLTexture;
 
+  private readonly effectVao: WebGLVertexArrayObject;
+  private readonly effectVbo: WebGLBuffer;
+  private readonly effectIbo: WebGLBuffer;
+  private readonly flipbookVao: WebGLVertexArrayObject;
+  private readonly flipbookInstVbo: WebGLBuffer;
+
   private readonly particleVao: WebGLVertexArrayObject;
   private readonly particleQuadVbo: WebGLBuffer;
   private readonly particleInstVbo: WebGLBuffer;
 
   // Zero-GC pre-allocated CPU buffers & batchers
-  private readonly laneGlow = new Float32Array(16);
+  private readonly laneTouch = new Float32Array(16);
+
   private readonly barlineData = new Float32Array(MAX_BARLINES * 2);
   private readonly noteInstData = new Float32Array(MAX_NOTE_INSTANCES * NOTE_INSTANCE_FLOATS);
   private readonly airBarInstData = new Float32Array(MAX_AIR_INSTANCES * NOTE_INSTANCE_FLOATS);
   private readonly chevronInstData = new Float32Array(MAX_AIR_INSTANCES * AIR_INSTANCE_FLOATS);
   private readonly stemInstData = new Float32Array(MAX_AIR_INSTANCES * AIR_INSTANCE_FLOATS);
-  private readonly irRailInstData = new Float32Array(12 * AIR_INSTANCE_FLOATS);
+
   private readonly colorScratch = new Float32Array(3);
 
   private readonly shadowBatcher = new RibbonBatcher(2048);
@@ -211,6 +341,17 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private readonly fieldInfoBatcher: GlyphQuadBatcher;
   private readonly judgePopupBatcher: GlyphQuadBatcher;
   private readonly particlePool = new ParticlePool();
+  private flipbookPool: FlipbookPool | null = null;
+  private effects: EffectLibrary | null = null;
+  private readonly effectPool = new EffectPool();
+  private lastBackgroundFrame = -9999;
+  private flickMirrored = false;
+  /** Brightness of the Air sensor lights: glow plane, track glow, then one per beam. */
+  private readonly airLights = new Float32Array(2 + AIR_BEAM_COUNT);
+  private airLightsFrame = 0;
+  private readonly effectBatcher = new EffectBatcher(EFFECT_MAX_VERTICES);
+  private stageParticles: StageParticles | null = null;
+  private readonly stageParticleData = new Float32Array(MAX_STAGE_PARTICLES * STAGE_PARTICLE_FLOATS);
 
   // Zero-GC per-frame instance counters
   private curGroundNoteCount = 0;
@@ -218,11 +359,15 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private curChevronCount = 0;
   private curStemCount = 0;
 
-  // Zero-GC scratch objects & seen-tick dedup ring for particles
+  // Zero-GC scratch objects & seen-tick dedup ring for particles/flipbooks/keybeams
   private readonly slideSampleScratch: SlideSample = { lane: 0, width: 1 };
   private readonly airSlideSampleScratch: AirSlideSample = { lane: 0, width: 1, height: 1 };
   private readonly seenParticleTicks = new Int32Array(64);
   private seenParticleCursor = 0;
+
+  // Combo bounce tracking
+  private lastCombo = 0;
+  private comboChangedFrame = -9999;
 
   // Frame state & telemetry
   private lastRenderMs = 0;
@@ -257,6 +402,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       throw new Error('[renderer] WebGL2 context unavailable');
     }
     this.gl = gl;
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
 
     const ctxAttrs = gl.getContextAttributes?.();
     const canBlitToDefault = !ctxAttrs || (!ctxAttrs.antialias && ctxAttrs.alpha !== false);
@@ -265,15 +411,20 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     this.camera = createCameraMatrices();
 
-    // Compile all 9 shader programs
+    // Compile all shader programs
     this.backdropProg = createShaderProgram(gl, BACKDROP_VS, BACKDROP_FS, 'backdrop');
+    this.stageSceneRenderer = new StageSceneRenderer(gl);
+    this.stageParticleProg = createShaderProgram(gl, STAGE_PARTICLE_VS, STAGE_PARTICLE_FS, 'stageParticles');
     this.deckProg = createShaderProgram(gl, FIELD_DECK_VS, FIELD_DECK_FS, 'fieldDeck');
     this.barlineProg = createShaderProgram(gl, BARLINE_VS, BARLINE_FS, 'barline');
     this.ribbonProg = createShaderProgram(gl, RIBBON_VS, RIBBON_FS, 'ribbon');
     this.noteProg = createShaderProgram(gl, NOTE_VS, NOTE_FS, 'note');
+    this.noteModelProg = createShaderProgram(gl, NOTE_MODEL_VS, NOTE_MODEL_FS, 'noteModel');
     this.chevronProg = createShaderProgram(gl, CHEVRON_VS, CHEVRON_FS, 'chevron');
     this.wallProg = createShaderProgram(gl, WALL_VS, WALL_FS, 'fieldWall');
     this.glyphProg = createShaderProgram(gl, GLYPH_VS, GLYPH_FS, 'glyph');
+    this.effectProg = createShaderProgram(gl, EFFECT_VS, EFFECT_FS, 'effect');
+    this.flipbookProg = createShaderProgram(gl, FLIPBOOK_VS, FLIPBOOK_FS, 'flipbook');
     this.particleProg = createShaderProgram(gl, PARTICLE_VS, PARTICLE_FS, 'particle');
 
     this.uBackdrop = this.cacheUniforms(this.backdropProg, [
@@ -282,22 +433,49 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       'uSkyGlow',
       'uTime',
       'uFieldColorTint',
+      'uBackdropTex',
+      'uHasBackdrop',
     ]);
+    this.uStageParticle = this.cacheUniforms(this.stageParticleProg, ['uTexture']);
     this.uDeck = this.cacheUniforms(this.deckProg, [
       'uViewProj',
       'uDeckBase',
       'uRailTrim',
       'uGoalLine',
-      'uKeyBeam',
       'uFieldColorTint',
       'uGuideDivisions',
       'uWallZ',
       'uWallEnabled',
       'uWallFeather',
-      'uLaneGlow',
+      'uTouchColor',
+      'uLaneTouch',
+      'uRibbonArray',
+      'uHasAssets',
+      'uFieldLineLayer',
+      'uSideTint',
+      'uMainTint',
+      'uDeckTex',
+      'uHasDeckTex',
+      'uDeckPass',
     ]);
-    this.uBarline = this.cacheUniforms(this.barlineProg, ['uViewProj', 'uWallZ', 'uWallEnabled', 'uWallFeather']);
-    this.uRibbon = this.cacheUniforms(this.ribbonProg, ['uViewProj', 'uWallZ', 'uWallEnabled', 'uWallFeather']);
+    this.uBarline = this.cacheUniforms(this.barlineProg, [
+      'uViewProj',
+      'uWallZ',
+      'uWallEnabled',
+      'uWallFeather',
+      'uRibbonArray',
+      'uHasAssets',
+      'uHalfDepth',
+      'uBarlineLayer',
+    ]);
+    this.uRibbon = this.cacheUniforms(this.ribbonProg, [
+      'uViewProj',
+      'uWallZ',
+      'uWallEnabled',
+      'uWallFeather',
+      'uRibbonArray',
+      'uHasAssets',
+    ]);
     this.uNote = this.cacheUniforms(this.noteProg, [
       'uViewProj',
       'uNoteThickness',
@@ -306,8 +484,16 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       'uWallEnabled',
       'uWallFeather',
     ]);
+    this.uNoteModel = this.cacheUniforms(this.noteModelProg, [
+      'uViewProj',
+      'uNotesAtlas',
+      'uAlphaRef',
+      'uWallZ',
+      'uWallEnabled',
+      'uWallFeather',
+    ]);
     this.uChevron = this.cacheUniforms(this.chevronProg, ['uViewProj', 'uWallZ', 'uWallEnabled', 'uWallFeather']);
-    this.uWall = this.cacheUniforms(this.wallProg, ['uViewProj', 'uWallZ', 'uWallTrim']);
+    this.uWall = this.cacheUniforms(this.wallProg, ['uViewProj', 'uWallZ', 'uWallTrim', 'uWallTex', 'uHasAssets']);
     this.uGlyph = this.cacheUniforms(this.glyphProg, [
       'uViewProj',
       'uAtlas',
@@ -316,12 +502,58 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       'uWallFeather',
       'uClipWall',
     ]);
-    this.uParticle = this.cacheUniforms(this.particleProg, ['uViewProj', 'uCamRight', 'uCamUp']);
+    this.uFlipbook = this.cacheUniforms(this.flipbookProg, [
+      'uViewProj',
+      'uSheetCols',
+      'uFlipbookArray',
+    ]);
+    this.uEffect = this.cacheUniforms(this.effectProg, ['uViewProj', 'uFxAtlas']);
+    this.uParticle = this.cacheUniforms(this.particleProg, [
+      'uViewProj',
+      'uCamRight',
+      'uCamUp',
+    ]);
+
+    // Pre-allocate ALL SDHD game-asset WebGLTexture handles (ZERO post-init gl.createTexture()!)
+    this.texStageBackdrop = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
+    this.texFieldWall = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
+    this.texDeck = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
+    this.texStageParticles = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
+    this.texNotesAtlas = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
+    this.texFxSprites = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
+    this.texArcadeGlyphs = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
+    this.texRibbonArray = this.createDummy2DArrayTex(RIBBON_LAYER_WIDTH, RIBBON_LAYER_HEIGHT, RIBBON_LAYER_COUNT);
+    this.texFlipbookArray = this.createDummy2DArrayTex(FLIPBOOK_SIZE, FLIPBOOK_SIZE, FLIPBOOK_COUNT);
 
     // 1. Empty VAO for fullscreen backdrop triangle
     this.emptyVao = this.createVao();
 
-    // 2. Field deck quad (X in [-35.2, +35.2], Y=0, Z in [-600, +50])
+    // Shared [-1, 1]^2 unit quad VBO for particles, flipbooks, and background FX
+    this.particleQuadVbo = this.createBuf();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.particleQuadVbo);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW,
+    );
+
+    // 1b. Stage particle sprites
+    this.stageParticleVao = this.createVao();
+    this.stageParticleVbo = this.createBuf();
+    gl.bindVertexArray(this.stageParticleVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.particleQuadVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.stageParticleVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, MAX_STAGE_PARTICLES * STAGE_PARTICLE_FLOATS * 4, gl.DYNAMIC_DRAW);
+    const bgStride = STAGE_PARTICLE_FLOATS * 4;
+    for (let a = 0; a < 4; a++) {
+      gl.enableVertexAttribArray(1 + a);
+      gl.vertexAttribPointer(1 + a, 4, gl.FLOAT, false, bgStride, a * 16);
+      gl.vertexAttribDivisor(1 + a, 1);
+    }
+
+    // 2. Field deck quad (X in [-36.0, +36.0], Y=0, Z in [-600, +50])
     this.deckVao = this.createVao();
     this.deckVbo = this.createBuf();
     gl.bindVertexArray(this.deckVao);
@@ -329,10 +561,10 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([
-        -35.2, 0.0, 50.0,
-         35.2, 0.0, 50.0,
-        -35.2, 0.0, -600.0,
-         35.2, 0.0, -600.0,
+        -36.0, 0.0, 50.0,
+         36.0, 0.0, 50.0,
+        -36.0, 0.0, -600.0,
+         36.0, 0.0, -600.0,
       ]),
       gl.STATIC_DRAW,
     );
@@ -406,7 +638,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.enableVertexAttribArray(3);
     gl.vertexAttribPointer(3, 3, gl.FLOAT, false, rStride, 36);
 
-    // 6. Instanced 9-slice 3D Note VAO
+    // 6. Instanced Procedural 9-slice 3D Note VAO
     const noteMesh = buildNote9SliceMesh();
     this.noteIndexCount = noteMesh.indexCount;
     this.noteVao = this.createVao();
@@ -441,7 +673,24 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.vertexAttribPointer(6, 4, gl.FLOAT, false, niStride, 32);
     gl.vertexAttribDivisor(6, 1);
 
-    // 7. Instanced 3D Extruded Air Chevron VAO
+    // 6b. Original note models
+    this.noteModelVao = this.createVao();
+    this.noteModelVbo = this.createBuf();
+    this.noteModelIbo = this.createBuf();
+    gl.bindVertexArray(this.noteModelVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.noteModelVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, NOTE_MODEL_MAX_VERTICES * NOTE_MODEL_VERTEX_FLOATS * 4, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.noteModelIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, NOTE_MODEL_MAX_VERTICES * 3 * 4, gl.DYNAMIC_DRAW);
+    const mStride = NOTE_MODEL_VERTEX_FLOATS * 4;
+    const mLayout = [3, 2, 4, 2];
+    for (let a = 0, offset = 0; a < mLayout.length; a++) {
+      gl.enableVertexAttribArray(a);
+      gl.vertexAttribPointer(a, mLayout[a], gl.FLOAT, false, mStride, offset * 4);
+      offset += mLayout[a];
+    }
+
+    // 7. Instanced Procedural 3D Extruded Air Chevron VAO
     const chevronMesh = buildAirChevronMesh();
     this.chevronIndexCount = chevronMesh.indexCount;
     this.chevronVao = this.createVao();
@@ -458,7 +707,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       this.chevronInstData.byteLength,
     );
 
-    // 8. Instanced Layer 29 Vertical Air Stem & IR Side Rail VAO
+    // 8. Instanced Vertical Air Stem & IR Side Rail / Horizontal Laser VAO
     const stemMesh = buildAirStemMesh();
     this.stemIndexCount = stemMesh.indexCount;
     this.stemVao = this.createVao();
@@ -510,32 +759,55 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.enableVertexAttribArray(2);
     gl.vertexAttribPointer(2, 4, gl.FLOAT, false, gStride, 20);
 
-    // 10. Instanced 4,096-slot Particle VAO
+    // 10a. Tap / Flick reaction flipbook VAO
+    this.flipbookVao = this.createVao();
+    this.flipbookInstVbo = this.createBuf();
+    gl.bindVertexArray(this.flipbookVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.particleQuadVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.flipbookInstVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, FLIPBOOK_CAPACITY * FLIPBOOK_INSTANCE_FLOATS * 4, gl.DYNAMIC_DRAW);
+    const fbStride = FLIPBOOK_INSTANCE_FLOATS * 4;
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, fbStride, 0);
+    gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, fbStride, 16);
+    gl.vertexAttribDivisor(2, 1);
+
+    // 10a'. Baked hit effects
+    this.effectVao = this.createVao();
+    this.effectVbo = this.createBuf();
+    this.effectIbo = this.createBuf();
+    gl.bindVertexArray(this.effectVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.effectVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.effectBatcher.vertices.byteLength, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.effectIbo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.effectBatcher.indices.byteLength, gl.DYNAMIC_DRAW);
+    const eLayout = [3, 2, 4, 3];
+    for (let a = 0, offset = 0; a < eLayout.length; a++) {
+      gl.enableVertexAttribArray(a);
+      gl.vertexAttribPointer(a, eLayout[a], gl.FLOAT, false, EFFECT_VERTEX_FLOATS * 4, offset * 4);
+      offset += eLayout[a];
+    }
+
+    // 10b. Instanced 4,096-slot Particle VAO
     this.particleVao = this.createVao();
-    this.particleQuadVbo = this.createBuf();
     this.particleInstVbo = this.createBuf();
     gl.bindVertexArray(this.particleVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.particleQuadVbo);
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-      gl.STATIC_DRAW,
-    );
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstVbo);
     gl.bufferData(gl.ARRAY_BUFFER, this.particlePool.instanceData.byteLength, gl.DYNAMIC_DRAW);
     const pStride = PARTICLE_INSTANCE_FLOATS * 4;
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, pStride, 0);
-    gl.vertexAttribDivisor(1, 1);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, pStride, 16);
-    gl.vertexAttribDivisor(2, 1);
-    gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 3, gl.FLOAT, false, pStride, 32);
-    gl.vertexAttribDivisor(3, 1);
+    for (let a = 0; a < 3; a++) {
+      gl.enableVertexAttribArray(1 + a);
+      gl.vertexAttribPointer(1 + a, 4, gl.FLOAT, false, pStride, a * 16);
+      gl.vertexAttribDivisor(1 + a, 1);
+    }
 
     gl.bindVertexArray(null);
     this.seenParticleTicks.fill(-1);
@@ -558,6 +830,47 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (!buf) throw new Error('[renderer] Failed to create WebGLBuffer');
     this.resourceAllocCount++;
     return buf;
+  }
+
+  private createDummy2DTex(wrap: number): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) throw new Error('[renderer] Failed to create WebGLTexture');
+    this.resourceAllocCount++;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    return tex;
+  }
+
+  private createDummy2DArrayTex(w: number, h: number, layers: number): WebGLTexture {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) throw new Error('[renderer] Failed to create WebGLTexture (2D_ARRAY)');
+    this.resourceAllocCount++;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA, w, h, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    return tex;
+  }
+
+  private upload2DImage(tex: WebGLTexture, img: AssetImageSource, genMipmap = true): void {
+    const gl = this.gl;
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img as TexImageSource);
+    if (genMipmap) {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.generateMipmap(gl.TEXTURE_2D);
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    }
   }
 
   private cacheUniforms(
@@ -667,11 +980,159 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
   setChart(chart: ChartIR | null): void {
     this.chart = chart;
+    this.arcadeNotes?.setChart(chart);
     this.judgePopupBatcher.clearPopups();
     this.particlePool.reset();
+    this.flipbookPool?.reset();
+    this.resetEffects();
     this.seenParticleTicks.fill(-1);
     this.seenParticleCursor = 0;
+    this.lastCombo = 0;
+    this.comboChangedFrame = -9999;
     this.lastRenderMs = 0;
+  }
+
+  /**
+   * Uploads all authentic SDHD game assets into the pre-allocated WebGL2 texture handles
+   * with ZERO post-init GPU texture creation (`resourceAllocDelta === 0`).
+   */
+  setAssetPack(pack: GameAssetPack | null): void {
+    if (this.disposed) return;
+    this.assetPack = pack;
+    this.arcadeNotes = pack ? new ArcadeNoteCollector(pack) : null;
+    this.effects = pack ? new EffectLibrary(pack.fxSprites) : null;
+    this.effectPool.reset();
+    this.flipbookPool = pack
+      ? new FlipbookPool(pack.flipbookOrder.map((name) => pack.flipbooks.sheets[name]))
+      : null;
+    this.arcadeNotes?.setChart(this.chart);
+    if (!pack) {
+      this.hasStageBackdrop = false;
+      this.stageSceneRenderer.setScene(null);
+      return;
+    }
+
+    const gl = this.gl;
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+
+    // 1. Notes Atlas, FX Sprites, Arcade Glyphs
+    if (pack.notesAtlasImage) this.upload2DImage(this.texNotesAtlas, pack.notesAtlasImage, true);
+    if (pack.fxSpritesImage) this.upload2DImage(this.texFxSprites, pack.fxSpritesImage, true);
+    if (pack.arcadeGlyphsImage) this.upload2DImage(this.texArcadeGlyphs, pack.arcadeGlyphsImage, true);
+
+    // 2. 39 Ribbon Layers into existing TEXTURE_2D_ARRAY (256x256x39)
+    const rW = pack.ribbons.layerWidth || RIBBON_LAYER_WIDTH;
+    const rH = pack.ribbons.layerHeight || RIBBON_LAYER_HEIGHT;
+    const rCount = Math.min(RIBBON_LAYER_COUNT, pack.ribbonImages.length);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
+    if (rW !== RIBBON_LAYER_WIDTH || rH !== RIBBON_LAYER_HEIGHT) {
+      gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA, rW, rH, rCount, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    for (let i = 0; i < rCount; i++) {
+      const img = pack.ribbonImages[i];
+      if (!img) continue;
+      gl.texSubImage3D(
+        gl.TEXTURE_2D_ARRAY,
+        0,
+        0,
+        0,
+        i,
+        rW,
+        rH,
+        1,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        img as TexImageSource,
+      );
+    }
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+
+    // 3. 6 AcroArts v20 Hit Flipbooks into existing TEXTURE_2D_ARRAY (one layer per sheet)
+    const fbCount = Math.min(FLIPBOOK_COUNT, pack.flipbookImages.length);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texFlipbookArray);
+    for (let i = 0; i < fbCount; i++) {
+      const img = pack.flipbookImages[i];
+      if (!img) continue;
+      gl.texSubImage3D(
+        gl.TEXTURE_2D_ARRAY,
+        0,
+        0,
+        0,
+        i,
+        FLIPBOOK_SIZE,
+        FLIPBOOK_SIZE,
+        1,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        img as TexImageSource,
+      );
+    }
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+
+    // 4. Active FieldWall & Stage Backdrop
+    this.setFieldWallId(this.fieldWallId);
+    this.setStageId(this.stageId);
+  }
+
+  /**
+   * Switches active stage backdrop & stage-matched GuideLine/Barline color layer (`notesFieldLine`)
+   * without creating any new WebGLTexture handles.
+   */
+  setStageId(stageId: string | null): void {
+    const raw = stageId && stageId.trim().length > 0 ? stageId.trim() : DEFAULT_STAGE_ID;
+    const canonical = raw.length < 6 ? raw.padStart(6, '0') : raw;
+    this.stageId = canonical;
+
+    const pack = this.assetPack;
+    if (!pack || this.disposed) return;
+
+    if (pack.stageImages[canonical] || pack.stageScenes?.[canonical]) {
+      this.applyStage(pack, canonical);
+      return;
+    }
+    // Keep showing the current stage until every image of the next one is there
+    void loadStageBackdropImage(pack, canonical).then((img) => {
+      if (this.disposed || this.assetPack !== pack || this.stageId !== canonical) return;
+      this.applyStage(pack, img || pack.stageScenes?.[canonical] ? canonical : DEFAULT_STAGE_ID);
+    });
+  }
+
+  private applyStage(pack: GameAssetPack, stageId: string): void {
+    const entry = pack.stages[stageId];
+    const lineColor = entry?.notesFieldLine ?? 'orange';
+    this.stageFieldLineLayer = pack.ribbons.byName[`field_line_${lineColor}`] ?? 28;
+    this.stageBarlineLayer = pack.ribbons.byName[`barline_${lineColor}`] ?? 27;
+    this.stageRailTint = STAGE_LINE_RGB[lineColor] ?? STAGE_LINE_RGB.orange;
+
+    this.stageSceneRenderer.setScene(pack.stageScenes?.[stageId] ?? null);
+    const backdrop = pack.stageImages[stageId];
+    if (backdrop) {
+      this.upload2DImage(this.texStageBackdrop, backdrop, false);
+      this.hasStageBackdrop = true;
+    }
+    const field = entry?.field;
+    const deck = field?.deck ? pack.stageImages[field.deck] : undefined;
+    this.hasDeckTex = deck !== undefined;
+    this.stageField = field && (deck || !field.deck) ? field : DEFAULT_STAGE_FIELD;
+    if (deck) this.upload2DImage(this.texDeck, deck, true);
+
+    const particles = entry?.particles;
+    const strip = particles && pack.stageImages[particles.image];
+    this.stageParticles = strip ? new StageParticles(particles) : null;
+    if (strip) this.upload2DImage(this.texStageParticles, strip, true);
+  }
+
+  /**
+   * Switches active `ddsFieldWall` shutter texture (`'0001'` grey, `'0002'` sky blue, `'0003'` night purple)
+   * uploading into the EXISTING `texFieldWall` handle.
+   */
+  setFieldWallId(wallId: FieldWallId): void {
+    this.fieldWallId = wallId;
+    if (this.disposed || !this.assetPack) return;
+    const img = this.assetPack.fieldWallImages[wallId] ?? this.assetPack.fieldWallImages['0001'];
+    if (img) {
+      this.upload2DImage(this.texFieldWall, img, true);
+    }
   }
 
   resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {
@@ -683,6 +1144,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (this.canvas.height !== h) this.canvas.height = h;
     this.bufferWidth = w;
     this.bufferHeight = h;
+    this.stageSceneRenderer.resize(w, h);
 
     computeOpticalViewport(w, h, this.aspectMode, this.viewport);
     updateCameraMatrices(this.camera, this.viewport.aspect);
@@ -690,8 +1152,6 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   }
 
   unprojectPointer(normX: number, normY: number): PointerUnprojection {
-    // Map top-down canvas-normalized [0..1] into optical viewport-normalized [0..1],
-    // accounting for WebGL2's bottom-left gl.viewport Y origin and rejecting pillarbox/letterbox margins.
     const px = normX * this.bufferWidth;
     const py = normY * this.bufferHeight;
     const topMargin = this.bufferHeight - this.viewport.y - this.viewport.height;
@@ -712,14 +1172,24 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     return { ...this.telemetry };
   }
 
-  private drawRibbonBatch(batcher: RibbonBatcher, wallZ: number, wallEnabled: number): number {
+  private drawRibbonBatch(
+    batcher: RibbonBatcher,
+    wallZ: number,
+    wallEnabled: number,
+    hasAssets: number,
+  ): number {
     if (batcher.indexCount === 0) return 0;
     const gl = this.gl;
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.ribbonProg);
     gl.uniformMatrix4fv(this.uRibbon.uViewProj, false, this.camera.viewProj);
     gl.uniform1f(this.uRibbon.uWallZ, wallZ);
     gl.uniform1f(this.uRibbon.uWallEnabled, wallEnabled);
     gl.uniform1f(this.uRibbon.uWallFeather, SPACE.FIELD_WALL_FEATHER);
+    gl.uniform1f(this.uRibbon.uHasAssets, hasAssets);
+    gl.uniform1i(this.uRibbon.uRibbonArray, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
 
     gl.bindVertexArray(this.ribbonVao);
     const vBytes = batcher.vertexCount * RIBBON_VERTEX_FLOATS * 4;
@@ -745,9 +1215,16 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     return 1;
   }
 
-  private drawGlyphBatch(batcher: GlyphQuadBatcher, wallZ: number, wallEnabled: number, clipWall: number): number {
+  private drawGlyphBatch(
+    batcher: GlyphQuadBatcher,
+    wallZ: number,
+    wallEnabled: number,
+    clipWall: number,
+    tex: WebGLTexture,
+  ): number {
     if (batcher.indexCount === 0) return 0;
     const gl = this.gl;
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.glyphProg);
     gl.uniformMatrix4fv(this.uGlyph.uViewProj, false, this.camera.viewProj);
     gl.uniform1i(this.uGlyph.uAtlas, 0);
@@ -757,7 +1234,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.uniform1f(this.uGlyph.uClipWall, clipWall);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.glyphTexture);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.bindVertexArray(this.glyphVao);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphVbo);
@@ -767,6 +1244,48 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     gl.drawElements(gl.TRIANGLES, batcher.indexCount, gl.UNSIGNED_INT, 0);
     return 1;
+  }
+
+  private drawNoteModels(batcher: NoteModelBatcher, wallZ: number, wallEnabled: number, depthTest = false): number {
+    if (batcher.indexCount === 0) return 0;
+    const gl = this.gl;
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.noteModelProg);
+    gl.uniformMatrix4fv(this.uNoteModel.uViewProj, false, this.camera.viewProj);
+    gl.uniform1i(this.uNoteModel.uNotesAtlas, 0);
+    gl.uniform1f(this.uNoteModel.uWallZ, wallZ);
+    gl.uniform1f(this.uNoteModel.uWallEnabled, wallEnabled);
+    gl.uniform1f(this.uNoteModel.uWallFeather, SPACE.FIELD_WALL_FEATHER);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texNotesAtlas);
+    gl.bindVertexArray(this.noteModelVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.noteModelVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, batcher.vertices, 0, batcher.vertexCount * NOTE_MODEL_VERTEX_FLOATS);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.noteModelIbo);
+    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, batcher.indices, 0, batcher.indexCount);
+    gl.enable(gl.CULL_FACE);
+    const shadows = batcher.shadowIndexCount;
+    const solids = batcher.indexCount - shadows;
+    let calls = 0;
+    gl.uniform1f(this.uNoteModel.uAlphaRef, 0);
+    if (shadows > 0) {
+      gl.drawElements(gl.TRIANGLES, shadows, gl.UNSIGNED_INT, 0);
+      calls++;
+    }
+    if (solids > 0) {
+      if (depthTest) {
+        gl.uniform1f(this.uNoteModel.uAlphaRef, NOTE_ALPHA_REF);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+      }
+      gl.drawElements(gl.TRIANGLES, solids, gl.UNSIGNED_INT, shadows * 4);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      calls++;
+    }
+    gl.disable(gl.CULL_FACE);
+    return calls;
   }
 
   private pushNoteInstance(
@@ -841,22 +1360,45 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (this.disposed) return;
     const gl = this.gl;
     const opts = state.options;
+    const pack = this.assetPack;
+    const hasAssets = pack !== null ? 1.0 : 0.0;
     const palette = getStagePalette(state.stagePalette ?? this.defaultStagePalette);
 
     const timeSec = state.curMs * 0.001;
-    // Detect backward seek / loop wrap so stale particles and popups clear cleanly
+    // Detect backward seek / loop wrap so stale particles, flipbooks, flashes, and popups clear cleanly
     if (this.lastRenderMs > 0 && state.curMs < this.lastRenderMs - 100) {
       this.particlePool.reset();
+      this.flipbookPool?.reset();
+      this.resetEffects();
       this.judgePopupBatcher.clearPopups();
+      this.arcadeNotes?.clearHits();
       this.seenParticleTicks.fill(-1);
       this.seenParticleCursor = 0;
+        this.lastCombo = 0;
+      this.comboChangedFrame = -9999;
     }
-    const dtSec = this.lastRenderMs === 0 ? 1 / 60 : Math.max(0, Math.min(0.05, (state.curMs - this.lastRenderMs) * 0.001));
+    const dtSec =
+      this.lastRenderMs === 0
+        ? 1 / 60
+        : Math.max(0, Math.min(0.05, (state.curMs - this.lastRenderMs) * 0.001));
     this.lastRenderMs = state.curMs;
+
+    // Track combo increments for 11-frame chu_mark_number_countup_v10 bounce
+    const curCombo = state.snapshot.combo;
+    if (curCombo > this.lastCombo) {
+      this.comboChangedFrame = state.curFrame;
+    } else if (curCombo < this.lastCombo) {
+      this.comboChangedFrame = -9999;
+    }
+    this.lastCombo = curCombo;
+
+    // Start the effects of new judgements
+    this.emitEffectsFromJudges(state, pack);
 
     const speedValue = resolveSpeedValue(opts.speed);
     const offsetAFrames = opts.applyOffsetA ? opts.offsetA : 0.0;
-    const visualFrame = state.curFrame + offsetAFrames;
+    // The field waits at chart time 0 while the song start sequence plays
+    const visualFrame = Math.max(0, state.curFrame) + offsetAFrames;
     const visualMs = visualFrame * MS_PER_FRAME;
     const wallEnabled = opts.fieldWallLevel > 0 ? 1.0 : 0.0;
     const wallZ = FIELD_WALL_Z_TABLE[opts.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0];
@@ -886,96 +1428,114 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     let activeNotes = 0;
 
     // =========================================================================
-    // PASS 1: Stage Backdrop & Horizon Skybox
+    // PASS 1: Stage Backdrop (Authentic 1920x1080 Stage or Procedural Skybox)
     // =========================================================================
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
-    gl.useProgram(this.backdropProg);
-    gl.uniform3fv(this.uBackdrop.uSkyTop, palette.skyTop);
-    gl.uniform3fv(this.uBackdrop.uSkyHorizon, palette.skyHorizon);
-    gl.uniform3fv(this.uBackdrop.uSkyGlow, palette.skyGlow);
-    gl.uniform1f(this.uBackdrop.uTime, timeSec);
-    gl.uniform1f(this.uBackdrop.uFieldColorTint, fieldColorTint);
-    gl.bindVertexArray(this.emptyVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    drawCalls++;
+    const liveStageCalls = pack ? this.stageSceneRenderer.draw(state.curMs, this.viewport.aspect) : 0;
+    if (liveStageCalls > 0) {
+      drawCalls += liveStageCalls;
+    } else {
+      gl.useProgram(this.backdropProg);
+      gl.uniform3fv(this.uBackdrop.uSkyTop, palette.skyTop);
+      gl.uniform3fv(this.uBackdrop.uSkyHorizon, palette.skyHorizon);
+      gl.uniform3fv(this.uBackdrop.uSkyGlow, palette.skyGlow);
+      gl.uniform1f(this.uBackdrop.uTime, timeSec);
+      gl.uniform1f(this.uBackdrop.uFieldColorTint, fieldColorTint);
+      gl.uniform1i(this.uBackdrop.uBackdropTex, 0);
+      gl.uniform1f(this.uBackdrop.uHasBackdrop, pack && this.hasStageBackdrop ? 1.0 : 0.0);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texStageBackdrop);
+      gl.bindVertexArray(this.emptyVao);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawCalls++;
+    }
 
     // =========================================================================
-    // PASS 2: 3D Field Deck, GuideLines, GoalLine, & 16-Lane Touch Key-Beams
+    // PASS 1b: Live stage particles & ExTap background effects
+    // =========================================================================
+    gl.enable(gl.BLEND);
+    if (pack) {
+      if (liveStageCalls > 0) this.stageParticles?.setCamera(this.stageSceneRenderer.viewProj);
+      const particleCount = this.stageParticles?.pack(timeSec, this.stageParticleData) ?? 0;
+      if (particleCount > 0) {
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.useProgram(this.stageParticleProg);
+        gl.uniform1i(this.uStageParticle.uTexture, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.texStageParticles);
+        gl.bindVertexArray(this.stageParticleVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.stageParticleVbo);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.stageParticleData.subarray(0, particleCount * STAGE_PARTICLE_FLOATS));
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, particleCount);
+        drawCalls++;
+      }
+      if (liveStageCalls > 0) {
+        drawCalls += this.stageSceneRenderer.applyFilter(this.msaaFbo);
+        gl.viewport(this.viewport.x, this.viewport.y, this.viewport.width, this.viewport.height);
+        gl.enable(gl.BLEND);
+      }
+      this.effectBatcher.begin(this.camera.view);
+      this.effectPool.emit(this.effectBatcher, EffectLayer.BACK, state.curFrame);
+      drawCalls += this.drawEffects();
+    }
+
+    // =========================================================================
+    // PASS 2: Field Deck, Side Rails, GuideLines & Slider Touch Light
     // =========================================================================
     const gMask = state.input.groundMask;
     const gPress = state.input.groundPressure;
     for (let lane = 0; lane < 16; lane++) {
-      const bitHi = (gMask >>> (lane * 2)) & 1;
-      const bitLo = (gMask >>> (lane * 2 + 1)) & 1;
-      let gVal = bitHi || bitLo ? 1.0 : 0.0;
+      let touch = ((gMask >>> (lane * 2)) & 3) !== 0 ? 1.0 : 0.0;
       if (gPress && gPress.length >= 32) {
-        const pMax = Math.max(gPress[lane * 2], gPress[lane * 2 + 1]);
-        if (pMax > gVal) gVal = pMax;
+        touch = Math.max(touch, gPress[lane * 2], gPress[lane * 2 + 1]);
       }
-      this.laneGlow[lane] = gVal;
+      this.laneTouch[lane] = touch;
     }
 
-    gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(this.deckProg);
     gl.uniformMatrix4fv(this.uDeck.uViewProj, false, this.camera.viewProj);
     gl.uniform3fv(this.uDeck.uDeckBase, palette.deckBase);
-    gl.uniform3fv(this.uDeck.uRailTrim, palette.railTrim);
+    gl.uniform3fv(this.uDeck.uRailTrim, pack ? this.stageRailTint : palette.railTrim);
     gl.uniform3fv(this.uDeck.uGoalLine, palette.goalLine);
-    gl.uniform3fv(this.uDeck.uKeyBeam, palette.keyBeam);
     gl.uniform1f(this.uDeck.uFieldColorTint, fieldColorTint);
     gl.uniform1f(this.uDeck.uGuideDivisions, opts.guideLineDivision);
     gl.uniform1f(this.uDeck.uWallZ, wallZ);
     gl.uniform1f(this.uDeck.uWallEnabled, wallEnabled);
     gl.uniform1f(this.uDeck.uWallFeather, SPACE.FIELD_WALL_FEATHER);
-    gl.uniform1fv(this.uDeck.uLaneGlow, this.laneGlow);
+    if (pack) gl.uniform3f(this.uDeck.uTouchColor, 1, 1, 1);
+    else gl.uniform3fv(this.uDeck.uTouchColor, palette.keyBeam);
+    gl.uniform1fv(this.uDeck.uLaneTouch, this.laneTouch);
+    gl.uniform1i(this.uDeck.uRibbonArray, 0);
+    gl.uniform1f(this.uDeck.uHasAssets, hasAssets);
+    gl.uniform1f(this.uDeck.uFieldLineLayer, this.stageFieldLineLayer);
+    gl.uniform3fv(this.uDeck.uSideTint, this.stageField.sideTint);
+    gl.uniform3fv(this.uDeck.uMainTint, this.stageField.mainTint);
+    gl.uniform1i(this.uDeck.uDeckTex, 1);
+    gl.uniform1f(this.uDeck.uHasDeckTex, this.hasDeckTex ? 1 : 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.texDeck);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
     gl.bindVertexArray(this.deckVao);
+    if (pack && this.stageField.multiply !== false) {
+      gl.uniform1i(this.uDeck.uDeckPass, 1);
+      gl.blendFunc(gl.ZERO, gl.SRC_COLOR);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      drawCalls++;
+      gl.uniform1i(this.uDeck.uDeckPass, 2);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.uniform1i(this.uDeck.uDeckPass, 0);
+    }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     drawCalls++;
 
     // =========================================================================
-    // PASS 3: 6-Level IR Air Side Rails (left & right pillars at X = ±34.5)
-    // =========================================================================
-    let irCount = 0;
-    const airMask = state.input.airMask;
-    for (let lvl = 0; lvl < 6; lvl++) {
-      const lit = ((airMask >>> lvl) & 1) !== 0;
-      const yBase = lvl * SPACE.AIR_HEIGHT_UNIT;
-      const h = SPACE.AIR_HEIGHT_UNIT * 0.82;
-      const r = lit ? 0.25 : palette.railTrim[0] * 0.3;
-      const g = lit ? 1.0 : palette.railTrim[1] * 0.3;
-      const b = lit ? 0.72 : palette.railTrim[2] * 0.35;
-      const a = lit ? 0.92 : 0.28;
-      irCount = this.pushAirInstance(
-        this.irRailInstData, irCount, 12,
-        -34.5, yBase, SPACE.Z_JUDGE, 0,
-        lit ? 1.35 : 0.75, h, lit ? 2.4 : 1.4, 1,
-        r, g, b, a,
-      );
-      irCount = this.pushAirInstance(
-        this.irRailInstData, irCount, 12,
-        34.5, yBase, SPACE.Z_JUDGE, 0,
-        lit ? 1.35 : 0.75, h, lit ? 2.4 : 1.4, 1,
-        r, g, b, a,
-      );
-    }
-    if (irCount > 0) {
-      gl.useProgram(this.chevronProg);
-      gl.uniformMatrix4fv(this.uChevron.uViewProj, false, this.camera.viewProj);
-      gl.uniform1f(this.uChevron.uWallZ, wallZ);
-      gl.uniform1f(this.uChevron.uWallEnabled, 0.0);
-      gl.uniform1f(this.uChevron.uWallFeather, SPACE.FIELD_WALL_FEATHER);
-      gl.bindVertexArray(this.stemVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.stemInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.irRailInstData.subarray(0, irCount * AIR_INSTANCE_FLOATS));
-      gl.drawElementsInstanced(gl.TRIANGLES, this.stemIndexCount, gl.UNSIGNED_SHORT, 0, irCount);
-      drawCalls++;
-    }
-
-    // =========================================================================
-    // PASS 4: Barlines & Beat Subdivisions
+    // PASS 4: Barlines & Beat Subdivisions ('barline_<color>' at Y=0.03, Z_half=1.45)
     // =========================================================================
     const chart = this.chart;
     if (chart && chart.barLines.length > 0) {
@@ -997,6 +1557,12 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         gl.uniform1f(this.uBarline.uWallZ, wallZ);
         gl.uniform1f(this.uBarline.uWallEnabled, wallEnabled);
         gl.uniform1f(this.uBarline.uWallFeather, SPACE.FIELD_WALL_FEATHER);
+        gl.uniform1i(this.uBarline.uRibbonArray, 0);
+        gl.uniform1f(this.uBarline.uHasAssets, hasAssets);
+        gl.uniform1f(this.uBarline.uHalfDepth, BARLINE_HALF_DEPTH);
+        gl.uniform1f(this.uBarline.uBarlineLayer, this.stageBarlineLayer);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
         gl.bindVertexArray(this.barlineVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.barlineInstVbo);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.barlineData.subarray(0, blCount * 2));
@@ -1006,15 +1572,25 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     }
 
     // =========================================================================
-    // PASS 5: Layer 14 On-Track FieldInfo (All 11 Modes, 1 Draw Call)
+    // PASS 5: Layer 14 On-Track FieldInfo (Authentic Metallic Glyphs + 11f Bounce OR Procedural)
     // =========================================================================
     this.fieldInfoBatcher.reset();
-    this.fieldInfoBatcher.emitFieldInfo(state.fieldInfoMode ?? 'COMBO', state.snapshot);
-    drawCalls += this.drawGlyphBatch(this.fieldInfoBatcher, wallZ, wallEnabled, 1.0);
+    if (pack) {
+      this.fieldInfoBatcher.emitArcadeFieldInfo(
+        pack,
+        state.fieldInfoMode ?? 'COMBO',
+        state.snapshot,
+        state.curFrame,
+        this.comboChangedFrame,
+      );
+      drawCalls += this.drawGlyphBatch(this.fieldInfoBatcher, wallZ, wallEnabled, 1.0, this.texArcadeGlyphs);
+    } else {
+      this.fieldInfoBatcher.emitFieldInfo(state.fieldInfoMode ?? 'COMBO', state.snapshot);
+      drawCalls += this.drawGlyphBatch(this.fieldInfoBatcher, wallZ, wallEnabled, 1.0, this.glyphTexture);
+    }
 
     // =========================================================================
-    // PASS 5b (FieldWall 3D Shutter): Drawn BEFORE foreground notes/ribbons/stems
-    // so depth-mask-off Air ribbons & stems in front of the wall are never occluded!
+    // PASS 5b: Textured ddsFieldWall 3D Shutter (Before foreground geometry)
     // =========================================================================
     if (wallEnabled > 0.5) {
       gl.disable(gl.DEPTH_TEST);
@@ -1022,7 +1598,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       gl.useProgram(this.wallProg);
       gl.uniformMatrix4fv(this.uWall.uViewProj, false, this.camera.viewProj);
       gl.uniform1f(this.uWall.uWallZ, wallZ);
-      gl.uniform3fv(this.uWall.uWallTrim, palette.wallTrim);
+      gl.uniform3fv(this.uWall.uWallTrim, pack ? this.stageRailTint : palette.wallTrim);
+      gl.uniform1i(this.uWall.uWallTex, 0);
+      gl.uniform1f(this.uWall.uHasAssets, hasAssets);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texFieldWall);
       gl.bindVertexArray(this.wallVao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       drawCalls++;
@@ -1031,167 +1611,74 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     // =========================================================================
     // COLLECT CHART GEOMETRY (Passes 6..9)
     // =========================================================================
-    this.shadowBatcher.reset();
-    this.groundRibbonBatcher.reset();
-    this.airRibbonBatcher.reset();
-
-    this.curGroundNoteCount = 0;
-    this.curAirBarCount = 0;
-    this.curChevronCount = 0;
-    this.curStemCount = 0;
-
-    if (chart) {
-      const notes = chart.notes;
-      const isAutoplay = state.snapshot.mode === 'autoplay';
-      for (let i = 0; i < notes.length; i++) {
-        activeNotes += this.collectNoteGeometry(
-          chart,
-          notes[i],
-          visualFrame,
-          visualMs,
-          speedValue,
-          opts.applyOffsetA,
-          opts.applyDcm,
-          glowPhase,
-          isAutoplay,
-          state.input.groundMask,
-          state.input.airMask,
-          state.snapshot.holdLoopActive,
-          state.snapshot.slideLoopActive,
-          state.snapshot.airHoldLoopActive,
-        );
+    let ribbonQuads = 0;
+    if (pack && this.arcadeNotes) {
+      const notes = this.arcadeNotes;
+      const f = this.arcadeFrame;
+      f.visualFrame = visualFrame;
+      f.visualMs = visualMs;
+      f.curFrame = state.curFrame;
+      f.timeSec = timeSec;
+      f.speedValue = speedValue;
+      f.thickness = noteThickness;
+      f.applyOffset = opts.applyOffsetA;
+      f.applyDcm = opts.applyDcm;
+      f.glowPhase = glowPhase;
+      f.isAutoplay = state.snapshot.mode === 'autoplay';
+      f.groundMask = gMask;
+      f.airMask = state.input.airMask;
+      f.holdLoopActive = state.snapshot.holdLoopActive;
+      f.slideLoopActive = state.snapshot.slideLoopActive;
+      f.airHoldLoopActive = state.snapshot.airHoldLoopActive;
+      if (chart) {
+        activeNotes = notes.collect(chart, f);
+        drawCalls += this.drawRibbonBatch(notes.groundRibbons, wallZ, wallEnabled, hasAssets);
       }
-    }
-
-    const groundNoteCount = this.curGroundNoteCount;
-    const airBarCount = this.curAirBarCount;
-    const chevronCount = this.curChevronCount;
-    const stemCount = this.curStemCount;
-
-    // =========================================================================
-    // PASS 6: Layer 28 Ground Drop-Shadows Beneath AHD/ASD/ASC
-    // =========================================================================
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.BACK);
-    gl.frontFace(gl.CCW);
-    drawCalls += this.drawRibbonBatch(this.shadowBatcher, wallZ, wallEnabled);
-
-    // =========================================================================
-    // PASS 7: Ground Hold & Slide Ribbons
-    // =========================================================================
-    drawCalls += this.drawRibbonBatch(this.groundRibbonBatcher, wallZ, wallEnabled);
-
-    // =========================================================================
-    // PASS 8: Ground 9-Slice 3D Notes
-    // =========================================================================
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LEQUAL);
-    gl.depthMask(true);
-    gl.disable(gl.CULL_FACE);
-
-    if (groundNoteCount > 0) {
-      gl.useProgram(this.noteProg);
-      gl.uniformMatrix4fv(this.uNote.uViewProj, false, this.camera.viewProj);
-      gl.uniform1f(this.uNote.uNoteThickness, noteThickness);
-      gl.uniform1f(this.uNote.uTime, timeSec);
-      gl.uniform1f(this.uNote.uWallZ, wallZ);
-      gl.uniform1f(this.uNote.uWallEnabled, wallEnabled);
-      gl.uniform1f(this.uNote.uWallFeather, SPACE.FIELD_WALL_FEATHER);
-      gl.bindVertexArray(this.noteVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.noteInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.noteInstData.subarray(0, groundNoteCount * NOTE_INSTANCE_FLOATS));
-      gl.drawElementsInstanced(gl.TRIANGLES, this.noteIndexCount, gl.UNSIGNED_SHORT, 0, groundNoteCount);
-      drawCalls++;
+      drawCalls += this.drawGoalLine();
+      if (chart) {
+        drawCalls += this.drawNoteModels(notes.groundModels, wallZ, wallEnabled);
+        drawCalls += this.drawNoteModels(notes.airModels, wallZ, wallEnabled, true);
+      }
+      ribbonQuads = notes.groundRibbons.quadCount;
+    } else if (chart) {
+      const calls = this.drawProceduralNotes(chart, state, visualFrame, visualMs, speedValue, noteThickness, glowPhase, timeSec, wallZ, wallEnabled);
+      drawCalls += calls;
+      activeNotes = this.proceduralVisibleCount;
+      ribbonQuads =
+        this.shadowBatcher.quadCount + this.groundRibbonBatcher.quadCount + this.airRibbonBatcher.quadCount;
     }
 
     // =========================================================================
-    // PASS 9: Layer 29 Air Stems, 3D Air Ribbons/Rails, Floating AirAction Bars, & 3D Air Chevrons
+    // PASS 10: Hit effects (baked game effects, or procedural sparks without assets)
     // =========================================================================
-    gl.depthMask(false);
-    // 9a. 3D AirHold / AirSlide / Air-Crush rails (back-face culling ON to verify reverse-scroll winding!)
-    gl.enable(gl.CULL_FACE);
-    drawCalls += this.drawRibbonBatch(this.airRibbonBatcher, wallZ, wallEnabled);
-    gl.disable(gl.CULL_FACE);
-
-    // 9b. Layer 29 Vertical Air Stems
-    if (stemCount > 0) {
-      gl.useProgram(this.chevronProg);
-      gl.uniformMatrix4fv(this.uChevron.uViewProj, false, this.camera.viewProj);
-      gl.uniform1f(this.uChevron.uWallZ, wallZ);
-      gl.uniform1f(this.uChevron.uWallEnabled, wallEnabled);
-      gl.uniform1f(this.uChevron.uWallFeather, SPACE.FIELD_WALL_FEATHER);
-      gl.bindVertexArray(this.stemVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.stemInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.stemInstData.subarray(0, stemCount * AIR_INSTANCE_FLOATS));
-      gl.drawElementsInstanced(gl.TRIANGLES, this.stemIndexCount, gl.UNSIGNED_SHORT, 0, stemCount);
-      drawCalls++;
-    }
-
-    gl.depthMask(true);
-    // 9c. Floating 3D AirAction bars (Y + 0.15)
-    if (airBarCount > 0) {
-      gl.useProgram(this.noteProg);
-      gl.uniformMatrix4fv(this.uNote.uViewProj, false, this.camera.viewProj);
-      gl.uniform1f(this.uNote.uNoteThickness, noteThickness * 0.72);
-      gl.uniform1f(this.uNote.uTime, timeSec);
-      gl.uniform1f(this.uNote.uWallZ, wallZ);
-      gl.uniform1f(this.uNote.uWallEnabled, wallEnabled);
-      gl.uniform1f(this.uNote.uWallFeather, SPACE.FIELD_WALL_FEATHER);
-      gl.bindVertexArray(this.noteVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.noteInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.airBarInstData.subarray(0, airBarCount * NOTE_INSTANCE_FLOATS));
-      gl.drawElementsInstanced(gl.TRIANGLES, this.noteIndexCount, gl.UNSIGNED_SHORT, 0, airBarCount);
-      drawCalls++;
-    }
-
-    // 9d. 3D Extruded Air Directional Chevrons
-    if (chevronCount > 0) {
-      gl.useProgram(this.chevronProg);
-      gl.uniformMatrix4fv(this.uChevron.uViewProj, false, this.camera.viewProj);
-      gl.uniform1f(this.uChevron.uWallZ, wallZ);
-      gl.uniform1f(this.uChevron.uWallEnabled, wallEnabled);
-      gl.uniform1f(this.uChevron.uWallFeather, SPACE.FIELD_WALL_FEATHER);
-      gl.bindVertexArray(this.chevronVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.chevronInstVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.chevronInstData.subarray(0, chevronCount * AIR_INSTANCE_FLOATS));
-      gl.drawElementsInstanced(gl.TRIANGLES, this.chevronIndexCount, gl.UNSIGNED_SHORT, 0, chevronCount);
-      drawCalls++;
-    }
-
-    // =========================================================================
-    // PASS 11: 4,096-Slot Additive ExTap Particle Bursts & 3D World-Z JudgePos Popups
-    // =========================================================================
-    this.emitParticlesFromJudges(state);
-    const liveParticles = this.particlePool.update(dtSec);
-    if (liveParticles > 0) {
-      gl.disable(gl.DEPTH_TEST);
-      gl.depthMask(false);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-      gl.useProgram(this.particleProg);
-      gl.uniformMatrix4fv(this.uParticle.uViewProj, false, this.camera.viewProj);
-      // Camera right & up axes directly from view matrix rows 0 and 1
-      const v = this.camera.view;
-      gl.uniform3f(this.uParticle.uCamRight, v[0], v[4], v[8]);
-      gl.uniform3f(this.uParticle.uCamUp, v[1], v[5], v[9]);
-
-      gl.bindVertexArray(this.particleVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstVbo);
-      gl.bufferSubData(
-        gl.ARRAY_BUFFER,
-        0,
-        this.particlePool.instanceData.subarray(0, liveParticles * PARTICLE_INSTANCE_FLOATS),
-      );
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, liveParticles);
-      drawCalls++;
-    }
-
-    // 3D World-Z JudgePos popups (unconditional JHV FAST/LATE suppression)
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.disable(gl.DEPTH_TEST);
-    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, opts);
+    gl.depthMask(false);
+    if (pack) {
+      drawCalls += this.drawFlipbooks(state.curFrame);
+      this.effectBatcher.begin(this.camera.view);
+      this.emitHeldEffects(state.curFrame);
+      this.emitAirLights(state);
+      this.effectPool.emit(this.effectBatcher, EffectLayer.FRONT, state.curFrame);
+      drawCalls += this.drawEffects();
+    } else {
+      drawCalls += this.drawSparks(dtSec);
+    }
+
+    // =========================================================================
+    // PASS 12: 3D World-Z JudgePos Popups (Authentic Arcade Sprites OR Procedural)
+    // =========================================================================
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    this.judgePopupBatcher.ingestJudges(
+      state.recentJudges, state.curMs, opts, chart?.notes, state.snapshot.mode === 'autoplay' ? AUTOPLAY_EFFECT_DELAY : 0,
+    );
     this.judgePopupBatcher.reset();
-    this.judgePopupBatcher.emitJudgePopups(state.curMs, opts);
-    drawCalls += this.drawGlyphBatch(this.judgePopupBatcher, wallZ, wallEnabled, 0.0);
+    if (pack) {
+      this.judgePopupBatcher.emitArcadeJudgePopups(pack, state.curMs, opts);
+      drawCalls += this.drawGlyphBatch(this.judgePopupBatcher, wallZ, wallEnabled, 0.0, this.texArcadeGlyphs);
+    } else {
+      this.judgePopupBatcher.emitJudgePopups(state.curMs, opts);
+      drawCalls += this.drawGlyphBatch(this.judgePopupBatcher, wallZ, wallEnabled, 0.0, this.glyphTexture);
+    }
 
     gl.bindVertexArray(null);
     gl.depthMask(true);
@@ -1212,10 +1699,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     this.telemetry.drawCalls = drawCalls;
     this.telemetry.activeNotes = activeNotes;
-    this.telemetry.activeRibbonQuads =
-      this.shadowBatcher.quadCount +
-      this.groundRibbonBatcher.quadCount +
-      this.airRibbonBatcher.quadCount;
+    this.telemetry.activeRibbonQuads = ribbonQuads;
   }
 
   private hasSeenParticleTick(tickId: number): boolean {
@@ -1225,7 +1709,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     return false;
   }
 
-  private emitParticlesFromJudges(state: RenderFrameState): void {
+  private emitEffectsFromJudges(state: RenderFrameState, pack: GameAssetPack | null): void {
     const judges = state.recentJudges;
     if (judges.length === 0) return;
 
@@ -1238,31 +1722,39 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       this.seenParticleTicks[this.seenParticleCursor] = ev.tickId;
       this.seenParticleCursor = (this.seenParticleCursor + 1) & 63;
 
-      if (ev.grade === GRADE_GUILTY) continue;
+      this.arcadeNotes?.markJudge(ev);
+      // A Mine only bursts when it was touched.
+      if ((ev.grade === GRADE_GUILTY) !== (ev.category === 'MINE')) continue;
+
       if (spawnedThisFrame >= MAX_SPAWNS_PER_FRAME) continue;
 
       const x = calcPosXCenter(ev.lane, ev.width);
       const y = ev.height > 1.0 ? airHeightToWorldY(ev.height) : 0.4;
       const w = ev.width * SPACE.LANE_WIDTH;
 
-      if (ev.category === 'EXTAP') {
-        const note = this.chart?.notes[ev.noteId];
-        const exDir = note && note.id === ev.noteId ? note.exDirection : undefined;
-        spawnedThisFrame += this.particlePool.emitExTapBurst(x, y, SPACE.Z_JUDGE, w, exDir ?? 'UP');
-      } else if (ev.category === 'FLICK') {
-        spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 0.35, 0.9, 1.0, 9, 0.44, 1.05, 1.0);
-      } else if (ev.category === 'AIR' || ev.category === 'AIR_ACTION') {
-        spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 0.22, 0.98, 0.62, 8, 0.42, 1.0, 1.0);
-      } else if (
-        ev.category === 'HOLD_TICK' ||
-        ev.category === 'SLIDE_TICK' ||
-        ev.category === 'AIR_HOLD_TICK' ||
-        ev.category === 'AIR_SLIDE_TICK' ||
-        ev.category === 'AIR_CRUSH_TICK'
-      ) {
-        spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 1.0, 0.84, 0.32, 3, 0.28, 0.78, 0.78);
+      if (pack && this.effects) {
+        this.spawnHitEffects(ev, this.effects, state.snapshot.mode === 'autoplay');
       } else {
-        spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 1.0, 0.42, 0.52, 7, 0.42, 1.0, 1.0);
+        // Procedural fallback bursts
+        if (ev.category === 'EXTAP') {
+          const note = this.chart?.notes[ev.noteId];
+          const exDir = note && note.id === ev.noteId ? note.exDirection : undefined;
+          spawnedThisFrame += this.particlePool.emitExTapBurst(x, y, SPACE.Z_JUDGE, w, exDir ?? 'UP');
+        } else if (ev.category === 'FLICK') {
+          spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 0.35, 0.9, 1.0, 9, 0.44, 1.05, 1.0);
+        } else if (ev.category === 'AIR' || ev.category === 'AIR_ACTION') {
+          spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 0.22, 0.98, 0.62, 8, 0.42, 1.0, 1.0);
+        } else if (
+          ev.category === 'HOLD_TICK' ||
+          ev.category === 'SLIDE_TICK' ||
+          ev.category === 'AIR_HOLD_TICK' ||
+          ev.category === 'AIR_SLIDE_TICK' ||
+          ev.category === 'AIR_CRUSH_TICK'
+        ) {
+          spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 1.0, 0.84, 0.32, 3, 0.28, 0.78, 0.78);
+        } else {
+          spawnedThisFrame += this.particlePool.emitHitBurst(x, y, SPACE.Z_JUDGE, w, 1.0, 0.42, 0.52, 7, 0.42, 1.0, 1.0);
+        }
       }
     }
   }
@@ -1275,6 +1767,326 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       if (((groundMask32 >>> (l * 2)) & 3) !== 0) return true;
     }
     return false;
+  }
+
+  private proceduralVisibleCount = 0;
+
+  /** Notes, ribbons and Air chevrons without game assets. */
+  private drawProceduralNotes(
+    chart: ChartIR,
+    state: RenderFrameState,
+    visualFrame: number,
+    visualMs: number,
+    speedValue: number,
+    noteThickness: number,
+    glowPhase: number,
+    timeSec: number,
+    wallZ: number,
+    wallEnabled: number,
+  ): number {
+    const gl = this.gl;
+    const { options, snapshot, input } = state;
+    let drawCalls = 0;
+    this.shadowBatcher.reset();
+    this.groundRibbonBatcher.reset();
+    this.airRibbonBatcher.reset();
+    this.curGroundNoteCount = 0;
+    this.curAirBarCount = 0;
+    this.curChevronCount = 0;
+    this.curStemCount = 0;
+    this.proceduralVisibleCount = 0;
+    for (let i = 0; i < chart.notes.length; i++) {
+      this.proceduralVisibleCount += this.collectNoteGeometry(
+        chart,
+        chart.notes[i],
+        visualFrame,
+        visualMs,
+        speedValue,
+        options.applyOffsetA,
+        options.applyDcm,
+        glowPhase,
+        snapshot.mode === 'autoplay',
+        input.groundMask,
+        input.airMask,
+        snapshot.holdLoopActive,
+        snapshot.slideLoopActive,
+        snapshot.airHoldLoopActive,
+      );
+    }
+
+    gl.enable(gl.CULL_FACE);
+    drawCalls += this.drawRibbonBatch(this.shadowBatcher, wallZ, wallEnabled, 0);
+    drawCalls += this.drawRibbonBatch(this.groundRibbonBatcher, wallZ, wallEnabled, 0);
+    gl.disable(gl.CULL_FACE);
+
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    if (this.curGroundNoteCount > 0) {
+      gl.useProgram(this.noteProg);
+      gl.uniformMatrix4fv(this.uNote.uViewProj, false, this.camera.viewProj);
+      gl.uniform1f(this.uNote.uNoteThickness, noteThickness);
+      gl.uniform1f(this.uNote.uTime, timeSec);
+      gl.uniform1f(this.uNote.uWallZ, wallZ);
+      gl.uniform1f(this.uNote.uWallEnabled, wallEnabled);
+      gl.uniform1f(this.uNote.uWallFeather, SPACE.FIELD_WALL_FEATHER);
+      gl.bindVertexArray(this.noteVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.noteInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.noteInstData.subarray(0, this.curGroundNoteCount * NOTE_INSTANCE_FLOATS));
+      gl.drawElementsInstanced(gl.TRIANGLES, this.noteIndexCount, gl.UNSIGNED_SHORT, 0, this.curGroundNoteCount);
+      drawCalls++;
+    }
+
+    gl.depthMask(false);
+    gl.enable(gl.CULL_FACE);
+    drawCalls += this.drawRibbonBatch(this.airRibbonBatcher, wallZ, wallEnabled, 0);
+    gl.disable(gl.CULL_FACE);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    // Procedural fallback Air stems, AirAction bars, & Air chevrons
+    if (this.curStemCount > 0) {
+      gl.useProgram(this.chevronProg);
+      gl.uniformMatrix4fv(this.uChevron.uViewProj, false, this.camera.viewProj);
+      gl.uniform1f(this.uChevron.uWallZ, wallZ);
+      gl.uniform1f(this.uChevron.uWallEnabled, wallEnabled);
+      gl.uniform1f(this.uChevron.uWallFeather, SPACE.FIELD_WALL_FEATHER);
+      gl.bindVertexArray(this.stemVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.stemInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.stemInstData.subarray(0, this.curStemCount * AIR_INSTANCE_FLOATS));
+      gl.drawElementsInstanced(gl.TRIANGLES, this.stemIndexCount, gl.UNSIGNED_SHORT, 0, this.curStemCount);
+      drawCalls++;
+    }
+
+    gl.depthMask(true);
+    if (this.curAirBarCount > 0) {
+      gl.useProgram(this.noteProg);
+      gl.uniformMatrix4fv(this.uNote.uViewProj, false, this.camera.viewProj);
+      gl.uniform1f(this.uNote.uNoteThickness, noteThickness * 0.72);
+      gl.uniform1f(this.uNote.uTime, timeSec);
+      gl.uniform1f(this.uNote.uWallZ, wallZ);
+      gl.uniform1f(this.uNote.uWallEnabled, wallEnabled);
+      gl.uniform1f(this.uNote.uWallFeather, SPACE.FIELD_WALL_FEATHER);
+      gl.bindVertexArray(this.noteVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.noteInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.airBarInstData.subarray(0, this.curAirBarCount * NOTE_INSTANCE_FLOATS));
+      gl.drawElementsInstanced(gl.TRIANGLES, this.noteIndexCount, gl.UNSIGNED_SHORT, 0, this.curAirBarCount);
+      drawCalls++;
+    }
+
+    if (this.curChevronCount > 0) {
+      gl.useProgram(this.chevronProg);
+      gl.uniformMatrix4fv(this.uChevron.uViewProj, false, this.camera.viewProj);
+      gl.uniform1f(this.uChevron.uWallZ, wallZ);
+      gl.uniform1f(this.uChevron.uWallEnabled, wallEnabled);
+      gl.uniform1f(this.uChevron.uWallFeather, SPACE.FIELD_WALL_FEATHER);
+      gl.bindVertexArray(this.chevronVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.chevronInstVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.chevronInstData.subarray(0, this.curChevronCount * AIR_INSTANCE_FLOATS));
+      gl.drawElementsInstanced(gl.TRIANGLES, this.chevronIndexCount, gl.UNSIGNED_SHORT, 0, this.curChevronCount);
+      drawCalls++;
+    }
+    return drawCalls;
+  }
+
+  /** The judge line lies above the Hold / Slide bodies and below the notes. */
+  private drawGoalLine(): number {
+    const gl = this.gl;
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.barlineProg);
+    gl.uniformMatrix4fv(this.uBarline.uViewProj, false, this.camera.viewProj);
+    gl.uniform1f(this.uBarline.uWallEnabled, 0);
+    gl.uniform1i(this.uBarline.uRibbonArray, 0);
+    gl.uniform1f(this.uBarline.uHasAssets, 1);
+    gl.uniform1f(this.uBarline.uHalfDepth, GOAL_LINE_HALF_DEPTH);
+    gl.uniform1f(this.uBarline.uBarlineLayer, GOAL_LINE_LAYER);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
+    gl.bindVertexArray(this.barlineVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.barlineInstVbo);
+    this.barlineData[0] = SPACE.Z_JUDGE;
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.barlineData, 0, 2);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
+    return 1;
+  }
+
+  /** Loops the ring and lightning of every held Slide at the judge line; Holds have none. */
+  private emitHeldEffects(curFrame: number): void {
+    const keep = this.effects?.slideKeep;
+    const notes = this.arcadeNotes;
+    if (!keep || !notes) return;
+    for (let i = 0; i < notes.heldCount; i++) {
+      const o = i * HELD_SPAN_FLOATS;
+      const spans = notes.heldSpans;
+      if (spans[o + 3] !== HeldKind.SLIDE) continue;
+      const age = Math.max(0, curFrame - spans[o + 4]) % keep.frames;
+      this.effectBatcher.emit(keep, 0, age, calcPosXCenter(spans[o], spans[o + 1]), 0, SPACE.Z_JUDGE);
+    }
+  }
+
+  private resetEffects(): void {
+    this.effectPool.reset();
+    this.lastBackgroundFrame = -9999;
+    this.flickMirrored = false;
+    this.airLights.fill(0);
+  }
+
+  /** Infrared sensor lights while a hand is in the air, fading in and out like their game effects. */
+  private emitAirLights(state: RenderFrameState): void {
+    const effects = this.effects;
+    if (!effects) return;
+    const airMask = state.input.airMask;
+    const held = airMask !== 0 || (this.arcadeNotes?.isAirHeld ?? false);
+    let beams = 0;
+    if (held) {
+      const sensor = airMask === 0 || state.snapshot.mode === 'autoplay' ? 0 : 31 - Math.clz32(airMask);
+      beams = AIR_BEAMS_BY_SENSOR[Math.min(sensor, AIR_BEAMS_BY_SENSOR.length - 1)];
+    }
+    const step = Math.max(0, state.curFrame - this.airLightsFrame);
+    this.airLightsFrame = state.curFrame;
+
+    const lights = this.airLights;
+    for (let i = 0; i < lights.length; i++) {
+      const lit = i < 2 ? held : (beams & (1 << (i - 2))) !== 0;
+      const delta = step / (i === 1 ? AIR_KEEP_FADE_FRAMES : AIR_BEAM_FADE_FRAMES);
+      // The glow plane appears at once and only its end fades.
+      lights[i] = lit ? (i === 0 ? 1 : Math.min(1, lights[i] + delta)) : Math.max(0, lights[i] - delta);
+      const effect = i === 0 ? effects.airFloat : i === 1 ? effects.airKeep : effects.airBeams[i - 2];
+      if (!effect || lights[i] <= 0) continue;
+      // Only the track glow is authored at the origin.
+      const y = i === 1 ? STANDARD_AIR_WORLD_Y : 0;
+      this.effectBatcher.emit(effect, 0, 0, 0, y, i === 1 ? SPACE.Z_JUDGE : 0, 1, lights[i]);
+    }
+  }
+
+  private drawEffects(): number {
+    const batcher = this.effectBatcher;
+    if (batcher.indexCount === 0) return 0;
+    const gl = this.gl;
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(this.effectProg);
+    gl.uniformMatrix4fv(this.uEffect.uViewProj, false, this.camera.viewProj);
+    gl.uniform1i(this.uEffect.uFxAtlas, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texFxSprites);
+    gl.bindVertexArray(this.effectVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.effectVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, batcher.vertices, 0, batcher.vertexCount * EFFECT_VERTEX_FLOATS);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.effectIbo);
+    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, batcher.indices, 0, batcher.indexCount);
+    gl.drawElements(gl.TRIANGLES, batcher.indexCount, gl.UNSIGNED_INT, 0);
+    return 1;
+  }
+
+  private drawFlipbooks(curFrame: number): number {
+    const pool = this.flipbookPool;
+    const live = pool ? pool.update(curFrame) : 0;
+    if (!pool || live === 0) return 0;
+    const gl = this.gl;
+    gl.blendFunc(gl.ONE, gl.ONE);
+    gl.useProgram(this.flipbookProg);
+    gl.uniformMatrix4fv(this.uFlipbook.uViewProj, false, this.camera.viewProj);
+    gl.uniform1f(this.uFlipbook.uSheetCols, FLIPBOOK_COLS);
+    gl.uniform1i(this.uFlipbook.uFlipbookArray, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texFlipbookArray);
+    gl.bindVertexArray(this.flipbookVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.flipbookInstVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, pool.instanceData, 0, live * FLIPBOOK_INSTANCE_FLOATS);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, live);
+    return 1;
+  }
+
+  private drawSparks(dtSec: number): number {
+    const live = this.particlePool.update(dtSec);
+    if (live === 0) return 0;
+    const gl = this.gl;
+    const view = this.camera.view;
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.particleProg);
+    gl.uniformMatrix4fv(this.uParticle.uViewProj, false, this.camera.viewProj);
+    gl.uniform3f(this.uParticle.uCamRight, view[0], view[4], view[8]);
+    gl.uniform3f(this.uParticle.uCamUp, view[1], view[5], view[9]);
+    gl.bindVertexArray(this.particleVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.particlePool.instanceData, 0, live * PARTICLE_INSTANCE_FLOATS);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, live);
+    return 1;
+  }
+
+  private spawnHitEffects(ev: JudgeEvent, effects: EffectLibrary, isAutoplay: boolean): void {
+    const grade = ev.grade >= GRADE_JCR ? 0 : ev.grade === GRADE_JUSTICE ? 1 : 2;
+    const pool = this.effectPool;
+    const start = ev.frame + (isAutoplay ? AUTOPLAY_EFFECT_DELAY : 0);
+    const x = calcPosXCenter(ev.lane, ev.width);
+    const z = SPACE.Z_JUDGE;
+    const front = EffectLayer.FRONT;
+    const note = this.chart?.notes[ev.noteId];
+    const source = note && note.id === ev.noteId ? note : undefined;
+    let effect: CompiledEffect | null = null;
+    let y = 0;
+    let scaleX = 1;
+
+    // Which effects a judgement starts follows the game's NotesEffectTable.
+    switch (ev.category) {
+      case 'HOLD_TICK':
+      case 'SLIDE_TICK':
+        effect = effects.tap[grade];
+        break;
+      case 'AIR_HOLD_TICK':
+        effect = effects.tap[grade];
+        y = STANDARD_AIR_WORLD_Y;
+        break;
+      case 'AIR_SLIDE_TICK':
+        return;
+      case 'MINE':
+        effect = effects.mine;
+        break;
+      case 'AIR': {
+        const direction = source?.airDirection;
+        effect = effects.air(direction === 'ADW' || direction === 'ADL' || direction === 'ADR', grade, ev.width);
+        scaleX = effects.airScale(ev.width);
+        break;
+      }
+      case 'AIR_ACTION':
+        effect = isLastAirAction(ev, source) ? effects.airAction[grade] : effects.tap[grade];
+        // Only Air Slides carry a height of their own.
+        y = source?.airType === 8 ? airHeightToWorldY(ev.height) : STANDARD_AIR_WORLD_Y;
+        pool.spawn(
+          effects.airSection(ev.width), front, start, ev.tickId,
+          x, y + AIR_SECTION_Y - STANDARD_AIR_WORLD_Y, z, effects.airSectionScale(ev.width),
+        );
+        pool.spawn(effects.airKeyBeam, front, ev.frame, ev.tickId, x, y - 2 * STANDARD_AIR_WORLD_Y, z);
+        break;
+      case 'AIR_CRUSH_TICK':
+        // The effect is authored around the standard Air height.
+        effect = effects.airCrush;
+        y = airHeightToWorldY(ev.height) - STANDARD_AIR_WORLD_Y;
+        break;
+      case 'FLICK': {
+        // Autoplay swipes left and right in turn.
+        const mirrored = isAutoplay ? this.flickMirrored : source?.flickDirection === 'R';
+        this.flickMirrored = !this.flickMirrored;
+        effect = effects.flick[grade];
+        scaleX = mirrored ? -1 : 1;
+        this.flipbookPool?.spawn(FLICK_SHEETS[grade], start, x, 0, z, mirrored);
+        break;
+      }
+      default:
+        this.flipbookPool?.spawn(TAP_SHEETS[grade], start, x, 0, z);
+        if (ev.category !== 'EXTAP') {
+          effect = effects.tap[grade];
+          break;
+        }
+        effect = effects.exTap;
+        // Background effects carry their own world position; chords share one.
+        if (ev.frame - this.lastBackgroundFrame >= BACKGROUND_INTERVAL_FRAMES) {
+          this.lastBackgroundFrame = ev.frame;
+          const background = effects.exTapBackground[source?.exDirection ?? 'UP'];
+          pool.spawn(background, EffectLayer.BACK, start, ev.tickId, 0, 0, 0);
+        }
+    }
+    pool.spawn(effect, front, start, ev.tickId, x, y, z, scaleX);
   }
 
   private collectNoteGeometry(
@@ -1304,7 +2116,6 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       const zEnd = calcPosZ(dfEnd, speedValue, getDcmMultiplier(chart, visualFrame, dfEnd, applyOffset, applyDcm));
 
       if (Math.min(zStart, zEnd) <= SPACE.RIBBON_CLIP_Z_MAX && Math.max(zStart, zEnd) >= SPACE.RIBBON_CLIP_Z_MIN) {
-        // Clip AirCrush rails cleanly at Z_JUDGE once passing/consuming so they never shoot to Z=+50
         const railZMax = visualMs >= note.msec ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
         this.airRibbonBatcher.emitAirCrushRails(
           chart,
@@ -1343,6 +2154,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
               const width = a.width + (b.width - a.width) * u;
               const height = a.height + (b.height - a.height) * u;
               const fadePast = tz > SPACE.Z_JUDGE ? Math.max(0, 1 - (tz - SPACE.Z_JUDGE) / 14.0) : 1.0;
+
               this.curAirBarCount = this.pushNoteInstance(
                 this.airBarInstData,
                 this.curAirBarCount,
@@ -1391,7 +2203,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       const tailAlpha = zTail > SPACE.Z_JUDGE ? Math.max(0, 1 - (zTail - SPACE.Z_JUDGE) / 14.0) : 1.0;
 
       if (note.noteType === 0) {
-        // TAP / ExTap
+        // TAP / ExTap / Ground parent with attached AirHold/AirSlide (`ntt_ahtap_XX`)
         if (headVisible) {
           this.curGroundNoteCount = this.pushNoteInstance(
             this.noteInstData,
@@ -1410,7 +2222,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
           visibleCount++;
         }
       } else if (note.noteType === 4) {
-        // FLICK
+        // FLICK (`ntt_flick_XX` metallic silver pill + cyan center block, NO directional arrow!)
         if (headVisible) {
           this.curGroundNoteCount = this.pushNoteInstance(
             this.noteInstData,
@@ -1429,7 +2241,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
           visibleCount++;
         }
       } else if (note.noteType === 11) {
-        // MINE
+        // MINE / DAMAGE (`ntt_dmg_XX` + tilted -30 deg crackling lightning `ntt_dmg_biri04` & `ntt_dmg_birief01`)
         if (headVisible) {
           this.curGroundNoteCount = this.pushNoteInstance(
             this.noteInstData,
@@ -1460,6 +2272,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         this.groundRibbonBatcher.emitGroundHold(
           chart, note, visualFrame, visualMs, speedValue, applyOffset, applyDcm, isHeld, glowPhase, clipAtJudge,
         );
+
         const headZDraw = inProgress ? SPACE.Z_JUDGE : zHead;
         if (headZDraw >= SPACE.VISIBILITY_Z_MIN && headZDraw <= singleNoteZMax) {
           this.curGroundNoteCount = this.pushNoteInstance(
@@ -1512,8 +2325,18 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
               : slideLoopActive));
         const clipAtJudge = visualMs >= note.msec;
         this.groundRibbonBatcher.emitGroundSlide(
-          chart, note, visualFrame, visualMs, speedValue, applyOffset, applyDcm, isHeld, glowPhase, clipAtJudge,
+          chart,
+          note,
+          visualFrame,
+          visualMs,
+          speedValue,
+          applyOffset,
+          applyDcm,
+          isHeld,
+          glowPhase,
+          clipAtJudge,
         );
+
         const headZDraw = inProgress ? SPACE.Z_JUDGE : zHead;
         if (headZDraw >= SPACE.VISIBILITY_Z_MIN && headZDraw <= singleNoteZMax) {
           this.curGroundNoteCount = this.pushNoteInstance(
@@ -1532,6 +2355,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
           );
           visibleCount++;
         }
+
         if (tailVisible) {
           this.curGroundNoteCount = this.pushNoteInstance(
             this.noteInstData,
@@ -1558,9 +2382,10 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         const dirParams = getAirDirectionParams(note.airDirection);
         const centerX = calcPosXCenter(note.endLane, note.endWidth);
         const noteW = note.endWidth * SPACE.LANE_WIDTH;
+        const airFade = airStartZ > SPACE.Z_JUDGE ? Math.max(0, 1 - (airStartZ - SPACE.Z_JUDGE) / 14.0) : 1.0;
 
-        // Emerald for UP, Magenta for DOWN, or custom airColor
-        const defaultHex = dirParams.isDown ? 0xff2ea6 : 0x1ce878;
+        // Procedural fallback Air stems & chevrons
+        const defaultHex = dirParams.flipY < 0 ? 0xff2ea6 : 0x1ce878;
         const customHex = note.airColor && note.airColor !== 'DEF' ? AIR_COLOR_PALETTE[note.airColor] : undefined;
         unpackRgbHex(customHex ?? defaultHex, this.colorScratch);
         const cr = this.colorScratch[0];
@@ -1573,12 +2398,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
             : note.airType === 5
               ? STANDARD_AIR_WORLD_Y * 0.65
               : STANDARD_AIR_WORLD_Y * 0.58;
-        // Connect AirHold stem cleanly all the way up to STANDARD_AIR_WORLD_Y (no floating gap!)
         const stemH =
           note.airType === 5 ? STANDARD_AIR_WORLD_Y - 0.2 : Math.max(2.5, chevY - 1.2);
-        const airFade = airStartZ > SPACE.Z_JUDGE ? Math.max(0, 1 - (airStartZ - SPACE.Z_JUDGE) / 14.0) : 1.0;
 
-        // Layer 29 vertical stem legs connecting ground note to floating chevron/ribbon
         this.curStemCount = this.pushAirInstance(
           this.stemInstData,
           this.curStemCount,
@@ -1591,13 +2413,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
           stemH,
           0.55,
           1,
-          cr,
-          cg,
-          cb,
-          0.78 * airFade,
+          cr, cg, cb, 0.78 * airFade,
         );
 
-        // 3D Extruded directional chevron
         this.curChevronCount = this.pushAirInstance(
           this.chevronInstData,
           this.curChevronCount,
@@ -1610,10 +2428,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
           6.8,
           1.0,
           dirParams.flipY,
-          cr,
-          cg,
-          cb,
-          0.96 * airFade,
+          cr, cg, cb, 0.96 * airFade,
         );
         visibleCount++;
       }
@@ -1623,7 +2438,6 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         const isHeld =
           inProgress && (isAutoplay || (airMask !== 0 ? true : airHoldLoopActive));
         const clipAtJudge = visualMs >= note.endMsec;
-        // Emit Layer 28 shadow into shadowBatcher and 3D AirHold ribbon into airRibbonBatcher
         this.shadowBatcher.emitAirHold(
           chart, note, visualFrame, visualMs, speedValue, applyOffset, applyDcm, isHeld, glowPhase, true, false, clipAtJudge,
         );
@@ -1631,7 +2445,6 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
           chart, note, visualFrame, visualMs, speedValue, applyOffset, applyDcm, isHeld, glowPhase, false, true, clipAtJudge,
         );
 
-        // Active glowing cursor bar at Z_JUDGE while AirHold is in progress
         const hex = AIR_COLOR_PALETTE[note.airColor ?? 'DEF'] ?? 0xff2ea6;
         unpackRgbHex(note.airColor && note.airColor !== 'DEF' ? hex : 0xff42b8, this.colorScratch);
         const yBar = STANDARD_AIR_WORLD_Y + SPACE.AIR_BAR_Y_OFFSET;
@@ -1649,15 +2462,12 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
             0.72,
             0.85,
             isHeld ? calcActiveHoldGlow(glowPhase) : 0.9,
-            this.colorScratch[0],
-            this.colorScratch[1],
-            this.colorScratch[2],
+            this.colorScratch[0], this.colorScratch[1], this.colorScratch[2],
             isHeld ? 0.96 : 0.52,
           );
           visibleCount++;
         }
 
-        // Floating 3D AirAction bars on airHoldNodes & airEndAction
         if (note.airHoldNodes) {
           for (let j = 0; j < note.airHoldNodes.length; j++) {
             const ahn = note.airHoldNodes[j];
@@ -1677,10 +2487,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
               0.72,
               0.85,
               1.2,
-              this.colorScratch[0],
-              this.colorScratch[1],
-              this.colorScratch[2],
-              0.96,
+              this.colorScratch[0], this.colorScratch[1], this.colorScratch[2], 0.96,
             );
           }
         }
@@ -1700,10 +2507,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
               0.72,
               0.85,
               1.2,
-              this.colorScratch[0],
-              this.colorScratch[1],
-              this.colorScratch[2],
-              0.96,
+              this.colorScratch[0], this.colorScratch[1], this.colorScratch[2], 0.96,
             );
           }
         }
@@ -1724,7 +2528,6 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         unpackRgbHex(note.airColor && note.airColor !== 'DEF' ? hex : 0xff42b8, this.colorScratch);
         const nodes = note.airSlideNodes;
 
-        // Active glowing cursor bar at Z_JUDGE tracking sampleAirSlideState while AirSlide is in progress
         if (inProgress) {
           sampleAirSlideStateInto(nodes, visualMs, this.airSlideSampleScratch);
           this.curAirBarCount = this.pushNoteInstance(
@@ -1739,15 +2542,12 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
             0.72,
             0.85,
             isHeld ? calcActiveHoldGlow(glowPhase) : 0.9,
-            this.colorScratch[0],
-            this.colorScratch[1],
-            this.colorScratch[2],
+            this.colorScratch[0], this.colorScratch[1], this.colorScratch[2],
             isHeld ? 0.96 : 0.52,
           );
           visibleCount++;
         }
 
-        // Emit floating 3D AirAction bars on relay ASD nodes
         for (let j = 1; j < nodes.length; j++) {
           const asn = nodes[j];
           if (!asn.isRelay) continue;
@@ -1766,10 +2566,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
             0.72,
             0.85,
             1.2,
-            this.colorScratch[0],
-            this.colorScratch[1],
-            this.colorScratch[2],
-            0.96,
+            this.colorScratch[0], this.colorScratch[1], this.colorScratch[2], 0.96,
           );
         }
       }
@@ -1787,27 +2584,37 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (this.msaaColorRb) gl.deleteRenderbuffer(this.msaaColorRb);
     if (this.msaaDepthRb) gl.deleteRenderbuffer(this.msaaDepthRb);
 
+    this.stageSceneRenderer.dispose();
     gl.deleteProgram(this.backdropProg);
+    gl.deleteProgram(this.stageParticleProg);
     gl.deleteProgram(this.deckProg);
     gl.deleteProgram(this.barlineProg);
     gl.deleteProgram(this.ribbonProg);
     gl.deleteProgram(this.noteProg);
+    gl.deleteProgram(this.noteModelProg);
     gl.deleteProgram(this.chevronProg);
     gl.deleteProgram(this.wallProg);
     gl.deleteProgram(this.glyphProg);
+    gl.deleteProgram(this.flipbookProg);
+    gl.deleteProgram(this.effectProg);
     gl.deleteProgram(this.particleProg);
 
     gl.deleteVertexArray(this.emptyVao);
+    gl.deleteVertexArray(this.stageParticleVao);
     gl.deleteVertexArray(this.deckVao);
     gl.deleteVertexArray(this.wallVao);
     gl.deleteVertexArray(this.barlineVao);
     gl.deleteVertexArray(this.ribbonVao);
     gl.deleteVertexArray(this.noteVao);
+    gl.deleteVertexArray(this.noteModelVao);
     gl.deleteVertexArray(this.chevronVao);
     gl.deleteVertexArray(this.stemVao);
     gl.deleteVertexArray(this.glyphVao);
+    gl.deleteVertexArray(this.flipbookVao);
+    gl.deleteVertexArray(this.effectVao);
     gl.deleteVertexArray(this.particleVao);
 
+    gl.deleteBuffer(this.stageParticleVbo);
     gl.deleteBuffer(this.deckVbo);
     gl.deleteBuffer(this.wallVbo);
     gl.deleteBuffer(this.barlineQuadVbo);
@@ -1817,6 +2624,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.deleteBuffer(this.noteMeshVbo);
     gl.deleteBuffer(this.noteMeshIbo);
     gl.deleteBuffer(this.noteInstVbo);
+    gl.deleteBuffer(this.noteModelVbo);
+    gl.deleteBuffer(this.noteModelIbo);
     gl.deleteBuffer(this.chevronMeshVbo);
     gl.deleteBuffer(this.chevronMeshIbo);
     gl.deleteBuffer(this.chevronInstVbo);
@@ -1825,8 +2634,21 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.deleteBuffer(this.stemInstVbo);
     gl.deleteBuffer(this.glyphVbo);
     gl.deleteBuffer(this.glyphIbo);
+    gl.deleteBuffer(this.flipbookInstVbo);
+    gl.deleteBuffer(this.effectVbo);
+    gl.deleteBuffer(this.effectIbo);
     gl.deleteBuffer(this.particleQuadVbo);
     gl.deleteBuffer(this.particleInstVbo);
+
     gl.deleteTexture(this.glyphTexture);
+    gl.deleteTexture(this.texStageBackdrop);
+    gl.deleteTexture(this.texFieldWall);
+    gl.deleteTexture(this.texDeck);
+    gl.deleteTexture(this.texStageParticles);
+    gl.deleteTexture(this.texNotesAtlas);
+    gl.deleteTexture(this.texRibbonArray);
+    gl.deleteTexture(this.texFlipbookArray);
+    gl.deleteTexture(this.texFxSprites);
+    gl.deleteTexture(this.texArcadeGlyphs);
   }
 }

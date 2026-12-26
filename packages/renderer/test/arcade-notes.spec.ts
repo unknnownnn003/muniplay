@@ -1,0 +1,118 @@
+import { describe, expect, it } from 'vitest';
+import { parseC2s, SPACE, type ChartData } from '@muniplay/core';
+import { NOTE_MODEL_VERTEX_FLOATS } from '../src/geometry/note-model-batcher.js';
+import type { GameAssetPack, NoteModelPartData } from '../src/types.js';
+import { ArcadeNoteCollector, createArcadeFrame } from '../src/webgl2/arcade-notes.js';
+
+/** Each family gets its own rect.u0, so that its triangles can be found in the batch. */
+const FAMILY = {
+  ntt_airup: 0.1,
+  ntt_airdw: 0.2,
+  ntt_ahline: 0.3,
+  ntt_ahroof: 0.4,
+  ntt_ahact: 0.5,
+  ntt_ahsdw: 0.6,
+};
+const RECT = { air_roof: 0.7, air_line: 0.8, air_shadow: 0.85, air_ladder_line: 0.9 };
+
+function createPack(): GameAssetPack {
+  const meshes: Record<string, Record<string, NoteModelPartData[]>> = {};
+  for (const [family, u0] of Object.entries(FAMILY)) {
+    const parts: NoteModelPartData[] = [
+      {
+        role: 'base',
+        blend: 'alpha',
+        rect: [u0, 0, 1, 1],
+        // The v range beyond 1 makes the texture repeat, hence scroll.
+        verts: [-1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, -4, 0, 2, 1],
+        indices: [0, 1, 2],
+      },
+    ];
+    meshes[family] = Object.fromEntries(
+      Array.from({ length: 16 }, (_, i) => [String(i + 1).padStart(2, '0'), parts]),
+    );
+  }
+  const rects = Object.fromEntries(Object.entries(RECT).map(([key, u0]) => [key, { u0, v0: 0, u1: 1, v1: 1 }]));
+  return { notesAtlas: { meshes, rects } } as unknown as GameAssetPack;
+}
+
+function collect(chart: ChartData, ms: number) {
+  const notes = new ArcadeNoteCollector(createPack());
+  notes.setChart(chart);
+  const f = createArcadeFrame();
+  f.visualMs = ms;
+  f.visualFrame = f.curFrame = ms * 0.06;
+  f.timeSec = ms / 1000;
+  f.speedValue = 0.8;
+  f.isAutoplay = true;
+  notes.collect(chart, f);
+  const { vertices, vertexCount } = notes.airModels;
+  return (u0: number): number[][] => {
+    const found: number[][] = [];
+    for (let i = 0; i < vertexCount; i++) {
+      const v = vertices.subarray(i * NOTE_MODEL_VERTEX_FLOATS, (i + 1) * NOTE_MODEL_VERTEX_FLOATS);
+      if (Math.abs(v[5] - u0) < 1e-6) found.push([...v]);
+    }
+    return found;
+  };
+}
+
+const Z = 2;
+const V = 4;
+const ALPHA = 9;
+const parse = (...lines: string[]) => parseC2s(['BPM\t0\t0\t120', ...lines].join('\n'));
+
+describe('ArcadeNoteCollector Air notes', () => {
+  // 120 BPM: one bar lasts 2000 ms, so the hold spans 2000..4000 ms.
+  const hold = parse('TAP\t1\t0\t4\t4', 'AHD\t1\t0\t4\t4\tTAP\t384\tDEF');
+
+  it('keeps the AirHold roof running past the judge line and brightens it while held', () => {
+    const before = collect(hold, 1000)(FAMILY.ntt_ahroof);
+    expect(before[0][ALPHA]).toBeCloseTo(27 / 255, 5);
+
+    const held = collect(hold, 3000)(FAMILY.ntt_ahroof);
+    expect(held[0][ALPHA]).toBeCloseTo(80 / 255, 5);
+    expect(held[0][Z]).toBeGreaterThan(SPACE.Z_JUDGE);
+    expect(held[2][Z]).toBeLessThan(SPACE.Z_JUDGE);
+
+    expect(collect(hold, 4100)(FAMILY.ntt_ahroof)).toHaveLength(0);
+  });
+
+  it('draws the arrow after the upright line of its hold', () => {
+    const notes = new ArcadeNoteCollector(createPack());
+    notes.setChart(hold);
+    const f = createArcadeFrame();
+    f.speedValue = 0.8;
+    f.isAutoplay = true;
+    notes.collect(hold, f);
+    const rects = Array.from(
+      { length: notes.airModels.vertexCount },
+      (_, i) => notes.airModels.vertices[i * NOTE_MODEL_VERTEX_FLOATS + 5],
+    );
+    const line = rects.findIndex((u) => Math.abs(u - FAMILY.ntt_ahline) < 1e-6);
+    const arrow = rects.findIndex((u) => Math.abs(u - FAMILY.ntt_airup) < 1e-6);
+    expect(line).toBeGreaterThanOrEqual(0);
+    expect(arrow).toBeGreaterThan(line);
+  });
+
+  it('scrolls arrows on the soflan clock, downward ones at 0.4x', () => {
+    const plain = parse('TAP\t1\t0\t0\t4', 'AIR\t1\t0\t0\t4\tTAP\tDEF', 'TAP\t1\t0\t8\t4', 'ADW\t1\t0\t8\t4\tTAP\tDEF');
+    const at = collect(plain, 200); // 12 frames
+    expect(at(FAMILY.ntt_airup)[0][V]).toBeCloseTo(0.5, 5);
+    expect(at(FAMILY.ntt_airdw)[0][V]).toBeCloseTo(0.2, 5);
+
+    const stopped = parse('SFL\t0\t0\t384\t0.000000', 'TAP\t1\t0\t0\t4', 'AIR\t1\t0\t0\t4\tTAP\tDEF');
+    expect(collect(stopped, 1000)(FAMILY.ntt_airup)[0][V]).toBeCloseTo(0, 5);
+  });
+
+  it('draws AirCrush lines at half width unless the colour is DEF, and none for NON', () => {
+    const width = (color: string) => {
+      const chart = parse(`ALD\t1\t0\t4\t4\t0\t5.0\t192\t4\t4\t5.0\t${color}`);
+      const quad = collect(chart, 1000)(RECT.air_ladder_line);
+      return quad.length === 0 ? 0 : quad[1][0] - quad[0][0];
+    };
+    expect(width('DEF')).toBeCloseTo(3.92, 4);
+    expect(width('CYN')).toBeCloseTo(1.96, 4);
+    expect(width('NON')).toBe(0);
+  });
+});

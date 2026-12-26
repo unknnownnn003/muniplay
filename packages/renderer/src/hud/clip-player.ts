@@ -1,0 +1,250 @@
+import type { HudClipData, HudClipNode, HudClipSheet } from '../types.js';
+import { createSurface } from './bitmap-font.js';
+
+type Canvas2DContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+const DEG = Math.PI / 180;
+const STRIDE = 8;
+
+const enum Track {
+  X,
+  Y,
+  Rotation,
+  ScaleX,
+  ScaleY,
+  Alpha,
+  Display,
+  Width,
+  Crop,
+  Mask,
+  Count,
+}
+const TRACK_NAMES: readonly string[] = ['x', 'y', 'r', 'sx', 'sy', 'a', 'd', 'w', 'c', 'm'];
+
+/** Values that the layouts leave to the game. */
+export interface HudClipParams {
+  difficulty: number;
+  track: number;
+  norm: number;
+}
+
+/** Draws the avatar with its origin at the current transform. */
+export type HudClipAvatarPainter = (ctx: Canvas2DContext) => void;
+
+interface CompiledNode {
+  readonly data: HudClipNode;
+  readonly tracks: ReadonlyArray<Float64Array | null>;
+  readonly base: Float64Array;
+  readonly glows: ReadonlyArray<{ readonly sprite: number; readonly keys: Float64Array }>;
+}
+
+/**
+ * Samples a Surfride track of flattened `[frame, value, interpolation, in, out]` keys.
+ * Interpolation 0 holds, 1 is linear, 2 is a cubic Hermite with per-frame tangents.
+ */
+export function sampleClipTrack(keys: Float64Array, frame: number): number {
+  const last = keys.length - 5;
+  if (frame <= keys[0]) return keys[1];
+  if (frame >= keys[last]) return keys[last + 1];
+  let i = 0;
+  while (keys[i + 5] <= frame) i += 5;
+  const a = keys[i + 1];
+  const mode = keys[i + 2];
+  if (mode === 0) return a;
+  const b = keys[i + 6];
+  const span = keys[i + 5] - keys[i];
+  const t = (frame - keys[i]) / span;
+  if (mode === 1) return a + (b - a) * t;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    (2 * t3 - 3 * t2 + 1) * a +
+    (t3 - 2 * t2 + t) * keys[i + 4] * span +
+    (3 * t2 - 2 * t3) * b +
+    (t3 - t2) * keys[i + 8] * span
+  );
+}
+
+/** One baked Surfride animation. Drawing performs no heap allocation. */
+export class HudClip {
+  readonly length: number;
+  private readonly nodes: readonly CompiledNode[];
+  /** World matrix `[a, b, c, d, e, f]`, alpha (0 marks a hidden branch) and rotation per node. */
+  private readonly world: Float64Array;
+  private readonly values = new Float64Array(Track.Count);
+
+  constructor(
+    data: HudClipData,
+    private readonly rects: ReadonlyArray<readonly number[]>,
+    private readonly image: CanvasImageSource,
+    private readonly scratch: { surface: CanvasImageSource; ctx: Canvas2DContext } | null,
+  ) {
+    this.length = data.length;
+    this.nodes = data.nodes.map((n) => {
+      const base = new Float64Array(Track.Count);
+      base.set([n.x, n.y, n.r ?? 0, n.sx, n.sy, n.a ?? 1, n.d ?? 1, n.w ?? 0, n.c ?? 0, 0]);
+      return {
+        data: n,
+        base,
+        tracks: TRACK_NAMES.map((name) => {
+          const keys = n.k?.[name];
+          return keys ? Float64Array.from(keys) : null;
+        }),
+        glows: (n.glow ?? []).map((g) => ({ sprite: g.s, keys: Float64Array.from(g.k) })),
+      };
+    });
+    this.world = new Float64Array(this.nodes.length * STRIDE);
+  }
+
+  draw(
+    ctx: Canvas2DContext,
+    frame: number,
+    params: HudClipParams,
+    paintAvatar: HudClipAvatarPainter | null = null,
+  ): void {
+    const { world, values } = this;
+    for (let i = 0; i < this.nodes.length; i++) {
+      const { data, base, tracks, glows } = this.nodes[i];
+      const o = i * STRIDE;
+      const p = data.p * STRIDE;
+      for (let t = 0; t < Track.Count; t++) {
+        const keys = tracks[t];
+        values[t] = keys ? sampleClipTrack(keys, frame) : base[t];
+      }
+      const alpha = values[Track.Display] ? Math.min(1, values[Track.Alpha]) * (p >= 0 ? world[p + 6] : 1) : 0;
+      world[o + 6] = alpha;
+      if (!(alpha > 0.002)) {
+        world[o + 6] = 0;
+        continue;
+      }
+      const inherited = p >= 0 ? world[p + 7] : 0;
+      const turn = inherited + values[Track.Rotation];
+      world[o + 7] = turn;
+      const angle = (data.ns ? turn : values[Track.Rotation]) * DEG;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const a = cos * values[Track.ScaleX];
+      const b = sin * values[Track.ScaleX];
+      const c = -sin * values[Track.ScaleY];
+      const d = cos * values[Track.ScaleY];
+      const x = values[Track.X];
+      const y = values[Track.Y];
+      if (p < 0) {
+        world[o] = a;
+        world[o + 1] = b;
+        world[o + 2] = c;
+        world[o + 3] = d;
+        world[o + 4] = x;
+        world[o + 5] = y;
+      } else {
+        const pa = world[p];
+        const pb = world[p + 1];
+        const pc = world[p + 2];
+        const pd = world[p + 3];
+        world[o] = data.ns ? a : pa * a + pc * b;
+        world[o + 1] = data.ns ? b : pb * a + pd * b;
+        world[o + 2] = data.ns ? c : pa * c + pc * d;
+        world[o + 3] = data.ns ? d : pb * c + pd * d;
+        world[o + 4] = pa * x + pc * y + world[p + 4];
+        world[o + 5] = pb * x + pd * y + world[p + 5];
+      }
+
+      const isAvatar = data.role === 'avatar';
+      if (!data.s && !(isAvatar && paintAvatar)) continue;
+      ctx.save();
+      ctx.transform(world[o], world[o + 1], world[o + 2], world[o + 3], world[o + 4], world[o + 5]);
+      ctx.globalAlpha = alpha;
+      if (isAvatar) {
+        paintAvatar!(ctx);
+      } else {
+        this.drawImage(ctx, data, params, values[Track.Width], values[Track.Crop], values[Track.Mask]);
+        for (let g = 0; g < glows.length; g++) {
+          const k = sampleClipTrack(glows[g].keys, frame);
+          if (k <= 0) continue;
+          ctx.globalCompositeOperation = 'lighter';
+          ctx.globalAlpha = alpha * k;
+          const r = this.rects[glows[g].sprite];
+          ctx.drawImage(this.image, r[0], r[1], r[2], r[3], -data.px!, -data.py!, data.w!, data.h!);
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawImage(
+    ctx: Canvas2DContext,
+    data: HudClipNode,
+    params: HudClipParams,
+    width: number,
+    crop: number,
+    maskBlend: number,
+  ): void {
+    const sprites = data.s!;
+    let index = Math.round(crop);
+    if (data.role === 'difficulty') index = params.difficulty;
+    else if (data.role === 'track') index = params.track - 1;
+    else if (data.role === 'norm') index = params.norm;
+    const r = this.rects[sprites[index < 0 ? 0 : index >= sprites.length ? sprites.length - 1 : index]];
+    const flip = data.flip ?? 0;
+    const h = data.h!;
+    let x = -data.px!;
+    let y = -data.py!;
+    if (flip) {
+      ctx.scale(flip & 1 ? -1 : 1, flip & 2 ? -1 : 1);
+      if (flip & 1) x = data.px! - width;
+      if (flip & 2) y = data.py! - h;
+    }
+    if (data.add) ctx.globalCompositeOperation = 'lighter';
+    if (data.role === 'norm') {
+      // Number casts are left-aligned and keep the digits' own size
+      ctx.drawImage(this.image, r[0], r[1], r[2], r[3], x, -r[3] / 2, r[2], r[3]);
+      return;
+    }
+    if (!data.mask || !this.scratch) {
+      ctx.drawImage(this.image, r[0], r[1], r[2], r[3], x, y, width, h);
+      return;
+    }
+    // Wipe: the mask window slides from its first crop to its second
+    const s = this.scratch.ctx;
+    const m = this.rects[data.maskSprite!];
+    const from = data.mask[0];
+    const to = data.mask[1];
+    const l = from[0] + (to[0] - from[0]) * maskBlend;
+    const t = from[1] + (to[1] - from[1]) * maskBlend;
+    const w = from[2] + (to[2] - from[2]) * maskBlend - l;
+    const mh = from[3] + (to[3] - from[3]) * maskBlend - t;
+    s.globalCompositeOperation = 'copy';
+    s.drawImage(this.image, r[0], r[1], r[2], r[3], 0, 0, width, h);
+    s.globalCompositeOperation = 'destination-in';
+    s.drawImage(this.image, m[0] + l, m[1] + t, w, mh, 0, 0, width, h);
+    ctx.drawImage(this.scratch.surface, 0, 0, width, h, x, y, width, h);
+  }
+}
+
+export type HudClipName = 'startIn' | 'startOut' | 'allJustice' | 'fullCombo';
+
+/** Compiles the clips of a pack, or returns `null` when the pack predates them. */
+export function createHudClips(
+  sheet: HudClipSheet | undefined,
+  image: CanvasImageSource | undefined,
+): Partial<Record<HudClipName, HudClip>> | null {
+  if (!sheet || !image) return null;
+  let maskW = 0;
+  let maskH = 0;
+  const clips = Object.entries(sheet.clips);
+  for (const [, clip] of clips) {
+    for (const n of clip.nodes) {
+      if (!n.mask) continue;
+      maskW = Math.max(maskW, n.w ?? 0);
+      maskH = Math.max(maskH, n.h ?? 0);
+    }
+  }
+  const surface = maskW > 0 ? createSurface(maskW, maskH) : null;
+  const ctx = (surface?.getContext('2d') ?? null) as Canvas2DContext | null;
+  const scratch = surface && ctx ? { surface: surface as CanvasImageSource, ctx } : null;
+  const out: Partial<Record<HudClipName, HudClip>> = {};
+  for (const [name, clip] of clips) {
+    out[name as HudClipName] = new HudClip(clip, sheet.sprites, image, scratch);
+  }
+  return out;
+}

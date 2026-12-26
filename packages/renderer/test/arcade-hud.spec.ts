@@ -1,0 +1,547 @@
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
+import {
+  ArcadeHudRenderer,
+  MARQUEE_PAUSE_MS,
+  MARQUEE_SPEED_PX_PER_SEC,
+  TOTAL_GAUGE_STOCK_BOXES,
+  computeAvatarBobOffset,
+  computeGaugeState,
+  computeGaugeVisualStateFromPoints,
+  computeMarqueeOffset,
+  resolveDifficultyRowY,
+  resolveGaugeSpec,
+  type ClearGaugeVisualState,
+} from '../src/hud/arcade-hud.js';
+import type { ArcadeHudFrameState } from '../src/hud/types.js';
+import type { GameAssetPack } from '../src/types.js';
+
+interface DrawImageCall {
+  img: unknown;
+  args: number[];
+}
+
+interface MockCanvas2D {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  drawCalls: DrawImageCall[];
+  transforms: number[][];
+  fillTexts: Array<{ text: string; x: number; y: number }>;
+  clearRectCount: number;
+  measureTextCount: number;
+  createGradientCount: number;
+  resetCounts(): void;
+}
+
+function createMockCanvas2D(width = 1920, height = 1080): MockCanvas2D {
+  const drawCalls: DrawImageCall[] = [];
+  const transforms: number[][] = [];
+  const fillTexts: Array<{ text: string; x: number; y: number }> = [];
+  let clearRectCount = 0;
+  let measureTextCount = 0;
+  let createGradientCount = 0;
+
+  const mockGradient = {
+    addColorStop: () => {},
+  };
+
+  const ctx = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    globalAlpha: 1,
+    setTransform(a: number, b: number, c: number, d: number, e: number, f: number) {
+      transforms.push([a, b, c, d, e, f]);
+    },
+    clearRect() {
+      clearRectCount++;
+    },
+    drawImage(img: unknown, ...args: number[]) {
+      drawCalls.push({ img, args });
+    },
+    fillRect() {},
+    strokeRect() {},
+    fillText(text: string, x: number, y: number) {
+      fillTexts.push({ text, x, y });
+    },
+    strokeText() {},
+    measureText(text: string) {
+      measureTextCount++;
+      return { width: text.length * 14 };
+    },
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    rect() {},
+    clip() {},
+    arc() {},
+    moveTo() {},
+    lineTo() {},
+    fill() {},
+    stroke() {},
+    translate() {},
+    scale() {},
+    rotate() {},
+    createLinearGradient() {
+      createGradientCount++;
+      return mockGradient;
+    },
+  } as unknown as CanvasRenderingContext2D;
+
+  const canvas = {
+    width,
+    height,
+    getContext: (type: string) => (type === '2d' ? ctx : null),
+  } as unknown as HTMLCanvasElement;
+
+  return {
+    canvas,
+    ctx,
+    drawCalls,
+    transforms,
+    fillTexts,
+    get clearRectCount() {
+      return clearRectCount;
+    },
+    get measureTextCount() {
+      return measureTextCount;
+    },
+    get createGradientCount() {
+      return createGradientCount;
+    },
+    resetCounts() {
+      drawCalls.length = 0;
+      transforms.length = 0;
+      fillTexts.length = 0;
+      clearRectCount = 0;
+      measureTextCount = 0;
+      createGradientCount = 0;
+    },
+  };
+}
+
+function createMockAssetPack(): { pack: GameAssetPack; tags: Record<string, { id: string }> } {
+  const keys = [
+    'playing_00',
+    'playing_01',
+    'frame_mate',
+    'frame_verse',
+    'frame_sun',
+    'common_01',
+    'common_rating',
+    'title_rank_00',
+    'skill_data_00',
+    'chara_bust',
+    'chara_icon',
+    'nameplate',
+    'chara_mate_bust',
+    'chara_mate_icon',
+    'avatar_body',
+    'avatar_skin',
+    'avatar_face',
+    'chara_base',
+  ];
+  const tags: Record<string, { id: string }> = {};
+  const hudTextures: Record<string, CanvasImageSource> = {};
+  for (const k of keys) {
+    const tag = { id: k };
+    tags[k] = tag;
+    hudTextures[k] = tag as unknown as CanvasImageSource;
+  }
+
+  const pack = {
+    hudTextures,
+  } as unknown as GameAssetPack;
+
+  return { pack, tags };
+}
+
+function createBaseSnapshot(overrides?: Partial<SimulationSnapshot>): SimulationSnapshot {
+  return {
+    mode: 'autoplay',
+    curFrame: 600,
+    curMs: 10_000,
+    score: 985_420,
+    ceilingScore: 1_009_200,
+    maxScore: 1_010_000,
+    combo: 312,
+    maxCombo: 312,
+    rank: 'S',
+    lamp: 'NONE',
+    gauge: 0.15,
+    cleared: false,
+    trackSkipped: false,
+    judgedCount: 312,
+    totalCount: 800,
+    counts: { jhv: 250, jcr: 40, jus: 18, atk: 3, mis: 1, fast: 12, late: 9 },
+    holdLoopActive: false,
+    slideLoopActive: false,
+    airHoldLoopActive: false,
+    finished: false,
+    ...overrides,
+  };
+}
+
+function createBaseFrameState(overrides?: Partial<ArcadeHudFrameState>): ArcadeHudFrameState {
+  return {
+    curFrame: 600,
+    curMs: 10_000,
+    options: { ...DEFAULT_PLAY_OPTIONS, speed: 10.25, mirror: false },
+    snapshot: createBaseSnapshot(),
+    song: {
+      musicId: 3078,
+      title: '星界のプレアデス',
+      artist: "Snail's House",
+      difficultyId: 3,
+      difficultyName: 'MASTER',
+      level: 13,
+      levelDecimal: 70,
+      trackNumber: 1,
+    },
+    profile: {
+      playerName: 'MUNIPLAY',
+      playerLevel: 99,
+      rating: 17.25,
+      trophyText: 'CHUNITHM MATE',
+      trophyRarity: 'rainbow',
+      frameTheme: 'mate',
+      showCharacterWing: true,
+    },
+    ...overrides,
+  };
+}
+
+describe('ArcadeHudRenderer: gauge box math, marquee scroll & difficulty/avatar helpers', () => {
+  it('picks the Gauge.xml quota and fills stock boxes, then the main bar, up to it', () => {
+    expect(TOTAL_GAUGE_STOCK_BOXES).toBe(12);
+    expect(resolveGaugeSpec(2, 9)).toEqual({ norm: 3, max: 9 });
+    expect(resolveGaugeSpec(3, 12)).toEqual({ norm: 3, max: 10 });
+    expect(resolveGaugeSpec(2, 13)).toEqual({ norm: 2, max: 9 });
+    const spec = resolveGaugeSpec(3, 15);
+    expect(spec).toEqual({ norm: 2, max: 10 });
+
+    const out: ClearGaugeVisualState = { filledBoxes: -1, cellFrac: -1, isCleared: false };
+    const at = (gauge: number, cleared = false) => ({ ...computeGaugeState(gauge, cleared, spec, out) });
+    expect(computeGaugeState(0, false, spec, out)).toBe(out);
+    expect(at(0).filledBoxes).toBe(0);
+    expect(at(0).cellFrac).toBeCloseTo(0, 6);
+
+    const early = at(0.15);
+    expect(early.filledBoxes).toBe(1);
+    expect(early.cellFrac).toBeCloseTo(0.5, 6);
+    expect(early.isCleared).toBe(false);
+
+    const norm = at(0.2);
+    expect(norm.filledBoxes).toBe(2);
+    expect(norm.cellFrac).toBeCloseTo(0, 6);
+    expect(norm.isCleared).toBe(true);
+
+    expect(at(1)).toEqual({ filledBoxes: 10, cellFrac: 1, isCleared: true });
+    expect(at(0.05, true).isCleared).toBe(true);
+    expect(at(-0.5).filledBoxes).toBe(0);
+    expect(at(Number.NaN).cellFrac).toBeCloseTo(0, 6);
+    expect(at(2.5)).toEqual({ filledBoxes: 10, cellFrac: 1, isCleared: true });
+  });
+
+  it('maps raw gauge points onto the irregular MATE 12-box table (12k/12k/18k×6/24k×2/30k×2)', () => {
+    const out: ClearGaugeVisualState = { filledBoxes: -1, cellFrac: -1, isCleared: false };
+    const spec = resolveGaugeSpec(3, 15); // norm 2, max 10
+    expect(computeGaugeVisualStateFromPoints(0, false, spec, out)).toBe(out);
+    expect(out.filledBoxes).toBe(0);
+    expect(out.cellFrac).toBeCloseTo(0, 6);
+
+    computeGaugeVisualStateFromPoints(12_000, false, spec, out);
+    expect(out.filledBoxes).toBe(1);
+    expect(out.cellFrac).toBeCloseTo(0, 6);
+
+    computeGaugeVisualStateFromPoints(15_000, false, spec, out);
+    expect(out.filledBoxes).toBe(1);
+    expect(out.cellFrac).toBeCloseTo(0.25, 6);
+
+    computeGaugeVisualStateFromPoints(42_000, false, spec, out);
+    expect(out.filledBoxes).toBe(3);
+    expect(out.cellFrac).toBeCloseTo(0, 6);
+    expect(out.isCleared).toBe(true);
+
+    computeGaugeVisualStateFromPoints(105_000, false, spec, out);
+    expect(out.filledBoxes).toBe(6);
+    expect(out.cellFrac).toBeCloseTo(0.5, 6);
+
+    computeGaugeVisualStateFromPoints(240_000, false, spec, out);
+    expect(out.filledBoxes).toBe(10);
+    expect(out.cellFrac).toBe(1);
+  });
+
+  it('computes smooth marquee scroll offsets with initial pause and seamless wrap', () => {
+    // Fits within clip width -> never scrolls
+    expect(computeMarqueeOffset(280, 340, 72, 5000)).toBe(0);
+    expect(computeMarqueeOffset(340, 340, 72, 5000)).toBe(0);
+
+    // Overflows clip width (500 > 340)
+    // Pre-roll & initial hold pause -> offset = 0
+    expect(computeMarqueeOffset(500, 340, 72, -1000)).toBe(0);
+    expect(computeMarqueeOffset(500, 340, 72, 0)).toBe(0);
+    expect(computeMarqueeOffset(500, 340, 72, MARQUEE_PAUSE_MS)).toBe(0);
+
+    // 1 second after pause -> scrolled by MARQUEE_SPEED_PX_PER_SEC
+    expect(computeMarqueeOffset(500, 340, 72, MARQUEE_PAUSE_MS + 1000)).toBeCloseTo(
+      MARQUEE_SPEED_PX_PER_SEC,
+      5,
+    );
+
+    // Full cycle wraps back to 0 cleanly
+    const loopSpan = 500 + 72;
+    const cycleMs = MARQUEE_PAUSE_MS + (loopSpan / MARQUEE_SPEED_PX_PER_SEC) * 1000;
+    expect(computeMarqueeOffset(500, 340, 72, cycleMs + 50)).toBe(0);
+  });
+
+  it('maps all 7 difficulty rows and computes 120-frame 10px avatar bob', () => {
+    expect(resolveDifficultyRowY(0)).toBe(0); // BASIC
+    expect(resolveDifficultyRowY(1)).toBe(189); // ADVANCED
+    expect(resolveDifficultyRowY(2)).toBe(379); // EXPERT
+    expect(resolveDifficultyRowY(3)).toBe(569); // MASTER
+    expect(resolveDifficultyRowY(4)).toBe(1139); // ULTIMA
+    expect(resolveDifficultyRowY(5)).toBe(759); // WORLD'S END
+    expect(resolveDifficultyRowY(6)).toBe(949); // TUTORIAL
+    expect(resolveDifficultyRowY(0, 'TUTORIAL')).toBe(949);
+
+    expect(computeAvatarBobOffset(0)).toBeCloseTo(0, 6);
+    expect(computeAvatarBobOffset(30)).toBeCloseTo(5, 6);
+    expect(computeAvatarBobOffset(60)).toBeCloseTo(10, 6);
+    expect(computeAvatarBobOffset(90)).toBeCloseTo(5, 6);
+    expect(computeAvatarBobOffset(120)).toBeCloseTo(0, 6);
+  });
+});
+
+describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-alloc rendering', () => {
+  it('defaults visible = true when assetPack is set, hides when null unless explicitly enabled, and clears on hide', () => {
+    const mock = createMockCanvas2D(1280, 720);
+    const { pack } = createMockAssetPack();
+
+    // Without assetPack and without explicit visible option -> hidden by default
+    const hud = new ArcadeHudRenderer(mock.canvas);
+    hud.resize(1280, 720, 1);
+    expect(hud.isVisible()).toBe(false);
+    hud.render(createBaseFrameState());
+    expect(mock.drawCalls.length).toBe(0);
+
+    // Setting assetPack defaults visible = true
+    hud.setAssetPack(pack);
+    expect(hud.isVisible()).toBe(true);
+    hud.render(createBaseFrameState());
+    expect(mock.drawCalls.length).toBeGreaterThan(20);
+
+    // Toggling visible = false clears the canvas and skips rendering
+    mock.resetCounts();
+    hud.setVisible(false);
+    expect(hud.isVisible()).toBe(false);
+    expect(mock.clearRectCount).toBe(1);
+    hud.render(createBaseFrameState());
+    expect(mock.drawCalls.length).toBe(0);
+
+    // Explicit visible = false is preserved when assetPack changes
+    hud.setAssetPack(pack);
+    expect(hud.isVisible()).toBe(false);
+
+    // Explicit visible = true with assetPack = null renders clean vector fallback HUD
+    hud.setAssetPack(null);
+    hud.setVisible(true);
+    expect(hud.isVisible()).toBe(true);
+    mock.resetCounts();
+    hud.render(createBaseFrameState());
+    expect(mock.fillTexts.some((t) => t.text === 'MASTER')).toBe(true);
+    expect(mock.fillTexts.some((t) => t.text === 'CREDIT(S) : 0')).toBe(true);
+
+    hud.dispose();
+  });
+
+  it('applies exact logical 1920x1080 transform and draws verified pre-clear vs clear+ Surfboard crops', () => {
+    const mock = createMockCanvas2D(1920, 1080);
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    hud.resize(960, 540, 2); // 960 * 2 / 1920 = 1.0, 540 * 2 / 1080 = 1.0
+
+    // Pre-clear frame (1.5 boxes, MASTER difficultyId=3 -> row yOff=569)
+    const preClearState = createBaseFrameState({
+      options: { ...DEFAULT_PLAY_OPTIONS, speed: 'SONIC', mirror: true },
+      snapshot: createBaseSnapshot({ gauge: 0.15, cleared: false }),
+      profile: { skill: 'boost' },
+    });
+    hud.render(preClearState);
+
+    // Verify logical 1920x1080 setTransform call
+    expect(mock.transforms.some((t) => t[0] === 1 && t[3] === 1)).toBe(true);
+
+    // Verify resize with non-1.0 scale: (1280 * 1.5) / 1920 = 1.0, (1280 * 1) / 1920 = 0.666667
+    hud.resize(1280, 720, 1);
+    mock.resetCounts();
+    hud.render(preClearState);
+    const logicalT = mock.transforms[mock.transforms.length - 1];
+    expect(logicalT[0]).toBeCloseTo(1280 / 1920, 6);
+    expect(logicalT[3]).toBeCloseTo(720 / 1080, 6);
+
+    // 1. Verify Left & Right Difficulty Wings for MASTER (yOff=569)
+    const leftWing = mock.drawCalls.find(
+      (c) =>
+        c.img === tags.playing_00 &&
+        c.args[0] === 0 &&
+        c.args[1] === 569 &&
+        c.args[2] === 598 &&
+        c.args[4] === 0 &&
+        c.args[6] === 586,
+    );
+    const rightWing = mock.drawCalls.find(
+      (c) =>
+        c.img === tags.playing_00 &&
+        c.args[0] === 598 &&
+        c.args[1] === 569 &&
+        c.args[2] === 586 &&
+        c.args[4] === 1334 &&
+        c.args[6] === 586,
+    );
+    expect(leftWing).toBeDefined();
+    expect(rightWing).toBeDefined();
+
+    // 2. Verify pre-clear blue-cyan gauge bar (sy=231, width=272) is drawn BEFORE frame_mate
+    const blueGaugeIdx = mock.drawCalls.findIndex(
+      (c) => c.img === tags.playing_00 && c.args[1] === 231,
+    );
+    const frameMateIdx = mock.drawCalls.findIndex((c) => c.img === tags.frame_mate);
+    expect(blueGaugeIdx).toBeGreaterThan(-1);
+    expect(frameMateIdx).toBeGreaterThan(blueGaugeIdx);
+    expect(mock.drawCalls[blueGaugeIdx].args[2]).toBeCloseTo(272, 3);
+
+    // Leading edge glow drawn at 0.5 fill ratio
+    expect(
+      mock.drawCalls.some((c) => c.img === tags.playing_00 && c.args[0] === 1592 && c.args[1] === 45),
+    ).toBe(true);
+
+    // SONIC speed sprite + Mirror ON sprite + Level '+' sprite
+    expect(
+      mock.drawCalls.some((c) => c.img === tags.playing_00 && c.args[0] === 1263 && c.args[1] === 58),
+    ).toBe(true);
+    expect(
+      mock.drawCalls.some((c) => c.img === tags.playing_00 && c.args[0] === 1187 && c.args[1] === 58),
+    ).toBe(true);
+    expect(
+      mock.drawCalls.some((c) => c.img === tags.playing_00 && c.args[0] === 1486 && c.args[1] === 80),
+    ).toBe(true);
+
+    // Character wing sprites (chara_mate_bust, skill_data_00 MAT tag, avatar body parts)
+    expect(mock.drawCalls.some((c) => c.img === tags.chara_mate_bust)).toBe(true);
+    expect(
+      mock.drawCalls.some((c) => c.img === tags.skill_data_00 && c.args[0] === 494 && c.args[1] === 1910),
+    ).toBe(true);
+    expect(mock.drawCalls.some((c) => c.img === tags.avatar_body)).toBe(true);
+
+    // Now test Clear+ state (4.5 boxes) -> orange-gold gauge (sy=293) + 5 CLEAR letters
+    mock.resetCounts();
+    hud.render(
+      createBaseFrameState({
+        snapshot: createBaseSnapshot({ gauge: 0.45, cleared: false }),
+        profile: { frameTheme: 'verse', showCharacterWing: false },
+      }),
+    );
+
+    const goldGaugeIdx = mock.drawCalls.findIndex(
+      (c) => c.img === tags.playing_00 && c.args[1] === 293,
+    );
+    const frameVerseIdx = mock.drawCalls.findIndex((c) => c.img === tags.frame_verse);
+    expect(goldGaugeIdx).toBeGreaterThan(-1);
+    expect(frameVerseIdx).toBeGreaterThan(goldGaugeIdx);
+
+    // C, L, E, A, R letters drawn from playing_00 y=2
+    const clearLetters = mock.drawCalls.filter(
+      (c) => c.img === tags.playing_00 && c.args[0] >= 1682 && c.args[1] === 2,
+    );
+    expect(clearLetters.length).toBe(5);
+
+    // Character wing hidden when showCharacterWing === false
+    expect(mock.drawCalls.some((c) => c.img === tags.chara_mate_bust)).toBe(false);
+    expect(mock.drawCalls.some((c) => c.img === tags.avatar_body)).toBe(false);
+
+    // Test Finished + Failed -> FAILED overlay (1682, 74, 216, 64)
+    mock.resetCounts();
+    hud.render(
+      createBaseFrameState({
+        snapshot: createBaseSnapshot({ gauge: 0.1, cleared: false, finished: true, lamp: 'NONE' }),
+      }),
+    );
+    expect(
+      mock.drawCalls.some((c) => c.img === tags.playing_00 && c.args[0] === 1682 && c.args[1] === 74),
+    ).toBe(true);
+
+    // Without baked clips the lamp banner falls back to vector text
+    for (const [lamp, text] of [['AJC', 'ALL JUSTICE'], ['FC', 'FULL COMBO']] as const) {
+      hud.reset();
+      const finished = createBaseSnapshot({ gauge: 1, cleared: true, finished: true, lamp });
+      hud.render(createBaseFrameState({ curFrame: 1200, snapshot: finished }));
+      mock.resetCounts();
+      hud.render(createBaseFrameState({ curFrame: 1260, snapshot: finished }));
+      expect(mock.fillTexts.some((t) => t.text === text)).toBe(true);
+      mock.resetCounts();
+      hud.render(createBaseFrameState({ curFrame: 1400, snapshot: finished }));
+      expect(mock.fillTexts.some((t) => t.text === text)).toBe(false);
+    }
+
+    hud.dispose();
+  });
+
+  it('performs zero per-frame resource/measurement allocations in steady-state render()', () => {
+    const mock = createMockCanvas2D(1920, 1080);
+    const { pack } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    hud.resize(1920, 1080, 1);
+
+    const state = createBaseFrameState({
+      song: {
+        musicId: 3030,
+        title: 'チュウニペンギンのテーマ～左下より愛をこめて～ (Long Marquee Title)',
+        artist: 'cosMo＠暴走P feat. Very Long Artist Credit Line',
+        difficultyId: 4,
+        difficultyName: 'ULTIMA',
+        level: 15,
+        levelDecimal: 50,
+      },
+    });
+
+    // The first frame measures every text field once and jacket gradient
+    hud.render(state);
+    expect(mock.measureTextCount).toBeGreaterThan(0);
+    expect(mock.createGradientCount).toBe(1);
+
+    // Steady-state frames: 0 measureText calls, 0 createLinearGradient calls!
+    mock.resetCounts();
+    for (let f = 0; f < 240; f++) {
+      state.curFrame = 600 + f;
+      state.curMs = 10_000 + f * 16.6667;
+      state.snapshot.score = 985_000 + f * 10;
+      state.snapshot.maxCombo = 300 + f;
+      state.snapshot.gauge = ((f % 100) / 100);
+      hud.render(state);
+    }
+
+    expect(mock.measureTextCount).toBe(0);
+    expect(mock.createGradientCount).toBe(0);
+    expect(mock.drawCalls.length).toBeGreaterThan(240 * 30);
+
+    // Also verify vector fallback mode does zero steady-state gradient/measureText allocations
+    hud.setAssetPack(null);
+    hud.setVisible(true);
+    hud.render(state); // warmup
+    mock.resetCounts();
+    for (let f = 0; f < 120; f++) {
+      state.curFrame = 900 + f;
+      state.curMs = 15_000 + f * 16.6667;
+      hud.render(state);
+    }
+    expect(mock.measureTextCount).toBe(0);
+    expect(mock.createGradientCount).toBe(0);
+
+    hud.dispose();
+  });
+});

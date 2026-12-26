@@ -1,5 +1,6 @@
 /**
- * Clean-room GLSL ES 3.00 shaders for the 11-pass WebGL2FieldRenderer.
+ * GLSL ES 3.00 shaders for WebGL2FieldRenderer supporting both 1:1 CHUNITHM MATE (SDHD 2.50.00)
+ * authentic game-asset rendering and clean-room procedural fallback when assets are not loaded.
  */
 
 export const BACKDROP_VS = `#version 300 es
@@ -21,9 +22,21 @@ uniform vec3 uSkyHorizon;
 uniform vec3 uSkyGlow;
 uniform float uTime;
 uniform float uFieldColorTint;
+uniform sampler2D uBackdropTex;
+uniform float uHasBackdrop;
 out vec4 fragColor;
 
 void main() {
+  if (uHasBackdrop > 0.5) {
+    // UNPACK_FLIP_Y_WEBGL = false -> v=0 is top of 1920x1080 PNG, vUv.y=1 is top of screen
+    vec2 texUv = vec2(clamp(vUv.x, 0.0, 1.0), clamp(1.0 - vUv.y, 0.0, 1.0));
+    vec3 col = texture(uBackdropTex, texUv).rgb;
+    // Slight wing dimming when FieldColor is darkened to -5
+    col *= mix(0.76, 1.0, uFieldColorTint);
+    fragColor = vec4(col, 1.0);
+    return;
+  }
+
   float y = clamp(vUv.y, 0.0, 1.0);
   // Horizon sits near upper-middle of 16:9 arcade frame (~0.84 from bottom)
   float horizonY = 0.84;
@@ -54,6 +67,55 @@ void main() {
 }
 `;
 
+export const STAGE_PARTICLE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aQuad;     // [-1, 1] x [-1, 1]
+layout(location = 1) in vec4 iRect;     // xy = ndcCenter, zw = halfSizeNdc
+layout(location = 2) in vec4 iRotBlend; // x = rotRad, y = isAdditive
+layout(location = 3) in vec4 iUvRect;   // u0, v0, u1, v1
+layout(location = 4) in vec4 iColor;    // rgba
+const float ASPECT = 16.0 / 9.0;  // of the baked stage image
+
+out vec2 vUv;
+out vec4 vColor;
+out float vAdditive;
+
+void main() {
+  float c = cos(iRotBlend.x);
+  float s = sin(iRotBlend.x);
+  // Rotate in units of the frame height; iRect.zw already carries the aspect ratio.
+  vec2 scaled = vec2(aQuad.x * iRect.z * ASPECT, aQuad.y * iRect.w);
+  vec2 rotated = vec2((scaled.x * c - scaled.y * s) / ASPECT, scaled.x * s + scaled.y * c);
+  vec2 ndc = iRect.xy + rotated;
+
+  // Top-down image UVs: aQuad.y = +1 -> v0 (top), aQuad.y = -1 -> v1 (bottom)
+  vec2 localUv = vec2(aQuad.x * 0.5 + 0.5, 0.5 - aQuad.y * 0.5);
+  vUv = mix(iUvRect.xy, iUvRect.zw, localUv);
+  vColor = iColor;
+  vAdditive = iRotBlend.y;
+  gl_Position = vec4(ndc, 0.999, 1.0);
+}
+`;
+
+export const STAGE_PARTICLE_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+in vec4 vColor;
+in float vAdditive;
+
+uniform sampler2D uTexture;
+out vec4 fragColor;
+
+void main() {
+  vec4 tex = texture(uTexture, vUv);
+  float a = tex.a * vColor.a;
+  if (a < 0.004) discard;
+  vec3 rgb = tex.rgb * vColor.rgb;
+  // Single-pass alpha + additive via gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)
+  fragColor = vec4(rgb * a, a * (1.0 - vAdditive));
+}
+`;
+
 export const FIELD_DECK_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
@@ -68,20 +130,75 @@ void main() {
 
 export const FIELD_DECK_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
+
 in vec3 vWorldPos;
 
 uniform vec3 uDeckBase;
 uniform vec3 uRailTrim;
 uniform vec3 uGoalLine;
-uniform vec3 uKeyBeam;
 uniform float uFieldColorTint;
 uniform float uGuideDivisions;
 uniform float uWallZ;
 uniform float uWallEnabled;
 uniform float uWallFeather;
-uniform float uLaneGlow[16];
+uniform vec3 uTouchColor;
+uniform float uLaneTouch[16];
+
+uniform sampler2DArray uRibbonArray;
+uniform float uHasAssets;
+uniform float uFieldLineLayer;
+uniform vec3 uSideTint;
+uniform vec3 uMainTint;
+uniform sampler2D uDeckTex;  // top view of a stage's own deck, X -36..36 by Z -500..-50
+uniform float uHasDeckTex;
+uniform int uDeckPass;       // 0 opaque deck, 1 tint multiplied into the stage, 2 premultiplied lines and touch light
 
 out vec4 fragColor;
+
+// Vertex gradient of the original deck model: tiles of 450 units, brightest at the near edge.
+float deckGradient(float z) {
+  float d = clamp(mod(-50.0 - z, 450.0), 0.0, 450.0);
+  return d < 220.0 ? mix(1.0, 0.6, d / 220.0) : mix(0.6, 0.498, (d - 220.0) / 230.0);
+}
+
+vec4 originalDeck(float x, float z) {
+  bool rail = abs(x) > 32.0;
+  float tile = z < -500.0 ? 0.8 : 1.0;
+  vec4 base;
+  if (uHasDeckTex > 0.5) {
+    base = texture(uDeckTex, vec2((x + 36.0) / 72.0, z > -50.0 ? 1.0 : fract((z + 500.0) / 450.0)));
+    base.rgb *= tile;
+  } else {
+    float shade = z > -50.0 ? 1.0 : deckGradient(z) * tile;
+    base = vec4((rail ? uSideTint : uMainTint) * shade, 1.0);
+  }
+  if (uDeckPass == 2) base.rgb = vec3(0.0);
+  if (rail) return uDeckPass == 2 ? vec4(0.0) : base;
+  vec3 col = base.rgb * uFieldColorTint;
+  if (uDeckPass == 1) return vec4(col, base.a);
+  float cover = 0.0;
+
+  float lane = clamp((x + 32.0) * 0.25, 0.0, 15.999);
+  float touch = uLaneTouch[int(lane)];
+  if (touch > 0.0 && z < -57.0) {
+    col += uTouchColor * touch * 0.59 * clamp((z + 171.0) / 114.0, 0.0, 1.0);
+  }
+
+  if (uGuideDivisions >= 1.5) {
+    float spacing = 64.0 / uGuideDivisions;
+    float dx = abs(fract((x + 32.0) / spacing + 0.5) - 0.5) * spacing;
+    float along = clamp((z + 692.0) / 627.0, 0.0, 1.0);
+    // The 8-division model widens its beams with distance to keep them readable.
+    float width = 0.13 * (abs(uGuideDivisions - 8.0) < 0.5 ? mix(2.5, 1.0, along) : 1.0);
+    float px = max(fwidth(x), 1e-4);
+    float coverage = clamp((width * 0.5 + px * 0.5 - dx) / px, 0.0, min(1.0, width / px));
+    vec4 line = textureLod(uRibbonArray, vec3(0.5078, clamp(along, 0.004, 0.996), uFieldLineLayer), 0.0);
+    cover = line.a * coverage;
+    col = mix(col, line.rgb, cover);
+  }
+  return vec4(col, uDeckPass == 2 ? cover : base.a);
+}
 
 void main() {
   float x = vWorldPos.x;
@@ -90,31 +207,38 @@ void main() {
   // Normalized lane coordinate [0..16] across X in [-32, +32]
   float laneCoord = (x + 32.0) * 0.25;
   bool insideField = (x >= -32.0 && x <= 32.0);
+  float fadeFar = smoothstep(-600.0, -510.0, z);
+  float wallVis = (uWallEnabled > 0.5)
+    ? mix(0.22, 1.0, smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, z))
+    : 1.0;
 
-  // Side trim rails outside [-32, +32]
-  if (!insideField) {
-    float edgeDist = abs(x) - 32.0;
-    float railGlow = exp(-edgeDist * 1.1);
-    float railDim = mix(0.45, 1.0, uFieldColorTint);
-    vec3 railCol = mix(uDeckBase * 0.5 * uFieldColorTint, uRailTrim * 1.15 * railDim, railGlow);
-    float fadeFar = smoothstep(-600.0, -480.0, z);
-    float railWallVis = (uWallEnabled > 0.5)
-      ? mix(0.22, 1.0, smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, z))
-      : 1.0;
-    fragColor = vec4(railCol * railWallVis, 0.94 * fadeFar);
+  if (uHasAssets > 0.5) {
+    vec4 deck = originalDeck(x, z);
+    if (uDeckPass != 2 && deck.a < 0.5) discard;
+    fragColor = vec4(deck.rgb * wallVis, deck.a);
     return;
   }
 
-  // Base deck tinted by FieldColor (1.0 .. 0.0 -> pure black at -5)
+  // Side rails at |X| in [32.0, 36.0]
+  if (!insideField) {
+    float edgeDist = clamp((abs(x) - 32.0) / 4.0, 0.0, 1.0);
+    // Procedural side rail fallback
+    float railGlow = exp(-(abs(x) - 32.0) * 1.1);
+    float railDim = mix(0.45, 1.0, uFieldColorTint);
+    vec3 railCol = mix(uDeckBase * 0.5 * uFieldColorTint, uRailTrim * 1.15 * railDim, railGlow);
+    fragColor = vec4(railCol * wallVis, 0.94 * fadeFar);
+    return;
+  }
+
+  float laneIdx = floor(clamp(laneCoord, 0.0, 15.999));
+  int iLane = int(laneIdx);
+
   float depthShade = mix(0.68, 1.05, smoothstep(-580.0, -65.0, z));
   vec3 col = uDeckBase * uFieldColorTint * depthShade;
 
-  // Subtle checkerboard lane alternation for crisp lane readability
-  float laneIdx = floor(clamp(laneCoord, 0.0, 15.999));
   float alt = mod(laneIdx, 2.0);
   col += vec3(0.015, 0.022, 0.036) * alt * uFieldColorTint;
 
-  // fwidth-antialiased GuideLine dividers (OFF / 2 / 4 / 8 / 16)
   if (uGuideDivisions >= 1.5) {
     float stepLanes = 16.0 / uGuideDivisions;
     float g = laneCoord / stepLanes;
@@ -122,33 +246,27 @@ void main() {
     float fw = max(fwidth(g), 0.002);
     float lineMask = 1.0 - smoothstep(0.012, 0.012 + fw * 1.45, fracG);
 
-    // Exclude outer edges (drawn by rail)
     float innerMask = step(0.15, laneCoord) * step(laneCoord, 15.85);
-    // Stronger accent on center/quarter lines
     float isMajor = 1.0 - step(0.08, abs(fract(laneCoord * 0.25 + 0.5) - 0.5));
     float intensity = mix(0.28, 0.52, isMajor);
     col += mix(vec3(0.75, 0.88, 1.0), uRailTrim, 0.45) * lineMask * innerMask * intensity;
   }
 
-  // Responsive 16-lane touch key-beams
-  int iLane = int(laneIdx);
-  float press = uLaneGlow[iLane];
-  if (press > 0.005) {
+  float touch = uLaneTouch[iLane];
+  if (touch > 0.005) {
     float beamZ = smoothstep(-360.0, -65.0, z) * smoothstep(25.0, -55.0, z);
     float padZ = smoothstep(-82.0, -64.0, z) * smoothstep(18.0, -48.0, z);
     float laneCenterDist = abs(fract(laneCoord) - 0.5) * 2.0;
     float edgeSoft = 1.0 - smoothstep(0.76, 1.0, laneCenterDist);
-    col += uKeyBeam * press * (beamZ * 0.55 + padZ * 0.65) * edgeSoft;
+    col += uTouchColor * touch * (beamZ * 0.55 + padZ * 0.65) * edgeSoft;
   }
 
-  // Glowing GoalLine at Z = -65.0
   float dzGoal = abs(z - (-65.0));
   float fwZ = max(fwidth(z), 0.25);
   float goalCore = 1.0 - smoothstep(0.95, 0.95 + fwZ * 1.2, dzGoal);
   float goalHalo = exp(-dzGoal * 0.22);
   col += uGoalLine * goalHalo * 0.68 + vec3(1.0) * goalCore * 0.92;
 
-  // Subtle horizontal tick marks along judge zone for 16 lanes
   if (dzGoal < 4.5) {
     float tickFrac = abs(fract(laneCoord + 0.5) - 0.5);
     float fwL = max(fwidth(laneCoord), 0.005);
@@ -156,15 +274,7 @@ void main() {
     col += uGoalLine * tickLine * (1.0 - dzGoal / 4.5) * 0.5;
   }
 
-  // Smooth fade at far boundary and optional Wall Z occlusion
-  float fadeFar = smoothstep(-600.0, -530.0, z);
-  float wallVis = 1.0;
-  if (uWallEnabled > 0.5) {
-    // Keep deck subtly darkened behind wall shutter
-    wallVis = mix(0.28, 1.0, smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, z));
-  }
   col *= wallVis;
-
   float alpha = mix(0.995, 0.80, uFieldColorTint) * fadeFar;
   fragColor = vec4(col, alpha);
 }
@@ -177,26 +287,40 @@ layout(location = 1) in float iZ;
 layout(location = 2) in float iMajor;
 
 uniform mat4 uViewProj;
+uniform float uHasAssets;
+uniform float uHalfDepth;
+
 out float vWorldZ;
 out float vMajor;
+out vec2 vUv;
 
 void main() {
-  float halfThickness = mix(0.35, 0.85, iMajor);
-  vec3 wp = vec3(aCorner.x, 0.05, iZ + aCorner.y * halfThickness);
+  float halfThickness = (uHasAssets > 0.5)
+    ? uHalfDepth
+    : mix(0.35, 0.85, iMajor);
+  float y = (uHasAssets > 0.5) ? 0.03 : 0.05;
+  vec3 wp = vec3(aCorner.x, y, iZ + aCorner.y * halfThickness * 2.0);
   vWorldZ = wp.z;
   vMajor = iMajor;
+  vUv = vec2((aCorner.x + 32.0) / 64.0, aCorner.y + 0.5);
   gl_Position = uViewProj * vec4(wp, 1.0);
 }
 `;
 
 export const BARLINE_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
+
 in float vWorldZ;
 in float vMajor;
+in vec2 vUv;
 
 uniform float uWallZ;
 uniform float uWallEnabled;
 uniform float uWallFeather;
+uniform sampler2DArray uRibbonArray;
+uniform float uHasAssets;
+uniform float uBarlineLayer;
 
 out vec4 fragColor;
 
@@ -207,6 +331,12 @@ void main() {
   if (wallVis < 0.01) discard;
 
   float fade = smoothstep(-580.0, -490.0, vWorldZ);
+  if (uHasAssets > 0.5) {
+    vec4 tex = texture(uRibbonArray, vec3(vUv, uBarlineLayer));
+    fragColor = vec4(tex.rgb, tex.a * fade * wallVis);
+    return;
+  }
+
   float alpha = mix(0.22, 0.58, vMajor) * fade * wallVis;
   vec3 col = mix(vec3(0.62, 0.72, 0.88), vec3(0.95, 0.98, 1.0), vMajor);
   fragColor = vec4(col, alpha);
@@ -218,17 +348,19 @@ precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
 layout(location = 2) in vec4 aColor;
-layout(location = 3) in vec3 aMeta; // x=flags, y=glow, z=guideHalfWidthNorm
+layout(location = 3) in vec3 aMeta; // x=flags, y=brightness, z=world width
 
 uniform mat4 uViewProj;
 
 out vec2 vUv;
+out vec2 vAcross; // u * width, width: stays straight when the ribbon changes width
 out vec4 vColor;
 out vec3 vMeta;
 out float vWorldZ;
 
 void main() {
   vUv = aUv;
+  vAcross = vec2(aUv.x * aMeta.z, aMeta.z);
   vColor = aColor;
   vMeta = aMeta;
   vWorldZ = aPos.z;
@@ -238,7 +370,10 @@ void main() {
 
 export const RIBBON_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
+
 in vec2 vUv;
+in vec2 vAcross;
 in vec4 vColor;
 in vec3 vMeta;
 in float vWorldZ;
@@ -246,6 +381,9 @@ in float vWorldZ;
 uniform float uWallZ;
 uniform float uWallEnabled;
 uniform float uWallFeather;
+uniform sampler2DArray uRibbonArray;
+uniform float uHasAssets;
+uniform float uTime;
 
 out vec4 fragColor;
 
@@ -257,47 +395,70 @@ void main() {
 
   int flags = int(vMeta.x + 0.5);
   float glow = vMeta.y;
-  float guideHalfNorm = vMeta.z;
+  float width = max(vAcross.y, 0.001);
+  float u = vAcross.x / width;
+  float guideHalfNorm = 2.0 / width;
+  float fadeFar = smoothstep(-600.0, -540.0, vWorldZ);
 
-  // Ground drop shadow (Layer 28)
-  if (flags == 3) {
-    float edge = 1.0 - smoothstep(0.72, 1.0, abs(vUv.x - 0.5) * 2.0);
-    fragColor = vec4(vColor.rgb, vColor.a * edge * wallVis);
-    return;
+  if (uHasAssets > 0.5) {
+    vec2 uv = clamp(vec2(u, vUv.y), 0.01, 0.99);
+    float vis = wallVis * fadeFar;
+
+    if (flags <= 2) {
+      // Hold / Slide body adds onto the lane; brightness 1.5 while held, 0.4 once dropped.
+      vec4 body = texture(uRibbonArray, vec3(uv, flags == 0 ? 0.0 : 1.0));
+      vec3 light = min(body.rgb * glow, vec3(1.0)) * body.a;
+      if (glow > 1.05) {
+        light += vec3(1.0, 0.965, 0.369) * 0.11 * texture(uRibbonArray, vec3(uv, 3.0)).a;
+      }
+      float cover = 0.0;
+      if (flags == 1) {
+        float uLine = (u - 0.5) / (2.0 * guideHalfNorm) + 0.5;
+        if (uLine > 0.0 && uLine < 1.0) {
+          vec4 line = texture(uRibbonArray, vec3(uLine, uv.y, 2.0));
+          light = mix(light, line.rgb, line.a);
+          cover = line.a;
+        }
+      }
+      fragColor = vec4(light * vis, cover * vis);
+      return;
+    }
+    // Air joints are note models once assets are loaded.
+    discard;
   }
 
+  // ---- Procedural ribbon fallback ----
+  if (flags == 3) {
+    float edge = 1.0 - smoothstep(0.72, 1.0, abs(u - 0.5) * 2.0);
+    float a = vColor.a * edge * wallVis * fadeFar;
+    fragColor = vec4(vColor.rgb * a, a);
+    return;
+  }
   vec3 col = vColor.rgb;
   float alpha = vColor.a;
 
-  // Crisp luminous outer borders along U = 0 and U = 1
-  float distCenter = abs(vUv.x - 0.5);
-  float fwU = max(fwidth(vUv.x), 0.004);
+  float distCenter = abs(u - 0.5);
+  float fwU = max(fwidth(u), 0.004);
   float borderMask = smoothstep(0.42 - fwU, 0.47, distCenter);
   col = mix(col, min(vec3(1.0), col * 1.45 + 0.25), borderMask * 0.8);
 
-  // Slide center guide line (halfWidth = 2.0 world units) ONLY when flags == 1 (SLD/SXD/SLC/SXC with slideMode==0)
-  // Hidden when flags == 2 (slideMode === 1 / NCL)!
   if (flags == 1) {
     float guideLine = 1.0 - smoothstep(guideHalfNorm - fwU, guideHalfNorm + fwU, distCenter);
     col = mix(col, vec3(0.95, 0.99, 1.0), guideLine * 0.82);
   }
 
-  // AirHold / AirSlide translucent glowing energy band
   if (flags == 4) {
     float core = 1.0 - smoothstep(0.15, 0.48, distCenter);
     col = mix(col, vec3(0.88, 1.0, 0.96), core * 0.35);
     alpha *= mix(0.65, 1.0, borderMask);
   }
 
-  // Slide interior relay joint bar
   if (flags == 6) {
     col = vec3(0.88, 0.98, 1.0);
   }
 
-  // Apply active-held sinusoidal glow pulse
-  col *= glow;
-  float fadeFar = smoothstep(-600.0, -540.0, vWorldZ);
-  fragColor = vec4(col, clamp(alpha, 0.0, 1.0) * wallVis * fadeFar);
+  alpha = clamp(alpha, 0.0, 1.0) * wallVis * fadeFar;
+  fragColor = vec4(col * glow * alpha, alpha);
 }
 `;
 
@@ -325,7 +486,6 @@ out float vWorldZ;
 
 void main() {
   float halfW = max(0.35, iTransform.w);
-  // Clamp end-cap offset so narrow 1-lane notes never invert while wide notes keep crisp bevels
   float maxCap = halfW * 0.85;
   float clampedOffset = clamp(aSlice.y, -maxCap, maxCap);
   float localX = aSlice.x * halfW + clampedOffset;
@@ -370,18 +530,16 @@ void main() {
   float region = vMetaUv.x;
   vec2 uv = vMetaUv.yz;
 
-  vec3 baseCol = vec3(1.0, 0.18, 0.34); // 0: TAP crimson
+  vec3 baseCol = vec3(1.0, 0.18, 0.34);
   vec3 coreCol = vec3(1.0, 0.98, 0.98);
   vec3 capCol  = vec3(0.92, 0.95, 1.0);
 
   if (style == 1) {
-    // EXTAP: luminous golden yellow
     float pulse = 0.92 + 0.14 * sin(uTime * 14.0);
     baseCol = vec3(1.0, 0.82, 0.12) * pulse;
     coreCol = vec3(1.0, 0.99, 0.78) * 1.15;
     capCol  = vec3(1.0, 0.92, 0.45);
   } else if (style == 2 || style == 3) {
-    // FLICK: metallic silver/cyan with directional chevron core (style 2 = FLICK_L '<', style 3 = FLICK_R '>')
     baseCol = vec3(0.32, 0.84, 1.0);
     capCol  = vec3(0.92, 0.98, 1.0);
     float dirSign = (style == 2) ? -1.0 : 1.0;
@@ -389,25 +547,20 @@ void main() {
     float stripe = smoothstep(0.38, 0.52, chevron) * (1.0 - smoothstep(0.72, 0.85, chevron));
     coreCol = mix(vec3(0.75, 0.96, 1.0), vec3(1.0, 1.0, 1.0), stripe);
   } else if (style == 4) {
-    // MINE: dark violet/black with crimson hazard stripes
     baseCol = vec3(0.14, 0.06, 0.22);
     capCol  = vec3(0.32, 0.14, 0.44);
     float hazard = step(0.5, fract(uv.x * 6.0 + uv.y * 2.0));
     coreCol = mix(vec3(0.08, 0.03, 0.12), vec3(0.95, 0.15, 0.42), hazard);
   } else if (style == 5) {
-    // HOLD head/tail: warm amber-orange
     baseCol = vec3(1.0, 0.62, 0.12);
     coreCol = vec3(1.0, 0.95, 0.78);
   } else if (style == 6) {
-    // SLIDE head/tail: electric cyan-blue
     baseCol = vec3(0.12, 0.68, 1.0);
     coreCol = vec3(0.86, 0.98, 1.0);
   } else if (style == 7) {
-    // SLIDE joint relay bar
     baseCol = vec3(0.45, 0.9, 1.0);
     coreCol = vec3(0.92, 1.0, 1.0);
   } else if (style == 8) {
-    // AIR_ACTION floating 3D bar (tinted by custom air color)
     baseCol = vTint.rgb;
     coreCol = mix(vTint.rgb, vec3(1.0), 0.72);
     capCol  = mix(vTint.rgb, vec3(1.0), 0.55);
@@ -415,7 +568,6 @@ void main() {
 
   vec3 albedo = (region < 0.5) ? capCol : ((region > 1.5) ? coreCol : baseCol);
 
-  // Crisp studio 3-point arcade lighting
   vec3 N = normalize(vNormal);
   vec3 L = normalize(vec3(0.18, 0.85, 0.48));
   vec3 V = normalize(vec3(0.0, 0.42, 0.91));
@@ -431,6 +583,68 @@ void main() {
 
   float fadeFar = smoothstep(-580.0, -500.0, vWorldZ);
   fragColor = vec4(lit, vTint.a * wallVis * fadeFar);
+}
+`;
+
+/** Original note models, already expanded and ordered on the CPU (see `NoteModelBatcher`). */
+export const NOTE_MODEL_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aRect;
+layout(location = 3) in vec2 aAlphaMode;
+
+uniform mat4 uViewProj;
+
+out vec2 vUv;
+flat out vec4 vRect;
+out float vAlpha;
+flat out int vMode;
+out float vWorldZ;
+
+void main() {
+  vUv = aUv;
+  vRect = aRect;
+  vAlpha = aAlphaMode.x;
+  vMode = int(aAlphaMode.y + 0.5);
+  vWorldZ = aPos.z;
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}
+`;
+
+export const NOTE_MODEL_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+flat in vec4 vRect;
+in float vAlpha;
+flat in int vMode; // 0 alpha, 1 additive, 2 multiply, +4 repeating texture
+in float vWorldZ;
+
+uniform sampler2D uNotesAtlas;
+uniform float uAlphaRef;
+uniform float uWallZ;
+uniform float uWallEnabled;
+uniform float uWallFeather;
+
+out vec4 fragColor;
+
+void main() {
+  float vis = smoothstep(-580.0, -500.0, vWorldZ);
+  if (uWallEnabled > 0.5) vis *= smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ);
+
+  vec2 size = vRect.zw - vRect.xy;
+  vec2 local = vMode >= 4 ? fract(vUv) : clamp(vUv, 0.0, 1.0);
+  vec2 inset = vec2(0.5) / vec2(textureSize(uNotesAtlas, 0));
+  vec2 uv = clamp(vRect.xy + local * size, vRect.xy + inset, vRect.zw - inset);
+  vec4 tex = textureGrad(uNotesAtlas, uv, dFdx(vUv) * size, dFdy(vUv) * size);
+
+  float alpha = tex.a * vAlpha;
+  if (alpha < uAlphaRef) discard;
+  alpha *= vis;
+  int blend = vMode & 3;
+  if (blend == 0) fragColor = vec4(tex.rgb * alpha, alpha);
+  else if (blend == 1) fragColor = vec4(tex.rgb * alpha, 0.0);
+  else fragColor = vec4(0.0, 0.0, 0.0, alpha * (1.0 - tex.g));
 }
 `;
 
@@ -456,7 +670,6 @@ void main() {
   p.y *= iScaleFlip.w;
   p *= iScaleFlip.xyz;
 
-  // Tilt around Z axis for diagonal Air directions (AUR/AUL/ADR/ADL)
   float c = cos(iPosTilt.w);
   float s = sin(iPosTilt.w);
   vec2 rot = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
@@ -518,18 +731,25 @@ export const WALL_FS = `#version 300 es
 precision highp float;
 in vec2 vLocalXY;
 uniform vec3 uWallTrim;
+uniform sampler2D uWallTex;
+uniform float uHasAssets;
 out vec4 fragColor;
 
 void main() {
   float y = vLocalXY.y;
   float xNorm = abs(vLocalXY.x) / 36.0;
-
-  // Sleek frosted dark glass shutter with glowing lower laser edge at y = 0
-  vec3 panelCol = vec3(0.03, 0.05, 0.09);
   float bottomEdge = exp(-y * 0.95);
-  float sideEdge = smoothstep(0.92, 1.0, xNorm);
 
-  // Subtle horizontal tech scanlines
+  if (uHasAssets > 0.5) {
+    vec2 uv = vec2((vLocalXY.x + 36.0) / 72.0, clamp(1.0 - y / 54.0, 0.0, 1.0));
+    vec4 tex = texture(uWallTex, uv);
+    vec3 col = tex.rgb + uWallTrim * (bottomEdge * 0.45);
+    fragColor = vec4(col, clamp(tex.a, 0.92, 0.98));
+    return;
+  }
+
+  vec3 panelCol = vec3(0.03, 0.05, 0.09);
+  float sideEdge = smoothstep(0.92, 1.0, xNorm);
   float scan = 0.5 + 0.5 * sin(y * 3.5);
   vec3 col = panelCol + uWallTrim * (bottomEdge * 1.15 + sideEdge * 0.45 + scan * 0.03);
   float alpha = mix(0.84, 0.94, bottomEdge);
@@ -579,7 +799,78 @@ void main() {
   if (uClipWall > 0.5 && uWallEnabled > 0.5) {
     wallVis = smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ);
   }
-  fragColor = vec4(tex.rgb * vColor.rgb, tex.a * vColor.a * wallVis);
+  // A negative vertex alpha marks an additive sprite.
+  float a = tex.a * abs(vColor.a) * wallVis;
+  fragColor = vec4(tex.rgb * vColor.rgb * a, vColor.a < 0.0 ? 0.0 : a);
+}
+`;
+
+export const FLIPBOOK_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aQuad;       // [-1, 1] x [-1, 1]
+layout(location = 1) in vec4 iPosSize;    // xyz = world centre, w = world size
+layout(location = 2) in vec4 iSheetCell;  // layer, column, row, mirrored
+
+uniform mat4 uViewProj;
+uniform float uSheetCols;
+
+out vec3 vTexCoord;
+
+void main() {
+  vec3 worldPos = iPosSize.xyz + vec3(aQuad * iPosSize.w * 0.5, 0.0);
+  vec2 cellUv = vec2(aQuad.x * (0.5 - iSheetCell.w) + 0.5, 0.5 - aQuad.y * 0.5);
+  vTexCoord = vec3((iSheetCell.yz + clamp(cellUv, 0.004, 0.996)) / uSheetCols, iSheetCell.x);
+  gl_Position = uViewProj * vec4(worldPos, 1.0);
+}
+`;
+
+export const FLIPBOOK_FS = `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+in vec3 vTexCoord;
+uniform sampler2DArray uFlipbookArray;
+out vec4 fragColor;
+
+void main() {
+  fragColor = vec4(texture(uFlipbookArray, vTexCoord).rgb, 0.0);
+}
+`;
+
+export const EFFECT_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aRect;
+layout(location = 3) in vec3 aColor;
+
+uniform mat4 uViewProj;
+
+out vec2 vUv;
+flat out vec4 vRect;
+out vec3 vColor;
+
+void main() {
+  vUv = aUv;
+  vRect = aRect;
+  vColor = aColor;
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}
+`;
+
+export const EFFECT_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+flat in vec4 vRect;
+in vec3 vColor;
+uniform sampler2D uTexture;
+out vec4 fragColor;
+
+void main() {
+  vec2 size = vRect.zw - vRect.xy;
+  vec2 inset = vec2(0.5) / vec2(textureSize(uTexture, 0));
+  vec2 uv = clamp(vRect.xy + fract(vUv) * size, vRect.xy + inset, vRect.zw - inset);
+  vec4 tex = textureGrad(uTexture, uv, dFdx(vUv) * size, dFdy(vUv) * size);
+  fragColor = vec4(tex.rgb * tex.a * vColor, 0.0);
 }
 `;
 
@@ -588,7 +879,7 @@ precision highp float;
 layout(location = 0) in vec2 aQuad;     // [-1, 1] x [-1, 1]
 layout(location = 1) in vec4 iPosSize;  // xyz = pos, w = size
 layout(location = 2) in vec4 iColor;    // rgba
-layout(location = 3) in vec3 iMotion;   // x = stretch, yz = normalized 2D (right, up) direction
+layout(location = 3) in vec4 iMotion;   // x = stretch, yz = normalized 2D dir
 
 uniform mat4 uViewProj;
 uniform vec3 uCamRight;
@@ -614,6 +905,7 @@ export const PARTICLE_FS = `#version 300 es
 precision highp float;
 in vec2 vLocal;
 in vec4 vColor;
+
 out vec4 fragColor;
 
 void main() {
@@ -622,8 +914,8 @@ void main() {
   float core = exp(-d2 * 5.2);
   float shape = clamp(core * 0.78 + (1.0 - d2) * 0.22, 0.0, 1.0);
   vec3 col = mix(vColor.rgb, vec3(1.0), core * 0.32);
-  // Under gl.blendFunc(SRC_ALPHA, ONE), keep RGB un-premultiplied by shape so luminance never squares
-  fragColor = vec4(col, vColor.a * shape * 0.65);
+  float a = vColor.a * shape * 0.65;
+  fragColor = vec4(col * a, 0.0);
 }
 `;
 

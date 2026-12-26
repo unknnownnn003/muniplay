@@ -3,12 +3,16 @@ import type { FieldRendererOptions, IFieldRenderer } from './types.js';
 import { WebGL2FieldRenderer } from './webgl2/renderer.js';
 
 export * from './types.js';
+export * from './assets/asset-pack.js';
+export * from './hud/types.js';
+export { ArcadeHudRenderer, type ArcadeHudRendererOptions } from './hud/arcade-hud.js';
 export * from './math.js';
 export * from './geometry/note-mesh.js';
 export * from './geometry/ribbon-batcher.js';
 export * from './geometry/glyph-atlas.js';
 export * from './webgl2/palettes.js';
 export * from './webgl2/particles.js';
+export * from './webgl2/acroarts.js';
 export * from './webgl2/shaders.js';
 export { WebGL2FieldRenderer } from './webgl2/renderer.js';
 export { Canvas2DFallbackRenderer } from './canvas2d/renderer.js';

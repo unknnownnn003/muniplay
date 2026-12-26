@@ -40,10 +40,17 @@ import {
   updateCameraMatrices,
   type CameraMatrices,
 } from '../math.js';
+import {
+  DEFAULT_STAGE_ID,
+  getNoteAtlasRect,
+  loadStageBackdropImage,
+} from '../assets/asset-pack.js';
 import type {
   AspectMode,
   ChartIR,
   FieldRendererOptions,
+  FieldWallId,
+  GameAssetPack,
   IFieldRenderer,
   OpticalViewport,
   PointerUnprojection,
@@ -81,6 +88,9 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
   private readonly defaultStagePalette: number;
 
   private chart: ChartIR | null = null;
+  private assetPack: GameAssetPack | null = null;
+  private stageId: string = DEFAULT_STAGE_ID;
+  private fieldWallId: FieldWallId = '0001';
   private bufferWidth = 1280;
   private bufferHeight = 720;
   private readonly viewport: OpticalViewport = { x: 0, y: 0, width: 1280, height: 720, aspect: 16 / 9 };
@@ -140,6 +150,26 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
   setChart(chart: ChartIR | null): void {
     this.chart = chart;
     this.judgePopupBatcher.clearPopups();
+  }
+
+  setAssetPack(pack: GameAssetPack | null): void {
+    this.assetPack = pack;
+    if (pack) {
+      this.setStageId(this.stageId);
+    }
+  }
+
+  setStageId(stageId: string | null): void {
+    const raw = stageId && stageId.trim().length > 0 ? stageId.trim() : DEFAULT_STAGE_ID;
+    const canonical = raw.length < 6 ? raw.padStart(6, '0') : raw;
+    this.stageId = canonical;
+    if (this.assetPack && !this.assetPack.stageImages[canonical]) {
+      void loadStageBackdropImage(this.assetPack, canonical);
+    }
+  }
+
+  setFieldWallId(wallId: FieldWallId): void {
+    this.fieldWallId = wallId;
   }
 
   resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {
@@ -245,6 +275,46 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     ctx.fill();
   }
 
+  private drawTexturedNoteRect(
+    pack: GameAssetPack,
+    family: string,
+    lane: number,
+    width: number,
+    z: number,
+    zMinOff: number,
+    zMaxOff: number,
+  ): boolean {
+    const rect = getNoteAtlasRect(pack, family, width);
+    const img = pack.notesAtlasImage;
+    if (!rect || !img) return false;
+    const xL = calcPosXEdge(lane);
+    const xR = calcPosXEdge(lane + width);
+    const nearL = this.proj(xL, 0.05, z + zMaxOff, this.p0);
+    const nearR = this.proj(xR, 0.05, z + zMaxOff, this.p1);
+    const farL = this.proj(xL, 0.05, z + zMinOff, this.p2);
+    const farR = this.proj(xR, 0.05, z + zMinOff, this.p3);
+    if (nearL.w <= 0 || nearR.w <= 0 || farL.w <= 0 || farR.w <= 0) return false;
+    const minX = Math.min(nearL.x, farL.x);
+    const maxX = Math.max(nearR.x, farR.x);
+    const minY = Math.min(farL.y, farR.y);
+    const maxY = Math.max(nearL.y, nearR.y);
+    const dw = maxX - minX;
+    const dh = Math.max(2, maxY - minY);
+    if (dw <= 0.5) return false;
+    this.ctx.drawImage(
+      img as CanvasImageSource,
+      rect.x,
+      rect.y,
+      rect.w,
+      rect.h,
+      minX,
+      minY,
+      dw,
+      dh,
+    );
+    return true;
+  }
+
   render(state: RenderFrameState): void {
     if (this.disposed) return;
     const ctx = this.ctx;
@@ -254,7 +324,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
     const speedValue = resolveSpeedValue(opts.speed);
     const offsetAFrames = opts.applyOffsetA ? opts.offsetA : 0.0;
-    const visualFrame = state.curFrame + offsetAFrames;
+    // The field waits at chart time 0 while the song start sequence plays
+    const visualFrame = Math.max(0, state.curFrame) + offsetAFrames;
     const visualMs = visualFrame * MS_PER_FRAME;
     const wallEnabled = opts.fieldWallLevel > 0;
     const wallZ = FIELD_WALL_Z_TABLE[opts.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0];
@@ -274,13 +345,22 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     ctx.rect(vp.x, vp.y, vp.width, vp.height);
     ctx.clip();
 
-    // 1. Stage Backdrop
-    const grad = ctx.createLinearGradient(vp.x, vp.y, vp.x, vp.y + vp.height);
-    grad.addColorStop(0, rgbStr(palette.skyTop));
-    grad.addColorStop(0.22, rgbStr(palette.skyHorizon));
-    grad.addColorStop(1, rgbStr(palette.skyTop, 0.5));
-    ctx.fillStyle = grad;
-    ctx.fillRect(vp.x, vp.y, vp.width, vp.height);
+    // 1. Stage Backdrop (authentic stage image when assetPack loaded, else procedural gradient)
+    const pack = this.assetPack;
+    const canDrawImage = typeof (ctx as CanvasRenderingContext2D).drawImage === 'function';
+    const stageImg = pack
+      ? (pack.stageImages[this.stageId] ?? pack.stageImages[DEFAULT_STAGE_ID] ?? null)
+      : null;
+    if (stageImg && canDrawImage) {
+      ctx.drawImage(stageImg as CanvasImageSource, vp.x, vp.y, vp.width, vp.height);
+    } else {
+      const grad = ctx.createLinearGradient(vp.x, vp.y, vp.x, vp.y + vp.height);
+      grad.addColorStop(0, rgbStr(palette.skyTop));
+      grad.addColorStop(0.22, rgbStr(palette.skyHorizon));
+      grad.addColorStop(1, rgbStr(palette.skyTop, 0.5));
+      ctx.fillStyle = grad;
+      ctx.fillRect(vp.x, vp.y, vp.width, vp.height);
+    }
     drawCalls++;
 
     // 2. 3D Field Deck & Side Rails
@@ -393,13 +473,23 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
     // FieldWall 3D shutter drawn BEFORE foreground barlines, ribbons, notes, and air stems
     if (wallEnabled) {
-      this.fillWorldQuad(
-        SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MIN, wallZ,
-        SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MIN, wallZ,
-        SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MAX, wallZ,
-        SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MAX, wallZ,
-        'rgba(8, 13, 24, 0.86)',
-      );
+      const wallImg = pack && canDrawImage ? (pack.fieldWallImages[this.fieldWallId] ?? pack.fieldWallImages['0001']) : null;
+      if (wallImg) {
+        const bl = this.proj(SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MIN, wallZ, this.p0);
+        const br = this.proj(SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MIN, wallZ, this.p1);
+        const tl = this.proj(SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MAX, wallZ, this.p2);
+        if (bl.w > 0 && br.w > 0 && tl.w > 0) {
+          ctx.drawImage(wallImg as CanvasImageSource, tl.x, tl.y, br.x - bl.x, bl.y - tl.y);
+        }
+      } else {
+        this.fillWorldQuad(
+          SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MIN, wallZ,
+          SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MIN, wallZ,
+          SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MAX, wallZ,
+          SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MAX, wallZ,
+          'rgba(8, 13, 24, 0.86)',
+        );
+      }
       drawCalls++;
     }
 
@@ -508,17 +598,30 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         const zHeadDraw = inProgress ? SPACE.Z_JUDGE : z;
 
         if (zHeadDraw >= SPACE.VISIBILITY_Z_MIN && zHeadDraw <= singleNoteZMax && (!wallEnabled || zHeadDraw >= wallZ)) {
-          const xL = calcPosXEdge(drawLane);
-          const xR = calcPosXEdge(drawLane + drawWidth);
-          let col = '#ff2e55';
-          if (note.isEx && !inProgress) col = '#ffd633';
-          else if (note.noteType === 4) col = '#66e3ff';
-          else if (note.noteType === 11) col = '#3c1555';
-          else if (note.noteType === 1) col = '#ff9e1b';
-          else if (note.noteType === 2) col = '#19b5ff';
+          let drewTex = false;
+          if (pack && canDrawImage) {
+            let fam = 'ntt_tap';
+            if (note.isEx && !inProgress) fam = 'ntt_extap';
+            else if (note.noteType === 4) fam = 'ntt_flick';
+            else if (note.noteType === 11) fam = 'ntt_dmg';
+            else if (note.noteType === 1) fam = 'ntt_hold';
+            else if (note.noteType === 2) fam = 'ntt_slide';
+            else if (note.airType === 5 || note.airType === 8) fam = 'ntt_ahtap';
+            drewTex = this.drawTexturedNoteRect(pack, fam, drawLane, drawWidth, zHeadDraw, zMinOff, zMaxOff);
+          }
+          if (!drewTex) {
+            const xL = calcPosXEdge(drawLane);
+            const xR = calcPosXEdge(drawLane + drawWidth);
+            let col = '#ff2e55';
+            if (note.isEx && !inProgress) col = '#ffd633';
+            else if (note.noteType === 4) col = '#66e3ff';
+            else if (note.noteType === 11) col = '#3c1555';
+            else if (note.noteType === 1) col = '#ff9e1b';
+            else if (note.noteType === 2) col = '#19b5ff';
 
-          this.fillWorldQuad(xL, 0.5, zHeadDraw + zMaxOff, xR, 0.5, zHeadDraw + zMaxOff, xL, 0.5, zHeadDraw + zMinOff, xR, 0.5, zHeadDraw + zMinOff, col);
-          this.fillWorldQuad(xL + 0.7, 0.65, zHeadDraw + coreZPos, xR - 0.7, 0.65, zHeadDraw + coreZPos, xL + 0.7, 0.65, zHeadDraw + coreZNeg, xR - 0.7, 0.65, zHeadDraw + coreZNeg, '#ffffff');
+            this.fillWorldQuad(xL, 0.5, zHeadDraw + zMaxOff, xR, 0.5, zHeadDraw + zMaxOff, xL, 0.5, zHeadDraw + zMinOff, xR, 0.5, zHeadDraw + zMinOff, col);
+            this.fillWorldQuad(xL + 0.7, 0.65, zHeadDraw + coreZPos, xR - 0.7, 0.65, zHeadDraw + coreZPos, xL + 0.7, 0.65, zHeadDraw + coreZNeg, xR - 0.7, 0.65, zHeadDraw + coreZNeg, '#ffffff');
+          }
           activeNotes++;
         }
 
@@ -527,10 +630,17 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
           const dfT = getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec, true);
           const zT = calcPosZ(dfT, speedValue, getDcmMultiplier(chart, visualFrame, dfT, opts.applyOffsetA, opts.applyDcm));
           if (zT >= SPACE.VISIBILITY_Z_MIN && zT <= singleNoteZMax && (!wallEnabled || zT >= wallZ)) {
-            const xL = calcPosXEdge(note.endLane);
-            const xR = calcPosXEdge(note.endLane + note.endWidth);
-            const col = note.noteType === 1 ? '#ff9e1b' : '#19b5ff';
-            this.fillWorldQuad(xL, 0.45, zT + zMaxOff * 0.7, xR, 0.45, zT + zMaxOff * 0.7, xL, 0.45, zT + zMinOff * 0.7, xR, 0.45, zT + zMinOff * 0.7, col);
+            let drewTail = false;
+            if (pack && canDrawImage) {
+              const tailFam = note.airType !== 0 ? 'ntt_ahtapend' : note.noteType === 1 ? 'ntt_holdend' : 'ntt_slideend';
+              drewTail = this.drawTexturedNoteRect(pack, tailFam, note.endLane, note.endWidth, zT, zMinOff * 0.8, zMaxOff * 0.8);
+            }
+            if (!drewTail) {
+              const xL = calcPosXEdge(note.endLane);
+              const xR = calcPosXEdge(note.endLane + note.endWidth);
+              const col = note.noteType === 1 ? '#ff9e1b' : '#19b5ff';
+              this.fillWorldQuad(xL, 0.45, zT + zMaxOff * 0.7, xR, 0.45, zT + zMaxOff * 0.7, xL, 0.45, zT + zMinOff * 0.7, xR, 0.45, zT + zMinOff * 0.7, col);
+            }
           }
         }
       }
@@ -670,7 +780,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       drawCalls += activeNotes > 0 ? 1 : 0;
     }
 
-    // 3D World-Z JudgePos Popups (shared GlyphQuadBatcher seen-tick + neighborhood superseding)
+    // 3D World-Z JudgePos Popups (shared GlyphQuadBatcher)
     this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, opts);
 
     ctx.textAlign = 'center';

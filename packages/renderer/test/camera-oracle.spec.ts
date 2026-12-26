@@ -257,7 +257,7 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
     expect(pool.update(0.05)).toBe(0);
   });
 
-  it('deduplicates rolling recentJudges, supersedes same-neighborhood popups, and tints mid-song COMBO gold/cyan', () => {
+  it('deduplicates rolling recentJudges, stacks note popups, and tints mid-song COMBO gold/cyan', () => {
     const atlas = createGlyphAtlas();
     const batcher = new GlyphQuadBatcher(atlas);
 
@@ -276,7 +276,7 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
     expect(activeAfterRolling[0].startMs).toBe(1000);
     expect(activeAfterRolling[1].startMs).toBe(1000);
 
-    // Another hit within 2 lanes of tickId 10 (lane 5, width 4) must supersede tickId 10 instead of stacking
+    // Another note close to tickId 10 stacks on top of it, as on the cabinet
     batcher.ingestJudges(
       [
         { tickId: 12, noteId: 3, category: 'TAP' as const, grade: GRADE_JUSTICE, timingSide: 'LATE' as const, deltaFrame: 2, frame: 105, lane: 5, width: 4, height: 0 },
@@ -284,7 +284,7 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
       1180,
       DEFAULT_PLAY_OPTIONS,
     );
-    expect(batcher.popups.filter((p) => p.active).length).toBe(2);
+    expect(batcher.popups.filter((p) => p.active).length).toBe(3);
 
     // Mid-song COMBO FieldInfo (lamp === 'NONE') must tint gold on AJ pace and cyan on FC pace
     const baseSnap: SimulationSnapshot = {

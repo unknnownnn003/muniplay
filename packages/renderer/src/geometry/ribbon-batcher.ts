@@ -90,6 +90,9 @@ export interface RibbonSegmentInput {
  * - `NCL` (`slideMode === 1`) flag hiding the `halfWidth = 2.0` center guide line.
  * - Air-Crush `NON` (`railInvisible`) rail suppression while keeping floating AirAction bars.
  */
+/** Body brightness of a Hold / Slide that has been let go. */
+export const DROPPED_BODY_GLOW = 0.4;
+
 export class RibbonBatcher {
   public vertices: Float32Array;
   public indices: Uint32Array;
@@ -202,11 +205,8 @@ export class RibbonBatcher {
     const cz1 = z0 + dz * t1;
     const cv1 = v0 + (v1 - v0) * t1;
 
-    // Normalize guide half-width (2.0 world units) to UV [0..1] half-span for each end
-    const w0 = Math.max(0.01, Math.abs(cxR0 - cxL0));
-    const w1 = Math.max(0.01, Math.abs(cxR1 - cxL1));
-    const guideNorm0 = Math.min(0.49, SPACE.SLIDE_GUIDE_HALF_WIDTH / w0);
-    const guideNorm1 = Math.min(0.49, SPACE.SLIDE_GUIDE_HALF_WIDTH / w1);
+    const w0 = Math.abs(cxR0 - cxL0);
+    const w1 = Math.abs(cxR1 - cxL1);
 
     this.ensureCapacity(1);
 
@@ -218,25 +218,25 @@ export class RibbonBatcher {
     buf[vo++] = cxL0; buf[vo++] = cy0; buf[vo++] = cz0;
     buf[vo++] = 0.0;  buf[vo++] = cv0;
     buf[vo++] = r;    buf[vo++] = g;   buf[vo++] = b; buf[vo++] = a;
-    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = guideNorm0;
+    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = w0;
 
     // v1: start-right
     buf[vo++] = cxR0; buf[vo++] = cy0; buf[vo++] = cz0;
     buf[vo++] = 1.0;  buf[vo++] = cv0;
     buf[vo++] = r;    buf[vo++] = g;   buf[vo++] = b; buf[vo++] = a;
-    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = guideNorm0;
+    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = w0;
 
     // v2: end-left
     buf[vo++] = cxL1; buf[vo++] = cy1; buf[vo++] = cz1;
     buf[vo++] = 0.0;  buf[vo++] = cv1;
     buf[vo++] = r;    buf[vo++] = g;   buf[vo++] = b; buf[vo++] = a;
-    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = guideNorm1;
+    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = w1;
 
     // v3: end-right
     buf[vo++] = cxR1; buf[vo++] = cy1; buf[vo++] = cz1;
     buf[vo++] = 1.0;  buf[vo++] = cv1;
     buf[vo++] = r;    buf[vo++] = g;   buf[vo++] = b; buf[vo++] = a;
-    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = guideNorm1;
+    buf[vo++] = flags; buf[vo++] = glow; buf[vo++] = w1;
 
     let io = this.indexCount;
     const idx = this.indices;
@@ -268,6 +268,8 @@ export class RibbonBatcher {
 
   /**
    * Emits a Ground Hold (`HLD`/`HXD`) ribbon with consumed-head clipping at `Z_JUDGE`.
+   * Exact non-tiling V mapping for `hold_joint`: `V_head = 1.0` (violet) -> `V_mid = 0.5` (gold) -> `V_tail = 0.0` (magenta),
+   * proportionally interpolated when clipped at `Z_JUDGE` or `[-600, +50]`.
    */
   emitGroundHold(
     chart: ChartData,
@@ -281,6 +283,7 @@ export class RibbonBatcher {
     glowPhase: number,
     clipAtJudge = isHeld,
     zClipMin: number = SPACE.RIBBON_CLIP_Z_MIN,
+    dropped = clipAtJudge && !isHeld,
   ): void {
     const df0 = getEffectiveDeltaFrame(chart, note.timelineId, curMs, note.msec, true);
     const df1 = getEffectiveDeltaFrame(chart, note.endTimelineId, curMs, note.endMsec, true);
@@ -289,20 +292,21 @@ export class RibbonBatcher {
     const z0 = calcPosZ(df0, speedValue, dcm0);
     const z1 = calcPosZ(df1, speedValue, dcm1);
 
-    const xL = calcPosXEdge(note.lane) + 0.28;
-    const xR = calcPosXEdge(note.lane + note.width) - 0.28;
+    const xL = calcPosXEdge(note.lane);
+    const xR = calcPosXEdge(note.lane + note.width);
     const zMax = clipAtJudge ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
-    const glow = isHeld ? calcActiveHoldGlow(glowPhase) : 1.0;
+    const glow = isHeld ? calcActiveHoldGlow(glowPhase) : dropped ? DROPPED_BODY_GLOW : 1.0;
 
     // Warm golden-amber Hold body (brighter gold for HXD; dimmed if passing unheld)
     const r = 1.0;
     const g = note.isEx ? 0.84 : 0.66;
     const b = note.isEx ? 0.24 : 0.12;
-    const a = clipAtJudge && !isHeld ? 0.48 : 0.86;
+    const a = dropped ? 0.48 : 0.88;
 
+    // Non-tiling V: head (z0) = 1.0 (violet) -> mid = 0.5 (gold) -> tail (z1) = 0.0 (magenta)
     this.emitClippedQuad(
-      xL, xR, 0.08, z0, 0.0,
-      xL, xR, 0.08, z1, 1.0,
+      xL, xR, 0.08, z0, 1.0,
+      xL, xR, 0.08, z1, 0.0,
       r, g, b, a,
       RIBBON_FLAG.HOLD,
       glow,
@@ -313,6 +317,9 @@ export class RibbonBatcher {
 
   /**
    * Emits a Ground Slide (`SLD`/`SXD`/`SLC`/`SXC`) piecewise-linear ribbon chain.
+   * - Non-tiling V per continuous sub-span between visible checkpoints (`isRelay === true`):
+   *   `V_head = 0.0` (magenta) -> `V_mid = 0.5` (electric cyan) -> `V_tail = 1.0` (violet),
+   *   linearly interpolated by time fraction and proportionally interpolated when clipped!
    * - `SLC`/`SXC` (`isRelay === false` on interior nodes): omits interior joint markers and
    *   stretches `uv.v` continuously across the entire chain.
    * - `slideMode === 1` (`NCL`): uses `RIBBON_FLAG.SLIDE_NO_GUIDE` hiding the `halfWidth=2.0` guide line.
@@ -330,83 +337,96 @@ export class RibbonBatcher {
     glowPhase: number,
     clipAtJudge = isHeld,
     zClipMin: number = SPACE.RIBBON_CLIP_Z_MIN,
+    emitInteriorJointQuad = true,
+    dropped = clipAtJudge && !isHeld,
   ): void {
     const nodes = note.slideNodes;
     if (!nodes || nodes.length < 2) return;
 
     const zMax = clipAtJudge ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
-    const glow = isHeld ? calcActiveHoldGlow(glowPhase) : 1.0;
+    const glow = isHeld ? calcActiveHoldGlow(glowPhase) : dropped ? DROPPED_BODY_GLOW : 1.0;
     const flags: RibbonFlagCode =
       note.slideMode === 1 ? RIBBON_FLAG.SLIDE_NO_GUIDE : RIBBON_FLAG.SLIDE_WITH_GUIDE;
-
-    const firstMs = nodes[0].msec;
-    const totalSpan = Math.max(1e-3, nodes[nodes.length - 1].msec - firstMs);
 
     // Electric cyan-blue Slide body (dimmed if passing unheld)
     const r = note.isEx ? 0.35 : 0.1;
     const g = note.isEx ? 0.88 : 0.72;
     const b = 1.0;
-    const a = clipAtJudge && !isHeld ? 0.48 : 0.84;
+    const a = dropped ? 0.48 : 0.88;
 
     const count = nodes.length;
-    let prevNode = nodes[0];
-    let prevDf = getEffectiveDeltaFrame(chart, prevNode.timelineId, curMs, prevNode.msec, true);
-    let prevZ = calcPosZ(
-      prevDf,
-      speedValue,
-      getDcmMultiplier(chart, curFrame, prevDf, applyOffset, applyDcm),
-    );
-    let prevV = 0.0;
+    let spanStart = 0;
 
-    for (let i = 1; i < count; i++) {
-      const curNode = nodes[i];
-      const curDf = getEffectiveDeltaFrame(chart, curNode.timelineId, curMs, curNode.msec, true);
-      const curZ = calcPosZ(
-        curDf,
-        speedValue,
-        getDcmMultiplier(chart, curFrame, curDf, applyOffset, applyDcm),
-      );
-
-      // Continuous UV along chain for SLC/SXC (`!isRelay`), segmented or continuous across chain
-      const curV = (curNode.msec - firstMs) / totalSpan;
-
-      const xL0 = calcPosXEdge(prevNode.lane) + 0.25;
-      const xR0 = calcPosXEdge(prevNode.lane + prevNode.width) - 0.25;
-      const xL1 = calcPosXEdge(curNode.lane) + 0.25;
-      const xR1 = calcPosXEdge(curNode.lane + curNode.width) - 0.25;
-
-      this.emitClippedQuad(
-        xL0, xR0, 0.09, prevZ, prevV,
-        xL1, xR1, 0.09, curZ, curV,
-        r, g, b, a,
-        flags,
-        glow,
-        zClipMin,
-        zMax,
-      );
-
-      // Emit interior joint marker ONLY for SLD/SXD relay joints (`isRelay === true`), NEVER for SLC/SXC (`isRelay === false`)
-      if (i < count - 1 && curNode.isRelay) {
-        const jHalfZ = 1.35;
-        if (
-          this.emitClippedQuad(
-            xL1, xR1, 0.14, curZ + jHalfZ, 0.0,
-            xL1, xR1, 0.14, curZ - jHalfZ, 1.0,
-            0.78, 0.96, 1.0, 0.92,
-            RIBBON_FLAG.SLIDE_JOINT,
-            glow,
-            zClipMin,
-            zMax,
-          )
-        ) {
-          this.jointCount++;
-        }
+    while (spanStart < count - 1) {
+      // Find end of continuous sub-span (next visible checkpoint with isRelay===true, or final tail node)
+      let spanEnd = spanStart + 1;
+      while (spanEnd < count - 1 && !nodes[spanEnd].isRelay) {
+        spanEnd++;
       }
 
-      prevNode = curNode;
-      prevDf = curDf;
-      prevZ = curZ;
-      prevV = curV;
+      const spanStartMs = nodes[spanStart].msec;
+      const spanDuration = Math.max(1e-3, nodes[spanEnd].msec - spanStartMs);
+
+      let prevNode = nodes[spanStart];
+      let prevDf = getEffectiveDeltaFrame(chart, prevNode.timelineId, curMs, prevNode.msec, true);
+      let prevZ = calcPosZ(
+        prevDf,
+        speedValue,
+        getDcmMultiplier(chart, curFrame, prevDf, applyOffset, applyDcm),
+      );
+      let prevV = 0.0;
+
+      for (let i = spanStart + 1; i <= spanEnd; i++) {
+        const curNode = nodes[i];
+        const curDf = getEffectiveDeltaFrame(chart, curNode.timelineId, curMs, curNode.msec, true);
+        const curZ = calcPosZ(
+          curDf,
+          speedValue,
+          getDcmMultiplier(chart, curFrame, curDf, applyOffset, applyDcm),
+        );
+
+        const curV = (curNode.msec - spanStartMs) / spanDuration;
+
+        const xL0 = calcPosXEdge(prevNode.lane);
+        const xR0 = calcPosXEdge(prevNode.lane + prevNode.width);
+        const xL1 = calcPosXEdge(curNode.lane);
+        const xR1 = calcPosXEdge(curNode.lane + curNode.width);
+
+        this.emitClippedQuad(
+          xL0, xR0, 0.09, prevZ, prevV,
+          xL1, xR1, 0.09, curZ, curV,
+          r, g, b, a,
+          flags,
+          glow,
+          zClipMin,
+          zMax,
+        );
+
+        // Emit procedural interior joint marker ONLY when requested & node isRelay (SLD/SXD)
+        if (emitInteriorJointQuad && i < count - 1 && curNode.isRelay) {
+          const jHalfZ = 1.35;
+          if (
+            this.emitClippedQuad(
+              xL1, xR1, 0.14, curZ + jHalfZ, 0.0,
+              xL1, xR1, 0.14, curZ - jHalfZ, 1.0,
+              0.78, 0.96, 1.0, 0.92,
+              RIBBON_FLAG.SLIDE_JOINT,
+              glow,
+              zClipMin,
+              zMax,
+            )
+          ) {
+            this.jointCount++;
+          }
+        }
+
+        prevNode = curNode;
+        prevDf = curDf;
+        prevZ = curZ;
+        prevV = curV;
+      }
+
+      spanStart = spanEnd;
     }
   }
 
@@ -440,7 +460,7 @@ export class RibbonBatcher {
     const taperedHalfW = rawHalfW * calcAirHeightTaper(y);
     const zMax = clipAtJudge ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
     const glow = isHeld ? calcActiveHoldGlow(glowPhase) : 1.0;
-    const ribbonAlpha = clipAtJudge && !isHeld ? 0.42 : 0.72;
+    const ribbonAlpha = clipAtJudge && !isHeld ? 0.42 : 0.76;
 
     if (emitShadow) {
       this.emitClippedQuad(
@@ -457,6 +477,8 @@ export class RibbonBatcher {
     if (emitRibbon) {
       const colorHex = AIR_COLOR_PALETTE[note.airColor ?? 'DEF'] ?? 0x1ce878;
       unpackRgbHex(note.airColor && note.airColor !== 'DEF' ? colorHex : 0x1ce878, this.colorScratch);
+
+      // Main tapered translucent AirHold ribbon (`slide_joint_green` layer 5)
       this.emitClippedQuad(
         center - taperedHalfW, center + taperedHalfW, y, z0, 0.0,
         center - taperedHalfW, center + taperedHalfW, y, z1, 1.0,
@@ -466,6 +488,7 @@ export class RibbonBatcher {
         zClipMin,
         zMax,
       );
+
     }
   }
 
@@ -493,7 +516,7 @@ export class RibbonBatcher {
 
     const zMax = clipAtJudge ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
     const glow = isHeld ? calcActiveHoldGlow(glowPhase) : 1.0;
-    const ribbonAlpha = clipAtJudge && !isHeld ? 0.42 : 0.72;
+    const ribbonAlpha = clipAtJudge && !isHeld ? 0.42 : 0.76;
     const firstMs = nodes[0].msec;
     const totalSpan = Math.max(1e-3, nodes[nodes.length - 1].msec - firstMs);
 
@@ -546,6 +569,7 @@ export class RibbonBatcher {
           zClipMin,
           zMax,
         );
+
       }
 
       prev = cur;
@@ -557,9 +581,9 @@ export class RibbonBatcher {
   }
 
   /**
-   * Emits 16-color Air-Crush (`ALD`) 3D rails.
-   * When `airCrushColor === 'NON'` (railInvisible), skips rail quads completely while
-   * allowing the renderer to still emit the floating AirAction bars!
+   * Emits 16-color Air-Crush (`ALD`) 3D rails / Rainbone ribbons.
+   * When `airCrushColor === 'NON'` (railInvisible), skips rail quads completely
+   * while allowing the renderer to still emit the floating AirAction bars!
    */
   emitAirCrushRails(
     chart: ChartData,
@@ -606,8 +630,7 @@ export class RibbonBatcher {
       const xR0 = calcPosXEdge(prev.lane + prev.width);
       const xL1 = calcPosXEdge(cur.lane);
       const xR1 = calcPosXEdge(cur.lane + cur.width);
-
-      // Left rail + Right rail clipped cleanly at zClipMin..zClipMax
+      // Procedural left rail + right rail clipped cleanly at zClipMin..zClipMax
       this.emitClippedQuad(
         xL0 - railHalfW, xL0 + railHalfW, prevY, prevZ, prevV,
         xL1 - railHalfW, xL1 + railHalfW, curY, curZ, curV,

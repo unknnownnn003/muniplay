@@ -1,0 +1,1496 @@
+import { GAUGE_BOX_CUMULATIVE, type SimulationSnapshot } from '@muniplay/core';
+import type { GameAssetPack } from '../types.js';
+import { HudBitmapFont, HudTextField, createSurface } from './bitmap-font.js';
+import { createHudClips, type HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
+import type {
+  ArcadeHudFrameState,
+  ArcadeHudFrameTheme,
+  ArcadeHudPlayerProfile,
+  ArcadeHudSkill,
+  ArcadeHudSongInfo,
+  ArcadeHudTrophyRarity,
+  IArcadeHudRenderer,
+} from './types.js';
+
+export interface ArcadeHudRendererOptions {
+  assetPack?: GameAssetPack | null;
+  visible?: boolean;
+}
+
+export interface ClearGaugeVisualState {
+  /** Number of completely filled stock boxes (0..spec.max). */
+  filledBoxes: number;
+  /** Fractional fill of the active 544px recessed main bar (0..1). */
+  cellFrac: number;
+  /** True once the clear box is filled or snapshot.cleared is true. */
+  isCleared: boolean;
+}
+
+/** `Gauge.xml` quota: boxes needed to clear and boxes available, in units of 100 gauge points. */
+export interface GaugeSpec {
+  readonly norm: number;
+  readonly max: number;
+}
+
+type Canvas2DContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+/** Logical SEGA Surfboard HUD design resolution. */
+export const ARCADE_HUD_WIDTH = 1920;
+export const ARCADE_HUD_HEIGHT = 1080;
+
+/** Stock boxes drawn by the HUD; those beyond the chart's `GaugeSpec.max` are hatched as locked. */
+export const TOTAL_GAUGE_STOCK_BOXES = 12;
+
+/** Font parameters of the scrolling text casts (`scrollWait#2`, `scrollSpeed#40`), gap in ems. */
+export const MARQUEE_PAUSE_MS = 2000;
+export const MARQUEE_SPEED_PX_PER_SEC = 40;
+const MARQUEE_GAP_EM = 3;
+
+const TWO_PI = Math.PI * 2;
+const SONG_CARD_CLIP_WIDTH = 340;
+
+/** What the cabinet shows for a player who has not logged in. */
+const GUEST_NAME = 'ようこそゲストさん';
+const GUEST_TROPHY = '（´・ω・｀）';
+
+const FONT_VEC_TEXT = '700 20px "Noto Sans JP", "Yu Gothic UI", "Segoe UI", sans-serif';
+const FONT_VEC_LABEL = '700 13px "Segoe UI", sans-serif';
+const FONT_VEC_NUM = '800 24px "Segoe UI", sans-serif';
+const FONT_VEC_SMALL_NUM = '700 15px "Segoe UI", sans-serif';
+const FONT_VEC_DIFF = '900 26px "Segoe UI", sans-serif';
+const FONT_VEC_LEVEL = '900 34px "Segoe UI", sans-serif';
+const FONT_VEC_CLEAR = '900 40px "Segoe UI", sans-serif';
+const FONT_VEC_BANNER = '900 96px "Segoe UI", sans-serif';
+
+/**
+ * Verified row Y offsets in `playing_00.png` (2048x1368) indexed by SDHD difficultyId:
+ * 0=BASIC, 1=ADVANCED, 2=EXPERT, 3=MASTER, 4=ULTIMA, 5=WORLD'S END, 6=TUTORIAL.
+ */
+const DIFFICULTY_ROW_Y: readonly number[] = [0, 189, 379, 569, 1139, 759, 949];
+
+const DIFFICULTY_NAMES: readonly string[] = [
+  'BASIC',
+  'ADVANCED',
+  'EXPERT',
+  'MASTER',
+  'ULTIMA',
+  "WORLD'S END",
+  'TUTORIAL',
+];
+
+const DIFFICULTY_COLORS: readonly string[] = [
+  '#02a076', // BASIC
+  '#f07a00', // ADVANCED
+  '#d92534', // EXPERT
+  '#8c24c9', // MASTER
+  '#1b1b24', // ULTIMA
+  '#e040fb', // WORLD'S END
+  '#e8be24', // TUTORIAL
+];
+
+const DIFFICULTY_ACCENTS: readonly string[] = [
+  '#26d6a6',
+  '#ffae34',
+  '#ff5464',
+  '#be62ff',
+  '#ff1744',
+  '#00e5ff',
+  '#ffe566',
+];
+
+/** CLEAR letters, `C_gauge_box_success_00..04` in `playing_00.png` (y=2, h=70), centred on y=96. */
+const CLEAR_LETTER_CROP_X: readonly number[] = [1682, 1748, 1809, 1868, 1937];
+const CLEAR_LETTER_CROP_W: readonly number[] = [65, 60, 58, 68, 64];
+const CLEAR_LETTER_CENTERS_X: readonly number[] = [868, 914, 958, 1008, 1059];
+
+/** Judge counters left to right: `NUM_*` centre X, tint, and the black `DIS_*_zero` cover's X / W. */
+const JUDGE_COUNTER_X: readonly number[] = [802, 968, 1135, 1286];
+const JUDGE_COUNTER_COLORS: readonly string[] = ['#f0ca22', '#fb8500', '#03d308', '#95a4a9'];
+const JUDGE_COVER_X: readonly number[] = [580, 845, 1017, 1190];
+const JUDGE_COVER_W: readonly number[] = [250, 150, 150, 150];
+
+/** Stock-count numerals before and after the clear box. */
+const STOCK_NUMBER_COLORS: readonly string[] = ['#00ffff', '#ffff53'];
+
+/** Row Y of `common_01.png` rating glyphs; rows below bronze reuse the white one with a tint. */
+const RATING_TIERS: ReadonlyArray<readonly [min: number, rowY: number, tint: string | null]> = [
+  [17, 168, null],
+  [16, 140, null],
+  [15.25, 0, null],
+  [14.5, 28, null],
+  [13.25, 56, null],
+  [12, 84, null],
+  [10, 112, '#cd7aff'],
+  [7, 112, '#ff0012'],
+  [4, 112, '#ff9600'],
+  [2, 112, '#4be600'],
+  [0, 112, '#41afff'],
+];
+const RATING_ROW_X = 480;
+const RATING_ROW_W = 322;
+const RATING_ROW_H = 28;
+
+/** Verified trophy plate row Y offsets in `title_rank_00.png` (608x72, stride 75px). */
+const TROPHY_RARITY_ROW_Y: Record<ArcadeHudTrophyRarity, number> = {
+  normal: 0,
+  silver: 150,
+  gold: 225,
+  platinum: 300,
+  rainbow: 375,
+};
+
+const FRAME_TEXTURES: Record<ArcadeHudFrameTheme, string> = {
+  mate: 'frame_mate',
+  verse: 'frame_verse',
+  luminous: 'frame_luminous',
+  sun: 'frame_sun',
+  new: 'frame_new',
+};
+
+/** `DIS_skill` crops (208x208) in `skill_data_00.png`. */
+const SKILL_CROPS: Record<ArcadeHudSkill, readonly [sx: number, sy: number]> = {
+  none: [4, 4],
+  boost: [4, 216],
+  combo: [428, 216],
+  hard: [4, 428],
+  brave: [428, 428],
+  absolute: [4, 640],
+  catastrophy: [428, 640],
+};
+
+/** `PAT_version` corner tag X (94x94 at y=1910) in `skill_data_00.png`. */
+const SKILL_TAG_X: Record<ArcadeHudFrameTheme, number> = {
+  mate: 494, // MAT
+  verse: 396, // VRS
+  luminous: 298, // LMN
+  sun: 200, // SUN
+  new: 102, // NEW
+};
+
+/** Length of `A_perfect_action` / `A_fullcombo_action` in 60 fps frames. */
+const BANNER_FRAMES = 190;
+/** The recordings start it two to three frames after the last judgement. */
+const BANNER_DELAY_FRAMES = 2;
+
+/**
+ * Song start sequence, in frames before chart time 0. Measured on four official recordings:
+ * `A_in` starts 3.75 s and `A_out` 2.12 s ahead of the song in all of them.
+ */
+export const INTRO_FRAMES = 225;
+const INTRO_OUT_FRAMES = 127;
+
+const DEG = Math.PI / 180;
+/** Advance of the thousands separator in unscaled digit pixels. */
+const COMMA_ADVANCE = 12;
+
+const VEC_JUDGE_LABELS: readonly string[] = ['JUSTICE CRITICAL :', 'JUSTICE :', 'ATTACK :', 'MISS :'];
+
+function hasLevelPlus(song: ArcadeHudSongInfo): boolean {
+  return (song.levelDecimal ?? 0) >= 50 || (song.levelDisplay?.includes('+') ?? false);
+}
+
+/** Player and team names are stored in full-width characters on the cabinet. */
+function toFullWidth(text: string): string {
+  return text.replace(/[ -~]/g, (c) => (c === ' ' ? '\u3000' : String.fromCharCode(c.charCodeAt(0) + 0xfee0)));
+}
+
+/** Closed-eye frames of the 800-frame `PAT_Face` track. */
+function isBlinking(f: number): boolean {
+  return (
+    (f >= 60 && f < 70) ||
+    (f >= 170 && f < 180) ||
+    (f >= 380 && f < 390) ||
+    (f >= 636 && f < 642) ||
+    (f >= 648 && f < 654)
+  );
+}
+
+/** Copies a sprite rect multiplied by `color`, or returns `null` without an offscreen canvas. */
+function tintedCopy(
+  img: CanvasImageSource,
+  sx: number,
+  sy: number,
+  w: number,
+  h: number,
+  color: string,
+): CanvasImageSource | null {
+  const surface = createSurface(w, h);
+  const ctx = surface?.getContext('2d') as Canvas2DContext | null | undefined;
+  if (!surface || !ctx) return null;
+  ctx.drawImage(img, sx, sy, w, h, 0, 0, w, h);
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(img, sx, sy, w, h, 0, 0, w, h);
+  return surface;
+}
+
+/** Draws one avatar sprite rotated by `deg` about its pivot, which lands on `(x, y)`. */
+function drawPart(
+  ctx: Canvas2DContext,
+  img: CanvasImageSource,
+  sx: number,
+  sy: number,
+  w: number,
+  h: number,
+  x: number,
+  y: number,
+  pivotX: number,
+  pivotY: number,
+  deg: number,
+): void {
+  if (deg === 0) {
+    ctx.drawImage(img, sx, sy, w, h, x - pivotX, y - pivotY, w, h);
+    return;
+  }
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(deg * DEG);
+  ctx.drawImage(img, sx, sy, w, h, -pivotX, -pivotY, w, h);
+  ctx.restore();
+}
+
+/** Smoothstep ramp between two animation keys. */
+function ramp(frame: number, from: number, to: number, a: number, b: number): number {
+  const t = frame <= from ? 0 : frame >= to ? 1 : (frame - from) / (to - from);
+  return a + (b - a) * t * t * (3 - 2 * t);
+}
+
+/** Loops `[0, k1, k2, period]` keys whose first and last values are zero. */
+function sway(frame: number, k1: number, v1: number, k2: number, v2: number, period: number): number {
+  const f = ((frame % period) + period) % period;
+  if (f < k1) return ramp(f, 0, k1, 0, v1);
+  if (f < k2) return ramp(f, k1, k2, v1, v2);
+  return ramp(f, k2, period, v2, 0);
+}
+
+/**
+ * Picks the gauge quota the arcade shows for a chart. `Gauge.xml` defines sets 31 (2 boxes to
+ * clear) and 32 (3 boxes), each with 9 boxes up to EXPERT and 10 from MASTER. Footage shows set 32
+ * up to level 12+ and set 31 from 13+.
+ */
+export function resolveGaugeSpec(difficultyId: number, level: number): GaugeSpec {
+  const master = difficultyId >= 3;
+  if (level >= 13) return master ? GAUGE_31_MASTER : GAUGE_31;
+  return master ? GAUGE_32_MASTER : GAUGE_32;
+}
+
+const GAUGE_31: GaugeSpec = { norm: 2, max: 9 };
+const GAUGE_31_MASTER: GaugeSpec = { norm: 2, max: 10 };
+const GAUGE_32: GaugeSpec = { norm: 3, max: 9 };
+const GAUGE_32_MASTER: GaugeSpec = { norm: 3, max: 10 };
+
+/**
+ * Computes the Clear Gauge visual state (zero heap allocations). `gauge` in `[0..1]` spans
+ * `spec.max` stock boxes; the main bar shows the progress within the current box and stays full
+ * once every box is filled.
+ */
+export function computeGaugeState(
+  gauge: number,
+  cleared: boolean,
+  spec: GaugeSpec,
+  out: ClearGaugeVisualState,
+): ClearGaugeVisualState {
+  const g = !Number.isFinite(gauge) || gauge <= 0 ? 0 : gauge >= 1 ? 1 : gauge;
+  const units = g * spec.max + 1e-9;
+  const filled = Math.min(spec.max, Math.floor(units));
+  out.filledBoxes = filled;
+  out.cellFrac = filled === spec.max ? 1 : Math.max(0, units - filled);
+  out.isCleared = cleared || filled >= spec.norm;
+  return out;
+}
+
+/**
+ * Exact CHUNITHM MATE Clear Gauge box state from raw gauge points: boxes fill at
+ * 12,000 / 12,000 / 18,000 x 6 / 24,000 x 2 / 30,000 x 2 points (see `Gauge.xml` + LUMINOUS+ table).
+ * `filledBoxes` counts completed boxes up to `spec.max`; `cellFrac` is the fill of the active box
+ * (or the completed fraction of the next box, clamped to 1 once every available box is full).
+ */
+export function computeGaugeVisualStateFromPoints(
+  points: number,
+  cleared: boolean,
+  spec: GaugeSpec,
+  out: ClearGaugeVisualState,
+): ClearGaugeVisualState {
+  const p = !Number.isFinite(points) || points <= 0 ? 0 : points;
+  let filled = 0;
+  while (filled < spec.max && p >= GAUGE_BOX_CUMULATIVE[filled + 1]) filled++;
+  let frac = 0;
+  if (filled < spec.max) {
+    const base = GAUGE_BOX_CUMULATIVE[filled];
+    const span = GAUGE_BOX_CUMULATIVE[filled + 1] - base;
+    frac = span > 0 ? (p - base) / span : 0;
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+  } else {
+    frac = 1;
+  }
+  out.filledBoxes = filled;
+  out.cellFrac = frac;
+  out.isCleared = cleared || filled >= spec.norm;
+  return out;
+}
+
+function resolveSnapshotGaugeState(
+  snapshot: SimulationSnapshot,
+  spec: GaugeSpec,
+  out: ClearGaugeVisualState,
+): ClearGaugeVisualState {
+  if (typeof snapshot.gaugePoints === 'number' && Number.isFinite(snapshot.gaugePoints)) {
+    return computeGaugeVisualStateFromPoints(snapshot.gaugePoints, snapshot.cleared, spec, out);
+  }
+  return computeGaugeState(snapshot.gauge, snapshot.cleared, spec, out);
+}
+
+/**
+ * Computes smooth arcade marquee horizontal scroll offset (in logical pixels) for overflowing text.
+ * Returns `0` when `textWidth <= clipWidth` or during pre-roll (`curMs <= 0`) / initial hold pause.
+ */
+export function computeMarqueeOffset(
+  textWidth: number,
+  clipWidth: number,
+  gap: number,
+  curMs: number,
+): number {
+  if (!Number.isFinite(textWidth) || !Number.isFinite(clipWidth) || textWidth <= clipWidth || clipWidth <= 0) {
+    return 0;
+  }
+  if (!Number.isFinite(curMs) || curMs <= 0) {
+    return 0;
+  }
+
+  const loopSpan = textWidth + gap;
+  const scrollDurationMs = (loopSpan / MARQUEE_SPEED_PX_PER_SEC) * 1000;
+  const cycleMs = MARQUEE_PAUSE_MS + scrollDurationMs;
+  const cycleTime = curMs % cycleMs;
+
+  if (cycleTime <= MARQUEE_PAUSE_MS) {
+    return 0;
+  }
+  return ((cycleTime - MARQUEE_PAUSE_MS) / 1000) * MARQUEE_SPEED_PX_PER_SEC;
+}
+
+/** Downward bob of the avatar and its stand: `A_Avatar_loop`, 0 -> 10 -> 0 px over 120 frames. */
+export function computeAvatarBobOffset(curFrame: number): number {
+  return Number.isFinite(curFrame) ? sway(curFrame, 60, 10, 60, 10, 120) : 0;
+}
+
+/**
+ * Resolves the verified row Y offset in `playing_00.png` (2048x1368) for a chart difficulty.
+ */
+export function resolveDifficultyRowY(difficultyId: number, difficultyName?: string): number {
+  if (difficultyName === 'TUTORIAL' || difficultyName === 'Tutorial') return 949;
+  if (difficultyName === "WORLD'S END" || difficultyName === "World's End") return 759;
+  if (difficultyName === 'ULTIMA' || difficultyName === 'Ultima') return 1139;
+  const idx = difficultyId | 0;
+  if (idx >= 0 && idx < DIFFICULTY_ROW_Y.length) {
+    return DIFFICULTY_ROW_Y[idx];
+  }
+  return 569; // MASTER fallback
+}
+
+function resolveDifficultyIndex(difficultyId: number, difficultyName?: string): number {
+  if (difficultyName === 'TUTORIAL' || difficultyName === 'Tutorial') return 6;
+  if (difficultyName === "WORLD'S END" || difficultyName === "World's End") return 5;
+  if (difficultyName === 'ULTIMA' || difficultyName === 'Ultima') return 4;
+  const idx = difficultyId | 0;
+  return idx >= 0 && idx < DIFFICULTY_NAMES.length ? idx : 3;
+}
+
+/**
+ * Pixel-exact 1920x1080 SEGA Surfboard 2D Arcade Gameplay HUD Renderer.
+ *
+ * Positions, sizes, tints, crops and animation keys are the values stored in the game's `.srd`
+ * layouts (`CHU_UI_Playing_00`, `CHU_UI_Playing_01`, `CHU_UI_PlayerData_00`, `CHU_UI_Common_00`,
+ * `CHU_UI_Common_Avatar`). Steady-state `render()` performs zero heap allocations. A vector
+ * fallback is drawn when `assetPack` is `null` and visibility is explicitly enabled.
+ */
+export class ArcadeHudRenderer implements IArcadeHudRenderer {
+  private readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+  private ctx: Canvas2DContext | null;
+  private assetPack: GameAssetPack | null;
+  private visible: boolean;
+  private visibleExplicit: boolean;
+
+  private widthPx = 0;
+  private heightPx = 0;
+  private scaleX = 1;
+  private scaleY = 1;
+
+  /** Pre-allocated digit scratch buffer (zero per-frame heap allocation). */
+  private readonly digitBuf = new Int8Array(16);
+  private readonly gaugeScratch: ClearGaugeVisualState = {
+    filledBoxes: 0,
+    cellFrac: 0,
+    isCleared: false,
+  };
+
+  /** Game typeface by point size; empty when the pack has none. */
+  private fonts: Partial<Record<14 | 18 | 24 | 32, HudBitmapFont>> = {};
+  private readonly titleText = new HudTextField({ size: 24, color: '#323228' });
+  private readonly artistText = new HudTextField({ size: 14, color: '#5a5a50' });
+  private readonly nameText = new HudTextField({ size: 32, color: '#010000' });
+  private readonly trophyText = new HudTextField({ size: 32, color: '#000000' });
+  private readonly teamText = new HudTextField({ size: 18, color: '#ffffff', outline: true });
+  private readonly ticketText = new HudTextField({ size: 14, color: '#ffffff' });
+  private readonly creditText = new HudTextField({ size: 18, color: '#ffffff', outline: true });
+  private playerName = '';
+  private playerNameWide = '';
+  private playerNameSpacing = 0;
+  private credits = -1;
+  private creditString = '';
+
+  /** Tinted copies of the judge / stock digit strips, built once per asset pack. */
+  private judgeDigits: Array<CanvasImageSource | null> = [];
+  private stockDigits: Array<CanvasImageSource | null> = [];
+  private ratingStrip: CanvasImageSource | null = null;
+  private ratingStripTint: string | null = null;
+
+  /** Cached gradient (created lazily once per context; zero per-frame allocation). */
+  private jacketGrad: CanvasGradient | null = null;
+
+  /** Frame at which the ALL JUSTICE / FULL COMBO animation started. */
+  private bannerStartFrame = -1;
+
+  private clips: Partial<Record<HudClipName, HudClip>> | null = null;
+  private readonly clipParams: HudClipParams = { difficulty: 0, track: 1, norm: 0 };
+  /** Figure drawn by the clips' avatar cast; bound once so that drawing stays allocation-free. */
+  private avatarState: ArcadeHudFrameState | null = null;
+  private readonly paintClipAvatar = (ctx: Canvas2DContext): void => {
+    const tex = this.assetPack?.hudTextures;
+    if (tex && this.avatarState) {
+      this.renderAvatarFigure(ctx, this.avatarState.curFrame, tex, this.avatarState.profile?.avatarTextures);
+    }
+  };
+
+  /** Vector-fallback string caches (updated only when values change -> zero steady-state allocs). */
+  private lastVecScore = -1;
+  private vecScoreStr = '0';
+  private lastVecMaxCombo = -1;
+  private vecMaxComboStr = '0';
+  private readonly lastVecJudge = [-1, -1, -1, -1];
+  private readonly vecJudge = ['', '', '', ''];
+  private lastVecSpeedKey = -999;
+  private vecSpeedStr = '6.00';
+  private lastVecLevelKey = -999;
+  private vecLevelStr = '14';
+  private lastVecTrack = -1;
+  private vecTrackStr = 'TRACK 01';
+  private lastVecPlayerLevel = -2;
+  private vecPlayerLevelStr = 'Lv.**';
+  private lastVecRatingKey = -999;
+  private vecRatingStr = '*****';
+
+  constructor(canvas: HTMLCanvasElement | OffscreenCanvas, options?: ArcadeHudRendererOptions) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d') as Canvas2DContext | null;
+    this.assetPack = options?.assetPack ?? null;
+    this.preparePack();
+    if (options?.visible !== undefined) {
+      this.visible = options.visible;
+      this.visibleExplicit = true;
+    } else {
+      this.visible = this.assetPack !== null;
+      this.visibleExplicit = false;
+    }
+
+    if (canvas.width > 0 && canvas.height > 0) {
+      this.widthPx = canvas.width;
+      this.heightPx = canvas.height;
+      this.scaleX = canvas.width / ARCADE_HUD_WIDTH;
+      this.scaleY = canvas.height / ARCADE_HUD_HEIGHT;
+    }
+  }
+
+  setAssetPack(pack: GameAssetPack | null): void {
+    this.assetPack = pack;
+    this.preparePack();
+    if (!this.visibleExplicit) {
+      const nextVisible = pack !== null;
+      if (this.visible && !nextVisible) {
+        this.clearCanvas();
+      }
+      this.visible = nextVisible;
+    }
+  }
+
+  setVisible(visible: boolean): void {
+    this.visibleExplicit = true;
+    this.visible = visible;
+    if (!visible) {
+      this.clearCanvas();
+    }
+  }
+
+  isVisible(): boolean {
+    return this.visible;
+  }
+
+  get introLeadMs(): number {
+    return this.visible && this.clips?.startIn ? (INTRO_FRAMES * 1000) / 60 : 0;
+  }
+
+  resize(viewportWidthCss: number, viewportHeightCss: number, dpr = 1): void {
+    const safeCssW = Math.max(1, Number.isFinite(viewportWidthCss) ? viewportWidthCss : ARCADE_HUD_WIDTH);
+    const safeCssH = Math.max(1, Number.isFinite(viewportHeightCss) ? viewportHeightCss : ARCADE_HUD_HEIGHT);
+    const safeDpr = Math.max(1, Number.isFinite(dpr) ? dpr : 1);
+
+    const w = Math.max(1, Math.round(safeCssW * safeDpr));
+    const h = Math.max(1, Math.round(safeCssH * safeDpr));
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== h) this.canvas.height = h;
+    this.widthPx = w;
+    this.heightPx = h;
+
+    this.scaleX = (safeCssW * safeDpr) / ARCADE_HUD_WIDTH;
+    this.scaleY = (safeCssH * safeDpr) / ARCADE_HUD_HEIGHT;
+  }
+
+  render(state: ArcadeHudFrameState): void {
+    if (!this.visible || !this.ctx || this.widthPx <= 0 || this.heightPx <= 0) return;
+    const ctx = this.ctx;
+
+    // Clear full backing buffer, then set logical 1920x1080 Surfboard transform
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.widthPx, this.heightPx);
+    ctx.setTransform(this.scaleX, 0, 0, this.scaleY, 0, 0);
+
+    // Update banner pop-in timer
+    if (!state.snapshot.finished) {
+      this.bannerStartFrame = -1;
+    } else if (this.bannerStartFrame < 0) {
+      this.bannerStartFrame = state.curFrame;
+    }
+
+    const pack = this.assetPack;
+    const playing00 = pack?.hudTextures.playing_00;
+
+    if (pack && playing00) {
+      this.renderSurfboardHud(ctx, state, pack, playing00);
+    } else {
+      this.renderVectorFallbackHud(ctx, state);
+    }
+
+    if (!(pack && playing00)) this.renderSequences(ctx, state);
+  }
+
+  reset(): void {
+    this.bannerStartFrame = -1;
+    this.clearCanvas();
+  }
+
+  dispose(): void {
+    this.reset();
+    this.assetPack = null;
+    this.ctx = null;
+    this.jacketGrad = null;
+    this.preparePack();
+  }
+
+  /** Builds everything derived from the asset pack: fonts and tinted digit strips. */
+  private preparePack(): void {
+    const fonts = this.assetPack?.hudLayout?.fonts;
+    this.fonts = {};
+    for (const size of [14, 18, 24, 32] as const) {
+      const data = fonts?.[size];
+      if (data) this.fonts[size] = new HudBitmapFont(data);
+    }
+    const playing00 = this.assetPack?.hudTextures.playing_00;
+    this.judgeDigits = JUDGE_COUNTER_COLORS.map((c) =>
+      playing00 ? tintedCopy(playing00, 1187, 41, 138, 14, c) : null,
+    );
+    this.stockDigits = STOCK_NUMBER_COLORS.map((c) =>
+      playing00 ? tintedCopy(playing00, 1186, 157, 189, 20, c) : null,
+    );
+    this.ratingStrip = null;
+    this.ratingStripTint = null;
+    this.clips = createHudClips(this.assetPack?.hudLayout?.clips, this.assetPack?.hudTextures.clips);
+  }
+
+  private clearCanvas(): void {
+    if (this.ctx && this.widthPx > 0 && this.heightPx > 0) {
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      this.ctx.clearRect(0, 0, this.widthPx, this.heightPx);
+    }
+  }
+
+  // ============================================================================
+  // Zero-GC Digit Extraction Helpers
+  // ============================================================================
+
+  /** Writes non-negative integer digits left-to-right into `this.digitBuf` and returns count. */
+  private fillIntDigits(value: number, minDigits = 1, maxDigits = 10): number {
+    let n = value <= 0 || !Number.isFinite(value) ? 0 : Math.floor(value);
+    let len = 0;
+    do {
+      this.digitBuf[len++] = n % 10;
+      n = Math.floor(n / 10);
+    } while (n > 0 && len < maxDigits);
+
+    while (len < minDigits && len < maxDigits) {
+      this.digitBuf[len++] = 0;
+    }
+
+    // Reverse in-place so index 0 is most-significant digit
+    for (let i = 0, j = len - 1; i < j; i++, j--) {
+      const tmp = this.digitBuf[i];
+      this.digitBuf[i] = this.digitBuf[j];
+      this.digitBuf[j] = tmp;
+    }
+    return len;
+  }
+
+  /** Writes the digits of `value * 100` (at least three) into `this.digitBuf`. */
+  private fillHundredths(value: number): number {
+    return this.fillIntDigits(Math.round(Math.max(0, value) * 100), 3, 6);
+  }
+
+  // ============================================================================
+  // Surfboard Sprite-Sheet HUD Rendering (1920x1080)
+  // ============================================================================
+
+  private renderSurfboardHud(
+    ctx: Canvas2DContext,
+    state: ArcadeHudFrameState,
+    pack: GameAssetPack,
+    playing00: CanvasImageSource,
+  ): void {
+    const { song, profile } = state;
+    const tex = pack.hudTextures;
+
+    // Top difficulty wings (the left one is squeezed from 598 to 586 px in the layout)
+    const diffRowY = resolveDifficultyRowY(song.difficultyId, song.difficultyName);
+    ctx.drawImage(playing00, 0, diffRowY, 598, 182, 0, 0, 586, 182);
+    ctx.drawImage(playing00, 598, diffRowY, 586, 182, 1334, 0, 586, 182);
+
+    this.renderTopCenterPanel(ctx, state, playing00, tex);
+    this.renderTopRightSongCard(ctx, state, playing00);
+    if (profile?.showCharacterWing !== false) {
+      this.renderCharacterCard(ctx, profile, tex);
+      // The end sequence moves the avatar to its own spot
+      if (!this.clips || this.bannerFrame(state) < 0) {
+        this.renderAvatar(ctx, state.curFrame, tex, state.profile?.avatarTextures);
+      }
+    }
+    this.renderCredits(ctx, profile, tex.common_01);
+    this.renderSequences(ctx, state);
+    // The name plate stays above the end sequence's dimmer
+    this.renderTopLeftNamePlate(ctx, state, tex);
+  }
+
+  /** Frame of the running ALL JUSTICE / FULL COMBO animation, or -1. */
+  private bannerFrame(state: ArcadeHudFrameState): number {
+    const { finished, lamp } = state.snapshot;
+    if (!finished || (lamp !== 'AJC' && lamp !== 'AJ' && lamp !== 'FC')) return -1;
+    const frame = state.curFrame - this.bannerStartFrame - BANNER_DELAY_FRAMES;
+    return frame < BANNER_FRAMES ? Math.max(0, frame) : -1;
+  }
+
+  /** `ARE YOU READY?` / `START!!` ahead of the song and the lamp banner after its last note. */
+  private renderSequences(ctx: Canvas2DContext, state: ArcadeHudFrameState): void {
+    const banner = this.bannerFrame(state);
+    const intro = state.curFrame + INTRO_FRAMES;
+    if (banner < 0 && !(intro >= 0 && state.curFrame < 0)) return;
+    const allJustice = state.snapshot.lamp !== 'FC';
+    if (!this.clips) {
+      if (banner >= 0) this.renderVectorBanner(ctx, banner, allJustice);
+      return;
+    }
+    const { song, profile } = state;
+    const params = this.clipParams;
+    params.difficulty = resolveDifficultyIndex(song.difficultyId, song.difficultyName);
+    params.track = song.trackNumber ?? 1;
+    params.norm = resolveGaugeSpec(song.difficultyId, song.level).norm;
+    this.avatarState = state;
+    if (banner >= 0) {
+      const clip = allJustice ? this.clips.allJustice : this.clips.fullCombo;
+      clip?.draw(ctx, banner, params, profile?.showCharacterWing !== false ? this.paintClipAvatar : null);
+    } else {
+      const out = state.curFrame + INTRO_OUT_FRAMES;
+      if (out < 0) this.clips.startIn?.draw(ctx, intro, params);
+      else this.clips.startOut?.draw(ctx, out, params);
+    }
+  }
+
+  private judgeCount(counts: ArcadeHudFrameState['snapshot']['counts'], index: number): number {
+    if (index === 0) return counts.jhv + counts.jcr;
+    return index === 1 ? counts.jus : index === 2 ? counts.atk : counts.mis;
+  }
+
+  private renderTopCenterPanel(
+    ctx: Canvas2DContext,
+    state: ArcadeHudFrameState,
+    playing00: CanvasImageSource,
+    tex: Record<string, CanvasImageSource>,
+  ): void {
+    const { snapshot, song, profile } = state;
+
+    // Shadow (3-slice) and judge strip; labels whose count is zero are covered in black
+    ctx.drawImage(playing00, 1186, 576, 16, 152, 568, 36, 16, 128);
+    ctx.drawImage(playing00, 1203, 576, 6, 152, 584, 36, 752, 128);
+    ctx.drawImage(playing00, 1210, 576, 16, 152, 1336, 36, 16, 128);
+    ctx.drawImage(playing00, 2, 1330, 764, 36, 578, 0, 764, 36);
+    ctx.fillStyle = '#000000';
+    for (let i = 0; i < 4; i++) {
+      const count = this.judgeCount(snapshot.counts, i);
+      if (count === 0) {
+        ctx.fillRect(JUDGE_COVER_X[i], 13, JUDGE_COVER_W[i], 14);
+        continue;
+      }
+      const strip = this.judgeDigits[i];
+      const len = this.fillIntDigits(count, 1, 5);
+      let x = JUDGE_COUNTER_X[i] - (len * 10 + 2) * 0.5;
+      for (let k = 0; k < len; k++, x += 10) {
+        const sx = 14 * this.digitBuf[k];
+        if (strip) ctx.drawImage(strip, sx, 0, 12, 14, x, 13, 12, 14);
+        else ctx.drawImage(playing00, 1187 + sx, 41, 12, 14, x, 13, 12, 14);
+      }
+    }
+
+    // Gauge bar, drawn before the theme frame so that it shows through its cut-out. The fill
+    // texture is anchored to the leading edge.
+    const spec = resolveGaugeSpec(song.difficultyId, song.level);
+    const gauge = resolveSnapshotGaugeState(snapshot, spec, this.gaugeScratch);
+    ctx.fillStyle = '#1e1e1e';
+    ctx.fillRect(660, 60, 600, 80);
+    const fillW = 544 * gauge.cellFrac;
+    if (fillW >= 0.5) {
+      ctx.drawImage(playing00, 1734 - fillW, gauge.isCleared ? 293 : 231, fillW, 58, 689, 70, fillW, 58);
+      const glowW = Math.min(83, fillW);
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 0.36;
+      ctx.drawImage(playing00, 1592, 45, 82, 4, 689 + fillW - glowW, 70, glowW, 58);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+    }
+
+    const frame = tex[FRAME_TEXTURES[profile?.frameTheme ?? 'mate']] ?? tex.frame_mate;
+    if (frame) ctx.drawImage(frame, 0, 0, 764, 140, 578, 36, 764, 140);
+
+    this.renderStockBoxes(ctx, playing00, gauge.filledBoxes, spec);
+    this.drawScoreDigits(ctx, playing00, snapshot.maxCombo, 905, false);
+    this.drawScoreDigits(ctx, playing00, snapshot.score, 1150, true);
+
+    if (gauge.isCleared) {
+      for (let i = 0; i < CLEAR_LETTER_CROP_X.length; i++) {
+        const w = CLEAR_LETTER_CROP_W[i];
+        const x = CLEAR_LETTER_CENTERS_X[i] - w * 0.5;
+        ctx.drawImage(playing00, CLEAR_LETTER_CROP_X[i], 2, w, 70, x, 61, w, 70);
+      }
+    } else if (snapshot.finished) {
+      ctx.drawImage(playing00, 1682, 74, 216, 64, 856, 62, 216, 64);
+    }
+  }
+
+  /** `L_Playing_gauge_stock_box` instances: 37 px pitch from x=741, centred on y=153. */
+  private renderStockBoxes(
+    ctx: Canvas2DContext,
+    playing00: CanvasImageSource,
+    filled: number,
+    spec: GaugeSpec,
+  ): void {
+    for (let i = 0; i < TOTAL_GAUGE_STOCK_BOXES; i++) {
+      const x = 709 + 37 * i;
+      if (i >= spec.max) {
+        ctx.drawImage(playing00, 1446, 179, 64, 46, x - 1, 129, 64, 46);
+        continue;
+      }
+      const clearBox = i >= spec.norm - 1;
+      ctx.drawImage(playing00, clearBox ? 1316 : 1186, 179, 64, 46, x, 130, 64, 46);
+      if (i < filled) ctx.drawImage(playing00, clearBox ? 1381 : 1251, 179, 64, 46, x, 130, 64, 46);
+      if (i === spec.norm - 1) ctx.drawImage(playing00, 1377, 157, 51, 20, x + 15.5, 122, 51, 20);
+    }
+    if (filled === 0) return;
+
+    const clearBox = filled >= spec.norm;
+    const strip = this.stockDigits[clearBox ? 1 : 0];
+    const len = this.fillIntDigits(filled, 1, 2);
+    const cx = 741 + 37 * (filled - 1) + (clearBox ? -2 : -5);
+    const y = (clearBox ? 149 : 153) - 10;
+    let x = cx - (len * 11 + 7) * 0.5;
+    for (let k = 0; k < len; k++, x += 11) {
+      const sx = 19 * this.digitBuf[k];
+      if (strip) ctx.drawImage(strip, sx, 0, 18, 20, x, y, 18, 20);
+      else ctx.drawImage(playing00, 1186 + sx, 157, 18, 20, x, y, 18, 20);
+    }
+  }
+
+  private renderTopRightSongCard(
+    ctx: Canvas2DContext,
+    state: ArcadeHudFrameState,
+    playing00: CanvasImageSource,
+  ): void {
+    const { options, song, curMs } = state;
+
+    // Option bar; its values are tinted 0xC8, which on the black bar equals a 0xC8 alpha
+    ctx.drawImage(playing00, 1187, 2, 489, 36, 1362, 0, 489, 36);
+    ctx.globalAlpha = 200 / 255;
+    if (options.speed === 'SONIC') {
+      ctx.drawImage(playing00, 1263, 58, 54, 16, 1508, 13, 54, 16);
+    } else {
+      const len = this.fillHundredths(options.speed);
+      let x = 1527 - (len * 10 + 8) * 0.5;
+      for (let k = 0; k < len; k++) {
+        if (k === len - 2) {
+          ctx.drawImage(playing00, 1335, 47, 6, 8, x + 1, 22, 6, 8);
+          x += 6;
+        }
+        ctx.drawImage(playing00, 1187 + 14 * this.digitBuf[k], 41, 12, 14, x, 13, 12, 14);
+        x += 10;
+      }
+    }
+    ctx.drawImage(playing00, options.mirror ? 1187 : 1225, 58, 36, 16, 1768, 13, 36, 16);
+    ctx.globalAlpha = 1;
+
+    this.renderJacket(ctx, song, 1373, 51, 116);
+
+    const trackLen = this.fillIntDigits(song.trackNumber ?? 1, 1, 2);
+    for (let k = 0; k < trackLen; k++) {
+      ctx.drawImage(playing00, 1344 + 16 * this.digitBuf[k], 60, 14, 18, 1572 + k * 12, 47, 14, 18);
+    }
+
+    const levelLen = this.fillIntDigits(song.level, 1, 2);
+    const levelX = 1798 - (levelLen * 24 + 4) * 0.5;
+    for (let k = 0; k < levelLen; k++) {
+      ctx.drawImage(playing00, 1186 + 30 * this.digitBuf[k], 80, 28, 42, levelX + k * 24, 72, 28, 42);
+    }
+    if (hasLevelPlus(song)) ctx.drawImage(playing00, 1486, 80, 18, 18, 1820, 65, 18, 18);
+
+    this.renderMarqueeMetadata(ctx, song.title, song.artist, curMs);
+  }
+
+  private renderTopLeftNamePlate(
+    ctx: Canvas2DContext,
+    state: ArcadeHudFrameState,
+    tex: Record<string, CanvasImageSource>,
+  ): void {
+    const { profile, curMs } = state;
+    const common01 = tex.common_01;
+    const nameplate = profile?.nameplateImage ?? tex.nameplate;
+    if (nameplate) ctx.drawImage(nameplate, 0, 0, 576, 228, 0, 0, 576, 228);
+    if (tex.common_rating) ctx.drawImage(tex.common_rating, 11, 4, 328, 90, 140, 83, 328, 90);
+
+    // Play ticket strip (3-slice) with its name centred while it fits
+    if (profile?.ticketName && common01) {
+      ctx.drawImage(common01, 1, 78, 26, 26, 143, 168, 26, 26);
+      ctx.drawImage(common01, 27, 78, 4, 26, 169, 168, 270, 26);
+      ctx.drawImage(common01, 31, 78, 26, 26, 439, 168, 26, 26);
+      this.ticketText.set(ctx, profile.ticketName, this.fonts[14]);
+      this.drawMarquee(ctx, this.ticketText, 186, 168, 272, 186, 1, 14, true, curMs);
+    }
+
+    const rarity: ArcadeHudTrophyRarity = profile?.trophyRarity ?? 'silver';
+    if (profile?.trophyImage) {
+      ctx.drawImage(profile.trophyImage, 0, 0, 608, 148, 135.2, 38.8, 425.6, 50.4);
+    } else {
+      if (tex.title_rank_00) {
+        ctx.drawImage(tex.title_rank_00, 0, TROPHY_RARITY_ROW_Y[rarity], 608, 72, 135.2, 38.8, 425.6, 50.4);
+      }
+      this.trophyText.set(ctx, profile?.trophyText ?? GUEST_TROPHY, this.fonts[32]);
+      this.drawMarquee(ctx, this.trophyText, 152, 40, 392, 73, 0.7, 32, true, curMs);
+    }
+
+    // Player name: full-width glyphs, squeezed from eight characters on so that the guest name fits
+    const name = profile?.playerName ?? GUEST_NAME;
+    if (name !== this.playerName) {
+      this.playerName = name;
+      this.playerNameWide = toFullWidth(name);
+      const n = this.playerNameWide.length;
+      this.playerNameSpacing = n >= 8 ? Math.max(-8, Math.min(-4, Math.floor(224 / n) - 32)) : -1;
+    }
+    this.nameText.set(ctx, this.playerNameWide, this.fonts[32], this.playerNameSpacing);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(229, 90, 226, 50);
+    ctx.clip();
+    this.nameText.draw(ctx, 232, 129);
+    ctx.restore();
+
+    if (tex.common_01) ctx.drawImage(tex.common_01, 384, 75, 88, 88, 465, 84, 88, 88);
+    const icon = profile?.characterIcon ?? tex.chara_mate_icon ?? tex.chara_icon;
+    if (icon) ctx.drawImage(icon, 0, 0, 128, 128, 468.04, 87.04, 81.92, 81.92);
+
+    if (common01) {
+      ctx.drawImage(common01, 430, 0, 40, 36, 143, 104, 40, 36);
+      if (profile?.playerLevel !== undefined) {
+        const len = this.fillIntDigits(profile.playerLevel, 1, 3);
+        for (let k = 0; k < len; k++) {
+          ctx.drawImage(common01, 122 + 28 * this.digitBuf[k], 0, 28, 36, 168 + k * 20, 100, 28, 36);
+        }
+      } else {
+        ctx.drawImage(common01, 439, 39, 32, 32, 172, 104, 32, 32);
+        ctx.drawImage(common01, 439, 39, 32, 32, 193, 104, 32, 32);
+      }
+      this.renderRating(ctx, common01, profile?.rating);
+    }
+
+    if (profile?.teamName && tex.team_emblem) {
+      ctx.drawImage(tex.team_emblem, 2, 2, 440, 52, 118, -1, 440, 52);
+      this.teamText.set(ctx, toFullWidth(profile.teamName), this.fonts[18]);
+      this.drawMarquee(ctx, this.teamText, 234, 8, 310, 32, 1, 18, false, curMs);
+    }
+  }
+
+  private renderRating(ctx: Canvas2DContext, common01: CanvasImageSource, rating: number | undefined): void {
+    if (rating === undefined) {
+      ctx.drawImage(common01, 480, 112, 68, 28, 148, 144, 68, 28);
+      ctx.drawImage(common01, 313, 47, 96, 20, 214, 148, 86, 17);
+      return;
+    }
+    let tier = RATING_TIERS.length - 1;
+    while (tier > 0 && rating >= RATING_TIERS[tier - 1][0]) tier--;
+    const rowY = RATING_TIERS[tier][1];
+    const tint = RATING_TIERS[tier][2];
+    if (tint !== this.ratingStripTint) {
+      this.ratingStripTint = tint;
+      this.ratingStrip =
+        tint ? tintedCopy(common01, RATING_ROW_X, rowY, RATING_ROW_W, RATING_ROW_H, tint) : null;
+    }
+    const src = this.ratingStrip ?? common01;
+    const ox = this.ratingStrip ? 0 : RATING_ROW_X;
+    const oy = this.ratingStrip ? 0 : rowY;
+    ctx.drawImage(src, ox, oy, 68, 28, 148, 144, 68, 28);
+    const len = this.fillHundredths(rating);
+    let x = 212;
+    for (let k = 0; k < len; k++) {
+      if (k === len - 2) {
+        ctx.drawImage(src, ox + 312, oy + 6, 10, 20, x, 148, 10, 20);
+        x += 10;
+      }
+      ctx.drawImage(src, ox + 71 + 24 * this.digitBuf[k], oy, 18, 26, x, 142, 18, 26);
+      x += 18;
+    }
+  }
+
+  /** `L_Playing_character`: card, bust, title tab and skill tile. */
+  private renderCharacterCard(
+    ctx: Canvas2DContext,
+    profile: ArcadeHudPlayerProfile | undefined,
+    tex: Record<string, CanvasImageSource>,
+  ): void {
+    const playing01 = tex.playing_01;
+    if (!playing01) return;
+
+    // 9-slice frame (38 px corners, 42 px at the bottom) at (0, 220, 476, 303)
+    for (let r = 0; r < 3; r++) {
+      const sy = r === 0 ? 0 : r === 1 ? 38 : 114;
+      const sh = r === 0 ? 38 : r === 1 ? 76 : 40;
+      const dy = r === 0 ? 220 : r === 1 ? 258 : 481;
+      const dh = r === 0 ? 38 : r === 1 ? 223 : 42;
+      ctx.drawImage(playing01, 260, sy, 38, sh, 0, dy, 38, dh);
+      ctx.drawImage(playing01, 298, sy, 78, sh, 38, dy, 400, dh);
+      ctx.drawImage(playing01, 376, sy, 38, sh, 438, dy, 38, dh);
+    }
+    if (tex.chara_base) ctx.drawImage(tex.chara_base, 0, 0, 378, 225, 24, 239, 428.04, 254.2);
+    const bust = profile?.characterBust ?? tex.chara_mate_bust ?? tex.chara_bust;
+    if (bust) ctx.drawImage(bust, 4, 22, 504, 300, 24, 238, 428.4, 255);
+    ctx.drawImage(playing01, 0, 0, 258, 32, 13, 229, 258, 32);
+
+    ctx.drawImage(playing01, 260, 0, 154, 154, 449, 220, 154, 154);
+    if (tex.skill_data_00) {
+      const skill = profile?.skill ?? 'none';
+      const crop = SKILL_CROPS[skill];
+      ctx.drawImage(tex.skill_data_00, crop[0], crop[1], 208, 208, 469.84, 235.84, 112.32, 112.32);
+      if (skill !== 'none') {
+        const tagX = SKILL_TAG_X[profile?.frameTheme ?? 'mate'];
+        ctx.drawImage(tex.skill_data_00, tagX, 1910, 94, 94, 531.4, 235.84, 50.76, 50.76);
+      }
+    }
+  }
+
+  /**
+   * `L_Playing_Avatar` + `L_Common_Avatar_00` in the pose of `001_Default_loop`: the body rocks
+   * about the hips, feet stay flat, knees bend, crest and flippers trail, eyes blink.
+   */
+  private renderAvatar(
+    ctx: Canvas2DContext,
+    curFrame: number,
+    tex: Record<string, CanvasImageSource>,
+    avatarTextures?: {
+      skin?: CanvasImageSource | null;
+      wear?: CanvasImageSource | null;
+      head?: CanvasImageSource | null;
+      face?: CanvasImageSource | null;
+      item?: CanvasImageSource | null;
+      front?: CanvasImageSource | null;
+      back?: CanvasImageSource | null;
+    } | null,
+  ): void {
+    const bob = computeAvatarBobOffset(curFrame);
+    if (tex.playing_01) ctx.drawImage(tex.playing_01, 0, 34, 210, 72, 61, 984 + bob, 210, 72);
+    ctx.save();
+    ctx.translate(170, 840 + bob);
+    ctx.scale(0.7, 0.7);
+    this.renderAvatarFigure(ctx, curFrame, tex, avatarTextures);
+    ctx.restore();
+  }
+
+  /** The avatar alone, around its own origin. */
+  private renderAvatarFigure(
+    ctx: Canvas2DContext,
+    curFrame: number,
+    tex: Record<string, CanvasImageSource>,
+    avatarTextures?: ArcadeHudPlayerProfile['avatarTextures'],
+  ): void {
+    const body = tex.avatar_body;
+    const skinBase = avatarTextures?.skin ?? tex.avatar_skin;
+    const face = tex.avatar_face;
+    const wear = avatarTextures?.wear ?? tex.avatar_wear;
+    const head = avatarTextures?.head ?? tex.avatar_head;
+    const customFace = avatarTextures?.face ?? null;
+    const customItem = avatarTextures?.item ?? null;
+    const customFront = avatarTextures?.front ?? null;
+    const customBack = avatarTextures?.back ?? null;
+    const skin = skinBase;
+    if (!body || !skin || !face) return;
+
+    const f = Number.isFinite(curFrame) ? curFrame : 0;
+    const roll = sway(f, 60, 2, 140, -2, 200);
+    const knee = 120 + sway(f % 100, 50, 5, 50, 5, 100);
+    const crest = sway(f, 50, -10, 140, 10, 200);
+    const arm = sway(f, 50, 5, 140, -5, 200);
+    const blink = isBlinking(((f % 800) + 800) % 800);
+
+    ctx.save();
+    ctx.translate(0, 75);
+    ctx.rotate(roll * DEG);
+    if (customBack) ctx.drawImage(customBack, -200, -430, 400, 420);
+    drawPart(ctx, skin, 0, 408, 84, 104, -48, 130, 56, 20, -roll);
+    drawPart(ctx, skin, 84, 408, 84, 104, 48, 130, 28, 20, -roll);
+    ctx.translate(0, knee);
+    drawPart(ctx, body, 2, 156, 96, 164, 0, -347, 59, 164, crest);
+    drawPart(ctx, skin, 0, 0, 256, 408, -2, -179, 128, 204, 0);
+    drawPart(ctx, body, 84, 100, 100, 48, -2, -265, 50, 24, 0);
+    if (customFace) {
+      ctx.drawImage(customFace, -1, -300, 112, 70);
+    } else {
+      drawPart(ctx, face, blink ? 224 : 0, 0, 224, 140, -1, -300, 112, 70, 0);
+    }
+    drawPart(ctx, body, 101, 150, 64, 64, -1, -337, 32, 32, 0);
+    if (wear) drawPart(ctx, wear, 0, 0, (wear as { width?: number }).width || 516, (wear as { height?: number }).height || 436, -2.5, -139, 258, 218, 0);
+    if (head) drawPart(ctx, head, 0, 0, (head as { width?: number }).width || 400, (head as { height?: number }).height || 300, 0.5, -362, 200, 150, 0);
+    if (customItem) ctx.drawImage(customItem, 92, -322, 160, 218);
+    drawPart(ctx, body, 2, 2, 80, 152, -105, -207, 68, 10, arm);
+    ctx.translate(99, -207);
+    ctx.rotate(arm * DEG);
+    ctx.scale(-1, 1);
+    ctx.drawImage(body, 2, 2, 80, 152, -68, -10, 80, 152);
+    ctx.restore();
+    if (customFront) ctx.drawImage(customFront, -260, -470, 520, 440);
+  }
+
+  /** `L_Common_network`: credit counter, in-shop matching seat and network status. */
+  private renderCredits(
+    ctx: Canvas2DContext,
+    profile: ArcadeHudPlayerProfile | undefined,
+    common01: CanvasImageSource | undefined,
+  ): void {
+    const credits = profile?.credits ?? 0;
+    if (credits !== this.credits) {
+      this.credits = credits;
+      this.creditString = `CREDIT(S) : ${credits}`;
+    }
+    this.creditText.set(ctx, this.creditString, this.fonts[18]);
+    this.creditText.draw(ctx, 1807 - this.creditText.width, 1048);
+    if (common01) {
+      ctx.drawImage(common01, 297, 81, 40, 40, 1813, 1019, 40, 40);
+      ctx.drawImage(common01, 1, 2, 40, 38, 1854, 1021, 40, 38);
+    }
+  }
+
+  // ============================================================================
+  // Shared Song Jacket & Marquee Metadata Rendering
+  // ============================================================================
+
+  private renderJacket(
+    ctx: Canvas2DContext,
+    song: ArcadeHudSongInfo,
+    x: number,
+    y: number,
+    size: number,
+  ): void {
+    if (song.jacketImage) {
+      ctx.drawImage(song.jacketImage, x, y, size, size);
+    } else {
+      if (!this.jacketGrad) {
+        const g = ctx.createLinearGradient(x, y, x + size, y + size);
+        g.addColorStop(0, '#1e2c52');
+        g.addColorStop(0.5, '#3b2566');
+        g.addColorStop(1, '#12182b');
+        this.jacketGrad = g;
+      }
+      ctx.fillStyle = this.jacketGrad;
+      ctx.fillRect(x, y, size, size);
+
+      // Stylized beamed eighth-note music emblem
+      const cx = x + size * 0.5;
+      const cy = y + size * 0.5;
+      ctx.fillStyle = '#ffd84d';
+      ctx.beginPath();
+      ctx.arc(cx - 14, cy + 16, 10, 0, TWO_PI);
+      ctx.arc(cx + 14, cy + 10, 10, 0, TWO_PI);
+      ctx.fill();
+      ctx.fillRect(cx - 6, cy - 22, 5, 38);
+      ctx.fillRect(cx + 22, cy - 28, 5, 38);
+      ctx.beginPath();
+      ctx.moveTo(cx - 6, cy - 22);
+      ctx.lineTo(cx + 27, cy - 28);
+      ctx.lineTo(cx + 27, cy - 18);
+      ctx.lineTo(cx - 6, cy - 12);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  private renderMarqueeMetadata(
+    ctx: Canvas2DContext,
+    title: string,
+    artist: string,
+    curMs: number,
+  ): void {
+    this.titleText.set(ctx, title, this.fonts[24]);
+    this.drawMarquee(ctx, this.titleText, 1502, 113, SONG_CARD_CLIP_WIDTH, 141.7, 0.9, 24, false, curMs);
+    this.artistText.set(ctx, artist, this.fonts[14]);
+    this.drawMarquee(ctx, this.artistText, 1502, 148, SONG_CARD_CLIP_WIDTH, 163, 1, 14, false, curMs);
+  }
+
+  /** Draws a text field in the box at `x`, scrolling it when it does not fit. */
+  private drawMarquee(
+    ctx: Canvas2DContext,
+    field: HudTextField,
+    x: number,
+    top: number,
+    boxW: number,
+    baseline: number,
+    scale: number,
+    size: number,
+    centered: boolean,
+    curMs: number,
+  ): void {
+    const w = field.width * scale;
+    if (w <= boxW) {
+      field.draw(ctx, centered ? x + (boxW - w) * 0.5 : x + 3, baseline, scale);
+      return;
+    }
+    const gap = MARQUEE_GAP_EM * size * scale;
+    const offset = computeMarqueeOffset(w, boxW, gap, curMs);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, top, boxW, size * scale + 12);
+    ctx.clip();
+    field.draw(ctx, x + 3 - offset, baseline, scale);
+    if (offset > 0) field.draw(ctx, x + 3 - offset + w + gap, baseline, scale);
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Sprite Drawing Primitives (Zero-GC)
+  // ============================================================================
+
+  /** MAX COMBO / SCORE digits: 24x32 at 0.9 scale with a 20 px advance, centred on `cx`. */
+  private drawScoreDigits(
+    ctx: Canvas2DContext,
+    playing00: CanvasImageSource,
+    value: number,
+    cx: number,
+    separators: boolean,
+  ): void {
+    const len = this.fillIntDigits(value, 1, 7);
+    const commas = separators ? Math.floor((len - 1) / 3) : 0;
+    let x = cx - (len * 20 + 4 + commas * COMMA_ADVANCE) * 0.45;
+    for (let i = 0; i < len; i++) {
+      ctx.drawImage(playing00, 1186 + 25 * this.digitBuf[i], 124, 24, 32, x, 41.6, 21.6, 28.8);
+      x += 18;
+      if (commas > 0 && i < len - 1 && (len - 1 - i) % 3 === 0) {
+        ctx.drawImage(playing00, 1439, 124, 12, 32, x, 46, 10.8, 28.8);
+        x += COMMA_ADVANCE * 0.9;
+      }
+    }
+  }
+
+  // ============================================================================
+  // ALL JUSTICE / FULL COMBO fallback
+  // ============================================================================
+
+  /** Plain text stand-in used when the pack has no clips. */
+  private renderVectorBanner(ctx: Canvas2DContext, frame: number, allJustice: boolean): void {
+    const fade = ramp(frame, 0, 10, 0, 1) * ramp(frame, 180, 190, 1, 0);
+    ctx.globalAlpha = 0.5882 * fade;
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, ARCADE_HUD_WIDTH, ARCADE_HUD_HEIGHT);
+
+    const settle = ramp(frame, 10, 180, 0.9, 1);
+    const label = allJustice ? 'ALL JUSTICE' : 'FULL COMBO';
+    ctx.save();
+    ctx.globalAlpha = fade;
+    ctx.translate(960, 540);
+    ctx.scale(frame < 10 ? ramp(frame, 0, 10, 0, 0.9) : settle + ramp(frame, 180, 190, 0, 1), settle);
+    ctx.font = FONT_VEC_BANNER;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = '#3b2400';
+    ctx.strokeText(label, 0, 0);
+    ctx.fillStyle = '#ffe066';
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Vector Fallback HUD (when assetPack === null & visible explicitly enabled)
+  // ============================================================================
+
+  private renderVectorFallbackHud(ctx: Canvas2DContext, state: ArcadeHudFrameState): void {
+    const { snapshot, song, options, profile, curFrame, curMs } = state;
+    const diffIdx = resolveDifficultyIndex(song.difficultyId, song.difficultyName);
+    const diffColor = DIFFICULTY_COLORS[diffIdx];
+    const diffAccent = DIFFICULTY_ACCENTS[diffIdx];
+    const diffLabel = DIFFICULTY_NAMES[diffIdx];
+
+    // Refresh cached numeric strings only on value change (zero steady-state allocs)
+    for (let i = 0; i < 4; i++) {
+      const count = this.judgeCount(snapshot.counts, i);
+      if (count !== this.lastVecJudge[i]) {
+        this.lastVecJudge[i] = count;
+        this.vecJudge[i] = String(count);
+      }
+    }
+    if (snapshot.maxCombo !== this.lastVecMaxCombo) {
+      this.lastVecMaxCombo = snapshot.maxCombo;
+      this.vecMaxComboStr = String(snapshot.maxCombo);
+    }
+    if (snapshot.score !== this.lastVecScore) {
+      this.lastVecScore = snapshot.score;
+      this.vecScoreStr = snapshot.score.toLocaleString('en-US');
+    }
+
+    // 1. Top Difficulty Backing Wings
+    ctx.fillStyle = diffColor;
+    ctx.fillRect(0, 0, 586, 182);
+    ctx.fillRect(1334, 0, 586, 182);
+    ctx.fillStyle = '#111520';
+    ctx.fillRect(0, 174, 586, 8);
+    ctx.fillRect(1334, 174, 586, 8);
+
+    // 2. Top-Center Judge Breakdown, Recessed 2-State Gauge & 12 Stock Boxes
+    ctx.fillStyle = '#0e121c';
+    ctx.fillRect(578, 0, 764, 36);
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < 4; i++) {
+      if (this.judgeCount(snapshot.counts, i) === 0) continue;
+      ctx.fillStyle = JUDGE_COUNTER_COLORS[i];
+      ctx.font = FONT_VEC_LABEL;
+      ctx.textAlign = 'right';
+      ctx.fillText(VEC_JUDGE_LABELS[i], JUDGE_COUNTER_X[i] - 36, 19);
+      ctx.font = FONT_VEC_SMALL_NUM;
+      ctx.textAlign = 'center';
+      ctx.fillText(this.vecJudge[i], JUDGE_COUNTER_X[i], 20);
+    }
+
+    // Center frame backdrop
+    ctx.fillStyle = '#fff3b0';
+    ctx.fillRect(578, 36, 764, 140);
+    ctx.strokeStyle = '#d49a1a';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(579.5, 37.5, 761, 137);
+
+    // Recessed gauge cavity
+    const gaugeSpec = resolveGaugeSpec(song.difficultyId, song.level);
+    const gaugeState = resolveSnapshotGaugeState(snapshot, gaugeSpec, this.gaugeScratch);
+    ctx.fillStyle = '#141923';
+    ctx.fillRect(688, 70, 544, 58);
+
+    const fillW = 544 * gaugeState.cellFrac;
+    if (fillW >= 0.5) {
+      ctx.fillStyle = gaugeState.isCleared ? '#ffab1a' : '#18c8ff';
+      ctx.fillRect(689, 70, fillW, 58);
+    }
+
+    // Staff lines + quarter dividers over cavity
+    ctx.fillStyle = '#0d1018';
+    ctx.globalAlpha = 0.55;
+    ctx.fillRect(824, 70, 2, 58);
+    ctx.fillRect(960, 70, 2, 58);
+    ctx.fillRect(1096, 70, 2, 58);
+    ctx.fillRect(688, 82, 544, 1);
+    ctx.fillRect(688, 93, 544, 1);
+    ctx.fillRect(688, 104, 544, 1);
+    ctx.fillRect(688, 115, 544, 1);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#1e2430';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(688, 70, 544, 58);
+
+    // MAX COMBO & SCORE
+    ctx.font = FONT_VEC_LABEL;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#2b3040';
+    ctx.fillText('MAX COMBO :', 840, 56);
+    ctx.fillText('SCORE :', 1058, 56);
+    ctx.font = FONT_VEC_NUM;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#141824';
+    ctx.fillText(this.vecMaxComboStr, 905, 56);
+    ctx.fillText(this.vecScoreStr, 1150, 56);
+
+    // CLEAR / FAILED text
+    if (gaugeState.isCleared) {
+      ctx.font = FONT_VEC_CLEAR;
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#3a2200';
+      ctx.strokeText('C L E A R', 960, 99);
+      ctx.fillStyle = '#ffe159';
+      ctx.fillText('C L E A R', 960, 99);
+    } else if (snapshot.finished) {
+      ctx.font = FONT_VEC_CLEAR;
+      ctx.textAlign = 'center';
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#101420';
+      ctx.strokeText('FAILED', 960, 99);
+      ctx.fillStyle = '#9aa7c0';
+      ctx.fillText('FAILED', 960, 99);
+    }
+
+    // Dual-height stock boxes
+    for (let i = 0; i < gaugeSpec.max; i++) {
+      const cx = 741 + 37 * i;
+      const isClearBox = i >= gaugeSpec.norm - 1;
+      const bh = isClearBox ? 32 : 22;
+      const by = 153 + (isClearBox ? -16 : -6);
+      const isFilled = i < gaugeState.filledBoxes;
+      ctx.fillStyle = isFilled ? (isClearBox ? '#ffb824' : '#26c6ff') : '#242b3a';
+      ctx.fillRect(cx - 16, by, 32, bh);
+      ctx.strokeStyle = isClearBox ? '#ffd54f' : '#b8c4d9';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(cx - 16, by, 32, bh);
+    }
+
+    // 3. Top-Right Option Bar & Song Card
+    ctx.fillStyle = '#111622';
+    ctx.fillRect(1362, 0, 489, 36);
+    ctx.font = FONT_VEC_SMALL_NUM;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const speedKey = options.speed === 'SONIC' ? -1 : Math.round(options.speed * 100);
+    if (speedKey !== this.lastVecSpeedKey) {
+      this.lastVecSpeedKey = speedKey;
+      this.vecSpeedStr = options.speed === 'SONIC' ? 'SONIC' : options.speed.toFixed(2);
+    }
+    ctx.fillStyle = '#9db2d4';
+    ctx.fillText('SPEED', 1456, 20);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(this.vecSpeedStr, 1534, 20);
+    ctx.fillStyle = '#9db2d4';
+    ctx.fillText('MIRROR', 1712, 20);
+    ctx.fillStyle = options.mirror ? '#4ce8a0' : '#ff6b7a';
+    ctx.fillText(options.mirror ? 'ON' : 'OFF', 1786, 20);
+
+    // Song Card upper band + white metadata card
+    ctx.fillStyle = diffColor;
+    ctx.fillRect(1364, 40, 486, 72);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(1364, 112, 486, 62);
+    ctx.fillStyle = diffAccent;
+    ctx.fillRect(1502, 141, 340, 2);
+
+    this.renderJacket(ctx, song, 1373, 51, 116);
+
+    const trackNum = song.trackNumber ?? 1;
+    if (trackNum !== this.lastVecTrack) {
+      this.lastVecTrack = trackNum;
+      this.vecTrackStr = `TRACK ${trackNum}`;
+    }
+    ctx.font = FONT_VEC_LABEL;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(this.vecTrackStr, 1504, 56);
+
+    ctx.font = FONT_VEC_DIFF;
+    ctx.fillText(diffLabel, 1502, 88);
+
+    // LEVEL box (1750, 40, 98, 80)
+    ctx.fillStyle = '#f5f0dc';
+    ctx.fillRect(1750, 40, 98, 22);
+    ctx.fillStyle = '#153242';
+    ctx.fillRect(1750, 62, 98, 58);
+    ctx.font = FONT_VEC_LABEL;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#1c2432';
+    ctx.fillText('LEVEL', 1799, 52);
+
+    const hasPlus = hasLevelPlus(song);
+    const levelKey = song.level * 2 + (hasPlus ? 1 : 0);
+    if (levelKey !== this.lastVecLevelKey) {
+      this.lastVecLevelKey = levelKey;
+      this.vecLevelStr = hasPlus ? `${song.level}+` : String(song.level);
+    }
+    ctx.font = FONT_VEC_LEVEL;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(this.vecLevelStr, 1799, 93);
+
+    this.renderMarqueeMetadata(ctx, song.title, song.artist, curMs);
+
+    // 4. Top-Left Player NamePlate
+    ctx.fillStyle = '#ffd633';
+    ctx.fillRect(12, 8, 552, 166);
+    ctx.strokeStyle = '#1c202c';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(12, 8, 552, 166);
+
+    // Trophy pill
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(156, 40, 384, 44);
+    ctx.strokeStyle = '#8aa0c8';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(156, 40, 384, 44);
+    ctx.font = FONT_VEC_TEXT;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#1c2233';
+    ctx.fillText(profile?.trophyText ?? GUEST_TROPHY, 348, 63, 360);
+
+    // Lv + Player Name + Rating
+    const playerLevel = profile?.playerLevel ?? -1;
+    if (playerLevel !== this.lastVecPlayerLevel) {
+      this.lastVecPlayerLevel = playerLevel;
+      this.vecPlayerLevelStr = playerLevel < 0 ? 'Lv.**' : `Lv.${playerLevel}`;
+    }
+    ctx.font = FONT_VEC_TEXT;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#1a1f2b';
+    ctx.fillText(this.vecPlayerLevelStr, 196, 108);
+    ctx.fillText(profile?.playerName ?? GUEST_NAME, 274, 108, 184);
+
+    const rating = profile?.rating ?? -1;
+    const ratingKey = Math.round(rating * 100);
+    if (ratingKey !== this.lastVecRatingKey) {
+      this.lastVecRatingKey = ratingKey;
+      this.vecRatingStr = rating < 0 ? '*****' : rating.toFixed(2);
+    }
+    ctx.fillStyle = '#232c45';
+    ctx.fillRect(198, 128, 252, 36);
+    ctx.font = FONT_VEC_SMALL_NUM;
+    ctx.fillStyle = '#ffd84d';
+    ctx.fillText('RATING', 214, 146);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(this.vecRatingStr, 294, 146);
+
+    // 5. Optional Left-Wing Avatar Pedestal & Footer
+    if (profile?.showCharacterWing !== false) {
+      const bobY = computeAvatarBobOffset(curFrame);
+      ctx.fillStyle = '#173770';
+      ctx.fillRect(61, 1002, 210, 36);
+      ctx.font = FONT_VEC_LABEL;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffe04d';
+      ctx.fillText('YOUR AVATAR', 166, 1020);
+      ctx.fillStyle = '#33425c';
+      ctx.beginPath();
+      ctx.arc(166, 976 + bobY, 22, 0, TWO_PI);
+      ctx.fill();
+    }
+
+    this.renderCredits(ctx, profile, undefined);
+  }
+}

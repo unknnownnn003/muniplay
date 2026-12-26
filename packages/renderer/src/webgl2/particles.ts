@@ -4,15 +4,14 @@ export const MAX_PARTICLES = 4096;
 export const EXTAP_BURST_COUNT = 20;
 
 /**
- * Packed per-instance particle layout (11 floats = 44 bytes):
- * [x, y, z, size, r, g, b, alpha, stretch, dirX, dirY]
+ * Packed per-instance particle layout (3 vec4s):
+ * [x, y, z, size, r, g, b, alpha, stretch, dirX, dirY, 0]
  */
-export const PARTICLE_INSTANCE_FLOATS = 11;
+export const PARTICLE_INSTANCE_FLOATS = 12;
 
 /**
- * Zero-GC 4,096-slot pre-allocated SoA particle system supporting all 8 ExTap
- * directional burst signatures (`UP`, `DW`, `CE`, `RC`, `LC`, `RS`, `LS`, `BS`)
- * plus standard Tap / Flick / Air hit sparks.
+ * Procedural hit sparks for play without game assets: 4,096 pre-allocated slots, with one
+ * burst signature per ExTap direction (`UP`, `DW`, `CE`, `RC`, `LC`, `RS`, `LS`, `BS`).
  */
 export class ParticlePool {
   public readonly capacity = MAX_PARTICLES;
@@ -87,7 +86,7 @@ export class ParticlePool {
   }
 
   /**
-   * Emits a standard crisp hit burst for Tap / Flick / Air / Hold ticks.
+   * Emits a standard crisp procedural hit burst for Tap / Flick / Air / Hold ticks.
    */
   emitHitBurst(
     x: number,
@@ -127,15 +126,7 @@ export class ParticlePool {
   }
 
   /**
-   * Emits a directional ExTap burst matching all 8 SDHD ExTap directions:
-   * - `UP`: towering golden upward fountain
-   * - `DW`: downward ground-skimming radiant shockwave
-   * - `CE`: symmetric central starburst
-   * - `RC`: sweeping rightward arc
-   * - `LC`: sweeping leftward arc
-   * - `RS`: fast rightward horizontal slash
-   * - `LS`: fast leftward horizontal slash
-   * - `BS`: dual opposing bilateral slash burst
+   * Emits a directional ExTap burst matching all 8 SDHD ExTap directions.
    */
   emitExTapBurst(
     x: number,
@@ -205,7 +196,6 @@ export class ParticlePool {
         }
       }
 
-      // Luminous gold / warm-amber sculptural palette
       const warm = 0.72 + v * 0.28;
       this.spawnOne(
         x + ox,
@@ -262,12 +252,9 @@ export class ParticlePool {
 
       const t = nextAge / life;
       const alpha = this.peakAlpha[i] * (1.0 - t) * (1.0 - t * 0.35);
-      const sz = this.size[i] * (1.0 - t * 0.45);
+      const sz = Math.max(0.05, this.size[i] * (1.0 - t * 0.45));
       const spd2D = Math.hypot(vx, vy);
       const invSpd = spd2D > 1e-4 ? 1.0 / spd2D : 0;
-      const dirX = spd2D > 1e-4 ? vx * invSpd : 0.0;
-      const dirY = spd2D > 1e-4 ? vy * invSpd : 1.0;
-      const speedNorm = Math.min(2.35, 1.0 + spd2D * 0.025);
 
       let off = live * PARTICLE_INSTANCE_FLOATS;
       dst[off++] = nx;
@@ -278,9 +265,10 @@ export class ParticlePool {
       dst[off++] = this.cg[i];
       dst[off++] = this.cb[i];
       dst[off++] = alpha;
-      dst[off++] = speedNorm;
-      dst[off++] = dirX;
-      dst[off++] = dirY;
+      dst[off++] = Math.min(2.35, 1.0 + spd2D * 0.025);
+      dst[off++] = vx * invSpd;
+      dst[off++] = invSpd > 0 ? vy * invSpd : 1.0;
+      dst[off] = 0;
       live++;
     }
 

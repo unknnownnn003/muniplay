@@ -4,10 +4,16 @@ import {
   type FastLateDisplayMode,
   type JudgeDisplayMode,
   type JudgeEvent,
+  type NoteData,
   type PlayOptions,
   type SimulationSnapshot,
 } from '@muniplay/core';
-import type { FieldInfoMode } from '../types.js';
+import type {
+  ArcadeGlyphEntry,
+  ArcadeGlyphSubRect,
+  FieldInfoMode,
+  GameAssetPack,
+} from '../types.js';
 
 export const ATLAS_WIDTH = 1024;
 export const ATLAS_HEIGHT = 512;
@@ -268,6 +274,7 @@ export interface ActiveJudgePopup {
   timingSide: 'NONE' | 'FAST' | 'LATE';
   tickId: number;
   isSubTick: boolean;
+  category: JudgeEvent['category'];
 }
 
 export function isSubTickCategory(category: JudgeEvent['category']): boolean {
@@ -290,12 +297,123 @@ export const BORDER_TARGETS: Readonly<Record<string, { label: string; score: num
 };
 
 const SEEN_TICK_RING_SIZE = 64;
-const POPUP_NEIGHBORHOOD_WORLD_X = 14.5; // Guarantees zero horizontal overlap for 13.6-wide JUSTICE CRITICAL quads
 
 /**
  * Zero-GC pre-allocated quad batcher for Layer 14 On-Track FieldInfo (11 modes)
  * and 3D World-Z JudgePos popups in a single batched draw call each.
  */
+const FIELD_INFO_Y = 0.01;
+const FIELD_LABEL_Z = -165.5;
+const COMBO_DIGIT_Z = -136.5;
+const NUMBER_ROW_Z = -131.5;
+const NUMBER_ROW_STEP = 8.4;
+/** Centre of the ones digit and digit spacing for 1..5 combo digits. */
+const COMBO_ONES_X = [0, 9, 17, 24, 30];
+const COMBO_STEP = [18, 18, 17, 16, 15];
+
+const BORDER_LABEL_KEYS: Readonly<Record<string, string>> = {
+  BORDER_S: 'RANK_S',
+  BORDER_S_PLUS: 'RANK_S_PLUS',
+  BORDER_SS: 'RANK_SS',
+  BORDER_SS_PLUS: 'RANK_SS_PLUS',
+  BORDER_SSS: 'RANK_SSS',
+  BORDER_SSS_PLUS: 'RANK_SSS_PLUS',
+};
+
+/** World size, vertical offset and texture cell of one judgement sprite. */
+interface JudgeSprite {
+  w: number;
+  h: number;
+  offsetY: number;
+  u0: number;
+  v0: number;
+  u1: number;
+  v1: number;
+}
+
+function judgeSprite(
+  w: number, h: number, offsetY: number, u0: number, u1: number, v0: number, v1: number,
+): JudgeSprite {
+  return { w, h, offsetY, u0, v0, u1, v1 };
+}
+
+const JUDGE_TEXT_FRAMES = 25;
+const AIR_TEXT_FRAMES = 30;
+
+/** Height of a ground judgement text, `CHU_EF_Tap_text`. */
+function judgeTextY(age: number): number {
+  return 18 * Math.pow(Math.min(1, age / 25), 0.15);
+}
+
+function judgeTextAlpha(age: number): number {
+  if (age < 3) return (age / 3) * (129 / 255);
+  if (age < 20) return 129 / 255 + ((age - 3) / 17) * (126 / 255);
+  return Math.max(0, (25 - age) / 5);
+}
+
+/** Height of an Air judgement text, `CHU_EF_Tap_textAirAction`. */
+function airTextY(age: number): number {
+  return 7 + 6 * Math.pow(Math.min(1, age / 8), 0.4) + 6 * Math.pow(Math.min(1, Math.max(0, age - 8) / 10), 0.4);
+}
+
+function airTextAlpha(age: number): number {
+  return Math.max(0, Math.min(1, age / 3, (AIR_TEXT_FRAMES - age) / 3));
+}
+
+/** Whether an Air Action judgement ends its Air Hold / Air Slide. */
+export function isLastAirAction(ev: JudgeEvent, note: NoteData | undefined): boolean {
+  if (note?.airEndMsec === undefined) return true;
+  return ev.frame - ev.deltaFrame >= (note.airEndMsec * 60) / 1000 - 1;
+}
+
+/** Depth offset of a judgement text by note type, added to the Judge Position option. */
+function judgeTextZ(ev: JudgeEvent, note: NoteData | undefined): number {
+  switch (ev.category) {
+    case 'AIR':
+      return note && note.airType >= 5 ? -40 : -30;
+    case 'AIR_HOLD_TICK':
+    case 'AIR_SLIDE_TICK':
+    case 'MINE':
+      return -40;
+    case 'AIR_ACTION':
+      return isLastAirAction(ev, note) ? 0 : -40;
+    default:
+      return 0;
+  }
+}
+
+/** Cells of `chu_ef_textset`, keyed by judgement text ('' = hidden) and FAST / LATE side. */
+const JUDGE_SPRITES: Readonly<Record<JudgePopupDecision['mainKey'], Partial<Record<JudgePopupDecision['subKey'], JudgeSprite>>>> = {
+  CRITICAL: {
+    '': judgeSprite(12, 3.537, 0.06, 0.477, 1, 0.111, 0.266),
+    LATE: judgeSprite(12, 4.612, -0.49, 0.477, 1, 0.598, 0.799),
+    FAST: judgeSprite(12, 4.612, -0.49, 0.477, 1, 0.799, 1),
+  },
+  JUSTICE: {
+    '': judgeSprite(12, 2.552, 0.52, 0.477, 1, 0, 0.111),
+    LATE: judgeSprite(12, 3.806, -0.12, 0.477, 1, 0.266, 0.432),
+    FAST: judgeSprite(12, 3.806, -0.12, 0.477, 1, 0.432, 0.598),
+  },
+  ATTACK: {
+    '': judgeSprite(9, 2.102, 0.45, 0, 0.477, 0.111, 0.223),
+    LATE: judgeSprite(9, 3.135, -0.1, 0, 0.477, 0.266, 0.432),
+    FAST: judgeSprite(9, 3.135, -0.1, 0, 0.477, 0.432, 0.598),
+  },
+  MISS: { '': judgeSprite(4.813, 1.781, 0.41, 0.088, 0.389, 0, 0.111) },
+  '': {
+    FAST: judgeSprite(5.46, 1.88, -1.85, 0.238, 0.477, 0.596, 0.68),
+    LATE: judgeSprite(5.46, 1.88, -1.85, 0, 0.238, 0.596, 0.68),
+  },
+};
+const HEAVEN_SPRITE = judgeSprite(12, 3.537, 0.06, 0, 1, 0.02, 0.96);
+const AIR_BADGES: Readonly<Record<JudgePopupDecision['mainKey'], JudgeSprite | null>> = {
+  CRITICAL: judgeSprite(12, 9, 0, 0, 0.5, 0, 0.5),
+  JUSTICE: judgeSprite(12, 9, 0, 0.5, 1, 0, 0.5),
+  ATTACK: judgeSprite(12, 9, 0, 0, 0.5, 0.5, 1),
+  MISS: judgeSprite(12, 9, 0, 0.5, 1, 0.5, 1),
+  '': null,
+};
+
 export class GlyphQuadBatcher {
   public readonly atlas: GlyphAtlasData;
   public readonly vertices: Float32Array;
@@ -322,7 +440,7 @@ export class GlyphQuadBatcher {
   private seenTickCursor = 0;
   private lastIngestMs = -1e9;
 
-  constructor(atlas: GlyphAtlasData, maxQuads = 512, maxPopups = 32) {
+  constructor(atlas: GlyphAtlasData, maxQuads = 512, maxPopups = 24) {
     this.atlas = atlas;
     this.maxQuads = maxQuads;
     this.vertices = new Float32Array(maxQuads * 4 * GLYPH_VERTEX_FLOATS);
@@ -339,6 +457,7 @@ export class GlyphQuadBatcher {
         timingSide: 'NONE',
         tickId: -1,
         isSubTick: false,
+        category: 'TAP',
       });
     }
   }
@@ -368,9 +487,16 @@ export class GlyphQuadBatcher {
 
   /**
    * Ingests new JudgeEvents into the zero-GC ring buffer of 3D world-Z popups,
-   * deduplicating by tickId and superseding overlapping popups within the same 2-lane neighborhood.
+   * deduplicating by tickId. Every judgement, ticks included, starts its own text; the oldest of
+   * the 24 makes room.
    */
-  ingestJudges(recentJudges: readonly JudgeEvent[], curMs: number, options: PlayOptions): void {
+  ingestJudges(
+    recentJudges: readonly JudgeEvent[],
+    curMs: number,
+    options: PlayOptions,
+    notes?: readonly NoteData[],
+    delayFrames = 0,
+  ): void {
     if (curMs < this.lastIngestMs - 100) {
       this.clearPopups();
     }
@@ -387,46 +513,18 @@ export class GlyphQuadBatcher {
       this.seenTickCursor = (this.seenTickCursor + 1) & (SEEN_TICK_RING_SIZE - 1);
 
       const newWorldX = SPACE.FIELD_X_MIN + (ev.lane + ev.width * 0.5) * SPACE.LANE_WIDTH;
-      const isSub = isSubTickCategory(ev.category);
-
-      // Deduplicate/supersede within same 2-lane neighborhood so popups never stack into unreadable text
-      let targetSlot: ActiveJudgePopup | null = null;
-      let skipSub = false;
-      for (let j = 0; j < this.popups.length; j++) {
-        const p = this.popups[j];
-        if (!p.active) continue;
-        const pLife = p.isSubTick ? 180 : 300;
-        if (curMs - p.startMs > pLife) {
-          p.active = false;
-          continue;
-        }
-        if (Math.abs(p.worldX - newWorldX) <= POPUP_NEIGHBORHOOD_WORLD_X) {
-          if (isSub && !p.isSubTick && curMs - p.startMs < 140) {
-            skipSub = true;
-            break;
-          }
-          if (!targetSlot) {
-            targetSlot = p;
-          } else {
-            p.active = false;
-          }
-        }
-      }
-      if (skipSub) continue;
-
-      if (!targetSlot) {
-        targetSlot = this.popups[this.popupCursor];
-        this.popupCursor = (this.popupCursor + 1) % this.popups.length;
-      }
+      const targetSlot = this.popups[this.popupCursor];
+      this.popupCursor = (this.popupCursor + 1) % this.popups.length;
 
       targetSlot.active = true;
-      targetSlot.startMs = curMs;
+      targetSlot.startMs = curMs + (delayFrames * 1000) / 60;
       targetSlot.worldX = newWorldX;
-      targetSlot.worldZ = worldZ;
+      targetSlot.worldZ = worldZ + judgeTextZ(ev, notes?.[ev.noteId]);
       targetSlot.grade = ev.grade;
       targetSlot.timingSide = ev.timingSide;
       targetSlot.tickId = ev.tickId;
-      targetSlot.isSubTick = isSub;
+      targetSlot.isSubTick = isSubTickCategory(ev.category);
+      targetSlot.category = ev.category;
     }
   }
 
@@ -668,7 +766,8 @@ export class GlyphQuadBatcher {
       if (!p.active) continue;
       const lifetimeMs = p.isSubTick ? 180.0 : 300.0;
       const age = curMs - p.startMs;
-      if (age < 0 || age > lifetimeMs) {
+      if (age < 0) continue;
+      if (age > lifetimeMs) {
         p.active = false;
         continue;
       }
@@ -723,6 +822,298 @@ export class GlyphQuadBatcher {
         const w = h * (uv ? uv.aspect : 2.3);
         this.emitVerticalGlyph(dec.subKey, p.worldX, liftY + mainH * 0.78, cz, w, h, r, g, b, alpha);
       }
+    }
+  }
+
+  /**
+   * Emits a flat track-lying quad sampling an explicit UV rect from `texArcadeGlyphs`.
+   */
+  private emitTrackUvRect(
+    u0: number,
+    v0: number,
+    u1: number,
+    v1: number,
+    cx: number,
+    y: number,
+    cz: number,
+    w: number,
+    d: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+  ): void {
+    if (this.quadCount >= this.maxQuads) return;
+
+    const hw = w * 0.5;
+    const hd = d * 0.5;
+    const base = this.vertexCount;
+    let vo = base * GLYPH_VERTEX_FLOATS;
+    const buf = this.vertices;
+
+    buf[vo++] = cx - hw; buf[vo++] = y; buf[vo++] = cz - hd;
+    buf[vo++] = u0;      buf[vo++] = v0;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    buf[vo++] = cx + hw; buf[vo++] = y; buf[vo++] = cz - hd;
+    buf[vo++] = u1;      buf[vo++] = v0;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    buf[vo++] = cx - hw; buf[vo++] = y; buf[vo++] = cz + hd;
+    buf[vo++] = u0;      buf[vo++] = v1;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    buf[vo++] = cx + hw; buf[vo++] = y; buf[vo++] = cz + hd;
+    buf[vo++] = u1;      buf[vo++] = v1;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    let io = this.indexCount;
+    const idx = this.indices;
+    idx[io++] = base;
+    idx[io++] = base + 2;
+    idx[io++] = base + 1;
+    idx[io++] = base + 1;
+    idx[io++] = base + 2;
+    idx[io++] = base + 3;
+
+    this.vertexCount = base + 4;
+    this.indexCount = io;
+    this.quadCount++;
+  }
+
+  /**
+   * Emits a vertical billboard quad sampling an explicit UV rect from `texArcadeGlyphs`.
+   */
+  private emitVerticalUvRect(
+    u0: number,
+    v0: number,
+    u1: number,
+    v1: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    w: number,
+    h: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+  ): void {
+    if (this.quadCount >= this.maxQuads) return;
+
+    const hw = w * 0.5;
+    const hh = h * 0.5;
+    const base = this.vertexCount;
+    let vo = base * GLYPH_VERTEX_FLOATS;
+    const buf = this.vertices;
+
+    buf[vo++] = cx - hw; buf[vo++] = cy + hh; buf[vo++] = cz;
+    buf[vo++] = u0;      buf[vo++] = v0;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    buf[vo++] = cx + hw; buf[vo++] = cy + hh; buf[vo++] = cz;
+    buf[vo++] = u1;      buf[vo++] = v0;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    buf[vo++] = cx - hw; buf[vo++] = cy - hh; buf[vo++] = cz;
+    buf[vo++] = u0;      buf[vo++] = v1;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    buf[vo++] = cx + hw; buf[vo++] = cy - hh; buf[vo++] = cz;
+    buf[vo++] = u1;      buf[vo++] = v1;
+    buf[vo++] = r; buf[vo++] = g; buf[vo++] = b; buf[vo++] = a;
+
+    let io = this.indexCount;
+    const idx = this.indices;
+    idx[io++] = base;
+    idx[io++] = base + 2;
+    idx[io++] = base + 1;
+    idx[io++] = base + 1;
+    idx[io++] = base + 2;
+    idx[io++] = base + 3;
+
+    this.vertexCount = base + 4;
+    this.indexCount = io;
+    this.quadCount++;
+  }
+
+  /** Splits a value into `digitBuf`, ones digit first, and returns the digit count. */
+  private splitDigits(value: number, minDigits: number): number {
+    let v = Math.abs(Math.round(value));
+    let count = 0;
+    do {
+      this.digitBuf[count++] = v % 10;
+      v = Math.floor(v / 10);
+    } while ((v > 0 || count < minDigits) && count < 12);
+    return count;
+  }
+
+  private emitTrackSprite(
+    rect: ArcadeGlyphSubRect | undefined,
+    cx: number,
+    cz: number,
+    w: number,
+    d: number,
+  ): void {
+    if (rect) this.emitTrackUvRect(rect.u0, rect.v0, rect.u1, rect.v1, cx, FIELD_INFO_Y, cz, w, d, 1, 1, 1, 1);
+  }
+
+  private emitTrackDigit(strip: ArcadeGlyphEntry, digit: number, cx: number, cz: number, w: number, d: number): void {
+    const slot = (strip.u1 - strip.u0) * 0.1;
+    const u0 = strip.u0 + digit * slot;
+    this.emitTrackUvRect(u0, strip.v0, u0 + slot, strip.v1, cx, FIELD_INFO_Y, cz, w, d, 1, 1, 1, 1);
+  }
+
+  /** Small number row shared by the SCORE, RANK border and FAST / LATE read-outs. */
+  private emitTrackNumberRow(
+    strip: ArcadeGlyphEntry,
+    comma: ArcadeGlyphSubRect | undefined,
+    value: number,
+    minDigits: number,
+    cx: number,
+  ): void {
+    const count = this.splitDigits(value, minDigits);
+    const onesX = cx + (NUMBER_ROW_STEP * (count - 1)) / 2;
+    for (let i = 0; i < count; i++) {
+      const x = onesX - i * NUMBER_ROW_STEP;
+      this.emitTrackDigit(strip, this.digitBuf[i], x, NUMBER_ROW_Z, 9, 13);
+      if (i > 0 && i % 3 === 0) this.emitTrackSprite(comma, x + NUMBER_ROW_STEP / 2, NUMBER_ROW_Z + 6.5, 2, 4);
+    }
+  }
+
+  /**
+   * Emits the on-track read-out with the layout of the original `chu_count_*` effects: label and
+   * digits lie flat on the lane, untinted; the combo digits bounce for 12 frames on every change
+   * with the peak offset and scale of `chu_mark_number_countup_v10.uvc`.
+   */
+  emitArcadeFieldInfo(
+    pack: GameAssetPack,
+    mode: FieldInfoMode,
+    snapshot: SimulationSnapshot,
+    curFrame: number,
+    comboChangedFrame: number,
+  ): void {
+    if (mode === 'OFF') return;
+    const glyphs = pack.arcadeGlyphs.glyphs;
+    const { combo_digits: comboDigits, white_digits: white, red_digits: red, comma } = glyphs;
+
+    if (mode === 'COMBO') {
+      if (snapshot.combo <= 0) return;
+      this.emitTrackSprite(glyphs.combo_text, 0, FIELD_LABEL_Z, 37, 17);
+      const count = this.splitDigits(snapshot.combo, 1);
+      const layout = Math.min(count, COMBO_ONES_X.length) - 1;
+      const t = Math.max(0, Math.min(1, (curFrame - comboChangedFrame) / 12));
+      const rise = 1 - Math.abs(2 * t - 1);
+      const bounce = rise * rise * (3 - 2 * rise);
+      for (let i = 0; i < count; i++) {
+        this.emitTrackDigit(
+          comboDigits,
+          this.digitBuf[i],
+          COMBO_ONES_X[layout] - i * COMBO_STEP[layout],
+          COMBO_DIGIT_Z - 4 * bounce,
+          20 * (1 + 0.1 * bounce),
+          23 * (1 + 0.15 * bounce),
+        );
+      }
+      return;
+    }
+
+    if (mode === 'SCORE') {
+      this.emitTrackSprite(glyphs.score_text, 0, FIELD_LABEL_Z, 37, 17);
+      this.emitTrackNumberRow(white, comma, snapshot.score, 7, 0);
+      return;
+    }
+
+    if (mode === 'SCORE_MINUS') {
+      const diff = snapshot.ceilingScore - snapshot.maxScore;
+      this.emitTrackSprite(glyphs.score_text, 0, FIELD_LABEL_Z, 37, 17);
+      this.emitTrackNumberRow(diff < 0 ? red : white, comma, diff, 1, 0);
+      return;
+    }
+
+    if (mode === 'FAST_LATE') {
+      const judgeSub = glyphs.judge_textset?.subRects;
+      this.emitTrackSprite(judgeSub?.FAST, -16, FIELD_LABEL_Z, 18, 17);
+      this.emitTrackSprite(judgeSub?.LATE, 16, FIELD_LABEL_Z, 18, 17);
+      this.emitTrackNumberRow(white, undefined, snapshot.counts.fast, 1, -16);
+      this.emitTrackNumberRow(red, undefined, snapshot.counts.late, 1, 16);
+      return;
+    }
+
+    const border = BORDER_TARGETS[mode];
+    if (border) {
+      const margin = snapshot.ceilingScore - border.score;
+      const label = glyphs.border_labels?.subRects?.[BORDER_LABEL_KEYS[mode]];
+      this.emitTrackSprite(label, 0, FIELD_LABEL_Z, 24, 17);
+      this.emitTrackNumberRow(margin >= 0 ? white : red, comma, margin, 1, 0);
+    }
+  }
+
+  private emitJudgeSprite(
+    sheet: ArcadeGlyphSubRect,
+    sprite: JudgeSprite,
+    scale: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    alpha: number,
+  ): void {
+    const du = sheet.u1 - sheet.u0;
+    const dv = sheet.v1 - sheet.v0;
+    this.emitVerticalUvRect(
+      sheet.u0 + sprite.u0 * du,
+      sheet.v0 + sprite.v0 * dv,
+      sheet.u0 + sprite.u1 * du,
+      sheet.v0 + sprite.v1 * dv,
+      cx,
+      cy + sprite.offsetY * scale,
+      cz,
+      sprite.w * scale,
+      sprite.h * scale,
+      1, 1, 1, alpha,
+    );
+  }
+
+  /** Emits the live judgement texts with the sprite cells and timing of `CHU_EF_Tap_text*`. */
+  emitArcadeJudgePopups(pack: GameAssetPack, curMs: number, options: PlayOptions): void {
+    const glyphs = pack.arcadeGlyphs.glyphs;
+    const sheet = glyphs.judge_textset;
+    if (!sheet) {
+      this.emitJudgePopups(curMs, options);
+      return;
+    }
+
+    for (let i = 0; i < this.popups.length; i++) {
+      const p = this.popups[i];
+      if (!p.active) continue;
+      const age = ((curMs - p.startMs) * 60) / 1000;
+      const isAir = p.category === 'AIR' || p.category === 'AIR_ACTION';
+      if (age < 0) continue;
+      if (age >= (isAir ? AIR_TEXT_FRAMES : JUDGE_TEXT_FRAMES)) {
+        p.active = false;
+        continue;
+      }
+      const dec = evaluateJudgePopupDisplay(
+        p.grade, p.timingSide, options.judgeDisplayMode, options.fastLateMode, options.judgePosIndex, this.decisionScratch,
+      );
+      if (!dec.showMain && !dec.showSub) continue;
+
+      const side = dec.showSub ? dec.subKey : '';
+      const alpha = isAir ? airTextAlpha(age) : judgeTextAlpha(age);
+      const y = isAir ? airTextY(age) : judgeTextY(age);
+      const scale = isAir ? 0.8 : 1;
+
+      if (isAir) {
+        const badge = dec.showMain ? AIR_BADGES[dec.mainKey] : dec.subKey === 'FAST' ? AIR_BADGES.CRITICAL : AIR_BADGES.JUSTICE;
+        const badgeSheet = dec.showMain ? glyphs.air_action_text : glyphs.air_action_fl;
+        if (badge && badgeSheet) this.emitJudgeSprite(badgeSheet, badge, 0.9, p.worldX, y + 2.2, p.worldZ - 0.1, alpha);
+      }
+      if (dec.showMain && dec.isHeaven && options.showJusticeHeaven && glyphs.judge_heaven) {
+        this.emitJudgeSprite(glyphs.judge_heaven, HEAVEN_SPRITE, scale, p.worldX, y, p.worldZ, alpha);
+        continue;
+      }
+      const sprite = JUDGE_SPRITES[dec.showMain ? dec.mainKey : ''][side];
+      if (sprite) this.emitJudgeSprite(sheet, sprite, scale, p.worldX, y, p.worldZ, alpha);
     }
   }
 }
