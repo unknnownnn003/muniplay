@@ -34,6 +34,23 @@ export type JudgeDisplayMode = 'ALL' | 'NO_JHV' | 'ERROR_ONLY' | 'OFF';
 
 export type FastLateDisplayMode = 'OFF' | 'ALL' | 'JUSTICE_BELOW' | 'ATTACK_BELOW';
 
+export type JudgeTierDetail = 'JUDGE' | 'ALL' | 'FASTLATE' | 'OFF';
+
+export interface JudgeDetailMatrix {
+  readonly jcr: JudgeTierDetail;
+  readonly jus: JudgeTierDetail;
+  readonly atk: JudgeTierDetail;
+}
+
+function isTier(value: unknown): value is JudgeTierDetail {
+  return value === 'JUDGE' || value === 'ALL' || value === 'FASTLATE' || value === 'OFF';
+}
+
+function normalizeJudgeDetail(value?: JudgeDetailMatrix): JudgeDetailMatrix | undefined {
+  if (!value || !isTier(value.jcr) || !isTier(value.jus) || !isTier(value.atk)) return undefined;
+  return Object.freeze({ jcr: value.jcr, jus: value.jus, atk: value.atk });
+}
+
 export interface PlayOptions {
   /** Note scroll speed display value (1.00..15.00 step 0.25, 16..19, or 'SONIC'). */
   speed: SpeedOption;
@@ -53,6 +70,8 @@ export interface PlayOptions {
   judgePosIndex: number;
   /** Judge timing preset (normal, lv1, lv2, lv3, air, lv2air). */
   judgePreset: JudgePresetName;
+  /** Native per-grade display. Omit or clear to use the two legacy filters below. */
+  judgeDetail?: JudgeDetailMatrix;
   /** Show FAST/LATE indicator mode. */
   fastLateMode: FastLateDisplayMode;
   /** Judge popup verbosity. */
@@ -167,6 +186,7 @@ export function normalizePlayOptions(partial?: Partial<PlayOptions>): PlayOption
     guideLineDivision,
     judgePosIndex,
     judgePreset,
+    judgeDetail: normalizeJudgeDetail(src.judgeDetail),
     fastLateMode: src.fastLateMode,
     judgeDisplayMode: src.judgeDisplayMode,
     showJusticeHeaven: Boolean(src.showJusticeHeaven),

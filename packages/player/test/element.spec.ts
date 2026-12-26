@@ -58,6 +58,22 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     expect(el.player).toBeNull();
   });
 
+  it('uses a shared BEST target before mount, after load and on removal', async () => {
+    defineMuniPlayer();
+    const el = document.createElement('muni-player') as MuniPlayerElement;
+    el.setAttribute('field-info', 'border_best');
+    el.setBestScore(975000);
+    document.body.appendChild(el);
+    expect(el.player!.getFieldInfoMode()).toBe('BORDER_BEST');
+    expect(el.player!.getPlayOptions().trackSkipBestScore).toBe(975000);
+    await el.player!.load(SAMPLE_C2S);
+    el.setAttribute('best-score', '1001234');
+    expect(el.player!.getSimulationEngine()!.getOptions().trackSkipBestScore).toBe(1001234);
+    el.removeAttribute('best-score');
+    expect(el.player!.getPlayOptions().trackSkipBestScore).toBe(0);
+    el.remove();
+  });
+
   it('observes all required HTML attributes and syncs them into PlayOptions & MuniPlayer', () => {
     defineMuniPlayer();
     expect(MUNI_PLAYER_OBSERVED_ATTRIBUTES).toEqual([
@@ -75,6 +91,7 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
       'note-thickness',
       'judge-pos',
       'field-info',
+      'best-score',
       'playback-rate',
       'controls',
       'touch-deck',

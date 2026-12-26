@@ -1653,10 +1653,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         state.snapshot,
         state.curFrame,
         this.comboChangedFrame,
+        opts.trackSkipBestScore,
       );
       drawCalls += this.drawGlyphBatch(this.fieldInfoBatcher, wallZ, wallEnabled, 1.0, this.texArcadeGlyphs);
     } else {
-      this.fieldInfoBatcher.emitFieldInfo(state.fieldInfoMode ?? 'COMBO', state.snapshot);
+      this.fieldInfoBatcher.emitFieldInfo(state.fieldInfoMode ?? 'COMBO', state.snapshot, opts.trackSkipBestScore);
       drawCalls += this.drawGlyphBatch(this.fieldInfoBatcher, wallZ, wallEnabled, 1.0, this.glyphTexture);
     }
 

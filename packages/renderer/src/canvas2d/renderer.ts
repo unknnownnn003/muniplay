@@ -19,6 +19,8 @@ import {
 import {
   BORDER_TARGETS,
   COMBO_SHOWN_FROM,
+  MINI_ROOT_Z,
+  NUMBER_ROW_Z,
   GRADE_GUILTY,
   GlyphQuadBatcher,
   createGlyphAtlas,
@@ -436,8 +438,10 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
     // Layer 14 On-Track FieldInfo (skip when occluded behind FieldWall)
     const fiMode = state.fieldInfoMode ?? 'COMBO';
-    if (fiMode !== 'OFF' && (!wallEnabled || -210 >= wallZ)) {
-      const center = this.proj(0, 0.06, -210, this.p0);
+    const best = fiMode === 'BORDER_BEST';
+    const fieldZ = best ? NUMBER_ROW_Z : -210;
+    if (fiMode !== 'OFF' && (!wallEnabled || fieldZ >= wallZ)) {
+      const center = this.proj(0, 0.06, fieldZ, this.p0);
       ctx.save();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -457,6 +461,18 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         txt = `${state.snapshot.score}`;
       } else if (fiMode === 'SCORE_MINUS') {
         txt = `${state.snapshot.ceilingScore - state.snapshot.maxScore}`;
+      } else if (best) {
+        if (state.snapshot.combo >= COMBO_SHOWN_FROM) {
+          ctx.fillStyle = fillStyle;
+          ctx.fillText(String(state.snapshot.combo), center.x, center.y);
+          drawCalls++;
+        }
+        const margin = state.snapshot.ceilingScore - (opts.trackSkipBestScore ?? 0);
+        if (margin >= 0 && (!wallEnabled || MINI_ROOT_Z >= wallZ)) {
+          this.proj(0, 0.06, MINI_ROOT_Z, center);
+          ctx.font = `800 ${Math.round(vp.height * 0.052 * 0.78)}px system-ui, sans-serif`;
+          txt = `BEST ${margin}`;
+        }
       } else if (fiMode === 'FAST_LATE') {
         txt = `F:${state.snapshot.counts.fast} L:${state.snapshot.counts.late}`;
       } else {
@@ -806,6 +822,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         opts.fastLateMode,
         opts.judgePosIndex,
         this.decisionScratch,
+        opts.judgeDetail,
       );
       const t = age / lifetimeMs;
       const alpha = t < 0.65 ? 1 : 1 - (t - 0.65) / 0.35;

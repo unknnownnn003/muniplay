@@ -46,18 +46,20 @@ export interface OptionsPanelCallbacks {
   onPreviewSe: (preset: SePresetId) => void;
 }
 
-type NoteSeKey = 'exTapSeVolume' | 'slideHoldSeVolume' | 'airSeVolume' | 'flickSeVolume';
+type NoteSeKey = 'exTapSeVolume' | 'slideHoldSeVolume' | 'airSeVolume' | 'flickSeVolume' | 'skillSeVolume';
 type NoteSeLabel =
   | 'optExTapSeLabel'
   | 'optSlideHoldSeLabel'
   | 'optAirSeLabel'
-  | 'optFlickSeLabel';
+  | 'optFlickSeLabel'
+  | 'optSkillSeLabel';
 
 const NOTE_SE_OPTIONS: ReadonlyArray<{ key: NoteSeKey; label: NoteSeLabel; testId: string }> = [
   { key: 'exTapSeVolume', label: 'optExTapSeLabel', testId: 'opt-extap-se' },
   { key: 'slideHoldSeVolume', label: 'optSlideHoldSeLabel', testId: 'opt-slidehold-se' },
   { key: 'airSeVolume', label: 'optAirSeLabel', testId: 'opt-air-se' },
   { key: 'flickSeVolume', label: 'optFlickSeLabel', testId: 'opt-flick-se' },
+  { key: 'skillSeVolume', label: 'optSkillSeLabel', testId: 'opt-skill-se' },
 ];
 
 function speedToTableIndex(speed: SpeedOption): number {
@@ -75,6 +77,7 @@ function rgbTupleCss(rgb: readonly [number, number, number]): string {
 function getTrackSkipOptions(locale: StudioLocale): ReadonlyArray<{ value: TrackSkipMode; label: string }> {
   return [
     { value: 'OFF', label: t(locale, 'trackSkipOff') },
+    { value: 'BEST', label: t(locale, 'trackSkipBest') },
     { value: 'BORDER', label: t(locale, 'trackSkipBorder') },
     { value: 'S', label: t(locale, 'trackSkipS') },
     { value: 'S+', label: t(locale, 'trackSkipSPlus') },
@@ -139,6 +142,7 @@ function getFieldInfoOptions(locale: StudioLocale): ReadonlyArray<{ value: Field
     { value: 'BORDER_SS_PLUS', label: t(locale, 'fieldInfoBorderSSPlus') },
     { value: 'BORDER_SSS', label: t(locale, 'fieldInfoBorderSSS') },
     { value: 'BORDER_SSS_PLUS', label: t(locale, 'fieldInfoBorderSSSPlus') },
+    { value: 'BORDER_BEST', label: t(locale, 'fieldInfoBest') },
     { value: 'FAST_LATE', label: t(locale, 'fieldInfoFastLate') },
   ];
 }
@@ -159,8 +163,8 @@ function getJudgeTierOptions(
   locale: StudioLocale,
 ): ReadonlyArray<{ value: JudgeTierDetail; label: string }> {
   return [
-    { value: 'ALL', label: t(locale, 'judgeTierAll') },
     { value: 'JUDGE', label: t(locale, 'judgeTierJudge') },
+    { value: 'ALL', label: t(locale, 'judgeTierAll') },
     { value: 'FASTLATE', label: t(locale, 'judgeTierFastLate') },
     { value: 'OFF', label: t(locale, 'judgeTierOff') },
   ];
@@ -734,8 +738,8 @@ export class OptionsPanel {
         min: 0,
         max: 10,
         step: 1,
-        value: s.playOptions[key],
-        defaultValue: DEFAULT_PLAY_OPTIONS[key],
+        value: s.playOptions[key] ?? 5,
+        defaultValue: DEFAULT_PLAY_OPTIONS[key] ?? 5,
         testId,
         formatValue: (v) => `${Math.round(v)}`,
         formatSub: (v) =>
@@ -936,7 +940,7 @@ export class OptionsPanel {
     this.masterSeSlider.setValue(Math.round(state.masterSeVolume * 100));
     this.guideSeSlider.setValue(o.guideSeVolume);
     this.tapSeSlider.setValue(o.tapSeVolume);
-    for (const { slider, key } of this.noteSeSliders) slider.setValue(o[key]);
+    for (const { slider, key } of this.noteSeSliders) slider.setValue(o[key] ?? 5);
     this.appendSeSelect.setValue(o.judgeAppendSe);
     this.sePresetSelect.setValue(state.sePreset);
 

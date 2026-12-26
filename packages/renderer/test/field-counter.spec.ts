@@ -33,3 +33,24 @@ it('keeps COMBO above the mini counter and hides only a negative border', () => 
   b.emitArcadeFieldInfo(pack, 'BORDER_SSS_PLUS', snap, 34, 33);
   expect(b.quadCount).toBe(2);
 });
+
+it('uses BEST row zero, current chart target and the same cutoff in both batches', () => {
+  const b = new GlyphQuadBatcher(createGlyphAtlas());
+  const snap = { combo: 0, ceilingScore: 975000 } as SimulationSnapshot;
+  b.emitArcadeFieldInfo(pack, 'BORDER_BEST', snap, 10, 10, 975000);
+  expect(b.quadCount).toBe(2);
+  expect(b.vertices[4]).toBe(0);
+  expect(b.vertices[39]).toBeCloseTo(0);
+  b.reset();
+  b.emitFieldInfo('BORDER_BEST', snap, 975000);
+  expect(b.quadCount).toBe(3);
+  b.reset();
+  b.emitFieldInfo('BORDER_BEST', snap, 975001);
+  expect(b.quadCount).toBe(0);
+  snap.combo = 5;
+  b.emitArcadeFieldInfo(pack, 'BORDER_BEST', snap, 11, 10, 975001);
+  expect(b.quadCount).toBe(2);
+  b.reset();
+  b.emitArcadeFieldInfo(pack, 'BORDER_BEST', snap, 12, 10, 974990);
+  expect(b.quadCount).toBe(5);
+});

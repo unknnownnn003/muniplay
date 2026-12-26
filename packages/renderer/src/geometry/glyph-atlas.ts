@@ -93,6 +93,7 @@ const GLYPH_SPECS: readonly GlyphSpec[] = (() => {
     { key: 'SS+', text: 'SS+', x: 320, y: 292, w: 136, h: 72, fontSize: 48, weight: '900' },
     { key: 'SSS', text: 'SSS', x: 464, y: 292, w: 148, h: 72, fontSize: 48, weight: '900' },
     { key: 'SSS+', text: 'SSS+', x: 620, y: 292, w: 176, h: 72, fontSize: 48, weight: '900' },
+    { key: 'BEST', text: 'BEST', x: 804, y: 292, w: 212, h: 72, fontSize: 48, weight: '900' },
   );
 
   // Row 4: Full arcade JUSTICE CRITICAL badge
@@ -193,6 +194,7 @@ export interface JudgePopupDecision {
 /**
  * Evaluates exact SDHD judge popup visibility & FAST/LATE suppression rules:
  * - `JHV` (grade 4) UNCONDITIONALLY suppresses FAST/LATE regardless of `fastLateMode`.
+ * - An explicit native matrix takes precedence over both legacy filters. MISS stays visible.
  * - Honors `JudgeDisplayMode` (`ALL`, `NO_JHV`, `ERROR_ONLY`, `OFF`).
  * - Honors `FastLateDisplayMode` (`OFF`, `ALL`, `JUSTICE_BELOW`, `ATTACK_BELOW`).
  * - Places popup at exact world Z `Z_JUDGE + JUDGE_POS_Z_OFFSETS[judgePosIndex]`.
@@ -211,24 +213,29 @@ export function evaluateJudgePopupDisplay(
     subKey: '',
     worldZ: SPACE.Z_JUDGE,
   },
+  detail?: PlayOptions['judgeDetail'],
 ): JudgePopupDecision {
   const zOff = JUDGE_POS_Z_OFFSETS[judgePosIndex] ?? 0;
   out.worldZ = SPACE.Z_JUDGE + zOff;
   out.isHeaven = grade === GRADE_JHV;
 
-  if (judgeDisplayMode === 'OFF') {
-    out.showMain = false;
-    out.mainKey = '';
-    out.showSub = false;
-    out.subKey = '';
-    return out;
-  }
-
-  let showMain = true;
-  if (judgeDisplayMode === 'NO_JHV' && grade === GRADE_JHV) {
-    showMain = false;
-  } else if (judgeDisplayMode === 'ERROR_ONLY' && grade >= GRADE_JCR) {
-    showMain = false;
+  let showMain: boolean;
+  let allowSide: boolean;
+  if (detail) {
+    // 0xc406a4..0xc40816. Grade 4 shares only the main-text mask with grade 3.
+    const tier = grade >= GRADE_JCR ? detail.jcr : grade === GRADE_JUSTICE ? detail.jus
+      : grade === GRADE_ATTACK ? detail.atk : 'JUDGE';
+    showMain = tier === 'JUDGE' || tier === 'ALL';
+    allowSide = tier === 'ALL' || tier === 'FASTLATE';
+  } else {
+    showMain = judgeDisplayMode !== 'OFF' &&
+      !(judgeDisplayMode === 'NO_JHV' && grade === GRADE_JHV) &&
+      !(judgeDisplayMode === 'ERROR_ONLY' && grade >= GRADE_JCR);
+    allowSide = judgeDisplayMode !== 'OFF' && (
+      fastLateMode === 'ALL' ||
+      (fastLateMode === 'JUSTICE_BELOW' && grade <= GRADE_JUSTICE) ||
+      (fastLateMode === 'ATTACK_BELOW' && grade <= GRADE_ATTACK)
+    );
   }
 
   let mainKey: JudgePopupDecision['mainKey'] = '';
@@ -239,29 +246,12 @@ export function evaluateJudgePopupDisplay(
     else mainKey = 'MISS';
   }
 
-  // CRITICAL RULE: JHV unconditionally suppresses FAST/LATE!
-  let showSub = false;
-  let subKey: JudgePopupDecision['subKey'] = '';
-  if (
-    grade !== GRADE_JHV &&
-    grade !== GRADE_GUILTY &&
-    (timingSide === 'FAST' || timingSide === 'LATE') &&
-    fastLateMode !== 'OFF'
-  ) {
-    if (
-      fastLateMode === 'ALL' ||
-      (fastLateMode === 'JUSTICE_BELOW' && grade <= GRADE_JUSTICE) ||
-      (fastLateMode === 'ATTACK_BELOW' && grade <= GRADE_ATTACK)
-    ) {
-      showSub = true;
-      subKey = timingSide;
-    }
-  }
-
+  const showSub = allowSide && grade !== GRADE_JHV && grade !== GRADE_GUILTY &&
+    (timingSide === 'FAST' || timingSide === 'LATE');
   out.showMain = showMain;
   out.mainKey = mainKey;
   out.showSub = showSub;
-  out.subKey = subKey;
+  out.subKey = showSub ? timingSide : '';
   return out;
 }
 
@@ -288,6 +278,8 @@ export function isSubTickCategory(category: JudgeEvent['category']): boolean {
 }
 
 export const BORDER_TARGETS: Readonly<Record<string, { label: string; score: number }>> = {
+  // The actual BEST target comes from the current chart's PlayOptions.
+  BORDER_BEST: { label: 'BEST', score: 0 },
   BORDER_S: { label: 'S', score: 975_000 },
   BORDER_S_PLUS: { label: 'S+', score: 990_000 },
   BORDER_SS: { label: 'SS', score: 1_000_000 },
@@ -299,14 +291,14 @@ export const BORDER_TARGETS: Readonly<Record<string, { label: string; score: num
 const SEEN_TICK_RING_SIZE = 64;
 
 /**
- * Zero-GC pre-allocated quad batcher for Layer 14 On-Track FieldInfo (11 modes)
+ * Zero-GC pre-allocated quad batcher for Layer 14 On-Track FieldInfo (11 native modes plus FAST_LATE)
  * and 3D World-Z JudgePos popups in a single batched draw call each.
  */
 const FIELD_INFO_Y = 0.01;
 const FIELD_LABEL_Z = -165.5;
 // chu_count_combo.afb, root and digit group. The 11.5-unit leaf offset scales too.
 const COMBO_BASE_Z = SPACE.Z_JUDGE - 5 - 55;
-const NUMBER_ROW_Z = -131.5;
+export const NUMBER_ROW_Z = -131.5;
 const NUMBER_ROW_STEP = 8.4;
 /** The field shows no combo below this count. */
 export const COMBO_SHOWN_FROM = 5;
@@ -316,7 +308,7 @@ const COMBO_STEP = [18, 18, 17, 16, 15];
 
 // chu_count_border_s.afb, two nodes labelled 900. Tracks 402 and 100.
 const BORDER_ROWS: Readonly<Record<string, number>> = {
-  BORDER_S: 1, BORDER_S_PLUS: 4, BORDER_SS: 2, BORDER_SS_PLUS: 5, BORDER_SSS: 3, BORDER_SSS_PLUS: 6,
+  BORDER_BEST: 0, BORDER_S: 1, BORDER_S_PLUS: 4, BORDER_SS: 2, BORDER_SS_PLUS: 5, BORDER_SSS: 3, BORDER_SSS_PLUS: 6,
 };
 const BORDER_ROW_X = [-2.3, 0.2, 1.6, 3.4, 1.8, 3.2, 5.2];
 const BORDER_LABEL_X = [-0.02, 0.32, 0.31, 0.30, 0.32, 0.30, 0.31];
@@ -325,7 +317,7 @@ const BORDER_V1 = [0.13281, 0.27344, 0.411016, 0.55078, 0.69141, 0.83203, 0.9687
 // Mini counter node 100, children 201..207 and punctuation 208..209.
 const MINI_ONES_X = [0, 4.2, 8.4, 12.6, 16.8, 21.5, 26.2];
 const MINI_DIGIT_X = [0, -8.4, -16.8, -26.2, -34.6, -43, -52.4];
-const MINI_ROOT_Z = SPACE.Z_JUDGE - 128.5;
+export const MINI_ROOT_Z = SPACE.Z_JUDGE - 128.5;
 
 /** World size, vertical offset and texture cell of one judgement sprite. */
 interface JudgeSprite {
@@ -719,7 +711,7 @@ export class GlyphQuadBatcher {
   /**
    * Emits Layer 14 On-Track `FieldInfo` for all 11 modes into this batcher (1 draw call!).
    */
-  emitFieldInfo(mode: FieldInfoMode, snapshot: SimulationSnapshot): void {
+  emitFieldInfo(mode: FieldInfoMode, snapshot: SimulationSnapshot, bestScore = 0): void {
     if (mode === 'OFF') return;
 
     const y = 0.06;
@@ -760,7 +752,7 @@ export class GlyphQuadBatcher {
 
     const border = BORDER_TARGETS[mode];
     if (border) {
-      const margin = snapshot.ceilingScore - border.score;
+      const margin = snapshot.ceilingScore - (mode === 'BORDER_BEST' ? bestScore : border.score);
       if (margin < 0) return;
       const row = BORDER_ROWS[mode];
       const x = 0.35 - 20.5 + 23.5 * BORDER_LABEL_X[row];
@@ -794,6 +786,7 @@ export class GlyphQuadBatcher {
         options.fastLateMode,
         options.judgePosIndex,
         this.decisionScratch,
+        options.judgeDetail,
       );
 
       const t = age / lifetimeMs;
@@ -1056,6 +1049,7 @@ export class GlyphQuadBatcher {
     snapshot: SimulationSnapshot,
     curFrame: number,
     comboChangedFrame: number,
+    bestScore = 0,
   ): void {
     if (mode === 'OFF') return;
     const glyphs = pack.arcadeGlyphs.glyphs;
@@ -1096,7 +1090,7 @@ export class GlyphQuadBatcher {
 
     const border = BORDER_TARGETS[mode];
     if (border) {
-      const margin = snapshot.ceilingScore - border.score;
+      const margin = snapshot.ceilingScore - (mode === 'BORDER_BEST' ? bestScore : border.score);
       if (margin >= 0) this.emitMiniCounter(glyphs, mode, margin, curFrame);
     }
   }
@@ -1147,6 +1141,7 @@ export class GlyphQuadBatcher {
       }
       const dec = evaluateJudgePopupDisplay(
         p.grade, p.timingSide, options.judgeDisplayMode, options.fastLateMode, options.judgePosIndex, this.decisionScratch,
+        options.judgeDetail,
       );
       if (!dec.showMain && !dec.showSub) continue;
 

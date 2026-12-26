@@ -80,6 +80,7 @@ export interface I18nDictionary {
   readonly optTrackSkipLabel: string;
   readonly optTrackSkipDesc: string;
   readonly trackSkipOff: string;
+  readonly trackSkipBest: string;
   readonly trackSkipBorder: string;
   readonly trackSkipS: string;
   readonly trackSkipSPlus: string;
@@ -186,6 +187,7 @@ export interface I18nDictionary {
   readonly fieldInfoBorderSSPlus: string;
   readonly fieldInfoBorderSSS: string;
   readonly fieldInfoBorderSSSPlus: string;
+  readonly fieldInfoBest: string;
   readonly fieldInfoFastLate: string;
 
   // Options Drawer — Section 5: Audio & SE
@@ -199,6 +201,7 @@ export interface I18nDictionary {
   readonly optSlideHoldSeLabel: string;
   readonly optAirSeLabel: string;
   readonly optFlickSeLabel: string;
+  readonly optSkillSeLabel: string;
   readonly optGainSuffix: string;
   readonly optAppendSeLabel: string;
   readonly appendSeOff: string;
@@ -389,6 +392,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optTrackSkipLabel: '提前跳过 (Track Skip)',
   optTrackSkipDesc: '当理论最高分低于目标线时立即结束',
   trackSkipOff: '关闭 (OFF)',
+  trackSkipBest: '本谱本地最佳 (BEST)',
   trackSkipBorder: '通关线 Clear Border (70%)',
   trackSkipS: 'Rank S (975,000)',
   trackSkipSPlus: 'Rank S+ (990,000)',
@@ -475,26 +479,27 @@ export const ZH_CN_DICT: I18nDictionary = {
   judgePos2: '上',
   judgePos3: '天',
   optJudgeDetailLabel: '判定详情矩阵（JCR / JUS / ATK）',
-  judgeTierAll: '全部',
+  judgeTierAll: '两者',
   judgeTierJudge: '仅判定',
   judgeTierFastLate: '仅快慢',
   judgeTierOff: '关闭',
   jhvRuleLead: 'JHV (±1.0f) 规则：',
-  jhvRuleBody: 'Justice Heaven 内部精准判定无条件隐藏 FAST/LATE 提示，与实机 SDHD 行为一致。',
+  jhvRuleBody: 'JHV 与 JCR 共用主字开关，JHV 永不显示快慢。三类判定分别设置，MISS 始终显示。',
   optShowJhvLabel: '区分 Justice Heaven (JHV)',
   optShowJhvDesc: '将 ±1.0f 的 JHV 与 ±2.0f 的 JCR 分色显示',
   optFieldInfoLabel: '轨道中央信息 (Layer 14)',
-  optFieldInfoDesc: '轨道正中水印信息显示内容',
+  optFieldInfoDesc: 'BEST 使用本机该谱面的常速完整手动成绩，缺记录时目标为 0',
   fieldInfoOff: '关闭 (OFF)',
   fieldInfoCombo: '连击数 (Combo)',
   fieldInfoScore: '当前分数 (Score +)',
-  fieldInfoScoreMinus: '理论扣分 (Score -)',
+  fieldInfoScoreMinus: '剩余理论分 (Score -)',
   fieldInfoBorderS: 'S 线余量 (975k)',
   fieldInfoBorderSPlus: 'S+ 线余量 (990k)',
   fieldInfoBorderSS: 'SS 线余量 (1,000k)',
   fieldInfoBorderSSPlus: 'SS+ 线余量 (1,005k)',
   fieldInfoBorderSSS: 'SSS 线余量 (1,007.5k)',
   fieldInfoBorderSSSPlus: 'SSS+ 线余量 (1,009k)',
+  fieldInfoBest: '本谱本地最佳余量 (BORDER BEST)',
   fieldInfoFastLate: 'FAST / LATE 计数',
 
   // Options Drawer — Section 5: Audio & SE
@@ -508,6 +513,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optSlideHoldSeLabel: 'SLIDE / HOLD 音量 (Slide/Hold SE)',
   optAirSeLabel: 'AIR 音量 (Air SE)',
   optFlickSeLabel: 'FLICK 音量 (Flick SE)',
+  optSkillSeLabel: '技能发动与追加判定音量',
   optGainSuffix: '增益',
   optAppendSeLabel: '判定附加音效',
   appendSeOff: '关闭 (OFF)',
@@ -698,6 +704,7 @@ export const EN_DICT: I18nDictionary = {
   optTrackSkipLabel: 'Track Skip',
   optTrackSkipDesc: 'Triggers when ceiling score cannot reach target',
   trackSkipOff: 'OFF',
+  trackSkipBest: 'BEST · local chart record',
   trackSkipBorder: 'Clear Border (70%)',
   trackSkipS: 'Rank S (975,000)',
   trackSkipSPlus: 'Rank S+ (990,000)',
@@ -784,26 +791,27 @@ export const EN_DICT: I18nDictionary = {
   judgePos2: 'High',
   judgePos3: 'Sky',
   optJudgeDetailLabel: 'Judge Detail Matrix (JCR / JUS / ATK)',
-  judgeTierAll: 'All',
+  judgeTierAll: 'Both',
   judgeTierJudge: 'Judge',
   judgeTierFastLate: 'F/L',
   judgeTierOff: 'OFF',
   jhvRuleLead: 'JHV (±1.0f) Rule:',
-  jhvRuleBody: 'Justice Heaven unconditionally suppresses FAST/LATE indicators, matching cabinet SDHD behavior.',
+  jhvRuleBody: 'JHV uses the JCR label setting and never shows FAST/LATE. Each grade is independent. MISS stays visible.',
   optShowJhvLabel: 'Distinguish Justice Heaven (JHV)',
   optShowJhvDesc: 'Highlight ±1.0f JHV separately from ±2.0f JCR',
   optFieldInfoLabel: 'Field Info (Layer 14)',
-  optFieldInfoDesc: 'On-track center watermark display',
+  optFieldInfoDesc: 'BEST uses full-speed manual runs saved on this device for this chart. The initial target is 0.',
   fieldInfoOff: 'OFF',
   fieldInfoCombo: 'Combo',
   fieldInfoScore: 'Score (+)',
-  fieldInfoScoreMinus: 'Score Minus (-)',
+  fieldInfoScoreMinus: 'Score Minus (ceiling)',
   fieldInfoBorderS: 'Border S (975k)',
   fieldInfoBorderSPlus: 'Border S+ (990k)',
   fieldInfoBorderSS: 'Border SS (1,000k)',
   fieldInfoBorderSSPlus: 'Border SS+ (1,005k)',
   fieldInfoBorderSSS: 'Border SSS (1,007.5k)',
   fieldInfoBorderSSSPlus: 'Border SSS+ (1,009k)',
+  fieldInfoBest: 'BORDER BEST · local margin',
   fieldInfoFastLate: 'FAST / LATE Count',
 
   // Options Drawer — Section 5: Audio & SE
@@ -817,6 +825,7 @@ export const EN_DICT: I18nDictionary = {
   optSlideHoldSeLabel: 'Slide / Hold SE',
   optAirSeLabel: 'Air SE',
   optFlickSeLabel: 'Flick SE',
+  optSkillSeLabel: 'Skill and extra judgement SE',
   optGainSuffix: 'gain',
   optAppendSeLabel: 'Judge Append SE',
   appendSeOff: 'OFF',

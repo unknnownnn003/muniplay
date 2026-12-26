@@ -110,8 +110,8 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
 - **Offset B (`JudgeTimingOffset`)**: `-2.0..+2.0` frames (step `0.1f`); adds `+OffsetB` to judgement window bounds & center without moving visuals.
 - **Judge Preset**: `Normal`, `Lv1`, `Lv2`, `Lv3`, `Air`, `Lv2Air` (from official `iniFile000000..000004` tables).
 - **Field Wall / Field Color / Guide Line / Note Thickness**: 17 world-Z shutter steps (`-460.0..-55.2`), 6 linear deck brightness tints (`100%..0%`), `OFF/2/4/8/16` lane dividers, `0.50x..1.50x` Z-depth scaling (inferred runtime mesh scaling from `PlayOptionNotesThicknessTableRecord`).
-- **Judge Pos & Judge Detail** use world-Z offsets 0, -40, -80 and -100. The three grade options independently select judgement, both, timing only or off (0xc406a4–0xc40816). The SDK's global filters express a subset.
-- **Field Info** IDs 0–10 in `PlayOptionFieldInfoTableRecord.bin` are OFF, COMBO, SCORE, SCORE MINUS, six rank borders and BORDER BEST. FAST_LATE is an SDK extension. The last native mode needs a personal best.
+- **Judge Pos & Judge Detail** use world-Z offsets 0, -40, -80 and -100. The three grade options independently select judgement, both, timing only or off (0xc406a4–0xc40816). The three fields of `PlayOptions.judgeDetail` (jcr, jus, atk) use JUDGE, ALL, FASTLATE and OFF in table order. The tables default to JUDGE. Grade 4 uses jcr for its main text and has no timing label. MISS remains visible. With no matrix the SDK keeps both legacy filters and their existing defaults.
+- **Field Info** IDs 0–10 in `PlayOptionFieldInfoTableRecord.bin` are OFF, COMBO, SCORE, SCORE MINUS, six rank borders and BORDER BEST. FAST_LATE is an SDK extension. BORDER_BEST selects label row 0 (0xd6abe0) and subtracts the same chart record as TRACK SKIP (`trackSkipBestScore`) from the ceiling. Zero is visible and negative margins disappear. Supply a new target with `setBestScore` or the element's `best-score` when changing charts. Studio stores records locally per difficulty after complete manual runs at normal speed without skips, skill death, seeking or loops.
 
 ---
 

@@ -48,6 +48,7 @@ export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
   'note-thickness',
   'judge-pos',
   'field-info',
+  'best-score',
   'playback-rate',
   'controls',
   'touch-deck',
@@ -68,6 +69,7 @@ const VALID_FIELD_INFO = new Set<FieldInfoMode>([
   'BORDER_SS_PLUS',
   'BORDER_SSS',
   'BORDER_SSS_PLUS',
+  'BORDER_BEST',
   'FAST_LATE',
 ]);
 
@@ -290,6 +292,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private currentLocale: PlayerLocale = 'en';
   private pendingAssetPack: GameAssetPack | null = null;
   private pendingFieldInfo?: FieldInfoMode;
+  private pendingBestScore?: number;
   private pendingArcadeHudVisible?: boolean;
   private pendingHudSongInfo?: Partial<ArcadeHudSongInfo>;
   private pendingHudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
@@ -502,6 +505,10 @@ export class MuniPlayerElement extends BaseHTMLElement {
     newValue: string | null,
   ): void {
     if (oldValue === newValue) return;
+    if (name === 'best-score') {
+      this.setBestScore(parseNumberAttr(newValue) ?? 0);
+      return;
+    }
     if (name === 'field-info') {
       const mode = (newValue ?? 'COMBO').trim().toUpperCase() as FieldInfoMode;
       if (VALID_FIELD_INFO.has(mode)) this.setFieldInfoMode(mode);
@@ -635,6 +642,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.playerInstance?.setStagePalette(id);
   }
 
+  setBestScore(score: number): void {
+    this.pendingBestScore = score;
+    this.playerInstance?.setBestScore(score);
+  }
+
   setFieldInfoMode(mode: FieldInfoMode): void {
     this.pendingFieldInfo = mode;
     this.playerInstance?.setFieldInfoMode(mode);
@@ -732,6 +744,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   private buildInitialOptions(): MuniPlayerOptions {
     const playOptions: Partial<PlayOptions> = {};
+    if (this.pendingBestScore !== undefined) playOptions.trackSkipBestScore = this.pendingBestScore;
     const speed = parseSpeedAttr(this.getAttribute('speed'));
     if (speed !== undefined) playOptions.speed = speed;
     if (this.hasAttribute('mirror')) {

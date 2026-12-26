@@ -694,6 +694,7 @@ export type FieldInfoMode =
   | 'BORDER_SS_PLUS'
   | 'BORDER_SSS'
   | 'BORDER_SSS_PLUS'
+  | 'BORDER_BEST'
   | 'FAST_LATE';
 
 export interface FieldRendererOptions {

@@ -146,6 +146,8 @@ export interface MuniPlayerEventMap {
   pause: { curMs: number };
   stop: undefined;
   seek: { curMs: number };
+  /** Manual stepping, or enabling a loop or nonstandard rate during a run. */
+  practice: undefined;
   ended: { snapshot: SimulationSnapshot };
   judge: JudgeHistoryEntry;
   snapshot: SimulationSnapshot;
@@ -734,6 +736,9 @@ export class MuniPlayer {
   setPlaybackRate(rate: number): void {
     this.assertNotDestroyed();
     this.audio.setPlaybackRate(rate);
+    if (this.audio.getPlaybackRate() !== 1 && (this.state === 'playing' || this.state === 'paused')) {
+      this.emit('practice', undefined);
+    }
   }
 
   setPitchMode(mode: PitchMode): void {
@@ -744,6 +749,9 @@ export class MuniPlayer {
   setLoopRange(startMs: number | null, endMs: number | null): void {
     this.assertNotDestroyed();
     this.audio.setLoopRange(startMs, endMs);
+    if (this.audio.getLoopRange() && (this.state === 'playing' || this.state === 'paused')) {
+      this.emit('practice', undefined);
+    }
   }
 
   setStagePalette(id: number): void {
@@ -753,6 +761,11 @@ export class MuniPlayer {
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  /** Supply the current chart and difficulty's record for BORDER BEST and TRACK SKIP. */
+  setBestScore(score: number): void {
+    this.setPlayOptions({ trackSkipBestScore: score });
   }
 
   setFieldInfoMode(mode: FieldInfoMode): void {
@@ -984,6 +997,7 @@ export class MuniPlayer {
   stepFrame(curFrame: number, input?: FrameInputEvent, render = true): StepResult | null {
     this.assertNotDestroyed();
     if (!this.sim) return null;
+    this.emit('practice', undefined);
     const res = this.sim.step(curFrame, input);
     this.lastSteppedFrame = curFrame;
     this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);

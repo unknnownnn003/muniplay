@@ -60,6 +60,7 @@ import {
   mapSkillHudIcon,
   mapTrophyRarity,
 } from './catalog.js';
+import { BestScores, localChartKey } from './best-scores.js';
 import { AnalyticsPanel } from './panels/analytics-panel.js';
 import { BottomDock } from './panels/bottom-dock.js';
 import { ControllerPanel } from './panels/controller-panel.js';
@@ -428,6 +429,7 @@ function bootstrapStudio(): void {
       });
       appliedStageId = res.stageId;
       const diff = res.difficulty;
+      best.select(res.chart, `official.${song.musicId}.${diff.id}`);
       const levelDisplay = formatOfficialLevel(diff.level, diff.levelDecimal);
       store.setActiveChart({
         id: `${song.musicId}_${diff.id}`,
@@ -584,6 +586,7 @@ function bootstrapStudio(): void {
       bgm,
     );
 
+    best.select(chart, `demo.${demo.id}.${actualFormat}.${demo.difficulty}`);
     const activeStageId =
       store.getState().stageIdOverride !== 'auto'
         ? store.getState().stageIdOverride
@@ -655,6 +658,7 @@ function bootstrapStudio(): void {
       );
       const bpm0 = chart.bpmTable[0]?.bpm ?? chart.header.bpmDef[0] ?? 120;
       const diff = metaOverride?.difficulty ?? chart.header.difficulty ?? 3;
+      best.select(chart, localChartKey(text, format, diff));
       const title =
         metaOverride?.title ?? chart.header.title ?? filename.replace(/\.(c2s|sus|ugc)$/i, '');
       const artist =
@@ -715,7 +719,12 @@ function bootstrapStudio(): void {
       const formatted = `${nextOffsetB >= 0 ? '+' : ''}${nextOffsetB.toFixed(1)}`;
       showToast(t(store.getState().locale, 'toastAppliedOffsetB', { val: formatted }));
     },
-    onExportReplay: () => player.exportReplay(),
+    onExportReplay: () => {
+      const replay = player.exportReplay();
+      // Only a BEST skip needs the target to reproduce the run.
+      if (replay && replay.options.trackSkip !== 'BEST') delete replay.options.trackSkipBestScore;
+      return replay;
+    },
     onImportReplay: (replay) => {
       player.setMode('replay', replay);
       store.setMode('replay');
@@ -739,6 +748,8 @@ function bootstrapStudio(): void {
 
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
   player = playerEl.player!;
+
+  const best = new BestScores(player);
 
   // Apply persisted preferences onto the live player
   player.setPlayOptions(initialState.playOptions);
@@ -986,11 +997,13 @@ function bootstrapStudio(): void {
     if (next.locale !== prev.locale) {
       applyShellLocale(next.locale);
     }
-    if (next.playOptions !== prev.playOptions) {
-      player.setPlayOptions(next.playOptions);
-    }
-    if (next.mode !== prev.mode) {
+    if (next.mode !== prev.mode && player.getMode() !== next.mode) {
       player.setMode(next.mode);
+    }
+    if (next.playOptions !== prev.playOptions || (next.mode !== prev.mode && next.mode !== 'replay')) {
+      // A replay owns its recorded skip target. Restore this chart's local target on exit.
+      const target = next.mode === 'replay' ? player.getPlayOptions().trackSkipBestScore : best.score;
+      player.setPlayOptions({ ...next.playOptions, trackSkipBestScore: target });
     }
     if (next.mode !== prev.mode || next.activeDrawerTab !== prev.activeDrawerTab) {
       syncKeyboardEnabled();
