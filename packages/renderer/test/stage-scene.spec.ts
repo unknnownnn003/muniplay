@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { parseC2s, SimulationEngine } from '@muniplay/core';
+import { WebGL2FieldRenderer } from '../src/webgl2/renderer.js';
 import { StageGraph, SLOT_TEXELS, lightBits, stageClipFrame } from '../src/webgl2/stage-graph.js';
 import { StageSceneRenderer } from '../src/webgl2/stage-scene.js';
 import type { StageSceneAsset, StageSceneMetadata, StageSceneNode } from '../src/types.js';
@@ -19,7 +21,7 @@ function createMockGl() {
         if (typeof prop !== 'string') return undefined;
         const fn = (..._args: unknown[]) => {
           bump(prop);
-          if (prop === 'createShader' || prop === 'createProgram' || prop === 'createVertexArray' || prop === 'createBuffer' || prop === 'createTexture' || prop === 'createFramebuffer') {
+          if (prop.startsWith('create')) {
             return {};
           }
           if (prop === 'getUniformLocation') return {};
@@ -325,4 +327,35 @@ describe('StageGraph', () => {
     expect(SLOT_TEXELS).toBe(8);
     expect([...graph.data.slice(o, o + 8)].map((x) => +x.toFixed(5))).toEqual([0.5, 1, 1, 0.25, 0.25, 0, 0, 0.5]);
   });
+});
+
+it('releases scene textures immediately on pack unload', () => {
+  const { gl, counts } = createMockGl();
+  const r = new WebGL2FieldRenderer({ canvas: {} as HTMLCanvasElement }, gl);
+  const shared = counts.createTexture - (counts.deleteTexture ?? 0);
+  r['stageSceneRenderer'].setScene(tinyScene());
+  expect(counts.createTexture - (counts.deleteTexture ?? 0)).toBeGreaterThan(shared);
+  r.setAssetPack(null);
+  expect(counts.createTexture - (counts.deleteTexture ?? 0)).toBe(shared);
+  r.dispose();
+  expect(counts.deleteTexture).toBe(counts.createTexture);
+});
+
+it('uploads procedural notes without temporary Float32Array views', () => {
+  const { gl, counts } = createMockGl();
+  const r = new WebGL2FieldRenderer({ canvas: {} as HTMLCanvasElement }, gl);
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2');
+  const e = new SimulationEngine(chart, { mode: 'play' });
+  r.setChart(chart);
+  const state = { curFrame: 117, curMs: 1950, options: e.getOptions(), snapshot: e.step(117).snapshot,
+    recentJudges: [], input: { groundMask: 0, airMask: 0 } };
+  const views = vi.spyOn(Float32Array.prototype, 'subarray');
+  try {
+    r.render(state);
+    expect(counts.drawElementsInstanced).toBeGreaterThan(0);
+    expect(views).not.toHaveBeenCalled();
+  } finally {
+    views.mockRestore();
+    r.dispose();
+  }
 });

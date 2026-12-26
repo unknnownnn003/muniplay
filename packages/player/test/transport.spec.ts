@@ -1,0 +1,97 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { parseC2s } from '@muniplay/core';
+import { WebGL2FieldRenderer, type GameAssetPack, type IFieldRenderer } from '@muniplay/renderer';
+import { MuniPlayer } from '../src/player.js';
+
+const taps = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t2\t0\t0\t2');
+let player: MuniPlayer;
+
+afterEach(() => {
+  player?.destroy();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+async function setup(chart = taps, renderer = {
+  backend: 'canvas2d', resize() {}, setChart() {}, render() {}, dispose() {},
+} as unknown as IFieldRenderer) {
+  vi.stubGlobal('HTMLCanvasElement', class extends EventTarget {});
+  vi.stubGlobal('requestAnimationFrame', () => 1);
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  player = new MuniPlayer(new HTMLCanvasElement(), { renderer, enableCanvasPointer: false, enableKeyboard: false });
+  await player.load(chart);
+  const hub = player.getInputHub();
+  hub.setPerfTimeToFrame(t => t);
+  return hub;
+}
+
+function tick(ms: number) {
+  player['state'] = 'playing';
+  vi.spyOn(player.getAudioEngine(), 'update').mockReturnValue(ms);
+  player['tickFrame'](40);
+}
+
+it('drops queued releases and consumed lanes on reload', async () => {
+  const hub = await setup();
+  hub.setSlotState('keys', 1, 0, undefined, 240);
+  hub.drainEvents(240);
+  hub.setSlotState('keys', 0, 0, undefined, 241);
+  await player.load(taps);
+  hub.setSlotState('keys', 4, 0, undefined, 119);
+  expect(hub.drainEvents(120)).toHaveLength(1);
+  expect(hub.sampleCurrentState(120).touch.lanesMask).toBe(2);
+});
+
+it('does not score autoplay input after switching to play', async () => {
+  const hub = await setup();
+  player.setMode('autoplay');
+  hub.setSlotState('keys', 1, 0, undefined, 120);
+  hub.setSlotState('keys', 0, 0, undefined, 121);
+  player.setMode('play');
+  tick(2025);
+  expect(player.getSnapshot()?.score).toBe(0);
+});
+
+it('does not turn a held lane into a new tap on seek', async () => {
+  const hub = await setup();
+  hub.setSlotState('keys', 1, 0, undefined, 60);
+  player.seek(2000);
+  tick(2000);
+  expect(player.getSnapshot()?.score).toBe(0);
+  expect(player.exportReplay()!.inputs[0].touch).toMatchObject({ lanesMask: 1, pressMask: 0 });
+});
+
+it('reserves the complete quarter-speed 120 Hz recording before step', async () => {
+  await setup(parseC2s('BPM\t0\t0\t120\nTAP\t20\t0\t0\t2'));
+  player.setPlaybackRate(0.25);
+  const sim = player.getSimulationEngine()!;
+  const storage = sim['recordedInputs'];
+  const capacity = storage.length;
+  const input = { frame: 0, touch: { lanesMask: 0, pressMask: 0 }, air: {} };
+  for (let i = 0; i < 2400 * 8; i++) {
+    input.frame = i / 8;
+    sim.step(input.frame, input);
+  }
+  expect(storage.length).toBe(capacity);
+  expect(player.exportReplay()!.inputs).toHaveLength(19_200);
+});
+
+it('restores a hit tap on a 50 ms rewind', async () => {
+  const gl = new Proxy({}, { get: (_, name) => /^[A-Z]/.test(String(name)) ? 1 : () => true });
+  const renderer = new WebGL2FieldRenderer({ canvas: {} as HTMLCanvasElement }, gl as WebGL2RenderingContext);
+  const part = { role: 'base', verts: new Array(24).fill(0), indices: [0, 1, 2, 2, 1, 3], rect: [0, 0, 1, 1] };
+  renderer.setAssetPack({
+    notesAtlas: { rects: {}, meshes: { ntt_tap: { 2: [part] } } }, ribbons: { layers: [], byName: {} },
+    ribbonImages: [], flipbookOrder: ['tap', 'tap', 'tap'], flipbookImages: [], flipbooks: { sheets: { tap: { sequence: [] } } },
+    fxSprites: { sprites: {} }, arcadeGlyphs: { glyphs: {} }, fieldWallImages: {},
+    stages: {}, stageImages: { '000012': {} },
+  } as unknown as GameAssetPack);
+  await setup(parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2'), renderer);
+  const models = renderer['arcadeNotes']!.groundModels;
+  player.seek(1950);
+  expect(models.indexCount).toBe(6);
+  player.stepFrame(120, { frame: 120, touch: { lanesMask: 1, pressMask: 1 }, air: {} });
+  expect(models.indexCount).toBe(0);
+  player.seek(1950);
+  expect(models.indexCount).toBe(6);
+});

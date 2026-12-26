@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { SimulationEngine, parseC2s } from '@muniplay/core';
 import type { ChartData, SimulationMode, SimulationSnapshot } from '@muniplay/core';
 import type { MuniPlayer } from '@muniplay/player';
 import { BestScores, localChartKey } from '../src/best-scores.js';
@@ -107,4 +108,18 @@ it('keeps a chart record out of global prefs and tolerates blocked storage', () 
   f.play();
   f.finish();
   expect(f.best.score).toBe(975000);
+});
+
+it('saves a perfect BORDER run with mixed hold and tap gauge weights', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nPROGJUDGE_BPM\t240\nHLD\t1\t0\t4\t4\t192\nTAP\t2\t0\t0\t2');
+  const e = new SimulationEngine(chart, { mode: 'play', playOptions: { trackSkip: 'BORDER' } });
+  const f = fixture();
+  f.play();
+  for (let frame = 0; frame <= 240; frame++) {
+    const lanesMask = frame === 240 ? 1 : frame >= 120 ? 16 : 0;
+    e.step(frame, { frame, touch: { lanesMask, pressMask: 0 }, air: {} });
+  }
+  f.finish(e.getSnapshot());
+  expect(f.best.score).toBe(1_010_000);
+  expect(f.data.size).toBe(1);
 });

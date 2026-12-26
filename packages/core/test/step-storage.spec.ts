@@ -34,3 +34,18 @@ it('retains event storage across silent frames including the terminal tail', () 
   expect(next.seEvents).toBe(sounds);
   expect(e.step(250).judgeEvents).toHaveLength(0);
 });
+
+it.each(['play', 'autoplay'] as const)('does not scan distant notes per %s sample', mode => {
+  const c = parseC2s('BPM\t0\t0\t120\n' +
+    Array.from({ length: 256 }, (_, i) => 'HLD\t' + (i + 1) + '\t0\t0\t2\t192').join('\n'));
+  let reads = 0;
+  c.notes = new Proxy(c.notes, { get(target, key) {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+    return Reflect.get(target, key);
+  } });
+  const e = new SimulationEngine(c, { mode });
+  e.seek(5200);
+  reads = 0;
+  e.step(5200.5);
+  expect(reads).toBeLessThan(c.notes.length);
+});

@@ -500,3 +500,12 @@ describe('AIR input through the timestamped player path', () => {
       .map(kind => [kind, JudgeGrade.JUSTICE_HEAVEN]));
   });
 });
+
+it('reports a fractional-frame press only once and never early', () => {
+  const hub = new InputHub({ perfTimeToFrame: t => t });
+  hub.setSlotState('keys', 1, 3, undefined, 10.25);
+  expect([10, 10.5, 11].map(frame => {
+    const { touch, air } = hub.sampleFrameInput(frame);
+    return [touch.pressMask, air.irMask];
+  })).toEqual([[0, 0], [1, 3], [0, 3]]);
+});
