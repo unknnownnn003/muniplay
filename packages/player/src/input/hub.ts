@@ -96,6 +96,8 @@ export class InputHub {
 
   // Timestamped event queue
   private readonly eventQueue: FrameInputEvent[] = [];
+  // Live masks may already include samples newer than the rAF timestamp.
+  private lastConsumed: FrameInputEvent | undefined;
 
   constructor(options?: InputHubOptions) {
     this.perfTimeToFrameFn = options?.perfTimeToFrame ?? ((ts) => ts / (1000 / 60));
@@ -214,6 +216,7 @@ export class InputHub {
     this.latchedLanesMask = 0;
     this.latchedAirMask = 0;
     this.eventQueue.length = 0;
+    this.lastConsumed = undefined;
     this.recomputeMerged(timestampPerfMs, false);
   }
 
@@ -251,6 +254,7 @@ export class InputHub {
     if (this.eventQueue.length === 0) return [];
     if (upToFrame === undefined) {
       const drained = this.eventQueue.slice();
+      this.lastConsumed = drained[drained.length - 1];
       this.eventQueue.length = 0;
       this.latchedPressMask = 0;
       this.latchedLanesMask = 0;
@@ -269,6 +273,7 @@ export class InputHub {
       }
     }
     if (keepFrom > 0) {
+      this.lastConsumed = this.eventQueue[keepFrom - 1];
       this.eventQueue.splice(0, keepFrom);
       // Clear latched masks for drained events; preserve latches only for remaining future events
       let remPress = 0;
@@ -291,6 +296,18 @@ export class InputHub {
    * without touching `eventQueue` or `latchedPressMask` (safe to call after `drainEvents(curFrame)`).
    */
   sampleCurrentState(curFrame: number): FrameInputEvent {
+    if (this.eventQueue.length && this.eventQueue[0].frame > curFrame) {
+      const held = this.lastConsumed;
+      return {
+        frame: curFrame,
+        touch: {
+          lanesMask: held?.touch.lanesMask ?? 0,
+          pressMask: 0,
+          pointers: held?.touch.pointers?.slice(),
+        },
+        air: { irMask: held?.air.irMask ?? 0 },
+      };
+    }
     return {
       frame: curFrame,
       touch: {
@@ -324,6 +341,7 @@ export class InputHub {
       }
     }
     if (drop > 0) {
+      this.lastConsumed = this.eventQueue[drop - 1];
       this.eventQueue.splice(0, drop);
     }
 

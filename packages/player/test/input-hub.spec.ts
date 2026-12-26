@@ -265,6 +265,25 @@ describe('KeyboardAdapter', () => {
     kb.dispose();
   });
 
+  it('separates live lights from future presses and releases across a reset', () => {
+    const hub = new InputHub({ perfTimeToFrame: (ts) => ts });
+    const points = [{ id: 1, lane: 0.5, pressed: true }];
+    hub.setSlotState('p', 1, 4, undefined, 2, points);
+    expect(hub.drainEvents(1)).toHaveLength(0);
+    expect(hub.sampleCurrentState(1).touch.lanesMask).toBe(0);
+    expect(hub.getGroundMask()).toBe(1);
+    expect(hub.drainEvents(2)[0].touch.pressMask).toBe(1);
+    hub.clearSlot('p', 4);
+    expect(hub.drainEvents(3)).toHaveLength(0);
+    expect(hub.sampleCurrentState(3).touch.pointers).toEqual(points);
+    expect(hub.sampleCurrentState(3).air.irMask).toBe(4);
+    expect(hub.getGroundMask()).toBe(0);
+    hub.releaseAll();
+    hub.setSlotState('p', 2, 8, undefined, 8);
+    expect(hub.sampleCurrentState(7).air.irMask).toBe(0);
+    expect(hub.sampleCurrentState(7).touch.lanesMask).toBe(0);
+  });
+
   it('preserves future queued events in InputHub and merges airMask with bitwise OR', () => {
     let curFrame = 10.0;
     const hub = new InputHub({ perfTimeToFrame: (ts) => ts });
@@ -283,6 +302,8 @@ describe('KeyboardAdapter', () => {
     // sampleCurrentState must NOT wipe future events or double-fire pressMask
     const steady = hub.sampleCurrentState(curFrame);
     expect(steady.touch.pressMask).toBe(0);
+    expect(steady.touch.lanesMask).toBe(1);
+    expect(steady.air.irMask).toBe(0b001000);
     expect(hub.getQueuedEventCount()).toBe(1);
 
     // Next frame drains the future event cleanly
