@@ -509,3 +509,19 @@ it('reports a fractional-frame press only once and never early', () => {
     return [touch.pressMask, air.irMask];
   })).toEqual([[0, 0], [1, 3], [0, 3]]);
 });
+
+it('detects presses per sensor before folding rows, including lane 15', () => {
+  const h = new InputHub({ perfTimeToFrame: x => x });
+  h.setSlotState('a', 0x40000000, 0, undefined, 1);
+  h.setSlotState('b', 0x80000000, 0, undefined, 2);
+  h.setSlotState('b', 0x80000000, 0, undefined, 3);
+  expect(h.drainEvents(1)[0].touch.pressMask).toBe(0x8000);
+  expect(h.sampleCurrentState(1).touch.groundMask).toBe(0x40000000);
+  expect(h.sampleFrameInput(2).touch).toMatchObject({ groundMask: 0xc0000000, pressMask: 0x8000 });
+  expect(h.sampleFrameInput(3).touch.pressMask).toBe(0);
+  const e = new SimulationEngine(parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t15\t1'), { mode: 'play' });
+  e.step(100, h.sampleCurrentState(100));
+  h.setSlotState('b', 0, 0, undefined, 119);
+  h.setSlotState('b', 0x80000000, 0, undefined, 120);
+  expect(e.step(120, h.sampleFrameInput(120)).judgeEvents[0]?.grade).toBe(4);
+});

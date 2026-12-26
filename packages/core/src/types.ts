@@ -237,6 +237,9 @@ export interface NoteData {
   timelineId: number;
   endTimelineId: number;
 
+  /** Tutorial keep checkpoints inside a timeline-0 stop. No grade or combo. */
+  disabledKeepMsec?: number[];
+
   // Slide body nodes (includes head node at index 0)
   slideNodes?: SlideNode[];
 
@@ -411,6 +414,8 @@ export interface JudgeEvent {
 export interface TouchInputState {
   /** Bitmask of 16 ground lanes currently touched (bit i = lane i, 0..15). */
   lanesMask: number;
+  /** Optional raw contacts, bit 2 * lane + row (0 upper, 1 lower), before merging. */
+  groundMask?: number;
   /** Bitmask of lanes with a fresh rising-edge press on this step. */
   pressMask: number;
   /** Optional continuous pointer positions (lane units 0..16) for accurate flick velocity. */

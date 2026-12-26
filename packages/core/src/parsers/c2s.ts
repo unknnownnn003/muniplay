@@ -352,7 +352,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
         if (!Number.isFinite(header.progJudgeAer)) header.progJudgeAer = 0.999;
         break;
       case 'TUTORIAL':
-        header.tutorial = (parseInt(p[1] ?? '0', 10) || 0) !== 0;
+        header.tutorial = (parseInt(p[1] ?? '0', 10) || 0) > 0;
         break;
     }
   }
@@ -1173,6 +1173,14 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
   ): void => {
     const nt = setTime(0, resTick, res);
     const msec = resTickToMsec(bpmTable, resTick, res);
+    // 11f3c7e..11f3d03 checks both keep lists against timeline 0,
+    // independently of the lane's SLA assignment. Actions use another list.
+    if (header.tutorial && (category === 'HOLD_TICK' || category === 'SLIDE_TICK' ||
+        category === 'AIR_HOLD_TICK' || category === 'AIR_SLIDE_TICK') &&
+        isZeroSpeed(soflanIntervals, 0, msec)) {
+      (note.disabledKeepMsec ??= []).push(msec);
+      return;
+    }
     judgeTicks.push({
       id: nextTickId++,
       noteId: note.id,
@@ -1503,9 +1511,6 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
             slideAreas.length > 0
               ? resolveSlaTimeline(slideAreas, n.endLane, n.endWidth, rt)
               : n.endTimelineId;
-          if (header.tutorial && isZeroSpeed(soflanIntervals, tl, resTickToMsec(bpmTable, rt, res))) {
-            continue;
-          }
           pushTick(
             n,
             'AIR_HOLD_TICK',

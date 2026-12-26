@@ -62,3 +62,41 @@ it('samples AirSlide keep separately from its terminal Action and uses height, n
   }
   expect(hits).toEqual([149.5, 4, 164.5, 4, 196, 0]);
 });
+
+it.each(['HLD\t1\t0\t4\t1\t96', 'SLD\t1\t0\t4\t1\t96\t4\t1\tSLD'])(
+  'requires a free sensor or a previous accepted contact for %s', notes => {
+    const held = body(notes);
+    const released = body(notes);
+    for (let f = 0; f < 135; f++) {
+      held(f, 16);
+      released(f, f === 121 ? 0 : 16);
+    }
+    expect(held(135, 16)?.grade).toBe(0);
+    expect(released(135, 16)?.grade).toBe(4);
+  });
+
+it('allows the other row to enter a Hold while the first stays blocked', () => {
+  const c = parseC2s('BPM\t0\t0\t120\nHLD\t1\t0\t4\t1\t96');
+  const e = new SimulationEngine(c, { mode: 'play' });
+  for (let f = 0; f <= 150; f++) {
+    const touch = { lanesMask: 16, pressMask: 0, groundMask: f < 122 ? 0x100 : 0x300 };
+    const r = e.step(f, { frame: f, touch, air: {} });
+    if (f === 135) expect(r.judgeEvents[0]?.grade).toBe(4);
+  }
+  expect(e.verifyReplay(e.exportReplay()).valid).toBe(true);
+});
+
+it('can transfer an accepted Hold to a Slide without releasing the sensor', () => {
+  const c = parseC2s('BPM\t0\t0\t120\nHLD\t1\t0\t4\t1\t144\nSLD\t1\t96\t4\t1\t96\t4\t1\tSLD');
+  const e = new SimulationEngine(c, { mode: 'play' });
+  for (let f = 0; f <= 165; f++) {
+    const r = e.step(f, { frame: f, touch: { lanesMask: f >= 119 ? 16 : 0, pressMask: 0 }, air: {} });
+    if (f === 165) expect(r.judgeEvents.find(x => x.category === 'SLIDE_TICK')?.grade).toBe(4);
+  }
+});
+
+it.each([0, -1, 2])('keeps the scoring instant fixed under SFL %f', speed => {
+  const sample = body('SFL\t0\t0\t768\t' + speed + '\nHLD\t1\t0\t4\t1\t96');
+  for (let f = 0; f < 135; f++) sample(f, f >= 121 ? 16 : 0);
+  expect(sample(135, 16)).toMatchObject({ frame: 135, grade: 4 });
+});

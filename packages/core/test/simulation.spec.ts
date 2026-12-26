@@ -693,13 +693,18 @@ describe('Ground keep state', () => {
   };
 
   it('plays the end cue of a held body that carries an AIR, however short', () => {
-    expect(play(HOLD_WITH_AIR(24), () => 0xf0).cues).toContain('HOLD_END');
-    expect(play(HOLD_WITH_AIR(96), () => 0xf0).cues).toContain('HOLD_END');
+    expect(play(HOLD_WITH_AIR(24), (f) => f >= 118 ? 0xf0 : 0).cues).toContain('HOLD_END');
+    expect(play(HOLD_WITH_AIR(96), (f) => f >= 118 ? 0xf0 : 0).cues).toContain('HOLD_END');
+  });
+
+  it('does not play the end cue for a contact held continuously since song start', () => {
+    expect(play(HOLD_WITH_AIR(24), () => 0xf0).cues).not.toContain('HOLD_END');
+    expect(play(HOLD_WITH_AIR(96), () => 0xf0).cues).not.toContain('HOLD_END');
   });
 
   it('stays silent at the end when the body was let go before it', () => {
     // 96 ticks at 120 BPM last 30 frames from frame 120 on.
-    expect(play(HOLD_WITH_AIR(96), (f) => (f < 134 ? 0xf0 : 0)).cues).not.toContain('HOLD_END');
+    expect(play(HOLD_WITH_AIR(96), (f) => (f >= 118 && f < 134 ? 0xf0 : 0)).cues).not.toContain('HOLD_END');
   });
 
   it('counts a touch on the tick span itself as holding', () => {

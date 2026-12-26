@@ -350,7 +350,7 @@ function crossing(x: number, a: number, b: number, start: number, end: number,
 /** Precompute the inclusive state-5 contact interval for each segment and lane.
  * Each triple stores the lane bit and its first and last eligible frames. */
 export function buildSlideContactAreas(
-  nodes: readonly SlideNode[], preset: JudgeTimingPreset, offset: number,
+  nodes: readonly SlideNode[], preset: JudgeTimingPreset, offset: number, trigger = false,
 ): Float32Array {
   const f = Math.fround;
   const result: number[] = [];
@@ -363,10 +363,10 @@ export function buildSlideContactAreas(
     const pb = f((f(wb.WIDTH) - b.width) * 0.5);
     const start = f(f(a.msec) * f(0.06));
     const end = f(f(b.msec) * f(0.06));
-    const af = f(wa.AREA_FAST + offset);
-    const bf = f(wb.AREA_FAST + offset);
-    const al = f(wa.AREA_LATE + offset);
-    const bl = f(wb.AREA_LATE + offset);
+    const af = f((trigger ? wa.TRIG_FAST : wa.AREA_FAST) + offset);
+    const bf = f((trigger ? wb.TRIG_FAST : wb.AREA_FAST) + offset);
+    const al = f((trigger ? wa.TRIG_LATE : wa.AREA_LATE) + offset);
+    const bl = f((trigger ? wb.TRIG_LATE : wb.AREA_LATE) + offset);
     const rightA = a.lane + a.width;
     const rightB = b.lane + b.width;
     for (let lane = 0; lane < 16; lane++) {

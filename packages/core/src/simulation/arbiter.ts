@@ -122,6 +122,20 @@ export class LaneArbiter {
     return false;
   }
 
+  // c3c2a0: after CUT, a side with coincident Justice and Critical
+  // bounds gets the Critical bound for Heaven too. MINIMALIZE gives
+  // all lanes of an ordinary ground head the same pair of bounds.
+  promotesCritical(i: number, win: TapJudgeWindow, fast: boolean): boolean {
+    if (!win.MINIMALIZE) return false;
+    const j = i * 16 + Math.max(0, this.ticks![i].lane);
+    const critical = Math.fround(this.offset + (fast ? win.FAST_JCR : win.LATE_JCR));
+    const justice = Math.fround(this.offset + (fast ? win.FAST_JUS : win.LATE_JUS));
+    const gap = fast
+      ? Math.max(critical, this.fast[j]) - Math.max(justice, this.fast[j])
+      : Math.min(justice, this.late[j]) - Math.min(critical, this.late[j]);
+    return Math.fround(gap) < Math.fround(1e-5);
+  }
+
   expired(i: number, delta: number): boolean {
     const t = this.ticks![i];
     for (let l = Math.max(0, t.lane); l < Math.min(16, t.lane + t.width); l++) {

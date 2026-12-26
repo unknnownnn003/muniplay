@@ -28,6 +28,7 @@ export function deserializeReplay(json: string): ReplayData {
     inputs: parsed.inputs.map((ev) => ({
       frame: Number(ev.frame) || 0,
       touch: {
+        groundMask: ev.touch?.groundMask === undefined ? undefined : ev.touch.groundMask >>> 0,
         lanesMask: Number(ev.touch?.lanesMask) || 0,
         pressMask: Number(ev.touch?.pressMask) || 0,
       },

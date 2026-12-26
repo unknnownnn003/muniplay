@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { SimulationEngine, parseC2s } from '@muniplay/core';
+import { SimulationEngine, deserializeReplay, parseC2s, serializeReplay } from '@muniplay/core';
 
 function flick(lane = 4, width = 4) {
   const chart = parseC2s(`BPM\t0\t0\t120\nFLK\t1\t0\t${lane}\t${width}\tL`);
@@ -38,4 +38,17 @@ it('retains extrema across repeated samples and only snaps on release', () => {
   edge(0, 3);
   expect(edge(1, 1)).toBeUndefined();
   expect(edge(2, 0)).toBe(4);
+});
+
+it('tracks opposite row movements even when the union is stationary, including replay', () => {
+  const c = parseC2s('BPM\t0\t0\t120\nFLK\t1\t0\t4\t4\tL');
+  const e = new SimulationEngine(c, { mode: 'play' });
+  const input = (frame: number, groundMask: number) => ({
+    frame, touch: { groundMask, lanesMask: 48, pressMask: frame === 120 ? 48 : 0 }, air: {},
+  });
+  e.step(120, input(120, 0x900));
+  expect(e.step(121, input(121, 0x600)).judgeEvents[0]?.grade).toBe(4);
+  const replay = deserializeReplay(serializeReplay(e.exportReplay()));
+  expect(replay.inputs.map(s => s.touch.groundMask)).toEqual([0x900, 0x600]);
+  expect(e.verifyReplay(replay).valid).toBe(true);
 });

@@ -1,5 +1,5 @@
-import { JUDGE_TIMING_PRESETS, type JudgeTimingPreset, MS_PER_FRAME } from '../constants.js';
-import { buildSlideContactAreas, touchesSlideArea } from '../kinematics.js';
+import { JUDGE_TIMING_PRESETS, type JudgeTimingPreset, MS_PER_FRAME, resolveSpeedValue, SPACE } from '../constants.js';
+import { buildSlideContactAreas, calcPosZ, getDcmMultiplier, integrateSoflan } from '../kinematics.js';
 import { calcInterval, getBpmAtMsec, resTickToMsec } from '../parsers/c2s-time.js';
 import { transformChartMirror } from '../mirror.js';
 import { type PlayOptions, getPlayFrame, normalizePlayOptions, replayOptions } from '../options.js';
@@ -96,8 +96,11 @@ function frameAt(ms: number): number {
 
 // Disabled ProgJudge entries still close a keep interval before the score
 // gate (c46548..c46568). They never appear in the public JudgeTick list.
-function airCheckpoints(chart: ChartData, note: NoteData): Float32Array | undefined {
-  if (!isAirHoldNote(note) || note.airEndResTick === undefined) return undefined;
+function keepCheckpoints(chart: ChartData, note: NoteData): Float32Array | undefined {
+  // Tutorial notes with an Air attachment already suppress all ground ticks.
+  if (!isAirHoldNote(note) || note.airEndResTick === undefined) {
+    return note.disabledKeepMsec && Float32Array.from(note.disabledKeepMsec, frameAt);
+  }
   const times: number[] = [];
   const res = chart.header.resolution;
   let start = note.endResTick;
@@ -115,7 +118,28 @@ function airCheckpoints(chart: ChartData, note: NoteData): Float32Array | undefi
     for (const n of note.airSlideNodes) if (n.isRelay && n.resTick > start) span(n.resTick);
   }
   if (start < note.airEndResTick) span(note.airEndResTick);
+  if (note.disabledKeepMsec) {
+    for (const ms of note.disabledKeepMsec) times.push(frameAt(ms));
+    times.sort((a, b) => a - b);
+  }
   return Float32Array.from(times);
+}
+
+/** Compact alternate bits of the interleaved controller mask. */
+function rowLanes(mask: number): number {
+  let m = mask & 0x55555555;
+  m = (m | (m >>> 1)) & 0x33333333;
+  m = (m | (m >>> 2)) & 0x0f0f0f0f;
+  m = (m | (m >>> 4)) & 0x00ff00ff;
+  return (m | (m >>> 8)) & 0xffff;
+}
+
+function slideMask(areas: Float32Array, frame: number): number {
+  let mask = 0;
+  for (let j = 0; j < areas.length; j += 3) {
+    if (frame >= areas[j + 1] && frame <= areas[j + 2]) mask |= areas[j];
+  }
+  return mask;
 }
 
 const MAX_SCORE = 1_010_000;
@@ -358,6 +382,10 @@ export class SimulationEngine {
   private flickEdge: Uint8Array;
 
   // Pre-allocated per-note keep state arrays
+  private readonly armedRows: Uint32Array;
+  private readonly holdEntered: Uint8Array;
+  private checkedRows = 0;
+  private readonly slideTriggers: (Float32Array | undefined)[] = [];
   private readonly groundKeep: KeepHistory;
   private readonly airKeep: KeepHistory;
   private readonly checkpoints: (Float32Array | undefined)[];
@@ -496,12 +524,14 @@ export class SimulationEngine {
     this.targetFrames = Float32Array.from(this.chart.judgeTicks, t => frameAt(t.msec));
     this.flickTapGrade = new Uint8Array(tickCount);
     this.flickTapSide = new Uint8Array(tickCount);
-    this.flickExtrema = new Float32Array(tickCount * 2);
-    this.flickEdge = new Uint8Array(tickCount);
+    this.flickExtrema = new Float32Array(tickCount * 6);
+    this.flickEdge = new Uint8Array(tickCount * 3);
 
+    this.armedRows = new Uint32Array(noteCount);
+    this.holdEntered = new Uint8Array(noteCount);
     this.groundKeep = new KeepHistory(noteCount);
     this.airKeep = new KeepHistory(noteCount);
-    this.checkpoints = this.chart.notes.map(note => airCheckpoints(this.chart, note));
+    this.checkpoints = this.chart.notes.map(note => keepCheckpoints(this.chart, note));
     this.checkpointIndex = new Uint32Array(noteCount);
     this.noteAirArmed = new Uint8Array(noteCount);
 
@@ -575,7 +605,7 @@ export class SimulationEngine {
     this.recordingRate = playbackRate;
     if (!this.recordReplayEnabled) return;
     const frames = Math.ceil(this.chart.finalMsec / MS_PER_FRAME) + 120 + 45;
-    const capacity = Math.ceil(frames * 2 / Math.min(1, playbackRate)) * 5;
+    const capacity = Math.ceil(frames * 2 / Math.min(1, playbackRate)) * 6;
     const prev = this.recordedInputs.length;
     if (!(capacity > prev) || capacity > 0xffffffff) return;
     this.recordedInputs.length = capacity;
@@ -638,12 +668,21 @@ export class SimulationEngine {
       this.chart = this.options.mirror ? transformChartMirror(this.baseChart) : this.baseChart;
     }
     if (this.options.mirror !== prev.mirror || this.options.offsetB !== prev.offsetB ||
-        this.options.judgePreset !== prev.judgePreset) this.configureJudgement();
+        this.options.speed !== prev.speed || this.options.judgePreset !== prev.judgePreset) this.configureJudgement();
   }
 
   private configureJudgement(): void {
     this.bodyOrder.length = 0;
     this.bodyFrame = Infinity;
+    // Broad phase only. A stop or reversal may bring a Hold into view earlier.
+    let lost = 0;
+    for (const s of this.chart.soflanIntervals) {
+      if (s.speedRate < 1) lost += (1 - s.speedRate) * (s.endMs - s.startMs) / MS_PER_FRAME;
+    }
+    let minRate = 1;
+    for (const d of this.chart.dcmIntervals) if (d.rate) minRate = Math.min(minRate, Math.abs(d.rate));
+    const reach = (SPACE.VISIBILITY_Z_MAX - SPACE.Z_JUDGE) /
+      (SPACE.SCROLL_BASE_FACTOR * resolveSpeedValue(this.options.speed) * minRate) + lost;
     const b = Math.fround(this.options.offsetB);
     for (let i = 0; i < this.chart.notes.length; i++) {
       const note = this.chart.notes[i];
@@ -653,6 +692,7 @@ export class SimulationEngine {
         // The existing tick scanner looks ahead 36 frames. Include early
         // head presses and Air arming, then retain the final keep sample.
         this.bodyStart[i] = frameAt(ground ? note.msec : note.endMsec) + b - 36;
+        if (note.noteType === 1) this.bodyStart[i] = Math.min(this.bodyStart[i], frameAt(note.msec) - reach);
         const end = Math.max(note.endMsec, air ? note.airEndMsec! : note.endMsec);
         this.bodyEnd[i] = Math.fround(frameAt(end) + b) + 1 -
           Math.min(0, this.preset.AIRHOLD.OFFSET);
@@ -660,7 +700,8 @@ export class SimulationEngine {
       }
       const nodes = note.slideNodes;
       if (nodes && nodes.length > 1) {
-        this.slideAreas[i] = buildSlideContactAreas(nodes, this.preset, Math.fround(this.options.offsetB));
+        this.slideAreas[i] = buildSlideContactAreas(nodes, this.preset, b);
+        this.slideTriggers[i] = buildSlideContactAreas(nodes, this.preset, b, true);
       }
     }
     this.bodyOrder.sort((i, j) => this.bodyStart[i] - this.bodyStart[j]);
@@ -703,6 +744,9 @@ export class SimulationEngine {
     this.flickExtrema.fill(Number.NaN);
     this.flickEdge.fill(0);
 
+    this.armedRows.fill(0);
+    this.holdEntered.fill(0);
+    this.checkedRows = 0;
     this.groundKeep.reset();
     this.airKeep.reset();
     this.checkpointIndex.fill(0);
@@ -813,7 +857,8 @@ export class SimulationEngine {
     for (let id = 0; id < this.checkpoints.length; id++) {
       const times = this.checkpoints[id];
       if (!times) continue;
-      while (Math.fround(times[this.checkpointIndex[id]] + offset) < airFrame) {
+      const clock = isAirHoldNote(this.chart.notes[id]) ? airFrame : play;
+      while (Math.fround(times[this.checkpointIndex[id]] + offset) < clock) {
         this.checkpointIndex[id]++;
       }
     }
@@ -993,6 +1038,7 @@ export class SimulationEngine {
         data[p++] = effPressMask;
         data[p++] = input?.air.irMask ?? Number.NaN;
         data[p++] = input?.air.height ?? Number.NaN;
+        data[p++] = input?.touch.groundMask ?? Number.NaN;
         this.recordedLength = p;
       }
       this.stepInteractive(curFrame, input);
@@ -1003,6 +1049,20 @@ export class SimulationEngine {
     if (!this.trackSkipped && !this.scoreTracker.isSkillFailed() && this.scoreTracker.isTrackSkipped(this.options.trackSkip, this.options.trackSkipBestScore)) {
       this.trackSkipped = true;
     }
+  }
+
+  // dd7265..dd72bd, b428c0. The manager adds visible notes after the
+  // current update and also admits every head less than 30 frames away.
+  private holdInView(note: NoteData, play: number): boolean {
+    const f = Math.fround;
+    const start = frameAt(note.msec);
+    if (f(start - play) < 30) return true;
+    const ms = integrateSoflan(this.chart.soflanTimelines.get(note.timelineId),
+      f(play * f(MS_PER_FRAME)), f(start * f(MS_PER_FRAME)));
+    const delta = f(frameAt(ms) - play);
+    const dcm = getDcmMultiplier(this.chart, play, delta, true, this.options.applyDcm);
+    const z = calcPosZ(delta, resolveSpeedValue(this.options.speed), dcm);
+    return z >= SPACE.VISIBILITY_Z_MIN && z <= SPACE.VISIBILITY_Z_MAX;
   }
 
   private stepInteractive(
@@ -1018,6 +1078,13 @@ export class SimulationEngine {
       : input ? input.touch.pressMask || (lanesMask & ~this.prevTouchMask) : 0;
     const airIrMask = input?.air.irMask;
     const airHeightInput = input?.air.height;
+    const rawGround = input?.touch.groundMask;
+    const rows = rawGround === undefined ? lanesMask : rowLanes(rawGround) | (rowLanes(rawGround >>> 1) << 16);
+    const previous = this.checkedRows & rows;
+    const shared = (previous | (previous >>> 16)) & 0xffff;
+    const sharedRows = shared | (shared << 16);
+    const initialFree = this.keepStepCounter === 0 ? ~(this.prevTouchMask | (this.prevTouchMask << 16)) : 0;
+    this.checkedRows = 0;
     this.prevTouchMask = lanesMask;
 
     // Push Air IR input sample
@@ -1088,12 +1155,41 @@ export class SimulationEngine {
       const start = frameAt(note.msec);
       const end = frameAt(note.endMsec);
       const origin = Math.fround(start + offset);
-      if (playFrame < origin || judgeFrame > end + 1) continue;
+      if (judgeFrame > end + 1) continue;
       const areas = this.slideAreas[i];
-      const held = areas ? touchesSlideArea(areas, playFrame, lanesMask)
-        : isRangeTouched(lanesMask, note.lane, note.lane + note.width);
+      let trigger: number;
+      let area: number;
+      if (areas) {
+        // c322a0..c32330 clears both row flags outside states 3..5.
+        trigger = slideMask(this.slideTriggers[i]!, playFrame);
+        area = slideMask(areas, playFrame);
+      } else {
+        if (!this.holdEntered[i]) {
+          if (!this.holdInView(note, playFrame)) continue;
+          this.holdEntered[i] = 1;
+          if (Math.fround(start - playFrame) >= 30 || (this.keepStepCounter !== 1 && playFrame < origin)) continue;
+        }
+        if (playFrame < selectTapWindow(preset, difficulty, note.isEx).FAST_MIS + offset) continue;
+        const lo = Math.max(0, note.lane);
+        const hi = Math.min(16, note.lane + note.width);
+        trigger = area = hi > lo ? (1 << hi) - (1 << lo) : 0;
+      }
+      // c4dee6..c4df69. Normally a free sample arms that sensor.
+      // A continuing, previously accepted contact arms the occupied rows instead.
+      const eligible = (sharedRows & rows) | (~sharedRows & ~rows);
+      const armed = (this.armedRows[i] | initialFree | eligible) & (trigger | (trigger << 16));
+      this.armedRows[i] = armed;
+      const accepted = armed & rows & (area | (area << 16));
+      if (areas || playFrame >= origin) this.checkedRows |= accepted;
+      if (playFrame < origin) continue;
+      const held = accepted !== 0;
       const time = Math.min(Math.fround(playFrame - origin), Math.fround(end - start + keepOffset));
       this.groundKeep.sample(i, time, held);
+      const times = this.checkpoints[i];
+      if (times && !isAirHoldNote(note) && playFrame >= Math.fround(times[this.checkpointIndex[i]] + offset)) {
+        this.groundKeep.consume(i, stepStamp);
+        this.checkpointIndex[i]++;
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -1120,6 +1216,11 @@ export class SimulationEngine {
         if (!pressMask || !this.arbiter.accepts(i, pressMask, elapsed)) continue;
         const win = t.category === 'FLICK' ? preset.FLICK.TAP : selectTapWindow(preset, difficulty, t.isEx);
         if (!evaluateTapWindow(elapsed, win, this.evalScratch, offset)) continue;
+        if (this.evalScratch.grade === JudgeGrade.JUSTICE_CRITICAL &&
+            this.arbiter.promotesCritical(i, win, elapsed < offset)) {
+          this.evalScratch.grade = JudgeGrade.JUSTICE_HEAVEN;
+          this.evalScratch.timingSide = 'NONE';
+        }
         if (t.category !== 'FLICK') {
           this.resolveTick(i, t, this.evalScratch.grade, this.evalScratch.timingSide, delta, curFrame);
           continue;
@@ -1142,27 +1243,37 @@ export class SimulationEngine {
           t.width,
           this.flickBoundsScratch,
         );
-        // c44831..c44a56 tracks the union of both sensor rows and each row
-        // separately. The core receives only their union in lanesMask.
-        let c = computeFlickCentroid(lanesMask, fb.left, fb.right, Number.NaN);
-        if (Number.isNaN(c)) {
-          const edge = this.flickEdge[i];
-          this.flickEdge[i] = 0;
-          if (!edge) continue;
-          c = edge === 1 ? -0.5 : 16.5;
-        } else {
-          this.flickEdge[i] = t.lane === 0 && (lanesMask & 1) ? 1
-            : t.lane + t.width === 16 && (lanesMask & 0x8000) ? 2 : 0;
-        }
-        const base = 2 * i;
+        // c44831..c44a56 tracks the union and each row independently.
+        const raw = input?.touch.groundMask;
         const range = this.flickExtrema;
-        if (Number.isNaN(range[base])) {
-          range[base] = range[base + 1] = c;
-          continue;
+        let slash = false;
+        for (let channel = 0; channel < (raw === undefined ? 1 : 3); channel++) {
+          const mask = channel === 0 ? lanesMask : rowLanes(raw! >>> (channel - 1));
+          const j = 3 * i + channel;
+          let c = computeFlickCentroid(mask, fb.left, fb.right, Number.NaN);
+          if (Number.isNaN(c)) {
+            const edge = this.flickEdge[j];
+            this.flickEdge[j] = 0;
+            if (!edge) continue;
+            c = edge === 1 ? -0.5 : 16.5;
+          } else {
+            // Edge flags read the combined lane state even for a single row.
+            this.flickEdge[j] = t.lane === 0 && (lanesMask & 1) ? 1
+              : t.lane + t.width === 16 && (lanesMask & 0x8000) ? 2 : 0;
+          }
+          const base = 2 * j;
+          if (Number.isNaN(range[base])) {
+            range[base] = range[base + 1] = c;
+            continue;
+          }
+          range[base] = Math.min(range[base], c);
+          range[base + 1] = Math.max(range[base + 1], c);
+          if (Math.fround(range[base + 1] - range[base]) >= Math.fround(fb.moveThreshold)) {
+            slash = true;
+            break;
+          }
         }
-        range[base] = Math.min(range[base], c);
-        range[base + 1] = Math.max(range[base + 1], c);
-        if (Math.fround(range[base + 1] - range[base]) >= Math.fround(fb.moveThreshold)) {
+        if (slash) {
           evaluateTapWindow(elapsed, preset.FLICK.SLASH, this.evalScratch, offset);
           // c44b21..c44b81 indexes 1c1ee08 by the sum of the two grades.
           const sum = this.flickTapGrade[i] + this.evalScratch.grade;
@@ -1494,12 +1605,15 @@ export class SimulationEngine {
       skill: this.scoreTracker.getSkill(),
       gaugeConfig: this.scoreTracker.getGaugeConfig(),
       options: { ...this.options },
-      inputs: Array.from({ length: this.recordedLength / 5 }, (_, i) => {
-        const p = i * 5;
+      inputs: Array.from({ length: this.recordedLength / 6 }, (_, i) => {
+        const p = i * 6;
         const data = this.recordedInputs;
         return {
           frame: data[p],
-          touch: { lanesMask: data[p + 1], pressMask: data[p + 2] },
+          touch: {
+            lanesMask: data[p + 1], pressMask: data[p + 2],
+            groundMask: Number.isNaN(data[p + 5]) ? undefined : data[p + 5],
+          },
           air: {
             irMask: Number.isNaN(data[p + 3]) ? undefined : data[p + 3],
             height: Number.isNaN(data[p + 4]) ? undefined : data[p + 4],

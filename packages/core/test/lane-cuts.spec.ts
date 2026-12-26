@@ -28,3 +28,15 @@ it('expires the first head before the second hit at a shared cut', () => {
   expect(r.judgeEvents.map(x => x.grade)).toEqual([0, 2]);
   expect(r.snapshot.combo).toBe(1);
 });
+
+it('extends Heaven on just the clipped side when Justice and Critical coincide', () => {
+  // 8 ticks at 120 BPM = 2.5 frames. FIX clamps the cut to two frames.
+  const notes = 'TAP\t1\t0\t0\t4\nTAP\t1\t8\t0\t2';
+  const late = play(notes);
+  expect(late(121.5, 8).judgeEvents[0]).toMatchObject({ grade: 4, timingSide: 'NONE' });
+  const fast = play(notes);
+  expect(fast(118.5, 1).judgeEvents[0]).toMatchObject({ grade: 3, timingSide: 'FAST' });
+  expect(fast(121, 1).judgeEvents[0]).toMatchObject({ grade: 4, timingSide: 'NONE' });
+  const wider = play('TAP\t1\t0\t0\t4\nTAP\t1\t16\t0\t2');
+  expect(wider(121.5, 1).judgeEvents[0]).toMatchObject({ grade: 3, timingSide: 'LATE' });
+});
