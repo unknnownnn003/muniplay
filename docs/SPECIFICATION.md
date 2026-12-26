@@ -158,6 +158,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
   - **Slide**: the segment being played is split at the judge line, held or not. Lane and `V` at the split follow time, so the gradient keeps moving while scrolling is stopped [F]. A held Slide hides everything before the split.
   - **Hold**: the body starts at the judge line only while held, or once its tail has scrolled past the line; `V` there is the share of time left. Otherwise it runs on past the line.
   - Brightness is 1 until the head is judged, then 0.4 if missed; an unhit head stays bright through its late window [F].
+  - **AirSlide arrow**: its height is scaled by (head height - 1) / 4, so it is flat and unseen at height 1.0 and taller than usual above 5.0 (exe `0xC4C86C`, [F]). AIR and AirHold arrows keep their size.
   - **AirSlide and AirCrush**: the segment being played is split at the judge line, with centre, width and height there following time (exe `0xC27DAE`, joint kinds 8 and 9). Both halves are always drawn, held or not. This shows where the two ends lie on different scroll timelines (YOUNITHM ULTIMA, bar 139); 2999 ULTIMA at 20.75 s confirms that the passed half keeps its slope [F].
 - AirHold, AirSlide and AirCrush joints are part of the note models (section 6.1).
 - **`NON` Hide Rule**: `NON` hides only the AirCrush line; its bars are drawn [F] and every `ProgJudge` tick counts.

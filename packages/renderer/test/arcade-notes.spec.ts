@@ -105,6 +105,31 @@ describe('ArcadeNoteCollector Air notes', () => {
   // 120 BPM: one bar lasts 2000 ms, so the hold spans 2000..4000 ms.
   const hold = parse('TAP\t1\t0\t4\t4', 'AHD\t1\t0\t4\t4\tTAP\t384\tDEF');
 
+  it('scales the AirSlide arrow by its quantized head height even on a one-tick Slide', () => {
+    const arrow = (height: number) => {
+      const chart = parse(
+        'BPM\t1\t0\t5280', 'SLD\t1\t0\t-1\t9\t1\t-3\t2\tSLD',
+        `ASC\t1\t1\t-3\t2\tSLD\t${height}\t1\t31\t1\t1.0\tDEF`,
+      );
+      return collect(chart, 1500)(FAMILY.ntt_airup).map((v) => v[1]);
+    };
+    expect(arrow(1)).toEqual([0, 0, 0]);
+    expect(arrow(3.04)).toEqual([0, 0, 0.5]);
+    expect(arrow(5)).toEqual([0, 0, 1]);
+    expect(arrow(7)).toEqual([0, 0, 1.5]);
+  });
+
+  it('keeps a rising AirSlide and its action when the arrow is flat', () => {
+    const chart = parse('TAP\t1\t0\t4\t4', 'ASD\t1\t0\t4\t4\tTAP\t1.0\t96\t8\t4\t5.0\tDEF');
+    const air = collect(chart, 1500);
+    expect(air(FAMILY.ntt_airup).map((v) => v[1])).toEqual([0, 0, 0]);
+    expect(air(RECT.air_roof).some((v) => v[1] > 0)).toBe(true);
+    expect(air(RECT.air_shadow)).toHaveLength(4);
+    expect(air(FAMILY.ntt_ahact)).toHaveLength(3);
+    expect(air(FAMILY.ntt_ahsdw)).toHaveLength(3);
+    expect(chart.judgeTicks.filter((t) => t.judgeGroup === 'AIR').map((t) => t.category)).toEqual(['AIR', 'AIR_ACTION']);
+  });
+
   it('splits an AirSlide at the judge line by time when its ends scroll at different speeds', () => {
     // The start scrolls 1000 times as fast as the end, which an SLA area puts on timeline 1.
     const slide = parse(

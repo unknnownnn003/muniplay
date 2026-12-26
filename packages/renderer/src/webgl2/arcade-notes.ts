@@ -549,7 +549,10 @@ export class ArcadeNoteCollector {
         : swapped ? m.airUpPink : m.airUp;
     const mirror = direction === 'AUL' || direction === 'ADR' ? -1 : 1;
     const cycles = isDown ? AIR_DOWN_ARROW_CYCLES : AIR_ARROW_CYCLES;
-    this.airModel(family, note.endLane, note.endWidth, 0, z, mirror, 1, cycles, NOTE_LAYER.ARROW);
+    // AirSlide scales the arrow from ground level (1) to the head height (exe 0xC4C86C).
+    const head = note.airType === 8 ? note.airSlideNodes?.[0] : undefined;
+    const scaleY = head ? (head.height10 / 10 - 1) / (AIR_HOLD_HEIGHT - 1) : 1;
+    this.airModel(family, note.endLane, note.endWidth, 0, z, mirror, scaleY, cycles, NOTE_LAYER.ARROW);
   }
 
   private airJoints(chart: ChartData, note: NoteData, z: number, hit: number, f: ArcadeFrame): void {
