@@ -178,6 +178,12 @@ export const SE_VOLUME_GAIN: readonly number[] = Object.freeze([
   0.0, 0.4, 0.55, 0.7, 0.85, 1.0, 1.1, 1.2, 1.35, 1.45, 1.55,
 ]);
 
+// chu.acf GraphTable[8]. TapVolume differs from other SE at controls 0.3 and 0.4.
+// As with SE_VOLUME_GAIN, interpolate linearly at half steps.
+export const TAP_VOLUME_GAIN: readonly number[] = Object.freeze([
+  0, 0.4, 0.55, 0.7, 0.848, 0.996, 1.0975, 1.199, 1.35, 1.45, 1.55,
+]);
+
 export interface TapJudgeWindow {
   readonly CUT: number;
   readonly MINIMALIZE: number;

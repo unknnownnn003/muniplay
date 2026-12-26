@@ -379,8 +379,10 @@ export type SeEventKind =
   | 'AIR_CRUSH'
   | 'HOLD_END'
   | 'SLIDE_END'
+  | 'TAP_MISS'
   | 'MINE_HIT'
   | 'COUNT_IN'
+  | 'SKILL_PENALTY'
   | 'ERROR_APPEND';
 
 export interface SeEvent {
@@ -466,11 +468,17 @@ export interface SimulationSnapshot {
   judgedCount: number;
   totalCount: number;
   counts: JudgeGradeCounts;
+  /** A Hold is being touched now. Its loop voice may go on, quieter, through a lapse. */
   holdLoopActive: boolean;
   slideLoopActive: boolean;
   airHoldLoopActive: boolean;
   /** Index of the note that owns each sounding Hold / Slide loop voice, `-1` when free. */
   holdLoopKeys?: Int32Array;
+  /** Parallel to holdLoopKeys. A nonzero byte selects the Slide cue. */
+  holdLoopSlides?: Uint8Array;
+  holdLoopLevels?: Float32Array;
+  /** Active AirHold/AirSlide loop owners. */
+  airHoldLoopKeys?: Int32Array;
   finished: boolean;
 }
 

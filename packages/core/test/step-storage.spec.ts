@@ -1,0 +1,21 @@
+import { expect, it } from 'vitest';
+import { SimulationEngine, parseC2s } from '@muniplay/core';
+
+it('reuses event buffers and snapshots mutable replay inputs even at identical timestamps', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t1\t0\t4\t2');
+  const e = new SimulationEngine(chart, { mode: 'play' });
+  const input = { frame: 120, touch: { lanesMask: 1, pressMask: 0 }, air: { irMask: 0 } };
+  const first = e.step(120, input).judgeEvents;
+  expect(first[0].lane).toBe(0);
+  input.touch.lanesMask = 16;
+  input.air.irMask = 2;
+  expect(e.step(120, input).judgeEvents).toBe(first);
+  expect(first[0].lane).toBe(4);
+  const replay = e.exportReplay();
+  expect(replay.inputs.map(x => x.touch.pressMask)).toEqual([1, 16]);
+  expect(replay.inputs.map(x => x.air.irMask)).toEqual([0, 2]);
+  expect(e.verifyReplay(replay).valid).toBe(true);
+  e.reset();
+  expect(e.exportReplay().inputs).toHaveLength(0);
+  expect(replay.inputs).toHaveLength(2);
+});

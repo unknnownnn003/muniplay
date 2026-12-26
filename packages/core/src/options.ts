@@ -5,6 +5,7 @@ import {
   JUDGE_POS_Z_OFFSETS,
   type JudgePresetName,
   JUDGE_TIMING_PRESETS,
+  TAP_VOLUME_GAIN,
   SE_VOLUME_GAIN,
   resolveSpeedValue,
 } from './constants.js';
@@ -15,6 +16,7 @@ export type JudgeAppendSeMode = 'OFF' | 'MISS' | 'ATTACK' | 'JUSTICE' | 'ALL';
 
 export type TrackSkipMode =
   | 'OFF'
+  | 'BEST'
   | 'BORDER'
   | 'S'
   | 'S+'
@@ -37,7 +39,7 @@ export interface PlayOptions {
   speed: SpeedOption;
   /** Mirror chart horizontally (lossless involution). */
   mirror: boolean;
-  /** Visual timing offset A in frames (-2.0 .. +2.0, step 0.1). Shifts note arrival Z. */
+  /** Play timing A in frames. Positive values delay the play clock. */
   offsetA: number;
   /** Judgement timing offset B in frames (-2.0 .. +2.0, step 0.1). Shifts hit window only. */
   offsetB: number;
@@ -59,7 +61,7 @@ export interface PlayOptions {
   showJusticeHeaven: boolean;
   /** Error append SE trigger threshold. */
   judgeAppendSe: JudgeAppendSeMode;
-  /** Guide/answer SE volume step (0..10 indexing SE_VOLUME_GAIN, like the four below). */
+  /** Guide/answer SE volume step (0..10 indexing SE_VOLUME_GAIN). */
   guideSeVolume: number;
   /** Tap SE volume step. */
   tapSeVolume: number;
@@ -71,16 +73,25 @@ export interface PlayOptions {
   airSeVolume: number;
   /** Flick SE volume step. */
   flickSeVolume: number;
+  /** Skill action and additional judgement sound, steps 0..10. */
+  skillSeVolume?: number;
   /** Track skip trigger mode. */
   trackSkip: TrackSkipMode;
+  /** Best score for this chart and difficulty. Zero when no record is available. */
+  trackSkipBestScore?: number;
   /** Apply DCM speed multiplier curves during rendering/kinematics. */
   applyDcm: boolean;
-  /** Apply offsetA to kinematics/DCM sampling. */
+  /** Apply offsetA to the play clock shared by judgement, cues and visuals. */
   applyOffsetA: boolean;
   /** Air down direction mode for `.sus` parsing. */
   susAirDownDirMode: SusAirDownDirMode;
   /** Input polling rate in Hz (60 or 120) for AirInput substep scaling. */
   inputRateHz: 60 | 120;
+}
+
+/** Binary32 play clock shared by simulation and field rendering (SPEC §5). */
+export function getPlayFrame(mediaFrame: number, options: Pick<PlayOptions, 'applyOffsetA' | 'offsetA'>): number {
+  return Math.fround(Math.fround(mediaFrame) - (options.applyOffsetA ? Math.fround(options.offsetA) : 0));
 }
 
 export const DEFAULT_PLAY_OPTIONS: Readonly<PlayOptions> = Object.freeze({
@@ -103,6 +114,7 @@ export const DEFAULT_PLAY_OPTIONS: Readonly<PlayOptions> = Object.freeze({
   slideHoldSeVolume: 5,
   airSeVolume: 5,
   flickSeVolume: 5,
+  skillSeVolume: 5,
   trackSkip: 'OFF',
   applyDcm: true,
   applyOffsetA: true,
@@ -165,7 +177,10 @@ export function normalizePlayOptions(partial?: Partial<PlayOptions>): PlayOption
     slideHoldSeVolume: seStep(src.slideHoldSeVolume),
     airSeVolume: seStep(src.airSeVolume),
     flickSeVolume: seStep(src.flickSeVolume),
+    skillSeVolume: seStep(src.skillSeVolume ?? 5),
     trackSkip: src.trackSkip,
+    trackSkipBestScore: Number.isFinite(src.trackSkipBestScore)
+      ? clamp(Math.trunc(src.trackSkipBestScore!), 0, 1_010_000) : 0,
     applyDcm: Boolean(src.applyDcm),
     applyOffsetA: Boolean(src.applyOffsetA),
     susAirDownDirMode: src.susAirDownDirMode,
@@ -180,7 +195,7 @@ export function getResolvedOptionsMetrics(options: PlayOptions) {
     fieldColorTint: FIELD_COLOR_TINTS[options.fieldColorLevel] ?? 1.0,
     judgePosZOffset: JUDGE_POS_Z_OFFSETS[options.judgePosIndex] ?? 0,
     guideSeGain: SE_VOLUME_GAIN[options.guideSeVolume] ?? 1,
-    tapSeGain: SE_VOLUME_GAIN[options.tapSeVolume] ?? 1,
+    tapSeGain: TAP_VOLUME_GAIN[options.tapSeVolume] ?? TAP_VOLUME_GAIN[5],
     timingPreset: JUDGE_TIMING_PRESETS[options.judgePreset],
   };
 }

@@ -1,7 +1,8 @@
 import { JUDGE_TIMING_PRESETS, type JudgeTimingPreset, MS_PER_FRAME } from '../constants.js';
-import { type SlideSample, sampleSlideLaneWidthInto } from '../kinematics.js';
+import { buildSlideContactAreas, touchesSlideArea } from '../kinematics.js';
+import { calcInterval, getBpmAtMsec, resTickToMsec } from '../parsers/c2s-time.js';
 import { transformChartMirror } from '../mirror.js';
-import { type PlayOptions, normalizePlayOptions } from '../options.js';
+import { type PlayOptions, getPlayFrame, normalizePlayOptions } from '../options.js';
 import {
   type SkillDefinition,
   type SkillRuntime,
@@ -31,7 +32,6 @@ import { LaneArbiter } from './arbiter.js';
 import {
   AirInputProcessor,
   type ExpandedFlickBounds,
-  type ExpandedSlideBounds,
   type GradeEvaluation,
   computeFlickCentroid,
   evaluateAirKeepGrade,
@@ -39,12 +39,84 @@ import {
   evaluateGroundKeepGrade,
   evaluateTapWindow,
   getExpandedFlickBounds,
-  getExpandedSlideBounds,
   isRangeTouched,
   selectAirWindow,
   selectTapWindow,
 } from './judge.js';
 import { ScoreTracker, resolveDefaultGaugeConfig, type GaugeConfig } from './score.js';
+
+/** c3d940 accumulates a peak until c3d6f0 carries the current gap to the next tick. */
+class KeepHistory {
+  readonly seen: Uint8Array;
+  readonly last: Float32Array;
+  readonly gap: Float32Array;
+  readonly peak: Float32Array;
+  readonly consumed: Uint32Array;
+
+  constructor(n: number) {
+    this.seen = new Uint8Array(n);
+    this.last = new Float32Array(n);
+    this.gap = new Float32Array(n);
+    this.peak = new Float32Array(n);
+    this.consumed = new Uint32Array(n);
+  }
+
+  reset(): void {
+    this.seen.fill(0);
+    this.last.fill(0);
+    this.gap.fill(0);
+    this.peak.fill(0);
+    this.consumed.fill(0);
+  }
+
+  sample(id: number, time: number, held: boolean): void {
+    if (held) {
+      this.seen[id] = 1;
+      this.last[id] = time;
+    }
+    this.gap[id] = time - this.last[id];
+    this.peak[id] = Math.max(this.peak[id], this.gap[id]);
+  }
+
+  miss(id: number): number {
+    return this.seen[id] ? this.peak[id] : Infinity;
+  }
+
+  consume(id: number, stamp: number): number {
+    const miss = this.miss(id);
+    this.peak[id] = this.gap[id];
+    this.consumed[id] = stamp;
+    return miss;
+  }
+}
+
+function frameAt(ms: number): number {
+  return Math.fround(Math.fround(ms) * Math.fround(0.06));
+}
+
+// Disabled ProgJudge entries still close a keep interval before the score
+// gate (c46548..c46568). They never appear in the public JudgeTick list.
+function airCheckpoints(chart: ChartData, note: NoteData): Float32Array | undefined {
+  if (!isAirHoldNote(note) || note.airEndResTick === undefined) return undefined;
+  const times: number[] = [];
+  const res = chart.header.resolution;
+  let start = note.endResTick;
+  const span = (end: number) => {
+    const bpm = getBpmAtMsec(chart.bpmTable, resTickToMsec(chart.bpmTable, start, res));
+    const first = start + calcInterval(bpm, chart.header.progJudgeBpm, res);
+    if (first < end) times.push(frameAt(resTickToMsec(chart.bpmTable, first, res)));
+    if (end < note.airEndResTick!) times.push(frameAt(resTickToMsec(chart.bpmTable, end, res)));
+    start = end;
+  };
+  if (note.airType === 5 && note.airHoldNodes) {
+    for (const n of note.airHoldNodes) if (n.hasAction) span(n.resTick);
+  }
+  if (note.airType === 8 && note.airSlideNodes) {
+    for (const n of note.airSlideNodes) if (n.isRelay && n.resTick > start) span(n.resTick);
+  }
+  if (start < note.airEndResTick) span(note.airEndResTick);
+  return Float32Array.from(times);
+}
 
 const MAX_SCORE = 1_010_000;
 const TICK_PENDING = 0;
@@ -129,20 +201,23 @@ function hitSeKind(
 ): SeEventKind | null {
   switch (tick.category) {
     case 'MINE':
-      return grade === JudgeGrade.GUILTY ? 'MINE_HIT' : null; // avoided ones are silent
+      // MineNote::0xc43810 sends an avoided mine through the grade-4 Tap path.
+      return grade === JudgeGrade.GUILTY ? 'MINE_HIT' : 'TAP';
     case 'TAP':
     case 'EXTAP':
     case 'HOLD_HEAD':
     case 'SLIDE_HEAD':
+      if (grade === JudgeGrade.GUILTY) return 'TAP_MISS';
       return tick.isEx ? 'EXTAP' : 'TAP';
     case 'FLICK':
-      return 'FLICK';
+      return grade === JudgeGrade.GUILTY ? null : 'FLICK';
     case 'AIR':
+      if (grade === JudgeGrade.GUILTY) return null;
       return note && isAirHoldNote(note) ? 'AIR_HOLD_IN' : 'AIR';
     case 'AIR_ACTION':
-      return 'AIR_ACTION';
+      return grade === JudgeGrade.GUILTY ? null : 'AIR_ACTION';
     case 'AIR_CRUSH_TICK':
-      return 'AIR_CRUSH';
+      return grade === JudgeGrade.GUILTY ? null : 'AIR_CRUSH';
     default:
       return null;
   }
@@ -152,8 +227,6 @@ function isAirHoldNote(n: NoteData): boolean {
   return n.airType === 5 || n.airType === 8;
 }
 
-/** Hold / Slide end cue lead in frames; the guide tone follows one frame later. */
-const TAIL_SE_OFFSET = -2;
 /** Nominal frame of the first count-in; it sounds one frame earlier, like every guide tone. */
 const COUNT_IN_FIRST_FRAME = 2;
 /** Concurrent Hold / Slide loop voices (`SlideHold1..4` channels). */
@@ -175,12 +248,12 @@ function buildSeTimeline(chart: ChartData): SeTimeline {
   for (let i = 0; i < chart.notes.length; i++) {
     const n = chart.notes[i];
     if (n.noteType === 1) {
-      tails.push({ frame: n.endMsec / MS_PER_FRAME, note: i, node: -1 });
+      tails.push({ frame: frameAt(n.endMsec), note: i, node: -1 });
     } else if (n.noteType === 2) {
       const nodes = n.slideNodes ?? [];
       for (let k = 1; k < nodes.length; k++) {
         if (k === nodes.length - 1 || nodes[k].isRelay) {
-          tails.push({ frame: nodes[k].msec / MS_PER_FRAME, note: i, node: k });
+          tails.push({ frame: frameAt(nodes[k].msec), note: i, node: k });
         }
       }
     }
@@ -196,8 +269,9 @@ function buildSeTimeline(chart: ChartData): SeTimeline {
       case 'SLIDE_HEAD':
       case 'FLICK':
       case 'AIR':
+      case 'AIR_CRUSH_TICK':
       case 'AIR_ACTION':
-        guides.push({ frame: t.frame, downbeat: t.tick === 0 });
+        guides.push({ frame: frameAt(t.msec), downbeat: t.tick === 0 });
     }
   }
   guides.sort((a, b) => a.frame - b.frame);
@@ -209,7 +283,7 @@ function buildSeTimeline(chart: ChartData): SeTimeline {
   return {
     // The first count cannot lead the song: the movies place it just after song start.
     countIn: Float64Array.from({ length: beats }, (_, k) =>
-      Math.max(COUNT_IN_FIRST_FRAME, (k * beatMs) / MS_PER_FRAME),
+      Math.max(COUNT_IN_FIRST_FRAME, frameAt(k * beatMs)),
     ),
     guide: Float64Array.from(unique, (g) => g.frame),
     guideDownbeat: Uint8Array.from(unique, (g) => (g.downbeat ? 1 : 0)),
@@ -219,10 +293,15 @@ function buildSeTimeline(chart: ChartData): SeTimeline {
   };
 }
 
-function firstIndexFrom(frames: Float64Array, frame: number): number {
-  let i = 0;
-  while (i < frames.length && frames[i] < frame) i++;
-  return i;
+function firstIndexFrom(frames: Float64Array, frame: number, offset: number): number {
+  let lo = 0;
+  let hi = frames.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (Math.fround(frames[mid] + offset) < frame) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function shouldEmitErrorAppend(
@@ -267,24 +346,32 @@ export class SimulationEngine {
 
   // Pre-allocated per-tick state arrays
   private tickState: Uint8Array;
-  private flickTapFrame: Float64Array;
+  private readonly airBest: Uint8Array;
+  private readonly actionStamp: Uint32Array;
+  private readonly mineContact: Float32Array;
+  private readonly targetFrames: Float32Array;
   private flickTapGrade: Uint8Array;
   private flickTapSide: Uint8Array;
-  private flickCentroids: Float32Array;
-  private flickCentroidCount: Uint8Array;
+  private flickExtrema: Float32Array;
+  private flickEdge: Uint8Array;
 
   // Pre-allocated per-note keep state arrays
-  /** Frames since the body was last held; infinite until it is held for the first time. */
-  private noteKeepMissFrames: Float32Array;
-  private noteAirArmed: Uint8Array;
-  private noteAirMissFrames: Float32Array;
-  private noteAirStepStamp: Uint32Array;
+  private readonly groundKeep: KeepHistory;
+  private readonly airKeep: KeepHistory;
+  private readonly checkpoints: (Float32Array | undefined)[];
+  private readonly checkpointIndex: Uint32Array;
+  private readonly noteAirArmed: Uint8Array;
   private keepStepCounter = 0;
 
   // Active scan cursor for O(active) per-frame work
   private activeScanStart = 0;
   private readonly seTimeline: SeTimeline;
   private readonly holdLoopKeys = new Int32Array(MAX_HOLD_LOOP_VOICES).fill(-1);
+  private readonly holdLoopSlides = new Uint8Array(MAX_HOLD_LOOP_VOICES);
+  private readonly holdLoopLevels = new Float32Array(MAX_HOLD_LOOP_VOICES);
+  private readonly airHoldLoopKeys = new Int32Array(4).fill(-1);
+  private readonly groundLoopStarted: Uint8Array;
+  private readonly airLoopStarted: Uint8Array;
   /** Per note: index of the first Hold/Slide with the same start, so a shared voice keeps its key. */
   private readonly loopVoiceKeys: Int32Array;
   private countCursor = 0;
@@ -301,7 +388,9 @@ export class SimulationEngine {
   private airHoldLoopActive = false;
 
   // Replay buffers
-  private recordedInputs: FrameInputEvent[] = [];
+  // Five numeric fields per recorded sample, materialized as objects on export.
+  private readonly recordedInputs: number[] = [];
+  private recordedLength = 0;
   private replayData: ReplayData | null = null;
   private replayCursor = 0;
   private lastReplayLanesMask = 0;
@@ -318,8 +407,7 @@ export class SimulationEngine {
     grade: JudgeGrade.GUILTY,
     timingSide: 'NONE',
   };
-  private readonly slideSampleScratch: SlideSample = { lane: 0, width: 1 };
-  private readonly slideBoundsScratch: ExpandedSlideBounds = { left: 0, right: 0 };
+  private readonly slideAreas: (Float32Array | undefined)[] = [];
   private readonly flickBoundsScratch: ExpandedFlickBounds = {
     left: 0,
     right: 0,
@@ -327,8 +415,8 @@ export class SimulationEngine {
   };
   private readonly judgeEventPool: JudgeEvent[] = [];
   private readonly seEventPool: SeEvent[] = [];
-  private readonly judgeEventSlices: JudgeEvent[][] = [[]];
-  private readonly seEventSlices: SeEvent[][] = [[]];
+  private readonly judgeEvents: JudgeEvent[] = [];
+  private readonly seEvents: SeEvent[] = [];
   private stepJudgeCount = 0;
   private stepSeCount = 0;
   private readonly countsScratch: JudgeGradeCounts = {
@@ -362,6 +450,8 @@ export class SimulationEngine {
 
     const tickCount = this.chart.judgeTicks.length;
     const noteCount = this.chart.notes.length;
+    this.airLoopStarted = new Uint8Array(noteCount);
+    this.groundLoopStarted = new Uint8Array(noteCount);
     const firstWithStart = new Map<number, number>();
     this.loopVoiceKeys = Int32Array.from(this.chart.notes, (n, i) => {
       if (n.noteType !== 1 && n.noteType !== 2) return i;
@@ -390,17 +480,23 @@ export class SimulationEngine {
     );
 
     this.seTimeline = buildSeTimeline(this.chart);
+    this.configureJudgement();
     this.tickState = new Uint8Array(tickCount);
-    this.flickTapFrame = new Float64Array(tickCount);
+    this.airBest = new Uint8Array(tickCount);
+    this.actionStamp = new Uint32Array(noteCount);
+    this.mineContact = new Float32Array(noteCount);
+    // c41400 uses mulss by 0.06f, not a double-precision division.
+    this.targetFrames = Float32Array.from(this.chart.judgeTicks, t => frameAt(t.msec));
     this.flickTapGrade = new Uint8Array(tickCount);
     this.flickTapSide = new Uint8Array(tickCount);
-    this.flickCentroids = new Float32Array(tickCount * 3);
-    this.flickCentroidCount = new Uint8Array(tickCount);
+    this.flickExtrema = new Float32Array(tickCount * 2);
+    this.flickEdge = new Uint8Array(tickCount);
 
-    this.noteKeepMissFrames = new Float32Array(noteCount).fill(Infinity);
+    this.groundKeep = new KeepHistory(noteCount);
+    this.airKeep = new KeepHistory(noteCount);
+    this.checkpoints = this.chart.notes.map(note => airCheckpoints(this.chart, note));
+    this.checkpointIndex = new Uint32Array(noteCount);
     this.noteAirArmed = new Uint8Array(noteCount);
-    this.noteAirMissFrames = new Float32Array(noteCount);
-    this.noteAirStepStamp = new Uint32Array(noteCount);
 
     const { normGauge, maxGauge } = this.scoreTracker.getGaugeConfig();
     this.snapshotScratch = {
@@ -428,14 +524,33 @@ export class SimulationEngine {
       holdLoopActive: false,
       slideLoopActive: false,
       airHoldLoopActive: false,
+      holdLoopSlides: this.holdLoopSlides,
+      holdLoopLevels: this.holdLoopLevels,
+      airHoldLoopKeys: this.airHoldLoopKeys,
       holdLoopKeys: this.holdLoopKeys,
       finished: totalCounting === 0,
     };
 
+    // A seek or a long step can resolve the entire chart. A Flick can emit a
+    // tap, slash and error cue, in addition to the independent SE timeline.
+    const tl = this.seTimeline;
+    for (let i = 0; i < tickCount; i++) {
+      this.judgeEventPool.push({
+        tickId: 0, noteId: 0, category: 'TAP', grade: JudgeGrade.GUILTY, timingSide: 'NONE',
+        deltaFrame: 0, frame: 0, lane: 0, width: 0, height: 0,
+      });
+    }
+    const maxSe = tickCount * 3 + tl.countIn.length + tl.guide.length + tl.tailFrame.length;
+    for (let i = 0; i < maxSe; i++) {
+      this.seEventPool.push({
+        kind: 'TAP', frame: 0, lane: 0, grade: undefined, timingSide: undefined,
+        airDirection: undefined, isBarDownbeat: undefined,
+      });
+    }
     this.stepResultScratch = {
       snapshot: this.snapshotScratch,
-      judgeEvents: this.judgeEventSlices[0],
-      seEvents: this.seEventSlices[0],
+      judgeEvents: this.judgeEvents,
+      seEvents: this.seEvents,
     };
 
     this.reset();
@@ -480,28 +595,42 @@ export class SimulationEngine {
   }
 
   updateOptions(partial: Partial<PlayOptions>): void {
-    const prevMirror = this.options.mirror;
+    const prev = this.options;
     this.options = normalizePlayOptions({ ...this.options, ...partial });
     this.preset = JUDGE_TIMING_PRESETS[this.options.judgePreset];
     this.airInput.setInputRate(this.options.inputRateHz);
 
-    if (this.options.mirror !== prevMirror) {
+    if (this.options.mirror !== prev.mirror) {
       this.chart = this.options.mirror ? transformChartMirror(this.baseChart) : this.baseChart;
     }
+    if (this.options.mirror !== prev.mirror || this.options.offsetB !== prev.offsetB ||
+        this.options.judgePreset !== prev.judgePreset) this.configureJudgement();
+  }
+
+  private configureJudgement(): void {
+    for (let i = 0; i < this.chart.notes.length; i++) {
+      const nodes = this.chart.notes[i].slideNodes;
+      if (nodes && nodes.length > 1) {
+        this.slideAreas[i] = buildSlideContactAreas(nodes, this.preset, Math.fround(this.options.offsetB));
+      }
+    }
+    this.arbiter.configure(this.chart.judgeTicks, this.chart.header.difficulty, this.preset, Math.fround(this.options.offsetB));
   }
 
   reset(): void {
     this.tickState.fill(TICK_PENDING);
-    this.flickTapFrame.fill(0);
+    this.mineContact.fill(0);
+    this.airBest.fill(0);
+    this.actionStamp.fill(0);
     this.flickTapGrade.fill(0);
     this.flickTapSide.fill(0);
-    this.flickCentroids.fill(Number.NaN);
-    this.flickCentroidCount.fill(0);
+    this.flickExtrema.fill(Number.NaN);
+    this.flickEdge.fill(0);
 
-    this.noteKeepMissFrames.fill(Infinity);
+    this.groundKeep.reset();
+    this.airKeep.reset();
+    this.checkpointIndex.fill(0);
     this.noteAirArmed.fill(0);
-    this.noteAirMissFrames.fill(0);
-    this.noteAirStepStamp.fill(0);
     this.keepStepCounter = 0;
 
     this.scoreTracker.reset();
@@ -519,16 +648,29 @@ export class SimulationEngine {
     this.holdLoopActive = false;
     this.slideLoopActive = false;
     this.airHoldLoopActive = false;
+    this.airLoopStarted.fill(0);
+    this.groundLoopStarted.fill(0);
+    this.airHoldLoopKeys.fill(-1);
+    this.holdLoopSlides.fill(0);
+    this.holdLoopLevels.fill(0);
     this.holdLoopKeys.fill(-1);
-    this.recordedInputs.length = 0;
+    this.recordedLength = 0;
+    if (this.recordReplayEnabled && !this.recordedInputs.length) {
+      // Reserve 120 Hz including the lead-in and replay verification tail.
+      const frames = Math.ceil(this.chart.finalMsec / MS_PER_FRAME) + 120 + 45;
+      if (Number.isFinite(frames) && frames > 0) {
+        this.recordedInputs.length = frames * 2 * 5;
+        this.recordedInputs.fill(Number.NaN);
+      }
+    }
     this.replayCursor = 0;
     this.lastReplayLanesMask = 0;
     this.lastReplayAirIrMask = undefined;
     this.lastReplayAirHeight = undefined;
     this.stepJudgeCount = 0;
     this.stepSeCount = 0;
-    this.stepResultScratch.judgeEvents = this.judgeEventSlices[0];
-    this.stepResultScratch.seEvents = this.seEventSlices[0];
+    this.judgeEvents.length = 0;
+    this.seEvents.length = 0;
     this.syncSnapshot();
   }
 
@@ -552,12 +694,14 @@ export class SimulationEngine {
       return this.getSnapshot();
     }
 
+    const play = getPlayFrame(targetFrame, this.options);
+    const offset = Math.fround(this.options.offsetB);
     if (this.mode === 'autoplay') {
       const ticks = this.chart.judgeTicks;
-      const autoOffset = this.preset.OFFSET.AUTOPLAY;
       for (let i = 0; i < ticks.length; i++) {
         const t = ticks[i];
-        if (targetFrame >= t.frame + autoOffset) {
+        if (this.autoDue(i, play, offset)) {
+          this.markLoopHead(t, Math.fround(this.targetFrames[i] + offset + this.preset.OFFSET.AUTOPLAY));
           this.tickState[i] = TICK_RESOLVED;
           if (t.countsInTotal) {
             this.scoreTracker.record(
@@ -567,23 +711,33 @@ export class SimulationEngine {
               t.gaugeWeight,
             );
           }
-          this.activeScanStart = i + 1;
-        } else {
-          break;
+          if (i === this.activeScanStart) this.activeScanStart = i + 1;
         }
       }
       this.curFrame = targetFrame;
       this.lastStepFrame = targetFrame;
       this.seekSeTimeline(targetFrame);
-      this.updateActiveLoops(targetFrame, 0xffff, true);
+      this.updateActiveLoops(targetFrame, true);
       this.syncSnapshot();
       return this.getSnapshot();
+    }
+
+    const at = Math.fround(play - offset);
+    const airFrame = Math.fround(play - this.preset.AIRHOLD.OFFSET);
+    for (let id = 0; id < this.checkpoints.length; id++) {
+      const times = this.checkpoints[id];
+      if (!times) continue;
+      while (Math.fround(times[this.checkpointIndex[id]] + offset) < airFrame) {
+        this.checkpointIndex[id]++;
+      }
     }
 
     // Play mode seek: skip prior ticks cleanly
     const ticks = this.chart.judgeTicks;
     for (let i = 0; i < ticks.length; i++) {
-      if (ticks[i].frame < targetFrame - 10) {
+      if (this.targetFrames[i] < at - 10) {
+        // Seeking into a body skips the head event. Retain the owner for subsequent input.
+        this.markLoopHead(ticks[i], Math.fround(this.targetFrames[i] + offset));
         this.tickState[i] = TICK_RESOLVED;
         this.activeScanStart = i + 1;
       } else {
@@ -593,6 +747,7 @@ export class SimulationEngine {
     this.curFrame = targetFrame;
     this.lastStepFrame = targetFrame;
     this.seekSeTimeline(targetFrame);
+    this.updateActiveLoops(targetFrame, false);
     this.syncSnapshot();
     return this.getSnapshot();
   }
@@ -604,81 +759,68 @@ export class SimulationEngine {
     this.stepJudgeCount = 0;
     this.stepSeCount = 0;
 
-    const dtFrame = Math.max(0, Math.min(8, curFrame - this.lastStepFrame));
     this.curFrame = curFrame;
-    this.lastStepFrame = curFrame;
 
     // 1. Emit count-in and Guide / Answer SE cues at `-1.0` frame (`preset.OFFSET.ANSWER`)
-    this.emitGuideCues(curFrame);
+    if (!this.scoreTracker.isSkillFailed()) this.emitGuideCues(curFrame);
 
     // 2. Dispatch by mode
     if (this.mode === 'autoplay') {
       this.stepAutoplay(curFrame);
     } else if (this.mode === 'replay') {
       const replayInput = this.consumeReplayInput(curFrame);
-      this.stepInteractive(curFrame, dtFrame, replayInput);
+      this.stepInteractive(curFrame, replayInput);
     } else {
       if (this.recordReplayEnabled && input) {
         const effPressMask =
           input.touch.pressMask || (input.touch.lanesMask & ~this.prevTouchMask);
-        this.recordedInputs.push({
-          frame: curFrame,
-          touch: {
-            lanesMask: input.touch.lanesMask,
-            pressMask: effPressMask,
-          },
-          air: {
-            irMask: input.air.irMask,
-            height: input.air.height,
-          },
-        });
+        const data = this.recordedInputs;
+        let p = this.recordedLength;
+        data[p++] = curFrame;
+        data[p++] = input.touch.lanesMask;
+        data[p++] = effPressMask;
+        data[p++] = input.air.irMask ?? Number.NaN;
+        data[p++] = input.air.height ?? Number.NaN;
+        this.recordedLength = p;
       }
-      this.stepInteractive(curFrame, dtFrame, input);
+      this.stepInteractive(curFrame, input);
     }
 
-    if (!this.trackSkipped && this.scoreTracker.isTrackSkipped(this.options.trackSkip)) {
+    if (!this.scoreTracker.isSkillFailed()) this.emitTailCues(curFrame, this.mode === 'autoplay');
+    this.lastStepFrame = curFrame;
+    if (!this.trackSkipped && !this.scoreTracker.isSkillFailed() && this.scoreTracker.isTrackSkipped(this.options.trackSkip, this.options.trackSkipBestScore)) {
       this.trackSkipped = true;
     }
 
     this.syncSnapshot();
-    this.stepResultScratch.judgeEvents = this.getJudgeEventSlice(this.stepJudgeCount);
-    this.stepResultScratch.seEvents = this.getSeEventSlice(this.stepSeCount);
+    this.judgeEvents.length = this.stepJudgeCount;
+    this.seEvents.length = this.stepSeCount;
     return this.stepResultScratch;
   }
 
-  private getJudgeEventSlice(count: number): readonly JudgeEvent[] {
-    let slice = this.judgeEventSlices[count];
-    if (!slice) {
-      slice = this.judgeEventPool.slice(0, count);
-      this.judgeEventSlices[count] = slice;
-    }
-    return slice;
-  }
-
-  private getSeEventSlice(count: number): readonly SeEvent[] {
-    let slice = this.seEventSlices[count];
-    if (!slice) {
-      slice = this.seEventPool.slice(0, count);
-      this.seEventSlices[count] = slice;
-    }
-    return slice;
+  // Compare play - SEOFFSET against target + B in that order (0xc38091, 0xc382aa).
+  private tailDueFrame(frame: number): number {
+    return Math.fround(getPlayFrame(frame, this.options) - this.preset.KEEP.SEOFFSET);
   }
 
   private seekSeTimeline(frame: number): void {
     const tl = this.seTimeline;
-    this.countCursor = firstIndexFrom(tl.countIn, frame);
-    this.guideCursor = firstIndexFrom(tl.guide, frame);
-    this.tailCursor = firstIndexFrom(tl.tailFrame, frame);
+    const play = getPlayFrame(frame, this.options);
+    const answer = this.preset.OFFSET.ANSWER;
+    this.countCursor = firstIndexFrom(tl.countIn, play, answer);
+    this.guideCursor = firstIndexFrom(tl.guide, play, answer);
+    this.tailCursor = firstIndexFrom(tl.tailFrame, this.tailDueFrame(frame), Math.fround(this.options.offsetB));
   }
 
   private emitGuideCues(curFrame: number): void {
     const tl = this.seTimeline;
-    const dueFrame = curFrame - this.preset.OFFSET.ANSWER;
-    while (this.countCursor < tl.countIn.length && tl.countIn[this.countCursor] <= dueFrame) {
+    const play = getPlayFrame(curFrame, this.options);
+    const answer = this.preset.OFFSET.ANSWER;
+    while (this.countCursor < tl.countIn.length && Math.fround(tl.countIn[this.countCursor] + answer) <= play) {
       this.countCursor++;
       this.pushSeEvent('COUNT_IN', curFrame, 0);
     }
-    while (this.guideCursor < tl.guide.length && tl.guide[this.guideCursor] <= dueFrame) {
+    while (this.guideCursor < tl.guide.length && Math.fround(tl.guide[this.guideCursor] + answer) <= play) {
       const downbeat = tl.guideDownbeat[this.guideCursor++] === 1;
       this.pushSeEvent('GUIDE', curFrame, 0, undefined, undefined, undefined, downbeat);
     }
@@ -687,24 +829,48 @@ export class SimulationEngine {
   /** Hold / Slide end cues follow the keep grade at the cue; a released note stays silent. */
   private emitTailCues(curFrame: number, autoplay: boolean): void {
     const tl = this.seTimeline;
-    const dueFrame = curFrame - TAIL_SE_OFFSET;
-    while (this.tailCursor < tl.tailFrame.length && tl.tailFrame[this.tailCursor] <= dueFrame) {
+    const dueFrame = this.tailDueFrame(curFrame);
+    const offset = Math.fround(this.options.offsetB);
+    while (this.tailCursor < tl.tailFrame.length && Math.fround(tl.tailFrame[this.tailCursor] + offset) <= dueFrame) {
       const i = this.tailCursor++;
       const n = this.chart.notes[tl.tailNote[i]];
       const node = tl.tailNode[i] >= 0 ? n.slideNodes?.[tl.tailNode[i]] : undefined;
       const lane = node?.lane ?? n.lane;
       const grade = autoplay
         ? JudgeGrade.JUSTICE_HEAVEN
-        : evaluateGroundKeepGrade(this.noteKeepMissFrames[tl.tailNote[i]], this.preset);
+        : evaluateGroundKeepGrade(this.groundKeep.miss(tl.tailNote[i]), this.preset);
       if (grade !== JudgeGrade.GUILTY) {
         this.pushSeEvent(n.noteType === 1 ? 'HOLD_END' : 'SLIDE_END', curFrame, lane, grade);
       }
     }
   }
 
+  private autoDue(i: number, play: number, offset: number): boolean {
+    const target = this.targetFrames[i];
+    switch (this.chart.judgeTicks[i].category) {
+      case 'HOLD_TICK':
+      case 'SLIDE_TICK':
+        return play >= Math.fround(target + offset);
+      case 'AIR_HOLD_TICK':
+      case 'AIR_SLIDE_TICK':
+        return Math.fround(play - this.preset.AIRHOLD.OFFSET) >= Math.fround(target + offset);
+      case 'AIR':
+      case 'AIR_ACTION':
+      case 'AIR_CRUSH_TICK':
+        return Math.fround(play - target) >= offset;
+      case 'MINE':
+        return Math.fround(Math.fround(play - target) - Math.fround(this.preset.MINE.OFFSET))
+          >= Math.fround(offset + this.preset.OFFSET.AUTOPLAY);
+      default:
+        return Math.fround(play - target) >= Math.fround(offset + this.preset.OFFSET.AUTOPLAY);
+    }
+  }
+
   private stepAutoplay(curFrame: number): void {
     const ticks = this.chart.judgeTicks;
-    const autoOffset = this.preset.OFFSET.AUTOPLAY; // -0.5
+    const play = getPlayFrame(curFrame, this.options);
+    const offset = Math.fround(this.options.offsetB);
+    const earliest = Math.fround(this.preset.OFFSET.AUTOPLAY + offset);
     const n = ticks.length;
 
     for (let i = this.activeScanStart; i < n; i++) {
@@ -713,18 +879,19 @@ export class SimulationEngine {
         if (i === this.activeScanStart) this.activeScanStart = i + 1;
         continue;
       }
-      if (curFrame >= t.frame + autoOffset) {
+      if (this.autoDue(i, play, offset)) {
         if (t.category === 'FLICK') {
           this.pushSeEvent('TAP', curFrame, t.lane, JudgeGrade.JUSTICE_HEAVEN, 'NONE');
         }
         this.resolveTick(i, t, JudgeGrade.JUSTICE_HEAVEN, 'NONE', 0, curFrame);
         if (i === this.activeScanStart) this.activeScanStart = i + 1;
-      } else {
+      } else if (Math.fround(play - this.targetFrames[i]) < earliest) {
+        // Later entries at this timestamp may use the earlier Tap threshold.
         break;
       }
     }
 
-    this.updateActiveLoops(curFrame, 0xffff, true);
+    this.updateActiveLoops(curFrame, true);
   }
 
   private consumeReplayInput(curFrame: number): FrameInputEvent | undefined {
@@ -757,10 +924,11 @@ export class SimulationEngine {
 
   private stepInteractive(
     curFrame: number,
-    dtFrame: number,
     input?: FrameInputEvent,
   ): void {
-    const judgeFrame = curFrame + this.options.offsetB;
+    const playFrame = getPlayFrame(curFrame, this.options);
+    const offset = Math.fround(this.options.offsetB);
+    const judgeFrame = Math.fround(playFrame - offset);
     let lanesMask: number;
     let pressMask: number;
     let airIrMask: number | undefined;
@@ -798,7 +966,7 @@ export class SimulationEngine {
     this.prevTouchMask = lanesMask;
 
     // Push Air IR input sample
-    const airHeight = this.airInput.push(airIrMask, airHeightInput);
+    const airHeight = this.airInput.push(airIrMask, airHeightInput, this.preset.AIR.DIS_LOG, this.preset.AIR.DIS_LIMIT);
 
     const ticks = this.chart.judgeTicks;
     const notes = this.chart.notes;
@@ -813,67 +981,8 @@ export class SimulationEngine {
     }
 
     // -----------------------------------------------------------------------
-    // A. Rising-edge presses -> per-lane FIFO + CUT/MINIMALIZE/FIX arbiter
-    // -----------------------------------------------------------------------
-    if (pressMask !== 0) {
-      for (let lane = 0; lane < 16; lane++) {
-        if ((pressMask & (1 << lane)) === 0) continue;
-        const candIdx = this.arbiter.pickCandidateForLane(
-          lane,
-          judgeFrame,
-          ticks,
-          this.tickState,
-          this.activeScanStart,
-          scanEnd,
-          difficulty,
-          preset,
-        );
-        if (candIdx < 0) continue;
-
-        const t = ticks[candIdx];
-        const delta = judgeFrame - t.frame;
-
-        if (t.category === 'FLICK') {
-          // Stage 1: Flick tap lock
-          if (evaluateTapWindow(delta, preset.FLICK.TAP, this.evalScratch)) {
-            this.tickState[candIdx] = TICK_FLICK_TAPPED;
-            this.flickTapFrame[candIdx] = judgeFrame;
-            this.flickTapGrade[candIdx] = this.evalScratch.grade;
-            this.flickTapSide[candIdx] = encodeTimingSide(this.evalScratch.timingSide);
-            const fb = getExpandedFlickBounds(
-              preset,
-              t.lane,
-              t.width,
-              this.flickBoundsScratch,
-            );
-            const c0 = computeFlickCentroid(lanesMask, fb.left, fb.right, Number.NaN);
-            this.flickCentroids[candIdx * 3] = c0;
-            this.flickCentroidCount[candIdx] = Number.isNaN(c0) ? 0 : 1;
-            this.arbiter.recordHit(t.lane, t.width, judgeFrame, t.frame);
-            this.pushSeEvent(
-              'TAP',
-              curFrame,
-              t.lane,
-              this.evalScratch.grade,
-              this.evalScratch.timingSide,
-            );
-          }
-        } else {
-          const win = selectTapWindow(preset, difficulty, t.isEx);
-          if (evaluateTapWindow(delta, win, this.evalScratch)) {
-            this.resolveTick(
-              candIdx,
-              t,
-              this.evalScratch.grade,
-              this.evalScratch.timingSide,
-              delta,
-              curFrame,
-            );
-            this.arbiter.recordHit(t.lane, t.width, judgeFrame, t.frame);
-          }
-        }
-      }
-    }
+    // A. Freeze per-lane priorities before resolving any head.
+    if (pressMask) this.arbiter.prepare(playFrame, this.tickState, this.activeScanStart, scanEnd);
 
     // -----------------------------------------------------------------------
     // B. Update per-note Hold/Slide & AirHold/AirSlide KeepCheckers
@@ -883,240 +992,209 @@ export class SimulationEngine {
     const ahDown = preset.AIRHOLD.HEIGHT_DOWN;
     const ahUp = preset.AIRHOLD.HEIGHT_UP;
     const inAirHoldBand = airHeight >= ahDown && airHeight <= ahUp;
-    const hasAirMotionUp = this.airInput.hasTriggeredMotion('UP', preset.AIR.TAPUP);
-
-    // Track continuous keep miss frames for active notes (at most once per noteId per step!)
+    const action = this.airInput.hasTriggeredMotion('ANY', preset.AIR.ACTION);
+    const airFrame = Math.fround(playFrame - airKeepOffset);
     this.keepStepCounter = (this.keepStepCounter + 1) >>> 0;
     if (this.keepStepCounter === 0) {
-      this.noteAirStepStamp.fill(0);
+      this.groundKeep.consumed.fill(0);
+      this.airKeep.consumed.fill(0);
+      this.actionStamp.fill(0);
       this.keepStepCounter = 1;
     }
     const stepStamp = this.keepStepCounter;
-    const judgeMs = judgeFrame * MS_PER_FRAME;
 
-    // Held state runs to the end of the body, past its last tick: the end cue depends on it.
     for (let i = 0; i < notes.length; i++) {
       const note = notes[i];
-      if (note.noteType !== 1 && note.noteType !== 2) continue;
-      if (judgeFrame < note.msec / MS_PER_FRAME + keepOffset || judgeFrame > note.endMsec / MS_PER_FRAME + 1.0) continue;
-      let curLane = note.lane;
-      let curWidth = note.width;
-      if (note.noteType === 2 && note.slideNodes && note.slideNodes.length > 0) {
-        sampleSlideLaneWidthInto(note.slideNodes, judgeMs, this.slideSampleScratch);
-        curLane = this.slideSampleScratch.lane;
-        curWidth = this.slideSampleScratch.width;
-      }
-      const bounds = getExpandedSlideBounds(preset, curLane, curWidth, this.slideBoundsScratch);
-      if (isRangeTouched(lanesMask, bounds.left, bounds.right)) this.noteKeepMissFrames[i] = 0;
-      else this.noteKeepMissFrames[i] += dtFrame;
-    }
-
-    for (let i = this.activeScanStart; i < scanEnd; i++) {
-      if (this.tickState[i] === TICK_RESOLVED) continue;
-      const t = ticks[i];
-      const note = notes[t.noteId];
-      if (!note) continue;
-
-      if (t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') {
-        if (this.noteAirStepStamp[t.noteId] === stepStamp) continue;
-        const startFrame = note.endMsec / MS_PER_FRAME;
-        const endFrame = (note.airEndMsec ?? note.endMsec) / MS_PER_FRAME;
-        if (judgeFrame >= startFrame + airKeepOffset && judgeFrame <= endFrame + 1.0) {
-          this.noteAirStepStamp[t.noteId] = stepStamp;
-          // Anti-camping latch: arm when motion occurred or air lift succeeded
-          if (this.noteAirArmed[t.noteId] === 0 && hasAirMotionUp && inAirHoldBand) {
-            this.noteAirArmed[t.noteId] = 1;
-          }
-          if (this.noteAirArmed[t.noteId] === 1 && inAirHoldBand) {
-            this.noteAirMissFrames[t.noteId] = 0;
-          } else {
-            this.noteAirMissFrames[t.noteId] += dtFrame;
+      if (isAirHoldNote(note) && note.airEndMsec !== undefined) {
+        const start = frameAt(note.endMsec);
+        const end = frameAt(note.airEndMsec);
+        // AirHold uses its offset start (+154), AirSlide the unshifted start (+90).
+        const origin = note.airType === 5 ? Math.fround(start + offset) : start;
+        const win = selectAirWindow(preset, note.noteType, false);
+        if (airFrame >= Math.fround(origin + Math.fround(win.FAST_MIS + offset)) &&
+            airFrame <= end + offset + 1) {
+          if (!inAirHoldBand || action) this.noteAirArmed[i] = 1;
+          if (airFrame >= origin) {
+            this.airInput.markChecked();
+            const time = Math.min(Math.fround(airFrame - origin), Math.fround(end - start + airKeepOffset));
+            this.airKeep.sample(i, time, inAirHoldBand && this.noteAirArmed[i] === 1);
+            const times = this.checkpoints[i];
+            const cursor = this.checkpointIndex[i];
+            if (times && cursor < times.length && airFrame >= Math.fround(times[cursor] + offset)) {
+              this.airKeep.consume(i, stepStamp);
+              this.checkpointIndex[i]++;
+            }
           }
         }
       }
+      if (note.noteType !== 1 && note.noteType !== 2) continue;
+      const start = frameAt(note.msec);
+      const end = frameAt(note.endMsec);
+      const origin = Math.fround(start + offset);
+      if (playFrame < origin || judgeFrame > end + 1) continue;
+      const areas = this.slideAreas[i];
+      const held = areas ? touchesSlideArea(areas, playFrame, lanesMask)
+        : isRangeTouched(lanesMask, note.lane, note.lane + note.width);
+      const time = Math.min(Math.fround(playFrame - origin), Math.fround(end - start + keepOffset));
+      this.groundKeep.sample(i, time, held);
     }
 
     // -----------------------------------------------------------------------
     // C. Resolve Flick stage 2, Mines, Keep ticks, Air/AirAction/AirCrush, and late Misses
     // -----------------------------------------------------------------------
     for (let i = this.activeScanStart; i < scanEnd; i++) {
-      const state = this.tickState[i];
+      if (this.scoreTracker.isSkillFailed()) break;
+      let state = this.tickState[i];
       if (state === TICK_RESOLVED) {
         if (i === this.activeScanStart) this.activeScanStart = i + 1;
         continue;
       }
 
       const t = ticks[i];
-      const delta = judgeFrame - t.frame;
+      const elapsed = Math.fround(playFrame - this.targetFrames[i]);
+      const delta = Math.fround(elapsed - offset);
 
-      // 1. Flick Stage 2 (Slash over 3 centroids + outer edge snap; unslashed -> Attack)
+      if (state === TICK_PENDING && (t.category === 'TAP' || t.category === 'EXTAP' ||
+          t.category === 'HOLD_HEAD' || t.category === 'SLIDE_HEAD' || t.category === 'FLICK')) {
+        if (this.arbiter.expired(i, elapsed)) {
+          this.resolveTick(i, t, JudgeGrade.GUILTY, 'LATE', delta, curFrame);
+          continue;
+        }
+        if (!pressMask || !this.arbiter.accepts(i, pressMask, elapsed)) continue;
+        const win = t.category === 'FLICK' ? preset.FLICK.TAP : selectTapWindow(preset, difficulty, t.isEx);
+        if (!evaluateTapWindow(elapsed, win, this.evalScratch, offset)) continue;
+        if (t.category !== 'FLICK') {
+          this.resolveTick(i, t, this.evalScratch.grade, this.evalScratch.timingSide, delta, curFrame);
+          continue;
+        }
+        state = this.tickState[i] = TICK_FLICK_TAPPED;
+        this.flickTapGrade[i] = this.evalScratch.grade;
+        this.flickTapSide[i] = encodeTimingSide(this.evalScratch.timingSide);
+        this.pushSeEvent('TAP', curFrame, t.lane, this.evalScratch.grade, this.evalScratch.timingSide);
+      }
+
+      // c4474c checks timeout before sampling the slash.
       if (t.category === 'FLICK' && state === TICK_FLICK_TAPPED) {
+        if (elapsed >= Math.fround(offset + preset.FLICK.SLASH.LATE_MIS)) {
+          this.resolveTick(i, t, JudgeGrade.ATTACK, 'LATE', delta, curFrame, true);
+          continue;
+        }
         const fb = getExpandedFlickBounds(
           preset,
           t.lane,
           t.width,
           this.flickBoundsScratch,
         );
-        const base = i * 3;
-        const cnt = this.flickCentroidCount[i];
-        const prevC = cnt > 0 ? this.flickCentroids[base + Math.min(cnt, 3) - 1] : Number.NaN;
-        const curC = computeFlickCentroid(lanesMask, fb.left, fb.right, prevC);
-
-        if (!Number.isNaN(curC)) {
-          if (cnt < 3) {
-            this.flickCentroids[base + cnt] = curC;
-            this.flickCentroidCount[i] = cnt + 1;
-          } else {
-            this.flickCentroids[base] = this.flickCentroids[base + 1];
-            this.flickCentroids[base + 1] = this.flickCentroids[base + 2];
-            this.flickCentroids[base + 2] = curC;
-          }
+        // c44831..c44a56 tracks the union of both sensor rows and each row
+        // separately. The core receives only their union in lanesMask.
+        let c = computeFlickCentroid(lanesMask, fb.left, fb.right, Number.NaN);
+        if (Number.isNaN(c)) {
+          const edge = this.flickEdge[i];
+          this.flickEdge[i] = 0;
+          if (!edge) continue;
+          c = edge === 1 ? -0.5 : 16.5;
+        } else {
+          this.flickEdge[i] = t.lane === 0 && (lanesMask & 1) ? 1
+            : t.lane + t.width === 16 && (lanesMask & 0x8000) ? 2 : 0;
         }
-
-        // Check max horizontal displacement across up to 3 stored centroids
-        const stored = Math.min(this.flickCentroidCount[i], 3);
-        let maxDisp = 0;
-        if (stored >= 2) {
-          const cFirst = this.flickCentroids[base];
-          for (let k = 1; k < stored; k++) {
-            const d = Math.abs(this.flickCentroids[base + k] - cFirst);
-            if (d > maxDisp) maxDisp = d;
-          }
+        const base = 2 * i;
+        const range = this.flickExtrema;
+        if (Number.isNaN(range[base])) {
+          range[base] = range[base + 1] = c;
+          continue;
         }
-
-        if (maxDisp >= fb.moveThreshold) {
-          // Slash succeeded! Combine tap grade with slash window grade
-          const slashDelta = judgeFrame - t.frame;
-          evaluateTapWindow(slashDelta, preset.FLICK.SLASH, this.evalScratch);
-          const tapGrade = this.flickTapGrade[i] as JudgeGrade;
-          const finalGrade =
-            tapGrade < this.evalScratch.grade ? tapGrade : this.evalScratch.grade;
-          const finalSide =
-            finalGrade === JudgeGrade.JUSTICE_HEAVEN
-              ? 'NONE'
-              : decodeTimingSide(this.flickTapSide[i]);
-          this.resolveTick(i, t, finalGrade, finalSide, slashDelta, curFrame);
-        } else if (delta > preset.FLICK.SLASH.LATE_MIS) {
-          // Unslashed tapped flick -> ATTACK (1), NOT Guilty! Only the slash itself has a cue.
-          this.resolveTick(i, t, JudgeGrade.ATTACK, 'LATE', delta, curFrame, true);
+        range[base] = Math.min(range[base], c);
+        range[base + 1] = Math.max(range[base + 1], c);
+        if (Math.fround(range[base + 1] - range[base]) >= Math.fround(fb.moveThreshold)) {
+          evaluateTapWindow(elapsed, preset.FLICK.SLASH, this.evalScratch, offset);
+          // c44b21..c44b81 indexes 1c1ee08 by the sum of the two grades.
+          const sum = this.flickTapGrade[i] + this.evalScratch.grade;
+          const grade = sum >= 5 ? JudgeGrade.JUSTICE_HEAVEN : JudgeGrade.JUSTICE;
+          const side = grade === JudgeGrade.JUSTICE_HEAVEN ? 'NONE' : decodeTimingSide(this.flickTapSide[i]);
+          this.resolveTick(i, t, grade, side, delta, curFrame);
         }
         continue;
       }
 
-      // 2. Mine (early JHV resolution at OUT = +1.0; touched during [IN, NG] -> Guilty)
+      // c4321c..c432c9 charges the clipped interval to the current sample.
       if (t.category === 'MINE') {
-        const mWin = preset.MINE;
-        const mDelta = delta - mWin.OFFSET;
-        if (mDelta >= mWin.IN && mDelta <= mWin.NG) {
-          if (isRangeTouched(lanesMask, t.lane, t.lane + t.width)) {
-            this.resolveTick(i, t, JudgeGrade.GUILTY, 'NONE', mDelta, curFrame);
-            continue;
-          }
+        const m = preset.MINE;
+        const bias = Math.fround(m.OFFSET);
+        const now = Math.fround(Math.fround(elapsed - bias) - offset);
+        const start = Math.fround(m.IN);
+        if (now < start) continue;
+        const end = Math.fround(m.OUT);
+        const limit = Math.fround(m.NG);
+        const id = t.noteId;
+        if (isRangeTouched(lanesMask, t.lane, t.lane + t.width)) {
+          const prev = getPlayFrame(this.lastStepFrame, this.options);
+          const dt = Math.fround(prev - this.targetFrames[i]);
+          const before = Math.fround(Math.fround(dt - bias) - offset);
+          const overlap = Math.fround(Math.min(now, end) - Math.max(before, start));
+          if (overlap > 0) this.mineContact[id] += overlap;
         }
-        if (mDelta >= mWin.OUT) {
-          // Early JHV resolution once safely past OUT!
+        if (now < 0) continue;
+        const contact = this.mineContact[id];
+        const possible = Math.fround(contact + Math.max(0, Math.fround(end - now)));
+        if (possible < limit) {
           this.resolveTick(i, t, JudgeGrade.JUSTICE_HEAVEN, 'NONE', 0, curFrame);
+        } else if (contact >= limit) {
+          this.resolveTick(i, t, JudgeGrade.GUILTY, 'NONE', now, curFrame);
         }
         continue;
       }
 
-      // 3. Ground Hold / Slide Keep Ticks
       if (t.category === 'HOLD_TICK' || t.category === 'SLIDE_TICK') {
-        const kDelta = delta - keepOffset;
-        if (kDelta >= 0) {
-          const bounds = getExpandedSlideBounds(
-            preset,
-            t.lane,
-            t.width,
-            this.slideBoundsScratch,
-          );
-          const touchedNow = isRangeTouched(lanesMask, bounds.left, bounds.right);
-          // Mid-move the tick's own span can be touched where the interpolated body is not.
-          if (touchedNow) this.noteKeepMissFrames[t.noteId] = 0;
-          const miss = this.noteKeepMissFrames[t.noteId];
-          const grade = evaluateGroundKeepGrade(miss, preset);
+        const id = t.noteId;
+        if (playFrame >= Math.fround(this.targetFrames[i] + offset) && this.groundKeep.consumed[id] !== stepStamp) {
+          const grade = evaluateGroundKeepGrade(this.groundKeep.consume(id, stepStamp), preset);
           this.resolveTick(i, t, grade, 'NONE', 0, curFrame);
         }
         continue;
       }
 
-      // 4. AirHold / AirSlide Keep Ticks (with anti-camping armed latch!)
       if (t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') {
-        const akDelta = delta - airKeepOffset;
-        if (akDelta >= 0) {
-          const armed = this.noteAirArmed[t.noteId] === 1;
-          const miss = armed && inAirHoldBand ? 0 : this.noteAirMissFrames[t.noteId];
-          const grade = evaluateAirKeepGrade(armed, miss, preset);
+        const id = t.noteId;
+        if (airFrame >= Math.fround(this.targetFrames[i] + offset) && this.airKeep.consumed[id] !== stepStamp) {
+          const grade = evaluateAirKeepGrade(this.airKeep.seen[id] === 1, this.airKeep.consume(id, stepStamp), preset);
           this.resolveTick(i, t, grade, 'NONE', 0, curFrame);
         }
         continue;
       }
 
-      // 5. AIR (6-direction motion)
-      if (t.category === 'AIR') {
-        const isDown =
-          t.airDirection === 'ADW' || t.airDirection === 'ADL' || t.airDirection === 'ADR';
-        const airWin = selectAirWindow(preset, this.chart.notes[t.noteId]?.noteType, isDown);
-        if (delta >= airWin.FAST_MIS && delta <= airWin.LATE_MIS) {
-          const dir = isDown ? 'DOWN' : 'UP';
-          if (this.airInput.hasTriggeredMotion(dir, airWin)) {
-            evaluateAirWindow(delta, airWin, this.evalScratch);
-            // Arm attached AirHold/AirSlide on successful AIR lift!
-            if (this.evalScratch.grade !== JudgeGrade.GUILTY) {
-              this.noteAirArmed[t.noteId] = 1;
-              this.noteAirMissFrames[t.noteId] = 0;
-            }
-            this.resolveTick(
-              i,
-              t,
-              this.evalScratch.grade,
-              this.evalScratch.timingSide,
-              delta,
-              curFrame,
-            );
-            continue;
-          }
+      if (t.category === 'AIR' || t.category === 'AIR_ACTION' || t.category === 'AIR_CRUSH_TICK') {
+        // c465b0 and c4a86b advance at most one Action checker per note per sample.
+        if (t.category === 'AIR_ACTION') {
+          if (this.actionStamp[t.noteId] === stepStamp) continue;
+          this.actionStamp[t.noteId] = stepStamp;
         }
-        if (delta > airWin.LATE_MIS) {
+        const down = t.airDirection === 'ADW' || t.airDirection === 'ADL' || t.airDirection === 'ADR';
+        const motion = t.category === 'AIR'
+          ? selectAirWindow(preset, notes[t.noteId]?.noteType, down) : preset.AIR.ACTION;
+        const win = t.category === 'AIR_CRUSH_TICK' ? preset.AIR.LADDER : motion;
+        const centre = Math.fround(offset + preset.AIR.OFFSET + win.OFFSET);
+        if (!evaluateAirWindow(elapsed, win, this.evalScratch, centre)) continue;
+        this.airInput.markChecked();
+        // c3be50 compares the saved and current priorities before reading the
+        // trigger. A fast result outranks a late result of the same grade.
+        const grade = this.evalScratch.grade;
+        const rank = grade === JudgeGrade.JUSTICE_HEAVEN ? 11
+          : grade * 2 + (this.evalScratch.timingSide === 'FAST' ? 4 : 3);
+        const previous = this.airBest[i];
+        const better = previous > rank;
+        const triggered = this.airInput.hasTriggeredMotion('ANY', motion);
+        if (!better && triggered) this.airBest[i] = rank;
+        if (elapsed < centre) continue;
+        if (this.airBest[i] === 11) {
+          this.resolveTick(i, t, JudgeGrade.JUSTICE_HEAVEN, 'NONE', delta, curFrame);
+        } else if (elapsed >= Math.fround(centre + win.LATE_MIS)) {
           this.resolveTick(i, t, JudgeGrade.GUILTY, 'LATE', delta, curFrame);
+        } else if (better) {
+          // Only a pre-centre (FAST) result can still be pending here.
+          this.resolveTick(i, t, (previous - 4) / 2 as JudgeGrade, 'FAST', delta, curFrame);
+        } else if (triggered) {
+          this.resolveTick(i, t, grade, this.evalScratch.timingSide, delta, curFrame);
         }
-        continue;
-      }
-
-      // 6. AIR_ACTION & AIR_CRUSH_TICK
-      if (t.category === 'AIR_ACTION' || t.category === 'AIR_CRUSH_TICK') {
-        const win = preset.AIR.ACTION;
-        if (delta >= win.FAST_MIS && delta <= win.LATE_MIS) {
-          const triggered =
-            t.category === 'AIR_CRUSH_TICK'
-              ? inAirHoldBand || this.airInput.hasTriggeredMotion('ANY', win)
-              : this.airInput.hasTriggeredMotion('ANY', win);
-          if (triggered) {
-            evaluateAirWindow(delta, win, this.evalScratch);
-            this.resolveTick(
-              i,
-              t,
-              this.evalScratch.grade,
-              this.evalScratch.timingSide,
-              delta,
-              curFrame,
-            );
-            continue;
-          }
-        }
-        if (delta > win.LATE_MIS) {
-          this.resolveTick(i, t, JudgeGrade.GUILTY, 'LATE', delta, curFrame);
-        }
-        continue;
-      }
-
-      // 7. Ground Tap / ExTap / Hold Head / Slide Head / Un-tapped Flick late Miss expiry
-      const win =
-        t.category === 'FLICK'
-          ? preset.FLICK.TAP
-          : selectTapWindow(preset, difficulty, t.isEx);
-      if (delta > win.LATE_MIS) {
-        this.resolveTick(i, t, JudgeGrade.GUILTY, 'LATE', delta, curFrame);
       }
     }
 
@@ -1125,46 +1203,69 @@ export class SimulationEngine {
       this.activeScanStart++;
     }
 
-    this.updateActiveLoops(curFrame, lanesMask, inAirHoldBand);
+    this.updateActiveLoops(curFrame, inAirHoldBand);
   }
 
-  private updateActiveLoops(curFrame: number, lanesMask: number, inAirHoldBand: boolean): void {
-    this.emitTailCues(curFrame, this.mode === 'autoplay');
+  private markLoopHead(tick: JudgeTick, at: number): void {
+    if (tick.category === 'AIR') this.airLoopStarted[tick.noteId] = 1;
+    if (tick.category !== 'HOLD_HEAD' && tick.category !== 'SLIDE_HEAD') return;
+    // 0xc3a2b4 and 0xc34da0 use a plain Tap when at most six frames remain.
+    const end = Math.fround(frameAt(this.chart.notes[tick.noteId].endMsec) + Math.fround(this.options.offsetB));
+    if (Math.fround(end - at) > 6) this.groundLoopStarted[tick.noteId] = 1;
+  }
 
+  private updateActiveLoops(curFrame: number, inAirHoldBand: boolean): void {
     let holdActive = false;
     let slideActive = false;
     let airHoldActive = false;
     let voices = 0;
-
+    let airVoices = 0;
     const keys = this.holdLoopKeys;
     keys.fill(-1);
+    this.holdLoopLevels.fill(0);
+    this.holdLoopSlides.fill(0);
+    this.airHoldLoopKeys.fill(-1);
+    if (this.scoreTracker.isSkillFailed()) {
+      this.holdLoopActive = this.slideLoopActive = this.airHoldLoopActive = false;
+      return;
+    }
     const notes = this.chart.notes;
-    const curMs = curFrame * MS_PER_FRAME;
+    const play = getPlayFrame(curFrame, this.options);
+    const offset = Math.fround(this.options.offsetB);
+    const tailDue = this.tailDueFrame(curFrame);
     const isAuto = this.mode === 'autoplay';
 
     for (let i = 0; i < notes.length; i++) {
       const n = notes[i];
-      const isHold = n.noteType === 1;
-      if ((isHold || n.noteType === 2) && curMs >= n.msec && curMs <= n.endMsec) {
-        if (isAuto || (isHold ? isRangeTouched(lanesMask, n.lane, n.lane + n.width) : lanesMask !== 0)) {
-          if (isHold) holdActive = true;
+      if (this.groundLoopStarted[i] && tailDue < Math.fround(frameAt(n.endMsec) + offset)) {
+        // The flags mean a finger is on the note; the voices also cover lapses.
+        if (isAuto || (this.groundKeep.seen[i] !== 0 && this.groundKeep.gap[i] === 0)) {
+          if (n.noteType === 1) holdActive = true;
           else slideActive = true;
-          // Notes that start together share one loop voice.
-          let known = voices === MAX_HOLD_LOOP_VOICES;
-          for (let v = 0; v < voices; v++) {
-            if (notes[keys[v]].msec === n.msec) known = true;
+        }
+        const key = this.loopVoiceKeys[i];
+        let v = 0;
+        while (v < voices && keys[v] !== key) v++;
+        if (v < keys.length) {
+          if (v === voices) {
+            keys[voices++] = key;
+            this.holdLoopSlides[v] = n.noteType === 2 ? 1 : 0;
           }
-          if (!known) keys[voices++] = this.loopVoiceKeys[i];
+          // Keep the loop running through a lapse. 0xc3854a, 0xc32936.
+          // Re-entry restores gain immediately. The peak gap still grades the next tick.
+          const good = isAuto || (this.groundKeep.seen[i] !== 0 && this.groundKeep.gap[i] <= this.preset.KEEP.KEEP_JHV);
+          this.holdLoopLevels[v] = Math.max(this.holdLoopLevels[v], good ? 1 : 0.1);
         }
       }
       if (
         isAirHoldNote(n) &&
         n.airEndMsec !== undefined &&
-        curMs >= n.endMsec &&
-        curMs <= n.airEndMsec
+        this.airLoopStarted[i] &&
+        play <= Math.fround(frameAt(n.airEndMsec) + offset)
       ) {
         if (isAuto || (this.noteAirArmed[n.id] === 1 && inAirHoldBand)) {
           airHoldActive = true;
+          if (airVoices < this.airHoldLoopKeys.length) this.airHoldLoopKeys[airVoices++] = i;
         }
       }
     }
@@ -1183,6 +1284,8 @@ export class SimulationEngine {
     curFrame: number,
     silent = false,
   ): void {
+    if (this.scoreTracker.isSkillFailed()) return;
+    this.markLoopHead(tick, getPlayFrame(curFrame, this.options));
     this.tickState[tickIdx] = TICK_RESOLVED;
 
     // JHV unconditionally suppresses FAST/LATE
@@ -1191,26 +1294,15 @@ export class SimulationEngine {
 
     if (tick.countsInTotal) {
       this.scoreTracker.record(grade, safeSide, tick.category, tick.gaugeWeight);
+      if (this.scoreTracker.checkArcadeSkip(this.options.trackSkip, this.options.trackSkipBestScore)) {
+        this.trackSkipped = true;
+      }
     }
 
     // Write JudgeEvent into pre-allocated pool (zero array resizing)
     const evIdx = this.stepJudgeCount++;
-    let ev = this.judgeEventPool[evIdx];
-    if (!ev) {
-      ev = {
-        tickId: 0,
-        noteId: 0,
-        category: 'TAP',
-        grade: JudgeGrade.GUILTY,
-        timingSide: 'NONE',
-        deltaFrame: 0,
-        frame: 0,
-        lane: 0,
-        width: 0,
-        height: 0,
-      };
-      this.judgeEventPool.push(ev);
-    }
+    const ev = this.judgeEventPool[evIdx];
+    this.judgeEvents[evIdx] = ev;
     ev.tickId = tick.id;
     ev.noteId = tick.noteId;
     ev.category = tick.category;
@@ -1222,11 +1314,14 @@ export class SimulationEngine {
     ev.width = tick.width;
     ev.height = tick.height;
 
-    // Emit Hit SE cue (skip hit SE on non-Mine GUILTY)
-    const hitKind =
-      !silent && (grade !== JudgeGrade.GUILTY || tick.category === 'MINE')
-        ? hitSeKind(tick, this.chart.notes[tick.noteId], grade)
-        : null;
+    // Normal solo failure. The skill-failure flag gates both note and append sounds.
+    if (this.scoreTracker.isSkillFailed()) {
+      if (!this.trackSkipped) this.pushSeEvent('SKILL_PENALTY', curFrame, tick.lane, grade);
+      return;
+    }
+
+    // Only ground heads reach the Tap/Miss entry of the grade table (0xc3fa51).
+    const hitKind = silent ? null : hitSeKind(tick, this.chart.notes[tick.noteId], grade);
     if (hitKind) {
       this.pushSeEvent(
         hitKind,
@@ -1263,19 +1358,8 @@ export class SimulationEngine {
     isBarDownbeat?: boolean,
   ): void {
     const idx = this.stepSeCount++;
-    let ev = this.seEventPool[idx];
-    if (!ev) {
-      ev = {
-        kind,
-        frame,
-        lane,
-        grade: undefined,
-        timingSide: undefined,
-        airDirection: undefined,
-        isBarDownbeat: undefined,
-      };
-      this.seEventPool.push(ev);
-    }
+    const ev = this.seEventPool[idx];
+    this.seEvents[idx] = ev;
     ev.kind = kind;
     ev.frame = frame;
     ev.lane = lane;
@@ -1322,6 +1406,10 @@ export class SimulationEngine {
     return {
       ...this.snapshotScratch,
       counts: { ...this.countsScratch },
+      holdLoopKeys: this.holdLoopKeys.slice(),
+      holdLoopSlides: this.holdLoopSlides.slice(),
+      holdLoopLevels: this.holdLoopLevels.slice(),
+      airHoldLoopKeys: this.airHoldLoopKeys.slice(),
     };
   }
 
@@ -1332,11 +1420,18 @@ export class SimulationEngine {
       version: 1,
       chartId: this.chartId,
       options: { ...this.options },
-      inputs: this.recordedInputs.map((ev) => ({
-        frame: ev.frame,
-        touch: { lanesMask: ev.touch.lanesMask, pressMask: ev.touch.pressMask },
-        air: { irMask: ev.air.irMask, height: ev.air.height },
-      })),
+      inputs: Array.from({ length: this.recordedLength / 5 }, (_, i) => {
+        const p = i * 5;
+        const data = this.recordedInputs;
+        return {
+          frame: data[p],
+          touch: { lanesMask: data[p + 1], pressMask: data[p + 2] },
+          air: {
+            irMask: Number.isNaN(data[p + 3]) ? undefined : data[p + 3],
+            height: Number.isNaN(data[p + 4]) ? undefined : data[p + 4],
+          },
+        };
+      }),
       expectedScore: this.snapshotScratch.score,
       expectedMaxCombo: this.snapshotScratch.maxCombo,
       expectedCounts: { ...this.countsScratch },

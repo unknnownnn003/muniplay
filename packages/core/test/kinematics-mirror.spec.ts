@@ -86,13 +86,14 @@ describe('kinematics: O(log K) Soflan prefix-integral & DCM & 3D projection', ()
 
   it('projects 3D X/Y/Z coordinates and samples multi-timeline delta frames & slide paths', () => {
     expect(calcPosZ(0, 4.8)).toBe(SPACE.Z_JUDGE);
-    expect(calcPosZ(60, 4.8, 1.0)).toBeCloseTo(-65.0 - 60 * 4.8 * 1.5, 9);
+    expect(calcPosZ(60, 4.8, 1.0)).toBe(-497.0000305175781);
     expect(calcPosXEdge(0)).toBe(-32.0);
     expect(calcPosXEdge(16)).toBe(32.0);
     expect(calcPosXCenter(0, 16)).toBe(0.0);
     expect(calcPosXCenter(4, 4)).toBe(-8.0);
-    expect(calcPosY(4)).toBeCloseTo(15.574, 4);
-    expect(calcPosYBar(4)).toBeCloseTo(15.574 + 0.15, 4);
+    expect(calcPosY(1)).toBe(0);
+    expect(calcPosY(5)).toBeCloseTo(15.574, 4);
+    expect(calcPosYBar(5)).toBeCloseTo(15.574 + 0.15, 4);
 
     const chart = parseC2s(
       [

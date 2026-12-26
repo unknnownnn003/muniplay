@@ -118,13 +118,10 @@ export function gaugeThresholdPoints(fumenValue: number): number {
   return sum;
 }
 
-/** Float-sum tolerance used for exact boundary comparisons (e.g. AJC summing to 59,999.9999999999). */
-const GAUGE_BOUNDARY_TOLERANCE = 1e-6;
-
 /** Completed gauge boxes for `points` (`0x40672b`): max `k` with `cumulative[k] <= floor(points)`. */
 export function gaugeStockBoxes(points: number): number {
   const p = Number.isFinite(points)
-    ? Math.floor(Math.max(0, points) + GAUGE_BOUNDARY_TOLERANCE)
+    ? Math.floor(Math.max(0, points))
     : 0;
   let k = 0;
   while (k < GAUGE_BOX_COUNT && p >= GAUGE_BOX_CUMULATIVE[k + 1]) k++;
@@ -408,7 +405,7 @@ export class ScoreTracker {
     if (jhEvery > 0) {
       const cnt = this.jhCombo;
       let prev = this.jhComboLast[idx];
-      if (prev > cnt) prev = 0;
+      if (prev > cnt) this.jhComboLast[idx] = prev = 0;
       if (Math.floor(cnt / jhEvery) > Math.floor(prev / jhEvery)) {
         this.jhComboLast[idx] = cnt;
         triggered = true;
@@ -418,7 +415,7 @@ export class ScoreTracker {
     if (comboEvery > 0) {
       const cnt = this.combo;
       let prev = this.comboLast[idx];
-      if (prev > cnt) prev = 0;
+      if (prev > cnt) this.comboLast[idx] = prev = 0;
       if (Math.floor(cnt / comboEvery) > Math.floor(prev / comboEvery)) {
         this.comboLast[idx] = cnt;
         triggered = true;
@@ -466,9 +463,12 @@ export class ScoreTracker {
         return true;
       }
     }
-    if (dp.enableLostScoreNum && dp.lostScoreNum > 0) {
-      if (this.cachedScore >= dp.lostScoreNum) return true;
+    // bb5c19..bb5c4c uses the best streak still attainable and the score lost.
+    if (dp.enablePossibleMaxComboNum && this.mis > 0) {
+      const possible = Math.max(this.maxCombo, this.combo + this.totalCount - this.judgedCount);
+      if (possible < dp.possibleMaxComboNum) return true;
     }
+    if (dp.enableLostScoreNum && this.getCeilingDeduction() >= dp.lostScoreNum) return true;
     return false;
   }
 
@@ -494,23 +494,21 @@ export class ScoreTracker {
     }
     this.recomputeCachedScores();
 
+    // bb0f90 / bb0fe0 saturate both streaks, independently of grade totals.
+    if (grade !== JudgeGrade.GUILTY && this.combo < 99_999) this.combo++;
     switch (grade) {
       case JudgeGrade.JUSTICE_HEAVEN:
         this.jhv++;
-        this.combo++;
-        this.jhCombo++;
+        if (this.jhCombo < 99_999) this.jhCombo++;
         break;
       case JudgeGrade.JUSTICE_CRITICAL:
         this.jcr++;
-        this.combo++;
         break;
       case JudgeGrade.JUSTICE:
         this.jus++;
-        this.combo++;
         break;
       case JudgeGrade.ATTACK:
         this.atk++;
-        this.combo++;
         break;
       case JudgeGrade.GUILTY:
         this.mis++;
@@ -531,19 +529,23 @@ export class ScoreTracker {
     const weightFrac = gaugeWeight / 100;
     let baseDelta: number;
     if (grade === JudgeGrade.GUILTY) {
-      // 0xbb8920: min(boxInc(activeBox), boxInc(0)) * (-3) / 100 * (noteWeight / 100)
+      // bb89e3 takes the smaller signed damage of the current box and box 1.
       baseDelta =
         gaugeBlockIncrement(prevFinal) * (GAUGE_GUILTY_DAMAGE_PERMILLE / 100) * weightFrac;
     } else {
       const jw = GAUGE_JUDGE_WEIGHTS[grade] ?? 0;
       baseDelta =
         this.totalGaugeWeight > 0
-          ? ((this.basePoolPoints * gaugeWeight) / this.totalGaugeWeight) * (jw / 100)
+          ? ((this.basePoolPoints / (this.totalGaugeWeight * 0.01)) * weightFrac * jw) * 0.01
           : 0;
     }
 
     // ---- Raw gauge (`+0xd8`, no skills).
-    let raw = this.rawGaugePoints + baseDelta;
+    // bb84a7 repeats bb8920 with +d8. The skill path uses +c8 (bb88d0).
+    const rawDelta = baseDelta < 0
+      ? gaugeBlockIncrement(this.rawGaugePoints) * (GAUGE_GUILTY_DAMAGE_PERMILLE / 100) * weightFrac
+      : baseDelta;
+    let raw = this.rawGaugePoints + rawDelta;
     if (this.rawZeroFlag && raw > 0) {
       raw += GAUGE_ZERO_EPSILON;
       this.rawZeroFlag = false;
@@ -552,6 +554,8 @@ export class ScoreTracker {
     else if (raw > this.maxGaugePoints) raw = this.maxGaugePoints;
     this.rawGaugePoints = raw;
     if (raw <= 0) this.rawZeroFlag = true;
+    // bb84eb clamps both accumulators before bb96fd computes the final one.
+    if (prevFinal <= 0) this.skillZeroFlag = true;
 
     // ---- Final gauge (`+0xc8`, SkillPlaying.update 0xbb51e0).
     const skill = this.skill;
@@ -569,7 +573,7 @@ export class ScoreTracker {
         if (!this.evaluatePreconditions(rule)) continue;
         if (!this.isRuleTriggered(rule, i, grade)) continue;
         let ruleVal = rule.valueAdd;
-        if (rule.hasRate) ruleVal += (rule.rate - 1) * baseDelta;
+        if (rule.hasRate) ruleVal += rule.rate * baseDelta - baseDelta;
         sum += ruleVal;
         if (rule.notesGaugeNoAdd) noAdd = true;
       }
@@ -722,7 +726,7 @@ export class ScoreTracker {
   isCleared(): boolean {
     if (this.skillFailed) return false;
     return (
-      Math.trunc((this.gaugePoints + GAUGE_BOUNDARY_TOLERANCE) * 100) >=
+      Math.trunc(this.gaugePoints * 100) >=
       Math.trunc(this.clearGaugePoints * 100)
     );
   }
@@ -756,10 +760,21 @@ export class ScoreTracker {
     return 'NONE';
   }
 
-  isTrackSkipped(mode: TrackSkipMode): boolean {
+  /** bb571d clears the final gauge and marks failure on an arcade skip. */
+  checkArcadeSkip(mode: TrackSkipMode, bestScore = 0): boolean {
+    if (mode === 'OFF' || mode === 'BORDER' || mode === 'FC' || mode === 'AJ' || mode === 'AJC') return false;
+    if (this.skillFailed || !this.isTrackSkipped(mode, bestScore)) return false;
+    this.gaugePoints = 0;
+    this.skillFailed = true;
+    return true;
+  }
+
+  isTrackSkipped(mode: TrackSkipMode, bestScore = 0): boolean {
     if (mode === 'OFF') return false;
     const ceil = this.getCeilingScore();
     switch (mode) {
+      case 'BEST':
+        return ceil < bestScore;
       case 'SSS+':
         return ceil < 1_009_000;
       case 'SSS':
