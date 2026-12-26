@@ -211,6 +211,7 @@ export class StageGraph {
 
   private readonly meta: StageSceneMetadata;
   private readonly rigStart: number[] = [];
+  private readonly earlyRig: (number | undefined)[] = [];
   private readonly joints: Float64Array;
   private readonly past: Float64Array;
   private readonly local = new Float64Array(12);
@@ -239,6 +240,9 @@ export class StageGraph {
     for (const rig of meta.rigs) {
       this.rigStart.push(joints);
       joints += rig.joints.length;
+    }
+    for (const { locator } of meta.nodes) {
+      if (locator) this.earlyRig[meta.rigs[locator.rig].node] = locator.rig;
     }
     this.joints = new Float64Array(joints * 12);
     this.slotBase = meta.poses.length * POSE_TEXELS;
@@ -287,12 +291,44 @@ export class StageGraph {
       }
     }
     const o = i * 12;
-    if (node.follow !== undefined && node.turns) multiply(w, o, w, node.follow * 12, local, 0);
+    if (node.locator) {
+      const { rig, joint, translate } = node.locator;
+      const j = (this.rigStart[rig] + joint) * 12;
+      if (translate) {
+        // 0x12e7cc5..0x12e7d16 resets the basis before applying local tracks.
+        // MomTurnCamera mode 1 (0x14aeb1e..0x14aed81): retain up,
+        // point Z towards the eye and normalize up cross Z for X.
+        if (node.faceEye !== undefined) {
+          const eye = node.faceEye * 12;
+          const x = w[eye + 3] - this.joints[j + 3];
+          const y = w[eye + 7] - this.joints[j + 7];
+          const z = w[eye + 11] - this.joints[j + 11];
+          const length = Math.hypot(x, y, z);
+          const horizontal = Math.hypot(x, z);
+          if (horizontal > 0) {
+            const basis = this.op;
+            identity(basis);
+            basis[0] = z / horizontal;
+            basis[8] = -x / horizontal;
+            basis[2] = x / length;
+            basis[6] = y / length;
+            basis[10] = z / length;
+            multiply(local, 0, basis, 0, local, 0);
+          }
+        }
+        w.set(local, o);
+        for (let k = 3; k < 12; k += 4) w[o + k] += this.joints[j + k];
+      } else multiply(w, o, this.joints, j, local, 0);
+    } else if (node.follow !== undefined && node.turns) multiply(w, o, w, node.follow * 12, local, 0);
     else if (node.parent >= 0) multiply(w, o, w, node.parent * 12, local, 0);
     else w.set(local, o);
-    if (node.follow !== undefined && !node.turns) {
+    if (!node.locator && node.follow !== undefined && !node.turns) {
       for (let k = 3; k < 12; k += 4) w[o + k] += w[node.follow * 12 + k];
     }
+    // Children can themselves carry an animated model. Evaluate parent
+    // joints in tree order, also when sampling a particle's birth frame.
+    const rig = this.earlyRig[i];
+    if (rig !== undefined) this.evaluateRig(rig, t, w);
   }
 
   /** The nodes that decide where `node` is, itself last. */
@@ -303,6 +339,7 @@ export class StageGraph {
       const { parent, follow } = this.meta.nodes[i];
       visit(parent);
       visit(follow ?? -1);
+      visit(this.meta.nodes[i].faceEye ?? -1);
       found.add(i);
     };
     visit(node);
@@ -350,7 +387,9 @@ export class StageGraph {
     this.evaluateFilter(t);
     for (let i = 0; i < nodes.length; i++) this.place(i, t, this.world);
 
-    for (let r = 0; r < rigs.length; r++) this.evaluateRig(r, t);
+    for (let r = 0; r < rigs.length; r++) {
+      if (this.earlyRig[rigs[r].node] !== r) this.evaluateRig(r, t, this.world);
+    }
 
     const data = this.data;
     const m = this.local;
@@ -603,7 +642,7 @@ export class StageGraph {
     }
   }
 
-  private evaluateRig(index: number, t: number): void {
+  private evaluateRig(index: number, t: number, world: Float64Array): void {
     const rig = this.meta.rigs[index];
     const start = this.rigStart[index];
     this.enter(rig.node, t);
@@ -627,10 +666,10 @@ export class StageGraph {
       if (joint.parent >= 0) {
         multiply(this.joints, o, this.joints, (start + joint.parent) * 12, m, 0);
       } else if (joint.above) {
-        multiply(this.joints, o, this.world, rig.node * 12, joint.above, 0);
+        multiply(this.joints, o, world, rig.node * 12, joint.above, 0);
         multiply(this.joints, o, this.joints, o, m, 0);
       } else {
-        multiply(this.joints, o, this.world, rig.node * 12, m, 0);
+        multiply(this.joints, o, world, rig.node * 12, m, 0);
       }
     }
   }

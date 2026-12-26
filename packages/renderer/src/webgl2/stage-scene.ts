@@ -1041,14 +1041,18 @@ export class StageSceneRenderer {
     v[14] = fx * ex + fy * ey + fz * ez;
     v[15] = 1;
 
-    const f = 1 / Math.tan((meta.camera.fov * Math.PI) / 360);
+    // 0x1475e13..33 truncates the camera FOV to a 16-bit turn.
+    // 0x128b00a..29 converts that angle back to degrees for SGL.
+    const angle = Math.trunc(Math.fround(Math.fround(meta.camera.fov) * Math.fround(65536 / 360)));
+    const f = 1 / Math.tan((angle * Math.PI) / 65536);
     const p = this.proj;
     p.fill(0);
     p[0] = f / aspect;
     p[5] = f;
-    p[10] = (FAR + NEAR) / (NEAR - FAR);
+    const { near = NEAR, far = FAR } = meta.camera;
+    p[10] = (far + near) / (near - far);
     p[11] = -1;
-    p[14] = (2 * FAR * NEAR) / (NEAR - FAR);
+    p[14] = (2 * far * near) / (near - far);
     const out = this.viewProj;
     for (let c = 0; c < 4; c++) {
       for (let r = 0; r < 4; r++) {

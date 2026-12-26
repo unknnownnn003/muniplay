@@ -309,6 +309,10 @@ export interface StageColorTrack {
 
 export interface StageSceneNode {
   parent: number;
+  /** World joint of the parent model, optionally stripped of rotation and scale. */
+  locator?: { rig: number; joint: number; translate: boolean };
+  /** Mode 1 of MomTurnCamera on a translated quad. */
+  faceEye?: number;
   /** Node this one is carried along by, with its rotation if `turns`; it comes earlier in the list. */
   follow?: number;
   turns?: boolean;
@@ -428,7 +432,7 @@ export interface StageSceneMetadata {
   slots: StageSceneSlot[];
   sprites: StageSceneSprite[];
   buckets: StageSceneBucket[];
-  camera: { eye: number; target: number; fov: number };
+  camera: { eye: number; target: number; fov: number; near?: number; far?: number };
   ambient: number | null;
   /** Parallel lights; `speculars` holds the highlight colour of each. */
   lights: number[];

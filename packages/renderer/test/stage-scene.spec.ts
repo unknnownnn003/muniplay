@@ -136,6 +136,23 @@ describe('light groups', () => {
 });
 
 describe('StageSceneRenderer: live 3D stage draw path', () => {
+  it('maps the scene camera planes to the ends of the WebGL clip volume', () => {
+    const { gl } = createMockGl();
+    const viewProj = new Float32Array(16);
+    gl.uniformMatrix4fv = (_, _transpose, values) => {
+      if (values.length === 16 && values[11] === -1) viewProj.set(values);
+    };
+    const renderer = new StageSceneRenderer(gl);
+    renderer.resize(64, 36, 0);
+    renderer.setScene(tinyScene({ camera: { eye: 1, target: 2, fov: 60, near: 2, far: 400 } }));
+    renderer.draw(0, 16 / 9);
+    const depth = (z: number) => (viewProj[10] * z + viewProj[14]) / (viewProj[11] * z + viewProj[15]);
+    expect(depth(5 - 2)).toBeCloseTo(-1, 5);
+    expect(depth(5 - 400)).toBeCloseTo(1, 5);
+    expect(viewProj[5]).toBeCloseTo(1 / Math.tan(10922 * Math.PI / 65536), 6);
+    renderer.dispose();
+  });
+
   it('uploads once per stage and allocates nothing while drawing', () => {
     const { gl, counts } = createMockGl();
     const renderer = new StageSceneRenderer(gl);
@@ -274,6 +291,31 @@ describe('StageSceneRenderer: live 3D stage draw path', () => {
 
 describe('StageGraph', () => {
   const at = (graph: StageGraph, node: number) => [graph.world[node * 12 + 3], graph.world[node * 12 + 7], graph.world[node * 12 + 11]];
+
+  it('evaluates nested joint locators in tree order and strips only the inherited basis', () => {
+    const color = [1, 1, 1, 1];
+    const play = { s: -1, speed: 1, from: 0, to: -1, loop: false };
+    const graph = new StageGraph(tinyMeta([
+      { parent: -1, color, ops: [{ s: -1, k: 0, p: 0, v: [10, 0, 0] }] },
+      { parent: 0, color, locator: { rig: 0, joint: 0, translate: false } },
+      { parent: 1, color, locator: { rig: 1, joint: 0, translate: true },
+        ops: [{ s: -1, k: 0, p: 0, v: [1, 0, 0] }] },
+    ], { rigs: [
+      { node: 0, plays: [play], length: 10, joints: [
+        { parent: -1, rest: [3, 0, 0, 2, 2, 2, 0, 0, 0, 1] },
+      ] },
+      { node: 1, plays: [play], length: 10, joints: [
+        { parent: -1, rest: [0, 0, 0, 3, 3, 3, 0, 0, 0, 1], curves: [[0, 0, 1, 10, 10, 1]] },
+      ] },
+    ] }));
+    graph.evaluate(5);
+    expect(at(graph, 2)).toEqual([24, 0, 0]);
+    expect(graph.world[24]).toBe(1);
+    const out = new Float64Array(12);
+    graph.worldAt(graph.ancestry(2), 0, out, 0);
+    expect(out[3]).toBe(14);
+    expect(at(graph, 2)).toEqual([24, 0, 0]);
+  });
 
   it('runs a track only in its state, counted from the state change', () => {
     const graph = new StageGraph(tinyMeta([
