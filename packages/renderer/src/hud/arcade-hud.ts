@@ -1,7 +1,7 @@
 import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, type SimulationSnapshot } from '@muniplay/core';
 import type { GameAssetPack } from '../types.js';
 import { HudBitmapFont, HudTextField, createSurface } from './bitmap-font.js';
-import { createHudClips, type HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
+import { sampleClipTrack, createHudClips, type HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
 import type {
   ArcadeHudFrameState,
   ArcadeHudFrameTheme,
@@ -101,6 +101,11 @@ const DIFFICULTY_ACCENTS: readonly string[] = [
 /** CLEAR letters, `C_gauge_box_success_00..04` in `playing_00.png` (y=2, h=70), centred on y=96. */
 const CLEAR_LETTER_CROP_X: readonly number[] = [1682, 1748, 1809, 1868, 1937];
 const CLEAR_LETTER_CROP_W: readonly number[] = [65, 60, 58, 68, 64];
+// L_Playing_gauge_stock_box, cast 4, tracks 6/7 of both stock-in clips.
+const STOCK_SCALE = new Float64Array([
+  5, 0, 2, 0.20918269455432892, 0.20918269455432892,
+  10, 1, 2, -0.10224439948797226, -0.10224439948797226,
+]);
 const CLEAR_LETTER_CENTERS_X: readonly number[] = [868, 914, 958, 1008, 1059];
 
 /** Judge counters left to right: `NUM_*` centre X, tint, and the black `DIS_*_zero` cover's X / W. */
@@ -171,6 +176,8 @@ const SKILL_TAG_X: Record<ArcadeHudFrameTheme, number> = {
 const BANNER_FRAMES = 190;
 /** The recordings start it two to three frames after the last judgement. */
 const BANNER_DELAY_FRAMES = 2;
+const GAUGE_RESULT_WAIT = 2 * 60; // d0343b, 2000 ms after the award state
+const CLEAR_FLASH_START = [0, 4, 7, 10, 13];
 
 /**
  * Song start sequence, in frames before chart time 0. Measured on four official recordings:
@@ -452,6 +459,18 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private jacketGrad: CanvasGradient | null = null;
 
   /** Frame at which the ALL JUSTICE / FULL COMBO animation started. */
+  private gaugeFrame = -Infinity;
+  private gaugeNorm = 0;
+  private gaugeMax = 0;
+  private displayedBoxes = 0;
+  private previousBoxes = 0;
+  private stockFrame = -Infinity;
+  private stockWait = 0;
+  private barFrame = 0;
+  private lastPoints = 0;
+  private clearFrame = -Infinity;
+  private displayedClear = false;
+
   private bannerStartFrame = -1;
 
   private clips: Partial<Record<HudClipName, HudClip>> | null = null;
@@ -558,7 +577,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.setTransform(this.scaleX, 0, 0, this.scaleY, 0, 0);
 
     // Update banner pop-in timer
-    if (!state.snapshot.finished) {
+    if (!state.snapshot.finished || state.curFrame < this.bannerStartFrame) {
       this.bannerStartFrame = -1;
     } else if (this.bannerStartFrame < 0) {
       this.bannerStartFrame = state.curFrame;
@@ -577,6 +596,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   reset(): void {
+    this.gaugeFrame = -Infinity;
     this.bannerStartFrame = -1;
     this.clearCanvas();
   }
@@ -673,7 +693,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       this.renderCharacterCard(ctx, profile, tex);
       // The end sequence moves the avatar to its own spot
       if (!this.clips || this.bannerFrame(state) < 0) {
-        this.renderAvatar(ctx, state.curFrame, tex, state.profile?.avatarTextures);
+        const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
+        if (exit < 80) this.renderAvatar(ctx, state.curFrame, tex, state.profile?.avatarTextures, exit);
       }
     }
     this.renderCredits(ctx, profile, tex.common_01);
@@ -685,9 +706,40 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   /** Frame of the running ALL JUSTICE / FULL COMBO animation, or -1. */
   private bannerFrame(state: ArcadeHudFrameState): number {
     const { finished, lamp } = state.snapshot;
-    if (!finished || (lamp !== 'AJC' && lamp !== 'AJ' && lamp !== 'FC')) return -1;
+    if (!finished || state.snapshot.skillFailed || state.snapshot.trackSkipped || (lamp !== 'AJC' && lamp !== 'AJ' && lamp !== 'FC')) return -1;
     const frame = state.curFrame - this.bannerStartFrame - BANNER_DELAY_FRAMES;
-    return frame < BANNER_FRAMES ? Math.max(0, frame) : -1;
+    return frame >= 0 && frame < BANNER_FRAMES ? frame : -1;
+  }
+
+  /** End-state clock, separate from the during-play quota crossing. */
+  private gaugeResultFrame(state: ArcadeHudFrameState): number {
+    const { finished, lamp, skillFailed, trackSkipped } = state.snapshot;
+    if (!finished || this.bannerStartFrame < 0) return -1;
+    const age = state.curFrame - this.bannerStartFrame;
+    if (skillFailed || trackSkipped) return age;
+    let wait = GAUGE_RESULT_WAIT;
+    if (lamp === 'AJC' || lamp === 'AJ' || lamp === 'FC') {
+      const clip = lamp === 'FC' ? this.clips?.fullCombo : this.clips?.allJustice;
+      wait += BANNER_DELAY_FRAMES + (clip?.length ?? (lamp === 'FC' ? 205 : 207));
+    }
+    return age - wait;
+  }
+
+  private drawClearFlash(ctx: Canvas2DContext, sheet: CanvasImageSource, frame: number): void {
+    if (frame < 0 || frame >= 70) return;
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < 5; i++) {
+      let t = frame - CLEAR_FLASH_START[i];
+      if (t >= 37) t -= 37;
+      if (t <= 0 || t >= 20) continue;
+      const scale = 1 + 0.1 * t / 20;
+      const w = CLEAR_LETTER_CROP_W[i];
+      ctx.globalAlpha = Math.min(t / 5, (20 - t) / 15);
+      ctx.drawImage(sheet, CLEAR_LETTER_CROP_X[i], 2, w, 70,
+        CLEAR_LETTER_CENTERS_X[i] - 0.5 * w * scale, 96 - 35 * scale, w * scale, 70 * scale);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
   }
 
   /** `ARE YOU READY?` / `START!!` ahead of the song and the lamp banner after its last note. */
@@ -719,6 +771,66 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private judgeCount(counts: ArcadeHudFrameState['snapshot']['counts'], index: number): number {
     if (index === 0) return counts.jhv + counts.jcr;
     return index === 1 ? counts.jus : index === 2 ? counts.atk : counts.mis;
+  }
+
+  /**
+   * PlayMusicInfoObject 0xd07360, normal play. Only advance on a new chart frame.
+   * A seek has no intervening snapshot history, so initialize at the sampled value.
+   */
+  private updateGauge(frame: number, gauge: ClearGaugeVisualState, spec: GaugeSpec, points: number): void {
+    const now = Math.floor(frame);
+    const dt = now - this.gaugeFrame;
+    const boxes = gauge.filledBoxes;
+    const full = boxes === spec.max;
+    const target = full ? 1000 : Math.fround(Math.fround(1000 /
+      (GAUGE_BOX_CUMULATIVE[boxes + 1] - GAUGE_BOX_CUMULATIVE[boxes])) *
+      Math.max(0, Math.floor(points + 1e-6) - GAUGE_BOX_CUMULATIVE[boxes]));
+    const reset = dt < 0 || dt > 25 || this.gaugeNorm !== spec.norm || this.gaugeMax !== spec.max ||
+      (dt === 0 && this.stockWait === 0 && (this.lastPoints !== points || this.displayedClear !== gauge.isCleared));
+    this.gaugeFrame = now;
+    if (reset) {
+      this.gaugeMax = spec.max;
+      this.gaugeNorm = spec.norm;
+      this.displayedBoxes = this.previousBoxes = boxes;
+      this.stockFrame = this.clearFrame = -Infinity;
+      this.displayedClear = gauge.isCleared;
+      this.stockWait = 0;
+      this.barFrame = target;
+      this.lastPoints = points;
+      return;
+    }
+    if (!dt) return;
+    let steps = dt;
+    if (this.stockWait > 0) {
+      // d07b54 updates only the internal value. The layer is sampled on the next normal update.
+      if (now - this.stockFrame <= this.stockWait) return;
+      steps = now - this.stockFrame - this.stockWait;
+      this.stockWait = 0;
+      if (this.displayedBoxes > this.previousBoxes && this.displayedBoxes < spec.max) {
+        this.barFrame = 0;
+      }
+    }
+    if (boxes !== this.displayedBoxes) {
+      this.previousBoxes = this.displayedBoxes;
+      this.displayedBoxes = boxes;
+      this.stockFrame = now;
+      // Even normal stock uses the success clip's end frame (0xd07755).
+      this.stockWait = boxes > this.previousBoxes ? 25 : 15;
+      this.barFrame = 1000;
+    } else if (points < this.lastPoints || target <= this.barFrame) {
+      this.barFrame = target;
+    } else {
+      for (let i = 0; i < steps && this.barFrame < target; i++) {
+        const diff = Math.fround(target - this.barFrame);
+        const step = Math.fround(20 + Math.fround(diff * Math.fround(0.01)));
+        this.barFrame = Math.min(target, Math.fround(this.barFrame + step));
+      }
+    }
+    this.lastPoints = points;
+    if (this.displayedClear !== gauge.isCleared) {
+      this.displayedClear = gauge.isCleared;
+      this.clearFrame = now;
+    }
   }
 
   private renderTopCenterPanel(
@@ -755,11 +867,23 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     // texture is anchored to the leading edge.
     const spec = snapshot.gaugeSpec ?? resolveGaugeSpec(song.difficultyId, song.level);
     const gauge = resolveSnapshotGaugeState(snapshot, spec, this.gaugeScratch);
+    const points = snapshot.gaugePoints;
+    if (points !== undefined && Number.isFinite(points)) {
+      if (snapshot.skillFailed) this.gaugeFrame = -Infinity;
+      this.updateGauge(state.curFrame, gauge, spec, points);
+      gauge.filledBoxes = this.displayedBoxes;
+      gauge.cellFrac = this.barFrame / 1000;
+      gauge.isCleared = this.displayedClear;
+    } else {
+      this.gaugeFrame = this.stockFrame = this.clearFrame = -Infinity;
+    }
+    const age = state.curFrame - this.clearFrame;
+    const gold = gauge.isCleared ? age >= 11 : age < 8;
     ctx.fillStyle = '#1e1e1e';
     ctx.fillRect(660, 60, 600, 80);
     const fillW = 544 * gauge.cellFrac;
     if (fillW >= 0.5) {
-      ctx.drawImage(playing00, 1734 - fillW, gauge.isCleared ? 293 : 231, fillW, 58, 689, 70, fillW, 58);
+      ctx.drawImage(playing00, 1734 - fillW, gold ? 293 : 231, fillW, 58, 689, 70, fillW, 58);
     }
     if (fillW > 0) {
       // A_gauge_up, tracks 0 and 6. The 83px glow expands to full size at key 147.
@@ -779,15 +903,32 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.drawScoreDigits(ctx, playing00, snapshot.maxCombo, 905, false);
     this.drawScoreDigits(ctx, playing00, snapshot.score, 1150, true);
 
-    if (gauge.isCleared) {
+    if (gauge.isCleared || (age < 15 && !snapshot.finished)) {
+      // A_success_disp / A_success_hide. The second letter starts at x = -3.
+      const spread = gauge.isCleared ? Math.min(1, age / 7) : 1;
+      ctx.globalAlpha = gauge.isCleared ? Math.min(1, age / 5) : 1 - age / 15;
       for (let i = 0; i < CLEAR_LETTER_CROP_X.length; i++) {
         const w = CLEAR_LETTER_CROP_W[i];
-        const x = CLEAR_LETTER_CENTERS_X[i] - w * 0.5;
+        const from = i === 1 ? 957 : 960;
+        const x = from + (CLEAR_LETTER_CENTERS_X[i] - from) * spread - w * 0.5;
         ctx.drawImage(playing00, CLEAR_LETTER_CROP_X[i], 2, w, 70, x, 61, w, 70);
       }
+      ctx.globalAlpha = 1;
     } else if (snapshot.finished) {
-      ctx.drawImage(playing00, 1682, 74, 216, 64, 856, 62, 216, 64);
+      const f = this.gaugeResultFrame(state);
+      if (f <= 0) return;
+      // L_Playing_gauge, A_game_failed casts 36 and 37. The parent is at y=96.
+      ctx.globalAlpha = Math.min(1, f / 15);
+      ctx.drawImage(playing00, 1682, 74, 216, 64, 856, 62 + 8 * Math.min(1, f / 10), 216, 64);
+      if (f > 10 && f < 30) {
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = (150 / 255) * Math.min((f - 10) / 8, (30 - f) / 12);
+        ctx.drawImage(playing00, 1682, 74, 216, 64, 856, 70, 216, 64);
+        ctx.globalCompositeOperation = 'source-over';
+      }
+      ctx.globalAlpha = 1;
     }
+    if (gauge.isCleared && snapshot.finished) this.drawClearFlash(ctx, playing00, this.gaugeResultFrame(state));
   }
 
   /** `L_Playing_gauge_stock_box` instances: 37 px pitch from x=741, centred on y=153. */
@@ -805,7 +946,20 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       }
       const clearBox = i >= spec.norm - 1;
       ctx.drawImage(playing00, clearBox ? 1316 : 1186, 179, 64, 46, x, 130, 64, 46);
-      if (i < filled) ctx.drawImage(playing00, clearBox ? 1381 : 1251, 179, 64, 46, x, 130, 64, 46);
+      const age = this.stockFrame === -Infinity ? Infinity : this.gaugeFrame - this.stockFrame;
+      const entering = i < filled && i >= this.previousBoxes && age < 10;
+      const leaving = i >= filled && i < this.previousBoxes && age < 14;
+      if (i < filled || leaving) {
+        let scale = 1;
+        if (entering) scale = sampleClipTrack(STOCK_SCALE, age);
+        if (leaving) {
+          ctx.globalAlpha = Math.min(1, (14 - age) / 9);
+          scale = age < 5 ? 1 + 0.15 * age / 5 : 1.15 * ctx.globalAlpha;
+        }
+        if (scale > 0) ctx.drawImage(playing00, clearBox ? 1381 : 1251, 179, 64, 46,
+          x + 32 * (1 - scale), 130 + 23 * (1 - scale), 64 * scale, 46 * scale);
+        if (leaving) ctx.globalAlpha = 1;
+      }
       if (i === spec.norm - 1) ctx.drawImage(playing00, 1377, 157, 51, 20, x + 15.5, 122, 51, 20);
     }
     if (filled === 0) return;
@@ -840,7 +994,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       let x = 1527 - (len * 10 + 8) * 0.5;
       for (let k = 0; k < len; k++) {
         if (k === len - 2) {
-          ctx.drawImage(playing00, 1335, 47, 6, 8, x + 1, 22, 6, 8);
+          ctx.drawImage(playing00, 1335, 47, 6, 8, x + 2, 23, 6, 8);
           x += 6;
         }
         ctx.drawImage(playing00, 1187 + 14 * this.digitBuf[k], 41, 12, 14, x, 13, 12, 14);
@@ -1027,14 +1181,23 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       front?: CanvasImageSource | null;
       back?: CanvasImageSource | null;
     } | null,
+    exit = -1,
   ): void {
-    const bob = computeAvatarBobOffset(curFrame);
+    // L_Playing_Avatar/A_Avatar_out holds y and moves Avatar_POS from -790 to -1180.
+    const bob = exit < 0 ? computeAvatarBobOffset(curFrame) : 0;
+    if (exit > 70) {
+      const t = (exit - 70) / 10;
+      ctx.save();
+      ctx.translate(-390 * t * t * (3 - 2 * t), 0);
+      ctx.globalAlpha = 1 - t;
+    }
     if (tex.playing_01) ctx.drawImage(tex.playing_01, 0, 34, 210, 72, 61, 984 + bob, 210, 72);
     ctx.save();
     ctx.translate(170, 840 + bob);
     ctx.scale(0.7, 0.7);
     this.renderAvatarFigure(ctx, curFrame, tex, avatarTextures);
     ctx.restore();
+    if (exit > 70) ctx.restore();
   }
 
   /** The avatar alone, around its own origin. */
@@ -1354,7 +1517,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.strokeText('C L E A R', 960, 99);
       ctx.fillStyle = '#ffe159';
       ctx.fillText('C L E A R', 960, 99);
-    } else if (snapshot.finished) {
+    } else if (this.gaugeResultFrame(state) > 0) {
       ctx.font = FONT_VEC_CLEAR;
       ctx.textAlign = 'center';
       ctx.lineWidth = 5;

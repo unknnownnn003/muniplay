@@ -8,6 +8,7 @@ import {
   calcPosZ,
   getDcmMultiplier,
   getEffectiveDeltaFrame,
+  getPlayFrame,
   resolveSpeedValue,
   sampleAirSlideStateInto,
   sampleSlideLaneWidthInto,
@@ -1462,9 +1463,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     this.emitEffectsFromJudges(state, pack);
 
     const speedValue = resolveSpeedValue(opts.speed);
-    const offsetAFrames = opts.applyOffsetA ? opts.offsetA : 0.0;
     // The field waits at chart time 0 while the song start sequence plays
-    const visualFrame = Math.max(0, state.curFrame) + offsetAFrames;
+    const visualFrame = getPlayFrame(Math.max(0, state.curFrame), opts);
     const visualMs = visualFrame * MS_PER_FRAME;
     const wallEnabled = opts.fieldWallLevel > 0 ? 1.0 : 0.0;
     const wallZ = FIELD_WALL_Z_TABLE[opts.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0];

@@ -114,6 +114,9 @@ describe('Surfride clip player', () => {
     expect(clipDraws(-1)).toBe(1);
     expect(clipDraws(0)).toBe(0);
     const end = { finished: true, cleared: true, lamp: 'AJC' } as const;
+    // The award waits two frames after the final judgement (SPEC §6).
+    expect(clipDraws(998, end)).toBe(0);
+    expect(clipDraws(999, end)).toBe(0);
     expect(clipDraws(1000, end)).toBe(1);
     expect(clipDraws(1180, end)).toBe(1);
     expect(clipDraws(1200, end)).toBe(0);

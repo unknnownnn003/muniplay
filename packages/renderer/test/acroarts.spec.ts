@@ -100,7 +100,7 @@ describe('acroarts effect runtime', () => {
     expect(fx.airScale(12)).toBe(0.75);
     expect(fx.airScale(4)).toBe(1);
     expect(fx.airSection(5)).not.toBeNull();
-    expect(fx.airSectionScale(5)).toBeCloseTo(0.8333, 4);
+    expect(fx.airSectionScale(5)).toBe(0.8333333134651184);
     expect(fx.airSectionScale(16)).toBe(1);
   });
 
@@ -196,4 +196,32 @@ describe('acroarts effect runtime', () => {
     expect(dense).toBeGreaterThan(MAX_STAGE_PARTICLES * 0.9);
     expect(dense).toBeLessThanOrEqual(MAX_STAGE_PARTICLES);
   });
+});
+
+it('evicts the oldest Bomb and Reaction independently on the 25th hit', () => {
+  const sheet = { cols: 1, sequence: [0], worldSize: 20, yOffset: 0 } as FlipbookSheetMeta;
+  const reactions = new FlipbookPool([sheet]);
+  const fx = library({ tap_critical: [[QUAD]], extap: [[QUAD]] });
+  const pool = new EffectPool();
+  const batcher = new EffectBatcher(256);
+  pool.spawn(fx.exTap, EffectLayer.FRONT, 0, 0, 100, 0, -65);
+  for (let x = 0; x < 25; x++) {
+    reactions.spawn(0, 0, x, 0, -65);
+    pool.spawn(fx.tap[0], EffectLayer.FRONT, 0, 0, x, 0, -65);
+  }
+  expect(reactions.update(0)).toBe(24);
+  expect(reactions.instanceData[0]).toBe(24);
+  batcher.begin(Float32Array.from(IDENTITY));
+  pool.emit(batcher, EffectLayer.FRONT, 2);
+  expect(batcher.vertexCount).toBe(25 * 4);
+  expect(batcher.vertices[0]).toBe(24);
+  pool.reset();
+  const air = library({ air_section_04: [[QUAD]], air_keybeam: [[QUAD]] });
+  for (let x = 0; x < 20; x++) {
+    pool.spawn(air.airSection(4), EffectLayer.FRONT, 0, 0, x, 0, -65);
+    pool.spawn(air.airKeyBeam, EffectLayer.FRONT, 0, 0, x, 0, -65);
+  }
+  batcher.begin(Float32Array.from(IDENTITY));
+  pool.emit(batcher, EffectLayer.FRONT, 2);
+  expect(batcher.vertexCount).toBe(32 * 4);
 });

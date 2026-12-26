@@ -304,7 +304,8 @@ const SEEN_TICK_RING_SIZE = 64;
  */
 const FIELD_INFO_Y = 0.01;
 const FIELD_LABEL_Z = -165.5;
-const COMBO_DIGIT_Z = -136.5;
+// chu_count_combo.afb, root and digit group. The 11.5-unit leaf offset scales too.
+const COMBO_BASE_Z = SPACE.Z_JUDGE - 5 - 55;
 const NUMBER_ROW_Z = -131.5;
 const NUMBER_ROW_STEP = 8.4;
 /** The field shows no combo below this count. */
@@ -313,14 +314,18 @@ export const COMBO_SHOWN_FROM = 5;
 const COMBO_ONES_X = [0, 9, 17, 24, 30];
 const COMBO_STEP = [18, 18, 17, 16, 15];
 
-const BORDER_LABEL_KEYS: Readonly<Record<string, string>> = {
-  BORDER_S: 'RANK_S',
-  BORDER_S_PLUS: 'RANK_S_PLUS',
-  BORDER_SS: 'RANK_SS',
-  BORDER_SS_PLUS: 'RANK_SS_PLUS',
-  BORDER_SSS: 'RANK_SSS',
-  BORDER_SSS_PLUS: 'RANK_SSS_PLUS',
+// chu_count_border_s.afb, two nodes labelled 900. Tracks 402 and 100.
+const BORDER_ROWS: Readonly<Record<string, number>> = {
+  BORDER_S: 1, BORDER_S_PLUS: 4, BORDER_SS: 2, BORDER_SS_PLUS: 5, BORDER_SSS: 3, BORDER_SSS_PLUS: 6,
 };
+const BORDER_ROW_X = [-2.3, 0.2, 1.6, 3.4, 1.8, 3.2, 5.2];
+const BORDER_LABEL_X = [-0.02, 0.32, 0.31, 0.30, 0.32, 0.30, 0.31];
+const BORDER_V0 = [0, 0.14453, 0.28516, 0.42188, 0.5625, 0.70313, 0.84375];
+const BORDER_V1 = [0.13281, 0.27344, 0.411016, 0.55078, 0.69141, 0.83203, 0.96875];
+// Mini counter node 100, children 201..207 and punctuation 208..209.
+const MINI_ONES_X = [0, 4.2, 8.4, 12.6, 16.8, 21.5, 26.2];
+const MINI_DIGIT_X = [0, -8.4, -16.8, -26.2, -34.6, -43, -52.4];
+const MINI_ROOT_Z = SPACE.Z_JUDGE - 128.5;
 
 /** World size, vertical offset and texture cell of one judgement sprite. */
 interface JudgeSprite {
@@ -420,7 +425,7 @@ const AIR_TEXT_LAYOUTS: Readonly<Record<JudgePopupDecision['mainKey'], AirTextLa
   JUSTICE: { scale: 0.8, offsetY: 0.5, sideOffsetY: 0, badgeScale: 0.9, badgeOffsetY: 2.2 },
   ATTACK: { scale: 1, offsetY: 0.445, sideOffsetY: -0.1, badgeScale: 0.9, badgeOffsetY: 2.2 },
   MISS: { scale: 1, offsetY: 0.35, sideOffsetY: 0.35, badgeScale: 0.7, badgeOffsetY: 1.7 },
-  '': { scale: 1.25, offsetY: 0.437, sideOffsetY: 0.437, badgeScale: 0.9, badgeOffsetY: 2.2 },
+  '': { scale: 1.25, offsetY: 0.4375, sideOffsetY: 0.4375, badgeScale: 0.9, badgeOffsetY: 2.2 },
 };
 const HEAVEN_SPRITE = judgeSprite(12, 3.537, 0.06, 0, 1, 0.02, 0.96);
 const AIR_BADGES: Readonly<Record<JudgePopupDecision['mainKey'], JudgeSprite | null>> = {
@@ -464,7 +469,7 @@ export class GlyphQuadBatcher {
     this.indices = new Uint32Array(maxQuads * 6);
     this.seenTickIds.fill(-1);
     this.popups = [];
-    for (let i = 0; i < maxPopups; i++) {
+    for (let i = 0; i < Math.min(24, maxPopups); i++) {
       this.popups.push({
         active: false,
         startMs: 0,
@@ -721,8 +726,7 @@ export class GlyphQuadBatcher {
     const labelZ = -238.0;
     const valueZ = -195.0;
 
-    if (mode === 'COMBO') {
-      if (snapshot.combo < COMBO_SHOWN_FROM) return;
+    if (mode !== 'FAST_LATE' && snapshot.combo >= COMBO_SHOWN_FROM) {
       // Live mid-song pace coloring: luminous gold on AJ/AJC pace, cyan on FC pace, white otherwise
       let r = 0.92, g = 0.97, b = 1.0;
       const isAjPace =
@@ -737,19 +741,12 @@ export class GlyphQuadBatcher {
       }
       this.emitTrackGlyph('COMBO', 0, y, labelZ, 20.0, 14.0, r, g, b, 0.68);
       this.emitTrackNumber(snapshot.combo, false, 1, 0, y, valueZ, 11.5, 36.0, r, g, b, 0.86);
-      return;
     }
-
-    if (mode === 'SCORE') {
-      this.emitTrackGlyph('SCORE', 0, y, labelZ, 20.0, 14.0, 0.85, 0.95, 1.0, 0.52);
-      this.emitTrackNumber(snapshot.score, false, 7, 0, y, valueZ, 7.6, 26.0, 0.95, 0.98, 1.0, 0.68);
-      return;
-    }
-
-    if (mode === 'SCORE_MINUS') {
-      const diff = snapshot.ceilingScore - snapshot.maxScore; // <= 0
-      this.emitTrackGlyph('SCORE', 0, y, labelZ, 20.0, 14.0, 1.0, 0.82, 0.45, 0.52);
-      this.emitTrackNumber(diff, false, 1, 0, y, valueZ, 8.2, 28.0, 1.0, 0.86, 0.48, 0.7);
+    if (mode === 'COMBO') return;
+    if (mode === 'SCORE' || mode === 'SCORE_MINUS') {
+      const value = mode === 'SCORE' ? snapshot.score : snapshot.ceilingScore;
+      this.emitTrackGlyph('SCORE', -20.5, y, MINI_ROOT_Z - 3.5, 19, 8, 1, 1, 1, 1);
+      this.emitTrackNumber(value, false, 1, 10, y, MINI_ROOT_Z - 4.27, 5.85, 10.14, 1, 1, 1, 1);
       return;
     }
 
@@ -764,13 +761,14 @@ export class GlyphQuadBatcher {
     const border = BORDER_TARGETS[mode];
     if (border) {
       const margin = snapshot.ceilingScore - border.score;
-      const safe = margin >= 0;
-      const r = safe ? 0.38 : 1.0;
-      const g = safe ? 0.96 : 0.36;
-      const b = safe ? 0.68 : 0.42;
-      this.emitTrackGlyph('BORDER', -6.5, y, labelZ, 17.0, 13.0, r, g, b, 0.55);
-      this.emitTrackGlyph(border.label, 10.5, y, labelZ, 11.0, 13.0, 1.0, 0.9, 0.4, 0.62);
-      this.emitTrackNumber(margin, true, 1, 0, y, valueZ, 8.0, 27.0, r, g, b, 0.72);
+      if (margin < 0) return;
+      const row = BORDER_ROWS[mode];
+      const x = 0.35 - 20.5 + 23.5 * BORDER_LABEL_X[row];
+      // Centre the existing procedural glyph pair about the AFB label.
+      this.emitTrackGlyph('BORDER', x - 5.5, y, MINI_ROOT_Z - 3.8, 17, 8.6, 1, 1, 1, 1);
+      this.emitTrackGlyph(border.label, x + 8.5, y, MINI_ROOT_Z - 3.8, 11, 8.6, 1, 1, 1, 1);
+      this.emitTrackNumber(margin, false, 1, 12.35 + BORDER_ROW_X[row], y, MINI_ROOT_Z - 4.27,
+        5.85, 10.14, 1, 1, 1, 1);
     }
   }
 
@@ -981,7 +979,56 @@ export class GlyphQuadBatcher {
     this.emitTrackUvRect(u0, strip.v0, u0 + slot, strip.v1, cx, FIELD_INFO_Y, cz, w, d, 1, 1, 1, 1);
   }
 
-  /** Small number row shared by the SCORE, RANK border and FAST / LATE read-outs. */
+  private lastCounterValue = -1;
+  private lastCounterMode: FieldInfoMode = 'OFF';
+  private counterStart = 0;
+  private lastCounterFrame = -Infinity;
+
+  /** d67113 and d67127 always request the small score and border variants. */
+  private emitMiniCounter(
+    glyphs: Record<string, ArcadeGlyphEntry>, mode: FieldInfoMode, value: number, frame: number,
+  ): void {
+    const row = BORDER_ROWS[mode];
+    let cx = 10;
+    if (row !== undefined) {
+      const sheet = glyphs.border_labels;
+      if (!sheet) return;
+      const du = sheet.u1 - sheet.u0;
+      const dv = sheet.v1 - sheet.v0;
+      cx = 0.35 + BORDER_ROW_X[row] + 12;
+      this.emitTrackUvRect(
+        sheet.u0 + du * 0.0625, sheet.v0 + dv * BORDER_V0[row],
+        sheet.u0 + du * 0.9375, sheet.v0 + dv * BORDER_V1[row],
+        0.35 - 20.5 + 23.5 * BORDER_LABEL_X[row], FIELD_INFO_Y, MINI_ROOT_Z - 3.8,
+        1.4 * 23.5, 8.6, 1, 1, 1, 1,
+      );
+    } else {
+      this.emitTrackSprite(glyphs.score_text_small ?? glyphs.score_text, -20.5, MINI_ROOT_Z - 3.5, 19, 8);
+    }
+    if (mode !== this.lastCounterMode || this.lastCounterValue !== value || frame < this.lastCounterFrame) {
+      this.counterStart = frame;
+      this.lastCounterValue = value;
+      this.lastCounterMode = mode;
+    }
+    this.lastCounterFrame = frame;
+    const rise = Math.max(0, 1 - Math.abs(frame - this.counterStart - 6) / 6);
+    const bounce = rise * rise * (3 - 2 * rise);
+    const sx = 0.65 * (1 + 0.1 * bounce);
+    const sz = 0.78 * (1 + 0.15 * bounce);
+    const z = MINI_ROOT_Z + 0.8 - 0.78 * 2 * bounce;
+    const count = this.splitDigits(value, 1);
+    const ones = cx + 0.65 * MINI_ONES_X[count - 1];
+    for (let i = 0; i < count; i++) {
+      this.emitTrackDigit(glyphs.white_digits, this.digitBuf[i], ones + 0.65 * MINI_DIGIT_X[i],
+        z - 6.5 * sz, 9 * sx, 13 * sz);
+      if (i === 3 || i === 6) {
+        const x = ones - 0.65 * (i === 3 ? 21.5 : 47.7);
+        this.emitTrackSprite(glyphs.comma, x, z + 2 * (0.78 - sz), 2 * sx, 4 * sz);
+      }
+    }
+  }
+
+  /** Number row for the FAST / LATE extension. */
   private emitTrackNumberRow(
     strip: ArcadeGlyphEntry,
     comma: ArcadeGlyphSubRect | undefined,
@@ -1001,7 +1048,7 @@ export class GlyphQuadBatcher {
   /**
    * Emits the on-track read-out with the layout of the original `chu_count_*` effects: label and
    * digits lie flat on the lane, untinted; the combo digits bounce for 12 frames on every change
-   * with the peak offset and scale of `chu_mark_number_countup_v10.uvc`.
+   * using the AFNC type 1003 curves on nodes 201 through 205.
    */
   emitArcadeFieldInfo(
     pack: GameAssetPack,
@@ -1014,10 +1061,9 @@ export class GlyphQuadBatcher {
     const glyphs = pack.arcadeGlyphs.glyphs;
     const { combo_digits: comboDigits, white_digits: white, red_digits: red, comma } = glyphs;
 
-    if (mode === 'COMBO') {
-      if (snapshot.combo < COMBO_SHOWN_FROM) return;
+    if (mode !== 'FAST_LATE' && snapshot.combo >= COMBO_SHOWN_FROM) {
       this.emitTrackSprite(glyphs.combo_text, 0, FIELD_LABEL_Z, 37, 17);
-      const count = this.splitDigits(snapshot.combo, 1);
+      const count = this.splitDigits(Math.min(99999, snapshot.combo), 1);
       const layout = Math.min(count, COMBO_ONES_X.length) - 1;
       const t = Math.max(0, Math.min(1, (curFrame - comboChangedFrame) / 12));
       const rise = 1 - Math.abs(2 * t - 1);
@@ -1027,24 +1073,15 @@ export class GlyphQuadBatcher {
           comboDigits,
           this.digitBuf[i],
           COMBO_ONES_X[layout] - i * COMBO_STEP[layout],
-          COMBO_DIGIT_Z - 4 * bounce,
+          COMBO_BASE_Z - 2 * bounce - 11.5 * (1 + 0.15 * bounce),
           20 * (1 + 0.1 * bounce),
           23 * (1 + 0.15 * bounce),
         );
       }
-      return;
     }
-
-    if (mode === 'SCORE') {
-      this.emitTrackSprite(glyphs.score_text, 0, FIELD_LABEL_Z, 37, 17);
-      this.emitTrackNumberRow(white, comma, snapshot.score, 7, 0);
-      return;
-    }
-
-    if (mode === 'SCORE_MINUS') {
-      const diff = snapshot.ceilingScore - snapshot.maxScore;
-      this.emitTrackSprite(glyphs.score_text, 0, FIELD_LABEL_Z, 37, 17);
-      this.emitTrackNumberRow(diff < 0 ? red : white, comma, diff, 1, 0);
+    if (mode === 'COMBO') return;
+    if (mode === 'SCORE' || mode === 'SCORE_MINUS') {
+      this.emitMiniCounter(glyphs, mode, mode === 'SCORE' ? snapshot.score : snapshot.ceilingScore, curFrame);
       return;
     }
 
@@ -1060,9 +1097,7 @@ export class GlyphQuadBatcher {
     const border = BORDER_TARGETS[mode];
     if (border) {
       const margin = snapshot.ceilingScore - border.score;
-      const label = glyphs.border_labels?.subRects?.[BORDER_LABEL_KEYS[mode]];
-      this.emitTrackSprite(label, 0, FIELD_LABEL_Z, 24, 17);
-      this.emitTrackNumberRow(margin >= 0 ? white : red, comma, margin, 1, 0);
+      if (margin >= 0) this.emitMiniCounter(glyphs, mode, margin, curFrame);
     }
   }
 
@@ -1126,8 +1161,8 @@ export class GlyphQuadBatcher {
         const badgeSheet = dec.showMain ? glyphs.air_action_text : glyphs.air_action_fl;
         if (badge && badgeSheet) this.emitJudgeSprite(badgeSheet, badge, air.badgeScale, p.worldX, y + air.badgeOffsetY, p.worldZ - 0.1, alpha);
       }
-      if (dec.showMain && dec.isHeaven && options.showJusticeHeaven && glyphs.judge_heaven) {
-        this.emitJudgeSprite(glyphs.judge_heaven, HEAVEN_SPRITE, scale, p.worldX, y + (air ? air.offsetY : HEAVEN_SPRITE.offsetY), p.worldZ, alpha);
+      if (!air && dec.showMain && dec.isHeaven && options.showJusticeHeaven && glyphs.judge_heaven) {
+        this.emitJudgeSprite(glyphs.judge_heaven, HEAVEN_SPRITE, scale, p.worldX, y + HEAVEN_SPRITE.offsetY, p.worldZ, alpha);
         continue;
       }
       const sprite = JUDGE_SPRITES[dec.showMain ? dec.mainKey : ''][side];

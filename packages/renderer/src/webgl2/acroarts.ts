@@ -12,12 +12,21 @@ export const EFFECT_VERTEX_FLOATS = 12;
 /** Matrix 3x4, uv offset, colour per frame of a baked leaf. */
 const RECORD_FLOATS = 17;
 const LEAF_VERTEX_FLOATS = 5;
-const MAX_EFFECTS = 128;
-const MAX_FLIPBOOKS = 96;
+// Separate FIFO lists (0x190f078, stride 12). Keep auxiliary effects outside the Bomb list.
+const BOMB = 0;
+const CHARA = 1;
+const CHARA_BG = 2;
+const MINE = 3;
+const AIR_RING = 4;
+const SONIC_BOOM = 5;
+const STARTS = [0, 24, 40, 44, 92, 108] as const;
+const LIMITS = [24, 16, 4, 48, 16, 16] as const;
+const MAX_EFFECTS = STARTS[SONIC_BOOM] + LIMITS[SONIC_BOOM];
+const MAX_FLIPBOOKS = 24;
 const AIR_BOMB_WIDTHS = [1, 2, 3, 4, 6, 8, 16] as const;
 /** X scale of `chu_ef_airhold_section_XX` by note width. */
 const AIR_SECTION_SCALES = [
-  1, 1, 1, 1, 0.8333, 1, 0.875, 1, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375, 1,
+  1, 1, 1, 1, Math.fround(5 / 6), 1, 0.875, 1, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375, 1,
 ] as const;
 
 function airWidthBucket(width: number): number {
@@ -49,6 +58,7 @@ interface EffectLeaf {
 }
 
 export interface CompiledEffect {
+  readonly pool?: number;
   readonly frames: number;
   readonly variants: readonly (readonly EffectLeaf[])[];
 }
@@ -205,7 +215,10 @@ export class EffectLibrary {
       if (!variants || variants.length === 0) return null;
       let frames = 0;
       for (const leaves of variants) for (const l of leaves) frames = Math.max(frames, l.start + l.frames);
-      return { frames, variants };
+      const pool = key === 'extap' ? CHARA : key.startsWith('exbg_') ? CHARA_BG :
+        key === 'mine' ? MINE : key === 'air_keybeam' ? SONIC_BOOM :
+        key.startsWith('air_section_') ? AIR_RING : BOMB;
+      return { frames, variants, pool };
     };
     const grades = ['critical', 'justice', 'attack'];
     const byWidth = (prefix: string) =>
@@ -427,11 +440,11 @@ export class EffectPool {
   private readonly data = new Float32Array(MAX_EFFECTS * 4);
   private readonly seeds = new Int32Array(MAX_EFFECTS);
   private readonly scales = new Float32Array(MAX_EFFECTS);
-  private cursor = 0;
+  private readonly cursors = new Uint8Array(LIMITS.length);
 
   reset(): void {
     this.effects.fill(null);
-    this.cursor = 0;
+    this.cursors.fill(0);
   }
 
   spawn(
@@ -445,8 +458,9 @@ export class EffectPool {
     scaleX = 1,
   ): void {
     if (!effect) return;
-    const i = this.cursor;
-    this.cursor = (i + 1) % MAX_EFFECTS;
+    const group = effect.pool ?? BOMB;
+    const i = STARTS[group] + this.cursors[group];
+    this.cursors[group] = (this.cursors[group] + 1) % LIMITS[group];
     this.effects[i] = effect;
     this.layers[i] = layer;
     this.seeds[i] = seed;

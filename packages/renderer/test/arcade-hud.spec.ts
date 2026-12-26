@@ -318,6 +318,15 @@ describe('ArcadeHudRenderer: gauge box math, marquee scroll & difficulty/avatar 
 });
 
 describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-alloc rendering', () => {
+  it('places the speed dot inside the 9.00 readout at the measured pixel', () => {
+    const mock = createMockCanvas2D();
+    const { pack } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    hud.render(createBaseFrameState({ options: { ...DEFAULT_PLAY_OPTIONS, speed: 9 } }));
+    expect(mock.drawCalls.find(c => c.args[0] === 1335)?.args.slice(4)).toEqual([1520, 23, 6, 8]);
+    hud.dispose();
+  });
+
   it('masks zero counts including their labels and combines JHV and JCR before drawing', () => {
     const mock = createMockCanvas2D(1920, 1080);
     const { pack, tags } = createMockAssetPack();
@@ -509,16 +518,28 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
     expect(mock.drawCalls.some((c) => c.img === tags.chara_mate_bust)).toBe(false);
     expect(mock.drawCalls.some((c) => c.img === tags.avatar_body)).toBe(false);
 
-    // Test Finished + Failed -> FAILED overlay (1682, 74, 216, 64)
+    // A_game_failed starts after the 2s normal end wait. Its final y is 70.
+    const failed = createBaseSnapshot({ gauge: 0.1, cleared: false, finished: true, lamp: 'NONE' });
+    const drawFailed = (curFrame: number) => {
+      mock.resetCounts();
+      hud.render(createBaseFrameState({ curFrame, snapshot: failed }));
+      return mock.drawCalls.filter(c => c.img === tags.playing_00 && c.args[0] === 1682 && c.args[1] === 74);
+    };
+    expect(drawFailed(600)).toHaveLength(0);
+    expect(drawFailed(720)).toHaveLength(0);
+    expect(drawFailed(725)[0].args[5]).toBe(66);
+    expect(drawFailed(738)).toHaveLength(2);
+    expect(drawFailed(760)[0].args[5]).toBe(70);
+    hud.reset();
+    failed.skillFailed = true;
+    expect(drawFailed(600)).toHaveLength(0);
+    expect(drawFailed(605)[0].args[5]).toBe(66);
+    hud.reset();
+    const success = createBaseSnapshot({ gauge: 1, cleared: true, finished: true, lamp: 'CLEAR' });
+    hud.render(createBaseFrameState({ curFrame: 600, snapshot: success }));
     mock.resetCounts();
-    hud.render(
-      createBaseFrameState({
-        snapshot: createBaseSnapshot({ gauge: 0.1, cleared: false, finished: true, lamp: 'NONE' }),
-      }),
-    );
-    expect(
-      mock.drawCalls.some((c) => c.img === tags.playing_00 && c.args[0] === 1682 && c.args[1] === 74),
-    ).toBe(true);
+    hud.render(createBaseFrameState({ curFrame: 725, snapshot: success }));
+    expect(mock.drawCalls.filter(c => c.args[0] === 1682 && c.args[1] === 2)).toHaveLength(2);
 
     // Without baked clips the lamp banner falls back to vector text
     for (const [lamp, text] of [['AJC', 'ALL JUSTICE'], ['FC', 'FULL COMBO']] as const) {
@@ -533,6 +554,20 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
       expect(mock.fillTexts.some((t) => t.text === text)).toBe(false);
     }
 
+    hud.dispose();
+  });
+
+  it('removes the stand and avatar together at frame 80 of the exit', () => {
+    const mock = createMockCanvas2D();
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    const snapshot = createBaseSnapshot({ finished: true });
+    for (const frame of [0, 70, 79, 80, 200]) {
+      mock.resetCounts();
+      hud.render(createBaseFrameState({ curFrame: 600 + frame, snapshot }));
+      expect(mock.drawCalls.some(c => c.img === tags.avatar_body)).toBe(frame < 80);
+      expect(mock.drawCalls.some(c => c.img === tags.playing_01 && c.args[1] === 34)).toBe(frame < 80);
+    }
     hud.dispose();
   });
 
@@ -605,4 +640,38 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
 
     hud.dispose();
   });
+});
+
+it('tracks gauge points once per frame and animates both CLEAR crossings', () => {
+  const mock = createMockCanvas2D();
+  const { pack, tags } = createMockAssetPack();
+  const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+  const draw = (curFrame: number, gaugePoints: number) => {
+    mock.resetCounts();
+    const snapshot = createBaseSnapshot({ gaugePoints, gaugeSpec: { norm: 2, max: 10 }, cleared: gaugePoints >= 24000 });
+    hud.render(createBaseFrameState({ curFrame, snapshot }));
+    return mock.drawCalls.filter(c => c.img === tags.playing_00);
+  };
+  const bar = (frame: number, points: number) =>
+    draw(frame, points).find(c => c.args[1] === 231 || c.args[1] === 293)!.args;
+  draw(0, 0);
+  expect(bar(1, 6000)[2]).toBeCloseTo(544 * 0.025);
+  expect(bar(1, 6000)[2]).toBeCloseTo(544 * 0.025);
+  expect(bar(2, 1200)[2]).toBeCloseTo(54.4);
+  expect(bar(3, 24000)[2]).toBe(544);
+  expect(draw(8, 24000).some(c => c.args[0] === 1381)).toBe(false);
+  expect(draw(10, 24000).find(c => c.args[0] === 1381)!.args[6]).toBeCloseTo(64 * 0.5516888518333435);
+  expect(bar(13, 24000)[1]).toBe(231);
+  expect(bar(14, 24000)[1]).toBe(293);
+  expect(bar(28, 24000)[2]).toBe(544);
+  expect(bar(29, 23999)[1]).toBe(293);
+  expect(bar(37, 23999)[1]).toBe(231);
+  expect(draw(44, 23999).some(c => c.args[0] === 1682 && c.args[1] === 2)).toBe(false);
+  expect(bar(1, 6000)[2]).toBeCloseTo(272);
+  expect(bar(2, 12000)[2]).toBe(544);
+  expect(bar(3, 18000)[2]).toBe(544);
+  expect(bar(3, 18000)[2]).toBe(544);
+  expect(bar(28, 18000)[2]).toBeCloseTo(544 * 0.025);
+  expect(bar(80, 180000)[2]).toBe(544);
+  hud.dispose();
 });
