@@ -12,6 +12,9 @@ import {
   type ReplayData,
   type ReplayVerificationResult,
   SimulationEngine,
+  type SkillEngineInput,
+  type SkillDefinition,
+  type SimulationEngineOptions,
   type SimulationMode,
   type SimulationSnapshot,
   type StepResult,
@@ -19,9 +22,11 @@ import {
   detectChartFormat,
   normalizePlayOptions,
 } from '@muniplay/core';
+import { ArcadeHudRenderer } from '@muniplay/renderer';
 import {
   AudioEngine,
   type AudioSourceInput,
+  type CustomSePackSource,
   type PitchMode,
   type PllDiagnostics,
   type SePresetId,
@@ -33,16 +38,25 @@ import {
   type KeyboardBindingConfig,
 } from './input/index.js';
 import {
+  type ArcadeHudFrameState,
+  type ArcadeHudPlayerProfile,
+  type ArcadeHudSongInfo,
   type AspectMode,
   type FieldInfoMode,
   type FieldRendererFactory,
   type FieldRendererOptions,
+  type FieldWallId,
+  type GameAssetPack,
+  type IArcadeHudRenderer,
   type IFieldRenderer,
   type RenderFrameState,
   type RendererBackendType,
   type RendererTelemetry,
+  computeOpticalViewport,
   createFieldRendererSync,
 } from './renderer-bridge.js';
+
+export type PlayerLocale = 'zh-CN' | 'en';
 
 export type ChartSourceInput =
   | ChartData
@@ -94,6 +108,26 @@ export interface MuniPlayerOptions {
   enableKeyboard?: boolean;
   keyboardBindings?: Partial<KeyboardBindingConfig>;
   enableCanvasPointer?: boolean;
+  /** Optional 2D overlay canvas locked to the 16:9 optical viewport for `ArcadeHudRenderer`. */
+  hudCanvas?: HTMLCanvasElement;
+  /** Optional pre-created 2D HUD renderer instance (useful for custom overlays or testing). */
+  hudRenderer?: IArcadeHudRenderer;
+  /** Optional pre-loaded SDHD `GameAssetPack`. */
+  assetPack?: GameAssetPack | null;
+  /** Optional initial visibility for the 2D Arcade HUD overlay. */
+  arcadeHudVisible?: boolean;
+  /** Optional initial HUD song metadata. */
+  hudSongInfo?: Partial<ArcadeHudSongInfo>;
+  /** Play the arcade HUD's song start sequence ahead of the song (default `true`). */
+  songIntro?: boolean;
+  /** Optional initial HUD player profile. */
+  hudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
+  /** Optional SDHD stage backdrop ID (e.g. `'000012'`). */
+  stageId?: string | null;
+  /** Optional SDHD field wall texture ID (`'0001' | '0002' | '0003'`). */
+  fieldWallId?: FieldWallId;
+  /** Optional UI locale (`'en'` default, `'zh-CN'` supported). */
+  locale?: PlayerLocale;
   /** Optional pre-created renderer instance (useful for custom backends or testing). */
   renderer?: IFieldRenderer;
   /** Optional custom renderer factory (e.g. `createFieldRenderer` from `@muniplay/renderer`). */
@@ -119,8 +153,58 @@ export interface MuniPlayerEventMap {
 
 type EventHandler<T> = (payload: T) => void;
 
+/** The ALL JUSTICE / FULL COMBO animation lasts 190 frames after the last note. */
+const END_SEQUENCE_MS = 3300;
 const MAX_RECENT_JUDGES = 24;
 const RECENT_JUDGE_TTL_FRAMES = 32;
+const RESULT_VOICE_DELAY_SEC = 0.05;
+
+const DIFFICULTY_NAMES: Readonly<Record<number, string>> = Object.freeze({
+  0: 'BASIC',
+  1: 'ADVANCED',
+  2: 'EXPERT',
+  3: 'MASTER',
+  4: 'ULTIMA',
+  5: "WORLD'S END",
+});
+
+function createDefaultHudSongInfo(): ArcadeHudSongInfo {
+  return {
+    title: '',
+    artist: '',
+    difficultyId: 3,
+    difficultyName: 'MASTER',
+    level: 0,
+    levelDecimal: 0,
+    levelDisplay: '',
+    trackNumber: 1,
+    jacketImage: null,
+    jacketUrl: null,
+  };
+}
+
+function buildSongInfoFromChart(chart: ChartData): ArcadeHudSongInfo {
+  const h = chart.header;
+  const rawLevel = Number.isFinite(h.level) ? Math.max(0, h.level) : 0;
+  const levelInt = Math.floor(rawLevel);
+  const levelDecimal = Math.round((rawLevel - levelInt) * 100);
+  const levelDisplay =
+    levelInt > 0 ? (levelDecimal >= 50 ? `${levelInt}+` : `${levelInt}`) : '';
+
+  return {
+    musicId: h.musicId,
+    title: h.title?.trim() || (h.musicId ? `Music #${h.musicId}` : 'Untitled'),
+    artist: h.artist?.trim() || h.creator?.trim() || '',
+    difficultyId: h.difficulty,
+    difficultyName: DIFFICULTY_NAMES[h.difficulty] ?? 'MASTER',
+    level: levelInt,
+    levelDecimal,
+    levelDisplay,
+    trackNumber: 1,
+    jacketImage: null,
+    jacketUrl: h.jacketFile ?? null,
+  };
+}
 
 function isChartDataObject(src: unknown): src is ChartData {
   return (
@@ -172,16 +256,18 @@ function createEmptySnapshot(mode: SimulationMode): SimulationSnapshot {
 /**
  * Imperative, framework-free embeddable MuniPlay SDK player.
  * Orchestrates `@muniplay/core` (`SimulationEngine`), `IFieldRenderer`,
- * `AudioEngine` (`PllAudioClock` + `SynthSeBank`), and `InputHub`.
+ * optional 2D `ArcadeHudRenderer`, `AudioEngine` (`PllAudioClock` + `SynthSeBank`), and `InputHub`.
  */
 export class MuniPlayer {
   private readonly container: HTMLElement | null;
   private readonly canvas: HTMLCanvasElement;
   private readonly ownsCanvas: boolean;
+  private readonly hudCanvas: HTMLCanvasElement | null;
   private readonly rendererOptions: Omit<FieldRendererOptions, 'canvas'>;
   private readonly rendererFactory?: FieldRendererFactory;
 
   private renderer: IFieldRenderer;
+  private hudRenderer: IArcadeHudRenderer | null = null;
   private readonly audio: AudioEngine;
   private readonly inputHub: InputHub;
   private readonly pointerAdapter: CanvasPointerAdapter | null;
@@ -192,10 +278,22 @@ export class MuniPlayer {
   private baseChart: ChartData | null = null;
   private mode: SimulationMode;
   private playOptions: PlayOptions;
+  private skillInput: SkillEngineInput = null;
+  private skillGrade = 1;
   private stagePalette: number;
   private fieldInfoMode: FieldInfoMode;
   private noteThickness: number;
   private state: PlayerPlaybackState = 'idle';
+
+  private assetPack: GameAssetPack | null = null;
+  private arcadeHudVisible = false;
+  private arcadeHudUserToggled = false;
+  private hudSongInfo: ArcadeHudSongInfo;
+  private readonly songIntro: boolean;
+  private hudPlayerProfile: ArcadeHudPlayerProfile;
+  private stageId: string | null = null;
+  private fieldWallId: FieldWallId = '0001';
+  private locale: PlayerLocale = 'en';
 
   private rafId: number | null = null;
   private lastRafPerfMs = 0;
@@ -203,6 +301,7 @@ export class MuniPlayer {
   private lastSnapshotEmitPerfMs = 0;
   private playGeneration = 0;
   private lastSteppedFrame = -120;
+  private wasFinished = false;
   private contextLost = false;
   private destroyed = false;
 
@@ -212,6 +311,7 @@ export class MuniPlayer {
 
   // Reusable zero-GC render frame state
   private readonly renderFrameScratch: RenderFrameState;
+  private readonly hudFrameScratch: ArcadeHudFrameState;
 
   constructor(
     containerOrCanvas: HTMLElement | HTMLCanvasElement,
@@ -236,6 +336,7 @@ export class MuniPlayer {
       this.ownsCanvas = true;
     }
 
+    this.hudCanvas = options?.hudCanvas ?? null;
     this.mode = options?.mode ?? 'play';
     this.playOptions = normalizePlayOptions(options?.playOptions ?? DEFAULT_PLAY_OPTIONS);
     this.stagePalette = Math.max(0, Math.min(9, Math.round(options?.stagePalette ?? 0)));
@@ -244,6 +345,20 @@ export class MuniPlayer {
       options?.noteThickness !== undefined && Number.isFinite(options.noteThickness)
         ? Math.max(0.25, Math.min(3.0, options.noteThickness))
         : 1.0;
+
+    this.assetPack = options?.assetPack ?? null;
+    if (options?.arcadeHudVisible !== undefined) {
+      this.arcadeHudVisible = Boolean(options.arcadeHudVisible);
+      this.arcadeHudUserToggled = true;
+    } else {
+      this.arcadeHudVisible = this.assetPack !== null;
+    }
+    this.songIntro = options?.songIntro ?? true;
+    this.hudSongInfo = { ...createDefaultHudSongInfo(), ...(options?.hudSongInfo ?? {}) };
+    this.hudPlayerProfile = { ...(options?.hudPlayerProfile ?? {}) };
+    this.stageId = options?.stageId ?? null;
+    this.fieldWallId = options?.fieldWallId ?? '0001';
+    this.locale = options?.locale ?? 'en';
 
     this.rendererFactory = options?.createRenderer;
     this.rendererOptions = {
@@ -260,15 +375,62 @@ export class MuniPlayer {
         this.rendererFactory,
       );
 
+    if (this.assetPack) {
+      this.renderer.setAssetPack?.(this.assetPack);
+    }
+    if (this.stageId !== null) {
+      this.renderer.setStageId?.(this.stageId);
+    }
+    if (options?.fieldWallId !== undefined) {
+      this.renderer.setFieldWallId?.(this.fieldWallId);
+    }
+
+    if (options?.hudRenderer) {
+      this.hudRenderer = options.hudRenderer;
+      if (this.assetPack) {
+        this.hudRenderer.setAssetPack(this.assetPack);
+      }
+      if (this.arcadeHudUserToggled) {
+        this.hudRenderer.setVisible(this.arcadeHudVisible);
+      }
+    } else if (this.hudCanvas) {
+      const isJsdom =
+        typeof navigator !== 'undefined' && /\bjsdom\b/i.test(navigator.userAgent ?? '');
+      const suppressJsdomNotImpl =
+        isJsdom && !Object.prototype.hasOwnProperty.call(this.hudCanvas, 'getContext');
+      if (suppressJsdomNotImpl) {
+        Object.defineProperty(this.hudCanvas, 'getContext', {
+          value: () => null,
+          configurable: true,
+          writable: true,
+        });
+      }
+      try {
+        this.hudRenderer = new ArcadeHudRenderer(
+          this.hudCanvas,
+          this.arcadeHudUserToggled
+            ? { assetPack: this.assetPack, visible: this.arcadeHudVisible }
+            : { assetPack: this.assetPack },
+        );
+      } catch {
+        this.hudRenderer = null;
+      } finally {
+        if (suppressJsdomNotImpl) {
+          delete (this.hudCanvas as { getContext?: unknown }).getContext;
+        }
+      }
+    }
+
     this.audio = new AudioEngine({
       sePreset: options?.sePreset ?? 'A',
       playbackRate: options?.playbackRate ?? 1.0,
       pitchMode: options?.pitchMode ?? 'varispeed',
-      bgmVolume: options?.bgmVolume ?? 0.85,
-      masterSeVolume: options?.masterSeVolume ?? 1.0,
+      bgmVolume: options?.bgmVolume,
+      masterSeVolume: options?.masterSeVolume,
       onLoopWrap: (loopStartMs) => {
         if (this.sim) {
           this.sim.seek(loopStartMs / MS_PER_FRAME);
+          this.wasFinished = this.sim.getSnapshot().finished;
           this.recentJudges.length = 0;
         }
       },
@@ -296,16 +458,26 @@ export class MuniPlayer {
       this.keyboardAdapter = null;
     }
 
+    const emptySnap = createEmptySnapshot(this.mode);
     this.renderFrameScratch = {
       curFrame: 0,
       curMs: 0,
       options: this.playOptions,
-      snapshot: createEmptySnapshot(this.mode),
+      snapshot: emptySnap,
       recentJudges: this.recentJudges,
       input: this.inputHub.getVisualState(),
       stagePalette: this.stagePalette,
       fieldInfoMode: this.fieldInfoMode,
       noteThickness: this.noteThickness,
+    };
+
+    this.hudFrameScratch = {
+      curFrame: 0,
+      curMs: 0,
+      options: this.playOptions,
+      snapshot: emptySnap,
+      song: this.hudSongInfo,
+      profile: this.hudPlayerProfile,
     };
 
     this.canvas.addEventListener('webglcontextlost', this.onContextLost);
@@ -360,11 +532,22 @@ export class MuniPlayer {
       this.sim = new SimulationEngine(chart, {
         mode: this.mode,
         playOptions: this.playOptions,
+        skill: this.skillInput,
+        skillGrade: this.skillGrade,
       });
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
       this.lastSteppedFrame = -120;
+      this.wasFinished = false;
       this.playGeneration++;
+
+      // Auto-populate HUD song info defaults from the loaded ChartData.header
+      const defaults = buildSongInfoFromChart(chart);
+      this.hudSongInfo = {
+        ...defaults,
+        stageId: this.stageId ?? undefined,
+      };
+      this.hudRenderer?.reset();
 
       this.renderer.setChart(this.sim.getChart());
       this.audio.setMusicOffsetMs(chart.header.waveOffsetMs ?? 0);
@@ -391,7 +574,11 @@ export class MuniPlayer {
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
       this.lastSteppedFrame = -120;
-      await this.audio.play(0);
+      this.wasFinished = false;
+      this.hudRenderer?.reset();
+      await this.audio.play(-this.introLeadMs());
+    } else if (this.state === 'ready' && this.audio.getMediaMs() === 0) {
+      await this.audio.play(-this.introLeadMs());
     } else {
       await this.audio.play();
     }
@@ -401,6 +588,13 @@ export class MuniPlayer {
     this.state = 'playing';
     this.startLoop();
     this.emit('play', { curMs: this.audio.getMediaMs() });
+  }
+
+  private introLeadMs(): number {
+    // Pitch-preserving playback cannot start ahead of the audio
+    if (this.audio.getPitchMode() === 'preserve-pitch') return 0;
+    if (!this.songIntro || !this.arcadeHudVisible || this.audio.getLoopRange()) return 0;
+    return this.hudRenderer?.introLeadMs ?? 0;
   }
 
   pause(): void {
@@ -430,6 +624,8 @@ export class MuniPlayer {
     this.judgeHistory.length = 0;
     this.recentJudges.length = 0;
     this.lastSteppedFrame = -120;
+    this.wasFinished = false;
+    this.hudRenderer?.reset();
     this.renderCurrentFrame(0);
     if (this.sim) {
       this.emit('snapshot', this.sim.getSnapshot());
@@ -445,6 +641,7 @@ export class MuniPlayer {
       const targetFrame = targetMs / MS_PER_FRAME;
       this.sim.seek(targetFrame);
       this.lastSteppedFrame = targetFrame;
+      this.wasFinished = this.sim.getSnapshot().finished;
       this.recentJudges.length = 0;
       if (this.state === 'ended') {
         this.state = 'paused';
@@ -455,6 +652,25 @@ export class MuniPlayer {
       this.emit('snapshot', this.sim.getSnapshot());
     }
     this.emit('seek', { curMs: targetMs });
+  }
+
+  /**
+   * Sets the character skill (`Skill.xml` id, `SkillDefinition` or prebuilt `SkillRuntime`) and
+   * grade used by the Clear Gauge. Applies to subsequent `load()` calls immediately; when a chart
+   * is already loaded the gauge tracker is reconfigured in place.
+   */
+  setSkill(skill: SkillEngineInput, grade = 1): void {
+    this.assertNotDestroyed();
+    this.skillInput = skill ?? null;
+    this.skillGrade = Math.max(1, Math.floor(Number.isFinite(grade) ? grade : 1));
+    if (this.sim) {
+      this.sim.setSkill(this.skillInput, this.skillGrade);
+      if (this.state !== 'playing') this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  getSkill(): ReturnType<SimulationEngine['getSkill']> {
+    return this.sim ? this.sim.getSkill() : null;
   }
 
   setMode(mode: SimulationMode, replay?: ReplayData): void {
@@ -468,9 +684,11 @@ export class MuniPlayer {
       this.renderer.setChart(this.sim.getChart());
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
+      this.wasFinished = false;
       if (this.state === 'playing' || this.state === 'paused') {
         const curMs = this.audio.getMediaMs();
         this.sim.seek(curMs / MS_PER_FRAME);
+        this.wasFinished = this.sim.getSnapshot().finished;
       }
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
@@ -541,9 +759,119 @@ export class MuniPlayer {
     }
   }
 
+  /**
+   * Attaches or clears an extracted SDHD `GameAssetPack` on both the 3D field renderer
+   * and 2D `ArcadeHudRenderer`. Automatically enables the Arcade HUD when `pack` is non-null
+   * unless `setArcadeHudVisible()` was explicitly called by the user.
+   */
+  setAssetPack(pack: GameAssetPack | null): void {
+    this.assertNotDestroyed();
+    this.assetPack = pack;
+    this.renderer.setAssetPack?.(pack);
+    this.hudRenderer?.setAssetPack(pack);
+
+    if (!this.arcadeHudUserToggled) {
+      this.arcadeHudVisible = pack !== null;
+      this.hudRenderer?.setVisible(this.arcadeHudVisible);
+    }
+
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  getAssetPack(): GameAssetPack | null {
+    return this.assetPack;
+  }
+
+  setArcadeHudVisible(visible: boolean): void {
+    this.assertNotDestroyed();
+    this.arcadeHudUserToggled = true;
+    this.arcadeHudVisible = Boolean(visible);
+    this.hudRenderer?.setVisible(this.arcadeHudVisible);
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  isArcadeHudVisible(): boolean {
+    return this.arcadeHudVisible;
+  }
+
+  setHudSongInfo(info: Partial<ArcadeHudSongInfo>): void {
+    this.assertNotDestroyed();
+    this.hudSongInfo = { ...this.hudSongInfo, ...info };
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  getHudSongInfo(): ArcadeHudSongInfo {
+    return { ...this.hudSongInfo };
+  }
+
+  setHudPlayerProfile(profile: Partial<ArcadeHudPlayerProfile>): void {
+    this.assertNotDestroyed();
+    this.hudPlayerProfile = { ...this.hudPlayerProfile, ...profile };
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  getHudPlayerProfile(): ArcadeHudPlayerProfile {
+    return { ...this.hudPlayerProfile };
+  }
+
+  setStageId(stageId: string | null): void {
+    this.assertNotDestroyed();
+    this.stageId = stageId;
+    this.renderer.setStageId?.(stageId);
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  getStageId(): string | null {
+    return this.stageId;
+  }
+
+  setFieldWallId(wallId: FieldWallId): void {
+    this.assertNotDestroyed();
+    this.fieldWallId = wallId;
+    this.renderer.setFieldWallId?.(wallId);
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  getFieldWallId(): FieldWallId {
+    return this.fieldWallId;
+  }
+
+  setLocale(locale: PlayerLocale): void {
+    this.assertNotDestroyed();
+    this.locale = locale === 'zh-CN' ? 'zh-CN' : 'en';
+  }
+
+  getLocale(): PlayerLocale {
+    return this.locale;
+  }
+
   async setSePreset(preset: SePresetId): Promise<void> {
     this.assertNotDestroyed();
     await this.audio.setSePreset(preset);
+  }
+
+  /** Loads custom SE overrides onto the active `AudioEngine` / `SynthSeBank`. */
+  async loadCustomSePack(pack: CustomSePackSource): Promise<void> {
+    this.assertNotDestroyed();
+    await this.audio.loadCustomSePack(pack);
+  }
+
+  /** Loads a JSON SE pack manifest (`se-manifest.json`) onto the active `AudioEngine`. */
+  async loadSePackManifest(manifestUrl: string): Promise<boolean> {
+    this.assertNotDestroyed();
+    return this.audio.loadSePackManifest(manifestUrl);
   }
 
   exportReplay(): ReplayData | null {
@@ -602,8 +930,16 @@ export class MuniPlayer {
     return this.renderer;
   }
 
+  getHudRenderer(): IArcadeHudRenderer | null {
+    return this.hudRenderer;
+  }
+
   getCanvas(): HTMLCanvasElement {
     return this.canvas;
+  }
+
+  getHudCanvas(): HTMLCanvasElement | null {
+    return this.hudCanvas;
   }
 
   getKeyboardAdapter(): KeyboardAdapter | null {
@@ -628,7 +964,7 @@ export class MuniPlayer {
 
   /**
    * Advances simulation deterministically to `curFrame` (with optional `input`),
-   * processing judge events and optionally rendering the WebGL2/Canvas2D frame.
+   * processing judge events and optionally rendering both the 3D field and 2D Arcade HUD.
    */
   stepFrame(curFrame: number, input?: FrameInputEvent, render = true): StepResult | null {
     this.assertNotDestroyed();
@@ -662,6 +998,13 @@ export class MuniPlayer {
     const prev = this.renderer;
     this.renderer = nextRenderer;
     this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
+    if (this.assetPack) {
+      this.renderer.setAssetPack?.(this.assetPack);
+    }
+    if (this.stageId !== null) {
+      this.renderer.setStageId?.(this.stageId);
+    }
+    this.renderer.setFieldWallId?.(this.fieldWallId);
     if (this.sim) {
       this.renderer.setChart(this.sim.getChart());
     }
@@ -681,6 +1024,17 @@ export class MuniPlayer {
     const ratio =
       dpr ?? (typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1);
     this.renderer.resize(w, h, ratio);
+
+    if (this.hudCanvas) {
+      const vp = computeOpticalViewport(w, h, this.rendererOptions.aspectMode ?? 'locked-16-9');
+      this.hudCanvas.style.left = `${vp.x}px`;
+      this.hudCanvas.style.top = `${vp.y}px`;
+      this.hudCanvas.style.width = `${vp.width}px`;
+      this.hudCanvas.style.height = `${vp.height}px`;
+      const clampedDpr = Math.max(1, Math.min(this.rendererOptions.maxDpr ?? 2, ratio));
+      this.hudRenderer?.resize(vp.width, vp.height, clampedDpr);
+    }
+
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
@@ -723,6 +1077,8 @@ export class MuniPlayer {
     this.keyboardAdapter?.dispose();
     this.inputHub.releaseAll();
     this.audio.dispose();
+    this.hudRenderer?.dispose();
+    this.hudRenderer = null;
     this.renderer.dispose();
 
     if (this.ownsCanvas && this.canvas.parentElement) {
@@ -766,6 +1122,8 @@ export class MuniPlayer {
     const curFrame = curMs / MS_PER_FRAME;
 
     if (this.sim) {
+      const prevFinished = this.wasFinished;
+
       // Drain sub-frame timestamped events in play mode, then step steady-state curFrame
       if (this.mode === 'play') {
         const queued = this.inputHub.drainEvents(curFrame);
@@ -780,22 +1138,23 @@ export class MuniPlayer {
         const res = this.sim.step(curFrame, frameInput);
         this.lastSteppedFrame = curFrame;
         this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
-        this.audio.updateLoopVoices(
-          res.snapshot.holdLoopActive,
-          res.snapshot.slideLoopActive,
-          this.playOptions,
-          res.snapshot.airHoldLoopActive,
-        );
+        this.audio.updateLoopVoices(res.snapshot, this.playOptions);
       } else {
         const res = this.sim.step(curFrame);
         this.lastSteppedFrame = curFrame;
         this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
-        this.audio.updateLoopVoices(
-          res.snapshot.holdLoopActive,
-          res.snapshot.slideLoopActive,
-          this.playOptions,
-          res.snapshot.airHoldLoopActive,
-        );
+        this.audio.updateLoopVoices(res.snapshot, this.playOptions);
+      }
+
+      const snap = this.sim.getSnapshot();
+      // FC / AJ system voice, 3 frames after the final judgement
+      if (!prevFinished && snap.finished) {
+        this.wasFinished = true;
+        if (snap.lamp === 'AJC' || snap.lamp === 'AJ') {
+          this.audio.playCue('resultAllJustice', this.playOptions, RESULT_VOICE_DELAY_SEC);
+        } else if (snap.lamp === 'FC') {
+          this.audio.playCue('resultFullCombo', this.playOptions, RESULT_VOICE_DELAY_SEC);
+        }
       }
 
       // Prune expired recent judge popups
@@ -804,12 +1163,11 @@ export class MuniPlayer {
 
       if (nowPerfMs - this.lastSnapshotEmitPerfMs >= 50) {
         this.lastSnapshotEmitPerfMs = nowPerfMs;
-        this.emit('snapshot', this.sim.getSnapshot());
+        this.emit('snapshot', snap);
       }
 
-      const snap = this.sim.getSnapshot();
       const chartEndMs = Math.max(
-        this.sim.getChart().finalMsec + 1500,
+        this.sim.getChart().finalMsec + END_SEQUENCE_MS,
         this.audio.getDurationMs(),
       );
       if (snap.finished && !this.audio.getLoopRange() && curMs >= chartEndMs) {
@@ -888,6 +1246,17 @@ export class MuniPlayer {
     f.fieldInfoMode = this.fieldInfoMode;
     f.noteThickness = this.noteThickness;
     this.renderer.render(f);
+
+    if (this.hudRenderer && this.arcadeHudVisible) {
+      const hf = this.hudFrameScratch;
+      hf.curFrame = f.curFrame;
+      hf.curMs = f.curMs;
+      hf.options = f.options;
+      hf.snapshot = f.snapshot;
+      hf.song = this.hudSongInfo;
+      hf.profile = this.hudPlayerProfile;
+      this.hudRenderer.render(hf);
+    }
   }
 
   private setupResizeObserver(): void {
@@ -924,6 +1293,13 @@ export class MuniPlayer {
       this.rendererFactory,
     );
     this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
+    if (this.assetPack) {
+      this.renderer.setAssetPack?.(this.assetPack);
+    }
+    if (this.stageId !== null) {
+      this.renderer.setStageId?.(this.stageId);
+    }
+    this.renderer.setFieldWallId?.(this.fieldWallId);
     if (this.sim) {
       this.renderer.setChart(this.sim.getChart());
     }

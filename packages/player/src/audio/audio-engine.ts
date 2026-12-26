@@ -2,10 +2,13 @@ import { type PlayOptions, type SeEvent, type SeEventKind } from '@muniplay/core
 import { PllAudioClock, type PllAudioClockOptions, type PllDiagnostics } from './pll-clock.js';
 import {
   type CustomSePackSource,
+  type CustomSePresetSources,
+  type SeCueBufferEntry,
   type SeCueSlot,
   type SePresetId,
   SynthSeBank,
   getCueGainFromOptions,
+  getCueOptionGain,
 } from './synth-se.js';
 
 export type PitchMode = 'varispeed' | 'preserve-pitch';
@@ -27,33 +30,179 @@ export interface LoopRange {
   readonly endMs: number;
 }
 
+export interface SePackManifestCueEntry {
+  file?: string;
+  url?: string;
+  source?: string;
+  loopStartSec?: number;
+  loopEndSec?: number;
+  gain?: number;
+  releaseSec?: number;
+}
+
+type SePackManifestCues = Record<string, string | SePackManifestCueEntry>;
+
+export interface SePackManifest {
+  baseUrl?: string;
+  files?: Record<string, string | SePackManifestCueEntry>;
+  cues?: Record<string, string | SePackManifestCueEntry>;
+  /** Tap cues per timbre option `A..J`. */
+  presets?: Partial<Record<SePresetId, SePackManifestCues>>;
+}
+
 const MIN_RATE = 0.25;
 const MAX_RATE = 2.0;
+
+/**
+ * Shared attenuation of BGM and SE. At equal volume settings an SE sounds as loud against the song
+ * as on the arcade headphone output, where song, guide tone and hits add up to more than full scale.
+ */
+const MIX_HEADROOM = 0.6;
+/** Default BGM and SE volume; keep them equal to preserve the arcade balance. */
+const DEFAULT_VOLUME = 0.85;
+
+/** Amplitude of a raw system voice line against the song (arcade cue volume after its limiter). */
+export const SYSTEM_VOICE_GAIN = 0.59;
+
+const DEFAULT_RELEASE_SEC = 0.005;
+
+// Numeric grade constants matching @muniplay/core JudgeGrade (avoids ambient const-enum access under isolatedModules)
+const GRADE_ATTACK = 1;
+const GRADE_JUSTICE = 2;
+
+const MANIFEST_KEY_TO_SLOT: Readonly<Record<string, SeCueSlot>> = Object.freeze({
+  tap: 'tap',
+  tapjcr: 'tap',
+  tapcritical: 'tap',
+  tapjustice: 'tapJustice',
+  justice: 'tapJustice',
+  tapattack: 'tapAttack',
+  attack: 'tapAttack',
+  extap: 'extap',
+  flick: 'flick',
+  holdloop: 'holdLoop',
+  segamehold: 'holdLoop',
+  slideloop: 'slideLoop',
+  segameslide: 'slideLoop',
+  airholdloop: 'airHoldLoop',
+  segameairhold: 'airHoldLoop',
+  airholdin: 'airHoldIn',
+  aircrush: 'airCrush',
+  flickattack: 'flickAttack',
+  mineok: 'mineOk',
+  count: 'count',
+  skillstart: 'skillStart',
+  skillstartdanger: 'skillStartDanger',
+  skillstartdefence: 'skillStartDefence',
+  skillstartsupport: 'skillStartSupport',
+  skillaction: 'skillAction',
+  skillpenalty: 'skillPenalty',
+  resultfailed: 'resultFailed',
+  resultscore: 'resultScore',
+  resultrank: 'resultRank',
+  resultrating: 'resultRating',
+  transition: 'transition',
+  holdhit: 'holdHit',
+  holdtick: 'holdHit',
+  slidehit: 'slideHit',
+  slidetick: 'slideHit',
+  airup: 'airUp',
+  air: 'airUp',
+  airdown: 'airDown',
+  airaction: 'airAction',
+  guidebar: 'guideBar',
+  guidebeat: 'guideBeat',
+  damagehit: 'damageHit',
+  damage: 'damageHit',
+  mine: 'damageHit',
+  minehit: 'damageHit',
+  error: 'error',
+  errorappend: 'error',
+  resultfullcombo: 'resultFullCombo',
+  fullcombo: 'resultFullCombo',
+  resultalljustice: 'resultAllJustice',
+  alljustice: 'resultAllJustice',
+});
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
 
-function mapSeEventToCueSlot(ev: SeEvent): SeCueSlot | null {
+function normalizeManifestSlotKey(key: string): SeCueSlot | null {
+  const compact = key.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  return MANIFEST_KEY_TO_SLOT[compact] ?? null;
+}
+
+function resolveManifestAssetUrl(manifestUrl: string, assetPath: string, explicitBaseUrl?: string): string {
+  const trimmed = assetPath.trim();
+  if (/^(https?:\/\/|blob:|data:|\/)/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  if (explicitBaseUrl) {
+    const base = explicitBaseUrl.endsWith('/') ? explicitBaseUrl : `${explicitBaseUrl}/`;
+    return `${base}${trimmed.replace(/^\.\//, '')}`;
+  }
+
+  // Handle the asset pack convention: manifest at ".../audio/se-manifest.json"
+  // with relative paths like "audio/se/tap.wav" rooted at parent asset pack directory.
+  const cleanManifest = manifestUrl.split(/[?#]/)[0];
+  if (/\/audio\/[^/]+$/i.test(cleanManifest) && /^audio\//i.test(trimmed)) {
+    const rootDir = cleanManifest.replace(/\/audio\/[^/]+$/i, '');
+    return `${rootDir}/${trimmed}`;
+  }
+
+  const slashIdx = cleanManifest.lastIndexOf('/');
+  if (slashIdx >= 0) {
+    const dir = cleanManifest.slice(0, slashIdx + 1);
+    return `${dir}${trimmed.replace(/^\.\//, '')}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Maps a simulation `SeEvent` to its arcade-authentic `SeCueSlot`.
+ * Extended slots cleanly fall back to core slots inside `SynthSeBank.getCueEntry()`
+ * when omitted by a custom SE pack.
+ */
+export function mapSeEventToCueSlot(ev: SeEvent): SeCueSlot | null {
   const kind: SeEventKind = ev.kind;
   switch (kind) {
     case 'GUIDE':
-      return 'guideBeat';
+      return ev.isBarDownbeat === true ? 'guideBar' : 'guideBeat';
     case 'TAP':
+      if (ev.grade === GRADE_JUSTICE) return 'tapJustice';
+      if (ev.grade === GRADE_ATTACK) return 'tapAttack';
       return 'tap';
     case 'EXTAP':
       return 'extap';
     case 'FLICK':
-      return 'flick';
+      return ev.grade === GRADE_ATTACK ? 'flickAttack' : 'flick';
     case 'AIR':
+      if (
+        ev.airDirection === 'ADW' ||
+        ev.airDirection === 'ADL' ||
+        ev.airDirection === 'ADR'
+      ) {
+        return 'airDown';
+      }
       return 'airUp';
     case 'AIR_ACTION':
       return 'airAction';
-    case 'HOLD_TICK':
-      return 'tap';
-    case 'SLIDE_TICK':
-      return 'tap';
+    case 'AIR_HOLD_IN':
+      return 'airHoldIn';
+    case 'AIR_CRUSH':
+      return 'airCrush';
+    case 'HOLD_END':
+      return 'holdHit';
+    case 'SLIDE_END':
+      return 'slideHit';
+    case 'COUNT_IN':
+      return 'count';
+    case 'MINE_OK':
+      return 'mineOk';
     case 'MINE_HIT':
+      return 'damageHit';
     case 'ERROR_APPEND':
       return 'error';
     default:
@@ -112,16 +261,32 @@ function encodeAudioBufferToWavBlob(buffer: AudioBuffer): Blob {
   return new Blob([ab], { type: 'audio/wav' });
 }
 
-interface LoopVoice {
+interface SeVoice {
+  /** Loop owner (`SimulationSnapshot.holdLoopKeys`), `-1` for one-shots. */
+  key: number;
   source: AudioBufferSourceNode;
   gain: GainNode;
-  active: boolean;
+  level: number;
+  releaseSec: number;
 }
 
+/** Loop state of `SimulationSnapshot` that drives the continuous voices. */
+export interface LoopVoiceState {
+  readonly holdLoopActive: boolean;
+  readonly slideLoopActive: boolean;
+  readonly airHoldLoopActive: boolean;
+  readonly holdLoopKeys?: ArrayLike<number>;
+}
+
+const HOLD_KEY_FALLBACK: ArrayLike<number> = [0];
+const NO_KEYS: ArrayLike<number> = [];
+
 /**
- * WebAudio BGM + SE playback engine with PLL clock fusion, varispeed & pitch-preserved
- * practice modes, seamless A-B looping, and zero-copyright procedural SE synthesis.
+ * WebAudio BGM + CRI-model SE playback engine with PLL clock fusion, varispeed & pitch-preserved
+ * practice modes, seamless A-B looping, monophonic cues, and procedural SE synthesis.
  */
+const RESULT_VOICE_SLOTS = ['resultFullCombo', 'resultAllJustice'] as const;
+
 export class AudioEngine {
   private readonly clock: PllAudioClock;
   private readonly seBank: SynthSeBank;
@@ -141,14 +306,19 @@ export class AudioEngine {
   private mediaEl: HTMLAudioElement | null = null;
   private mediaElNode: MediaElementAudioSourceNode | null = null;
 
-  // Continuous gated Hold / Slide loop voices
-  private holdVoice: LoopVoice | null = null;
-  private slideVoice: LoopVoice | null = null;
+  // Hold / Slide loop voices (one per start time) and the single AirHold loop voice
+  private readonly holdVoices: SeVoice[] = [];
+  private airHoldVoice: SeVoice | null = null;
+
+  // Every gameplay cue has a CRI cue limit of 1: a retrigger releases the sounding voice
+  private readonly cueVoices = new Map<SeCueSlot, SeVoice>();
+  private readonly batchSlots: SeCueSlot[] = [];
 
   private playbackRate = 1.0;
   private pitchMode: PitchMode = 'varispeed';
-  private bgmVolume = 0.85;
-  private masterSeVolume = 1.0;
+  private bgmVolume = DEFAULT_VOLUME;
+  private readonly voiceBufferCache = new Map<string, AudioBuffer>();
+  private masterSeVolume = DEFAULT_VOLUME;
   private musicOffsetMs = 0;
   private loopRange: LoopRange | null = null;
   private onLoopWrap?: (loopStartMs: number) => void;
@@ -163,8 +333,8 @@ export class AudioEngine {
     this.seBank = new SynthSeBank();
     this.playbackRate = clamp(options?.playbackRate ?? 1.0, MIN_RATE, MAX_RATE);
     this.pitchMode = options?.pitchMode ?? 'varispeed';
-    this.bgmVolume = clamp(options?.bgmVolume ?? 0.85, 0, 1.5);
-    this.masterSeVolume = clamp(options?.masterSeVolume ?? 1.0, 0, 1.5);
+    this.bgmVolume = clamp(options?.bgmVolume ?? DEFAULT_VOLUME, 0, 1.5);
+    this.masterSeVolume = clamp(options?.masterSeVolume ?? DEFAULT_VOLUME, 0, 1.5);
     this.onLoopWrap = options?.onLoopWrap;
     this.clock.setPlaybackRate(this.playbackRate);
 
@@ -269,34 +439,80 @@ export class AudioEngine {
     return ctx;
   }
 
-  /** Selects one of the 10 procedural SE presets (`A..J`). */
+  /** Selects the tap timbre `A..J`: the extracted one when the SE pack has it, else procedural. */
   async setSePreset(preset: SePresetId): Promise<void> {
     await this.seBank.buildPreset(preset);
+    await this.seBank.loadPresetOverrides(this.ensureAudioContext());
     this.stopLoopVoices();
   }
 
   /** Loads custom SE overrides onto the active `SynthSeBank`. */
   async loadCustomSePack(pack: CustomSePackSource): Promise<void> {
     const ctx = this.ensureAudioContext();
-    if (!ctx) return;
     await this.seBank.loadCustomSePack(pack, ctx);
     this.stopLoopVoices();
   }
 
+  /**
+   * Fetches a JSON SE pack manifest (`se-manifest.json`), maps file/cue entries (including
+   * optional CRI `loopStartSec` / `loopEndSec`), and loads them into the active `SynthSeBank`.
+   * Gracefully returns `false` on 404, offline, or malformed responses.
+   */
+  async loadSePackManifest(manifestUrl: string): Promise<boolean> {
+    if (typeof fetch !== 'function' || !manifestUrl) return false;
+    try {
+      const resp = await fetch(manifestUrl);
+      if (!resp.ok) return false;
+      const data = (await resp.json()) as SePackManifest | null;
+      if (!data || typeof data !== 'object') return false;
+
+      const toPack = (cues: SePackManifestCues): CustomSePackSource => {
+        const pack: CustomSePackSource = {};
+        for (const [key, val] of Object.entries(cues)) {
+          const slot = normalizeManifestSlotKey(key);
+          if (!slot || !val) continue;
+          const entry: SePackManifestCueEntry = typeof val === 'string' ? { file: val } : val;
+          const path = entry.source ?? entry.url ?? entry.file;
+          if (!path) continue;
+          pack[slot] = {
+            source: resolveManifestAssetUrl(manifestUrl, path, data.baseUrl),
+            loopStartSec: entry.loopStartSec,
+            loopEndSec: entry.loopEndSec,
+            gain: entry.gain,
+            releaseSec: entry.releaseSec,
+          };
+        }
+        return pack;
+      };
+
+      const pack = toPack({ ...(data.files ?? {}), ...(data.cues ?? {}) });
+      if (Object.keys(pack).length === 0) return false;
+      const presets: CustomSePresetSources = {};
+      for (const [id, cues] of Object.entries(data.presets ?? {})) {
+        presets[id as SePresetId] = toPack(cues);
+      }
+      await this.loadCustomSePack(pack);
+      await this.seBank.setPresetSources(presets, this.ensureAudioContext());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   setBgmVolume(volume: number): void {
-    this.bgmVolume = clamp(Number.isFinite(volume) ? volume : 0.85, 0, 1.5);
+    this.bgmVolume = clamp(Number.isFinite(volume) ? volume : DEFAULT_VOLUME, 0, 1.5);
     if (this.bgmGainNode && this.ctx) {
-      this.bgmGainNode.gain.setTargetAtTime(this.bgmVolume, this.ctx.currentTime, 0.01);
+      this.bgmGainNode.gain.setTargetAtTime(this.bgmVolume * MIX_HEADROOM, this.ctx.currentTime, 0.01);
     }
     if (this.mediaEl && !this.mediaElNode) {
-      this.mediaEl.volume = clamp(this.bgmVolume, 0, 1);
+      this.mediaEl.volume = clamp(this.bgmVolume * MIX_HEADROOM, 0, 1);
     }
   }
 
   setMasterSeVolume(volume: number): void {
     this.masterSeVolume = clamp(Number.isFinite(volume) ? volume : 1.0, 0, 1.5);
     if (this.seGainNode && this.ctx) {
-      this.seGainNode.gain.setTargetAtTime(this.masterSeVolume, this.ctx.currentTime, 0.01);
+      this.seGainNode.gain.setTargetAtTime(this.masterSeVolume * MIX_HEADROOM, this.ctx.currentTime, 0.01);
     }
   }
 
@@ -392,6 +608,7 @@ export class AudioEngine {
     this.playing = false;
     this.stopActiveBgmNodes();
     this.stopLoopVoices();
+    this.stopResultVoices();
     return pos;
   }
 
@@ -402,6 +619,7 @@ export class AudioEngine {
     this.clock.stop();
     this.stopActiveBgmNodes();
     this.stopLoopVoices();
+    this.stopResultVoices();
   }
 
   seek(mediaMs: number): void {
@@ -416,11 +634,17 @@ export class AudioEngine {
 
     this.stopActiveBgmNodes();
     this.stopLoopVoices();
+    this.stopResultVoices();
 
     if (this.pitchMode === 'preserve-pitch' && this.hasBgm() && typeof Audio !== 'undefined') {
       // Synchronously advance clock so A-B loop wrap checks never storm before el.play() resolves
       this.clock.seek(target);
-      void this.startMediaElementPlayback(target, gen);
+      void this.startMediaElementPlayback(target, gen).then((started) => {
+        if (started || this.disposed || !this.playing || gen !== this.playGeneration) return;
+        const now = this.clock.getMediaMs();
+        if (this.ctx?.state === 'running' && this.bgmBuffer) this.startBufferSourcePlayback(this.ctx, now);
+        else this.clock.startWallClock(now);
+      });
       return;
     }
 
@@ -531,92 +755,120 @@ export class AudioEngine {
     return this.clock.getDiagnostics();
   }
 
-  /**
-   * Plays one-shot SE cues emitted by `SimulationEngine.step()`.
-   */
+  /** Plays the one-shot SE cues emitted by `SimulationEngine.step()`, each cue once per step. */
   playSeEvents(events: readonly SeEvent[], options: PlayOptions): void {
     if (!events.length || !this.ctx || this.ctx.state !== 'running') return;
     if (!this.seBank.isReady()) return;
 
-    const now = this.ctx.currentTime;
-    const dest = this.seGainNode ?? this.ctx.destination;
-
+    const slots = this.batchSlots;
+    slots.length = 0;
     for (let i = 0; i < events.length; i++) {
-      const ev = events[i];
-      const slot = mapSeEventToCueSlot(ev);
+      const slot = mapSeEventToCueSlot(events[i]);
       if (!slot) continue;
+      if (!slots.includes(slot)) slots.push(slot);
+      // The ExTap cue is an accent on top of the tap cue.
+      if (slot === 'extap' && !slots.includes('tap')) slots.push('tap');
+    }
+    for (let i = 0; i < slots.length; i++) this.playCue(slots[i], options);
+  }
 
-      const gainVal = getCueGainFromOptions(slot, options, 1.0);
-      if (gainVal <= 0.0005) continue;
+  /** Plays a single SE cue at the volume of its option (also UI preview and result voice). */
+  playCue(slot: SeCueSlot, options: PlayOptions, delaySec = 0): void {
+    const entry = this.seBank.getCueEntry(slot);
+    if (!entry) return;
+    this.startCueVoice(slot, entry, this.resolveCueLevel(slot, entry, options), delaySec);
+  }
 
-      const buf = this.seBank.getBuffer(slot);
-      if (!buf) continue;
+  /**
+   * Plays a UI / opening / result cue from the loaded custom SE pack (independent of the
+   * player's tap/guide volume options). Silently no-ops when the cue is not in the pack.
+   */
+  playUiCue(slot: SeCueSlot, gain = 0.9): void {
+    const entry = this.seBank.getCueEntry(slot);
+    if (entry) this.startCueVoice(slot, entry, Math.max(0, gain) * (entry.gain ?? 1), 0);
+  }
 
-      const src = this.ctx.createBufferSource();
-      src.buffer = buf;
-
-      const g = this.ctx.createGain();
-      g.gain.setValueAtTime(gainVal, now);
-
-      // Subtle stereo placement across lanes 0..15
-      if (typeof this.ctx.createStereoPanner === 'function') {
-        const panner = this.ctx.createStereoPanner();
-        const normLane = clamp((ev.lane - 7.5) / 7.5, -1, 1);
-        panner.pan.setValueAtTime(normLane * 0.35, now);
-        src.connect(g).connect(panner).connect(dest);
-      } else {
-        src.connect(g).connect(dest);
+  /**
+   * Fetches, decodes (cached by URL) and plays a system voice audio file (`.mp3`/`.ogg`/`.wav`)
+   * extracted from the official `cueFile0100xx` system voice packs.
+   */
+  async playSystemVoice(
+    source: string | ArrayBuffer,
+    volume = SYSTEM_VOICE_GAIN,
+  ): Promise<boolean> {
+    if (!source) return false;
+    try {
+      const ctx = this.ensureAudioContext();
+      if (!ctx) return false;
+      if (typeof ctx.resume === 'function' && ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined);
       }
-
+      let buffer: AudioBuffer | null = null;
+      if (source instanceof ArrayBuffer) {
+        buffer = await ctx.decodeAudioData(source.slice(0));
+      } else {
+        const cached = this.voiceBufferCache.get(source);
+        if (cached) {
+          buffer = cached;
+        } else {
+          const resp = await fetch(source);
+          if (!resp.ok) return false;
+          const ab = await resp.arrayBuffer();
+          buffer = await ctx.decodeAudioData(ab);
+          this.voiceBufferCache.set(source, buffer);
+        }
+      }
+      if (!buffer) return false;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(clamp(volume, 0, 1.5), now);
+      src.connect(g).connect(this.seGainNode ?? ctx.destination);
       src.start(now);
+      return true;
+    } catch {
+      return false;
     }
   }
 
   /**
-   * Plays a single SE cue slot immediately (useful for UI preview / metronome).
+   * Follows the Hold / Slide loop keys and the AirHold flag of the snapshot. A new key starts its
+   * own voice from the attack; a key that disappears releases its voice.
    */
-  playCue(slot: SeCueSlot, options: PlayOptions, lane = 7.5): void {
+  updateLoopVoices(state: LoopVoiceState, options: PlayOptions): void {
     if (!this.ctx || this.ctx.state !== 'running' || !this.seBank.isReady()) return;
-    const gainVal = getCueGainFromOptions(slot, options, 1.0);
-    if (gainVal <= 0.0005) return;
-    const buf = this.seBank.getBuffer(slot);
-    if (!buf) return;
 
-    const now = this.ctx.currentTime;
-    const src = this.ctx.createBufferSource();
-    src.buffer = buf;
-    const g = this.ctx.createGain();
-    g.gain.setValueAtTime(gainVal, now);
-
-    const dest = this.seGainNode ?? this.ctx.destination;
-    if (typeof this.ctx.createStereoPanner === 'function') {
-      const panner = this.ctx.createStereoPanner();
-      panner.pan.setValueAtTime(clamp((lane - 7.5) / 7.5, -1, 1) * 0.35, now);
-      src.connect(g).connect(panner).connect(dest);
-    } else {
-      src.connect(g).connect(dest);
+    const holding = state.holdLoopActive || state.slideLoopActive;
+    const keys = holding ? (state.holdLoopKeys ?? HOLD_KEY_FALLBACK) : NO_KEYS;
+    for (let v = this.holdVoices.length - 1; v >= 0; v--) {
+      const voice = this.holdVoices[v];
+      let alive = false;
+      for (let i = 0; i < keys.length; i++) if (keys[i] === voice.key) alive = true;
+      if (alive) continue;
+      this.releaseVoice(voice);
+      this.holdVoices.splice(v, 1);
     }
-    src.start(now);
-  }
-
-  /**
-   * Cleanly gates seamless `holdLoop` and `slideLoop` continuous SE voices based on
-   * `SimulationSnapshot.holdLoopActive` / `slideLoopActive` / `airHoldLoopActive`.
-   */
-  updateLoopVoices(
-    holdActive: boolean,
-    slideActive: boolean,
-    options: PlayOptions,
-    airHoldActive = false,
-  ): void {
-    if (!this.ctx || this.ctx.state !== 'running' || !this.seBank.isReady()) {
-      return;
+    for (let i = 0; i < keys.length; i++) {
+      let sounding = keys[i] < 0;
+      for (let v = 0; v < this.holdVoices.length; v++) {
+        if (this.holdVoices[v].key === keys[i]) sounding = true;
+      }
+      if (sounding) continue;
+      const voice = this.startLoopVoice(
+        state.holdLoopActive ? 'holdLoop' : 'slideLoop',
+        keys[i],
+        options,
+      );
+      if (voice) this.holdVoices.push(voice);
     }
-    const holdGain = holdActive || airHoldActive ? getCueGainFromOptions('holdLoop', options, 1.0) : 0;
-    const slideGain = slideActive ? getCueGainFromOptions('slideLoop', options, 1.0) : 0;
 
-    this.holdVoice = this.syncLoopVoice(this.holdVoice, 'holdLoop', holdGain);
-    this.slideVoice = this.syncLoopVoice(this.slideVoice, 'slideLoop', slideGain);
+    if (state.airHoldLoopActive) {
+      this.airHoldVoice ??= this.startLoopVoice('airHoldLoop', 0, options);
+    } else if (this.airHoldVoice) {
+      this.releaseVoice(this.airHoldVoice);
+      this.airHoldVoice = null;
+    }
   }
 
   dispose(): void {
@@ -660,11 +912,11 @@ export class AudioEngine {
 
     const ctx = new Ctor({ latencyHint: 'interactive' });
     const bgmGain = ctx.createGain();
-    bgmGain.gain.value = this.bgmVolume;
+    bgmGain.gain.value = this.bgmVolume * MIX_HEADROOM;
     bgmGain.connect(ctx.destination);
 
     const seGain = ctx.createGain();
-    seGain.gain.value = this.masterSeVolume;
+    seGain.gain.value = this.masterSeVolume * MIX_HEADROOM;
     seGain.connect(ctx.destination);
 
     this.ctx = ctx;
@@ -705,7 +957,7 @@ export class AudioEngine {
 
     if (audioPosSec < 0) {
       // Negative pre-roll or negative waveOffsetMs: schedule audio start in the future
-      startWhen += (-audioPosSec) / this.playbackRate;
+      startWhen += -audioPosSec / this.playbackRate;
       audioPosSec = 0;
       src.start(startWhen, audioPosSec);
       this.bufferSource = src;
@@ -762,10 +1014,10 @@ export class AudioEngine {
         this.mediaElNode = this.ctx.createMediaElementSource(el);
         this.mediaElNode.connect(this.bgmGainNode ?? this.ctx.destination);
       } catch {
-        el.volume = clamp(this.bgmVolume, 0, 1);
+        el.volume = clamp(this.bgmVolume * MIX_HEADROOM, 0, 1);
       }
     } else if (!this.mediaElNode) {
-      el.volume = clamp(this.bgmVolume, 0, 1);
+      el.volume = clamp(this.bgmVolume * MIX_HEADROOM, 0, 1);
     }
 
     el.currentTime = Math.max(0, audioPosSec);
@@ -827,62 +1079,87 @@ export class AudioEngine {
     }
   }
 
-  private syncLoopVoice(
-    voice: LoopVoice | null,
-    slot: 'holdLoop' | 'slideLoop',
-    targetGain: number,
-  ): LoopVoice | null {
-    if (!this.ctx) return null;
-    const now = this.ctx.currentTime;
+  private resolveCueLevel(slot: SeCueSlot, entry: SeCueBufferEntry, options: PlayOptions): number {
+    return entry.gain !== undefined
+      ? entry.gain * getCueOptionGain(slot, options)
+      : getCueGainFromOptions(slot, options, 1.0);
+  }
 
-    if (targetGain <= 0.0005) {
-      if (voice && voice.active) {
-        voice.gain.gain.cancelScheduledValues(now);
-        voice.gain.gain.setTargetAtTime(0, now, 0.006);
-        voice.active = false;
+  private startCueVoice(
+    slot: SeCueSlot,
+    entry: SeCueBufferEntry,
+    level: number,
+    delaySec: number,
+  ): void {
+    if (!this.seBank.isReady() || level <= 0.0005) return;
+    const previous = this.cueVoices.get(slot);
+    const voice = this.startVoice(entry, level, false, -1, delaySec);
+    if (!voice) return;
+    if (previous) this.releaseVoice(previous);
+    this.cueVoices.set(slot, voice);
+  }
+
+  private stopResultVoices(): void {
+    for (const slot of RESULT_VOICE_SLOTS) {
+      const voice = this.cueVoices.get(slot);
+      if (voice) this.releaseVoice(voice);
+      this.cueVoices.delete(slot);
+    }
+  }
+
+  private startLoopVoice(
+    slot: 'holdLoop' | 'slideLoop' | 'airHoldLoop',
+    key: number,
+    options: PlayOptions,
+  ): SeVoice | null {
+    const entry = this.seBank.getCueEntry(slot);
+    if (!entry) return null;
+    return this.startVoice(entry, this.resolveCueLevel(slot, entry, options), true, key, 0);
+  }
+
+  private startVoice(
+    entry: SeCueBufferEntry,
+    level: number,
+    loop: boolean,
+    key: number,
+    delaySec: number,
+  ): SeVoice | null {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return null;
+    const now = ctx.currentTime + delaySec;
+    const source = ctx.createBufferSource();
+    source.buffer = entry.buffer;
+    if (loop) {
+      source.loop = true;
+      if (entry.loopStartSec !== undefined && entry.loopStartSec < entry.buffer.duration) {
+        source.loopStart = entry.loopStartSec;
+        source.loopEnd = Math.min(entry.buffer.duration, entry.loopEndSec ?? entry.buffer.duration);
       }
-      return voice;
     }
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(level, now);
+    source.connect(gain).connect(this.seGainNode ?? ctx.destination);
+    source.start(now);
+    return { key, source, gain, level, releaseSec: entry.releaseSec ?? DEFAULT_RELEASE_SEC };
+  }
 
-    if (!voice) {
-      const buf = this.seBank.getBuffer(slot);
-      if (!buf) return null;
-      const src = this.ctx.createBufferSource();
-      src.buffer = buf;
-      src.loop = true;
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.setTargetAtTime(targetGain, now, 0.008);
-      src.connect(gain).connect(this.seGainNode ?? this.ctx.destination);
-      src.start(now);
-      return { source: src, gain, active: true };
+  private releaseVoice(voice: SeVoice): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    voice.gain.gain.setValueAtTime(voice.level, now);
+    voice.gain.gain.linearRampToValueAtTime(0, now + voice.releaseSec);
+    try {
+      voice.source.stop(now + voice.releaseSec);
+    } catch {
+      // already stopped
     }
-
-    if (!voice.active) {
-      voice.gain.gain.cancelScheduledValues(now);
-      voice.gain.gain.setTargetAtTime(targetGain, now, 0.008);
-      voice.active = true;
-    } else {
-      voice.gain.gain.setTargetAtTime(targetGain, now, 0.015);
-    }
-    return voice;
   }
 
   private stopLoopVoices(): void {
-    const teardown = (v: LoopVoice | null): void => {
-      if (!v) return;
-      try {
-        v.source.stop();
-        v.source.disconnect();
-        v.gain.disconnect();
-      } catch {
-        // ignore
-      }
-    };
-    teardown(this.holdVoice);
-    teardown(this.slideVoice);
-    this.holdVoice = null;
-    this.slideVoice = null;
+    for (const voice of this.holdVoices) this.releaseVoice(voice);
+    this.holdVoices.length = 0;
+    if (this.airHoldVoice) this.releaseVoice(this.airHoldVoice);
+    this.airHoldVoice = null;
   }
 
   private clearBgm(): void {

@@ -7,7 +7,12 @@ import {
   type SimulationSnapshot,
   type SpeedOption,
 } from '@muniplay/core';
-import type { AudioSourceInput, PitchMode, SePresetId } from './audio/index.js';
+import type {
+  AudioSourceInput,
+  CustomSePackSource,
+  PitchMode,
+  SePresetId,
+} from './audio/index.js';
 import { VirtualTouchDeckAdapter } from './input/touch-deck.js';
 import {
   type ChartSourceInput,
@@ -15,9 +20,18 @@ import {
   MuniPlayer,
   type MuniPlayerEventMap,
   type MuniPlayerOptions,
+  type PlayerLocale,
   type PlayerTelemetry,
 } from './player.js';
-import type { FieldInfoMode, FieldRendererFactory, IFieldRenderer } from './renderer-bridge.js';
+import type {
+  ArcadeHudPlayerProfile,
+  ArcadeHudSongInfo,
+  FieldInfoMode,
+  FieldRendererFactory,
+  FieldWallId,
+  GameAssetPack,
+  IFieldRenderer,
+} from './renderer-bridge.js';
 
 export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
   'src',
@@ -56,6 +70,13 @@ const VALID_FIELD_INFO = new Set<FieldInfoMode>([
   'BORDER_SSS_PLUS',
   'FAST_LATE',
 ]);
+
+const CONTROL_LABELS: Readonly<
+  Record<PlayerLocale, { readonly play: string; readonly pause: string; readonly stop: string }>
+> = Object.freeze({
+  en: { play: 'Play', pause: 'Pause', stop: 'Stop' },
+  'zh-CN': { play: '播放', pause: '暂停', stop: '停止' },
+});
 
 function parseBooleanAttr(val: string | null): boolean {
   if (val === null) return false;
@@ -120,6 +141,14 @@ const SHADOW_STYLES = `
   width: 100%;
   height: 100%;
   touch-action: none;
+}
+
+.mp-hud-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .mp-touch-deck {
@@ -227,9 +256,9 @@ const BaseHTMLElement = (
 
 /**
  * Shadow DOM `<muni-player>` Custom Element.
- * Exposes CSS parts (`::part(stage)`, `::part(canvas)`, `::part(touch-deck)`, `::part(controls)`),
+ * Exposes CSS parts (`::part(stage)`, `::part(canvas)`, `::part(hud)`, `::part(touch-deck)`, `::part(controls)`),
  * declarative HTML attributes, responsive `ResizeObserver`, optional built-in touch deck & controls,
- * `webglcontextlost` recovery, and composed `muni-*` CustomEvents.
+ * optical-viewport-locked 2D `ArcadeHudRenderer`, `webglcontextlost` recovery, and composed `muni-*` CustomEvents.
  */
 export class MuniPlayerElement extends BaseHTMLElement {
   static get observedAttributes(): readonly string[] {
@@ -239,6 +268,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private readonly root: ShadowRoot;
   private readonly stageEl: HTMLDivElement;
   private readonly canvasEl: HTMLCanvasElement;
+  private readonly hudCanvasEl: HTMLCanvasElement;
   private readonly touchDeckEl: HTMLDivElement;
   private readonly deckGroundEl: HTMLDivElement;
   private readonly deckAirEl: HTMLDivElement;
@@ -255,6 +285,15 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private customRenderer?: IFieldRenderer;
   private customRendererFactory?: FieldRendererFactory;
   private pendingLoadToken = 0;
+
+  // Pre-connect / mirrored state for JS API methods
+  private currentLocale: PlayerLocale = 'en';
+  private pendingAssetPack: GameAssetPack | null = null;
+  private pendingArcadeHudVisible?: boolean;
+  private pendingHudSongInfo?: Partial<ArcadeHudSongInfo>;
+  private pendingHudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
+  private pendingStageId: string | null = null;
+  private pendingFieldWallId?: FieldWallId;
 
   constructor() {
     super();
@@ -274,6 +313,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
     canvas.className = 'mp-canvas';
     canvas.setAttribute('part', 'canvas');
     stage.appendChild(canvas);
+
+    const hudCanvas = document.createElement('canvas');
+    hudCanvas.className = 'mp-hud-canvas';
+    hudCanvas.setAttribute('part', 'hud');
+    stage.appendChild(hudCanvas);
 
     const overlaySlot = document.createElement('slot');
     overlaySlot.name = 'overlay';
@@ -319,12 +363,12 @@ export class MuniPlayerElement extends BaseHTMLElement {
     const playPauseBtn = document.createElement('button');
     playPauseBtn.type = 'button';
     playPauseBtn.className = 'mp-btn';
-    playPauseBtn.textContent = 'Play';
+    playPauseBtn.textContent = CONTROL_LABELS.en.play;
 
     const stopBtn = document.createElement('button');
     stopBtn.type = 'button';
     stopBtn.className = 'mp-btn';
-    stopBtn.textContent = 'Stop';
+    stopBtn.textContent = CONTROL_LABELS.en.stop;
 
     const scrubInput = document.createElement('input');
     scrubInput.type = 'range';
@@ -354,6 +398,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
     this.stageEl = stage;
     this.canvasEl = canvas;
+    this.hudCanvasEl = hudCanvas;
     this.touchDeckEl = touchDeck;
     this.deckGroundEl = groundGrid;
     this.deckAirEl = airStrip;
@@ -389,6 +434,15 @@ export class MuniPlayerElement extends BaseHTMLElement {
     return this.playerInstance;
   }
 
+  /** Current UI locale for Shadow DOM built-in controls (`'en'` default, `'zh-CN'` supported). */
+  get locale(): PlayerLocale {
+    return this.currentLocale;
+  }
+
+  set locale(value: PlayerLocale) {
+    this.setLocale(value);
+  }
+
   /** Optional pre-mount renderer override (set before connecting or swap live). */
   set renderer(r: IFieldRenderer | undefined) {
     this.customRenderer = r;
@@ -415,6 +469,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.touchDeckAdapter.attach();
 
     this.wirePlayerEvents(player);
+    this.syncControlLabels();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver((entries) => {
@@ -604,8 +659,63 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.playerInstance?.setNoteThickness(thickness);
   }
 
+  setAssetPack(pack: GameAssetPack | null): void {
+    this.pendingAssetPack = pack;
+    this.playerInstance?.setAssetPack(pack);
+  }
+
+  getAssetPack(): GameAssetPack | null {
+    return this.playerInstance ? this.playerInstance.getAssetPack() : this.pendingAssetPack;
+  }
+
+  setArcadeHudVisible(visible: boolean): void {
+    this.pendingArcadeHudVisible = Boolean(visible);
+    this.playerInstance?.setArcadeHudVisible(this.pendingArcadeHudVisible);
+  }
+
+  isArcadeHudVisible(): boolean {
+    if (this.playerInstance) return this.playerInstance.isArcadeHudVisible();
+    if (this.pendingArcadeHudVisible !== undefined) return this.pendingArcadeHudVisible;
+    return this.pendingAssetPack !== null;
+  }
+
+  setHudSongInfo(info: Partial<ArcadeHudSongInfo>): void {
+    this.pendingHudSongInfo = { ...(this.pendingHudSongInfo ?? {}), ...info };
+    this.playerInstance?.setHudSongInfo(info);
+  }
+
+  setHudPlayerProfile(profile: Partial<ArcadeHudPlayerProfile>): void {
+    this.pendingHudPlayerProfile = { ...(this.pendingHudPlayerProfile ?? {}), ...profile };
+    this.playerInstance?.setHudPlayerProfile(profile);
+  }
+
+  setStageId(stageId: string | null): void {
+    this.pendingStageId = stageId;
+    this.playerInstance?.setStageId(stageId);
+  }
+
+  setFieldWallId(wallId: FieldWallId): void {
+    this.pendingFieldWallId = wallId;
+    this.playerInstance?.setFieldWallId(wallId);
+  }
+
+  setLocale(locale: PlayerLocale): void {
+    this.currentLocale = locale === 'zh-CN' ? 'zh-CN' : 'en';
+    this.playerInstance?.setLocale(this.currentLocale);
+    this.syncControlLabels();
+  }
+
   async setSePreset(preset: SePresetId): Promise<void> {
     await this.playerInstance?.setSePreset(preset);
+  }
+
+  async loadCustomSePack(pack: CustomSePackSource): Promise<void> {
+    await this.playerInstance?.loadCustomSePack(pack);
+  }
+
+  async loadSePackManifest(manifestUrl: string): Promise<boolean> {
+    if (!this.playerInstance) return false;
+    return this.playerInstance.loadSePackManifest(manifestUrl);
   }
 
   exportReplay(): ReplayData | null {
@@ -627,6 +737,13 @@ export class MuniPlayerElement extends BaseHTMLElement {
   // ---------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------
+
+  private syncControlLabels(isPlaying?: boolean): void {
+    const labels = CONTROL_LABELS[this.currentLocale];
+    const playing = isPlaying ?? this.playerInstance?.getState() === 'playing';
+    this.playPauseBtn.textContent = playing ? labels.pause : labels.play;
+    this.stopBtn.textContent = labels.stop;
+  }
 
   private buildInitialOptions(): MuniPlayerOptions {
     const playOptions: Partial<PlayOptions> = {};
@@ -665,6 +782,14 @@ export class MuniPlayerElement extends BaseHTMLElement {
       fieldInfoMode,
       noteThickness,
       playbackRate,
+      hudCanvas: this.hudCanvasEl,
+      assetPack: this.pendingAssetPack,
+      arcadeHudVisible: this.pendingArcadeHudVisible,
+      hudSongInfo: this.pendingHudSongInfo,
+      hudPlayerProfile: this.pendingHudPlayerProfile,
+      stageId: this.pendingStageId,
+      fieldWallId: this.pendingFieldWallId,
+      locale: this.currentLocale,
       renderer: this.customRenderer,
       createRenderer: this.customRendererFactory,
     };
@@ -697,14 +822,14 @@ export class MuniPlayerElement extends BaseHTMLElement {
           this.scrubInput.value = '0';
           this.readoutEl.textContent = `0:00 / ${formatMs(totalMs)}`;
         } else if (name === 'play') {
-          this.playPauseBtn.textContent = 'Pause';
+          this.syncControlLabels(true);
         } else if (name === 'stop') {
-          this.playPauseBtn.textContent = 'Play';
+          this.syncControlLabels(false);
           this.scrubInput.value = '0';
           const totalMs = Number(this.scrubInput.max) || 0;
           this.readoutEl.textContent = `0:00 / ${formatMs(totalMs)}`;
         } else if (name === 'pause' || name === 'ended') {
-          this.playPauseBtn.textContent = 'Play';
+          this.syncControlLabels(false);
         } else if (name === 'snapshot') {
           const snap = detail as SimulationSnapshot;
           this.scrubInput.value = String(Math.max(0, Math.round(snap.curMs)));

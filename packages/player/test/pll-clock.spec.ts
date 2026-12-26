@@ -1,4 +1,4 @@
-import { DEFAULT_PLAY_OPTIONS, MS_PER_FRAME, SE_VOLUME_CURVE } from '@muniplay/core';
+import { DEFAULT_PLAY_OPTIONS, MS_PER_FRAME, SE_VOLUME_GAIN, type SeEvent } from '@muniplay/core';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AudioEngine,
@@ -6,7 +6,8 @@ import {
   PllAudioClock,
   SE_PRESETS,
   SynthSeBank,
-  getCueGainFromOptions,
+  getCueOptionGain,
+  mapSeEventToCueSlot,
   resolveSeVolumeGain,
 } from '../src/audio/index.js';
 
@@ -181,7 +182,7 @@ describe('PllAudioClock', () => {
 });
 
 describe('SynthSeBank & AudioEngine', () => {
-  it('exposes all 10 presets A..J and exact SE_VOLUME_CURVE gain resolution', async () => {
+  it('exposes all 10 presets A..J and exact SE_VOLUME_GAIN gain resolution', async () => {
     expect(SE_PRESETS.map((p) => p.id)).toEqual([
       'A',
       'B',
@@ -195,16 +196,18 @@ describe('SynthSeBank & AudioEngine', () => {
       'J',
     ]);
 
-    for (let i = 0; i < SE_VOLUME_CURVE.length; i++) {
-      expect(resolveSeVolumeGain(i)).toBe(SE_VOLUME_CURVE[i]);
+    for (let i = 0; i < SE_VOLUME_GAIN.length; i++) {
+      expect(resolveSeVolumeGain(i)).toBe(SE_VOLUME_GAIN[i]);
     }
     expect(resolveSeVolumeGain(-5)).toBe(0);
-    expect(resolveSeVolumeGain(99)).toBe(SE_VOLUME_CURVE[10]);
+    expect(resolveSeVolumeGain(99)).toBe(SE_VOLUME_GAIN[10]);
 
     const opts = { ...DEFAULT_PLAY_OPTIONS, guideSeVolume: 3, tapSeVolume: 8 };
-    expect(getCueGainFromOptions('guideBar', opts)).toBeCloseTo(SE_VOLUME_CURVE[3], 6);
-    expect(getCueGainFromOptions('tap', opts)).toBeCloseTo(SE_VOLUME_CURVE[8], 6);
-    expect(getCueGainFromOptions('extap', opts)).toBeCloseTo(SE_VOLUME_CURVE[8] * 1.15, 6);
+    expect(getCueOptionGain('guideBar', opts)).toBeCloseTo(0.7, 6);
+    expect(getCueOptionGain('tap', opts)).toBeCloseTo(1.35, 6);
+    expect(getCueOptionGain('extap', opts)).toBe(1);
+    expect(getCueOptionGain('airUp', { ...opts, airSeVolume: 0 })).toBe(0);
+    expect(getCueOptionGain('count', opts)).toBe(1);
 
     const bank = new SynthSeBank();
     await bank.buildPreset('C');
@@ -242,5 +245,324 @@ describe('SynthSeBank & AudioEngine', () => {
     expect(onLoopWrap).toHaveBeenCalledWith(500);
 
     engine.dispose();
+  });
+
+  it('aligns SE_PRESETS A..J with chu_acf.h Options_Tap_Inst and routes airUp/airDown, guideBar/guideBeat, damageHit, and TAP grades accurately', () => {
+    expect(SE_PRESETS.map((p) => p.name)).toEqual([
+      'Arcade Default',
+      'Clap',
+      'Pop',
+      'Woodblock',
+      'Bell',
+      'Kick',
+      'Slap',
+      'Taiko',
+      'maimai',
+      'Ongeki',
+    ]);
+
+    // AIR routing: ADW/ADL/ADR -> airDown, AIR/AUR/AUL -> airUp
+    expect(mapSeEventToCueSlot({ kind: 'AIR', frame: 10, lane: 4, airDirection: 'ADW' })).toBe('airDown');
+    expect(mapSeEventToCueSlot({ kind: 'AIR', frame: 10, lane: 4, airDirection: 'ADL' })).toBe('airDown');
+    expect(mapSeEventToCueSlot({ kind: 'AIR', frame: 10, lane: 4, airDirection: 'ADR' })).toBe('airDown');
+    expect(mapSeEventToCueSlot({ kind: 'AIR', frame: 10, lane: 4, airDirection: 'AIR' })).toBe('airUp');
+    expect(mapSeEventToCueSlot({ kind: 'AIR', frame: 10, lane: 4, airDirection: 'AUR' })).toBe('airUp');
+    expect(mapSeEventToCueSlot({ kind: 'AIR', frame: 10, lane: 4, airDirection: 'AUL' })).toBe('airUp');
+
+    // GUIDE routing: isBarDownbeat === true -> guideBar, else guideBeat
+    expect(mapSeEventToCueSlot({ kind: 'GUIDE', frame: 0, lane: 0, isBarDownbeat: true })).toBe('guideBar');
+    expect(mapSeEventToCueSlot({ kind: 'GUIDE', frame: 30, lane: 0, isBarDownbeat: false })).toBe('guideBeat');
+    expect(mapSeEventToCueSlot({ kind: 'GUIDE', frame: 60, lane: 0 })).toBe('guideBeat');
+
+    // MINE_HIT -> damageHit; TAP grades JUSTICE(2) -> tapJustice, ATTACK(1) -> tapAttack, JCR(3)/JHV(4) -> tap
+    expect(mapSeEventToCueSlot({ kind: 'MINE_HIT', frame: 10, lane: 2 })).toBe('damageHit');
+    expect(mapSeEventToCueSlot({ kind: 'TAP', frame: 10, lane: 2, grade: 2 })).toBe('tapJustice');
+    expect(mapSeEventToCueSlot({ kind: 'TAP', frame: 10, lane: 2, grade: 1 })).toBe('tapAttack');
+    expect(mapSeEventToCueSlot({ kind: 'TAP', frame: 10, lane: 2, grade: 3 })).toBe('tap');
+    expect(mapSeEventToCueSlot({ kind: 'TAP', frame: 10, lane: 2, grade: 4 })).toBe('tap');
+    expect(mapSeEventToCueSlot({ kind: 'HOLD_END', frame: 10, lane: 2 })).toBe('holdHit');
+    expect(mapSeEventToCueSlot({ kind: 'SLIDE_END', frame: 10, lane: 2 })).toBe('slideHit');
+    expect(mapSeEventToCueSlot({ kind: 'AIR_HOLD_IN', frame: 10, lane: 2 })).toBe('airHoldIn');
+    expect(mapSeEventToCueSlot({ kind: 'COUNT_IN', frame: 0, lane: 0 })).toBe('count');
+  });
+
+  it('decouples airHoldLoop, configures loopStartSec/loopEndSec on loop voices, falls back extended slots cleanly, and plays every cue monophonically at its pack gain', async () => {
+    const makeMockBuffer = (tag: string, duration = 4.0): AudioBuffer & { tag: string } =>
+      ({
+        tag,
+        duration,
+        length: Math.round(duration * 48000),
+        sampleRate: 48000,
+        numberOfChannels: 2,
+        getChannelData: () => new Float32Array(16),
+      }) as unknown as AudioBuffer & { tag: string };
+
+    interface MockSourceNode {
+      buffer: (AudioBuffer & { tag?: string }) | null;
+      loop: boolean;
+      loopStart: number;
+      loopEnd: number;
+      startedAt: number | null;
+      stopped: boolean;
+      connect: (node: unknown) => unknown;
+      disconnect: () => void;
+      start: (when?: number) => void;
+      stop: () => void;
+    }
+
+    interface MockGainNode {
+      gain: {
+        value: number;
+        values: number[];
+        targets: number[];
+        setValueAtTime: (v: number) => void;
+        setTargetAtTime: (v: number) => void;
+        linearRampToValueAtTime: (v: number) => void;
+        cancelScheduledValues: () => void;
+      };
+      connect: (node: unknown) => unknown;
+      disconnect: () => void;
+    }
+
+    const createdSources: MockSourceNode[] = [];
+    const createdGains: MockGainNode[] = [];
+    let mockTimeSec = 1.0;
+
+    class MockAudioContext {
+      state = 'running';
+      destination = {};
+      get currentTime() {
+        return mockTimeSec;
+      }
+      createGain() {
+        const g: MockGainNode = {
+          gain: {
+            value: 1,
+            values: [],
+            targets: [],
+            setValueAtTime(v: number) {
+              this.value = v;
+              this.values.push(v);
+            },
+            linearRampToValueAtTime(v: number) {
+              this.targets.push(v);
+            },
+            setTargetAtTime(v: number) {
+              this.value = v;
+              this.targets.push(v);
+            },
+            cancelScheduledValues() {},
+          },
+          connect(node: unknown) {
+            return node;
+          },
+          disconnect() {},
+        };
+        createdGains.push(g);
+        return g;
+      }
+      createBufferSource() {
+        const s: MockSourceNode = {
+          buffer: null,
+          loop: false,
+          loopStart: 0,
+          loopEnd: 0,
+          startedAt: null,
+          stopped: false,
+          connect(node: unknown) {
+            return node;
+          },
+          disconnect() {},
+          start(when = 0) {
+            this.startedAt = when;
+          },
+          stop() {
+            this.stopped = true;
+          },
+        };
+        createdSources.push(s);
+        return s;
+      }
+      createStereoPanner() {
+        return {
+          pan: { setValueAtTime() {} },
+          connect(node: unknown) {
+            return node;
+          },
+          disconnect() {},
+        };
+      }
+      decodeAudioData() {
+        return Promise.resolve(makeMockBuffer('decoded', 4.0));
+      }
+      resume() {
+        return Promise.resolve();
+      }
+      close() {
+        return Promise.resolve();
+      }
+    }
+
+    const origAC = globalThis.AudioContext;
+    (globalThis as unknown as { AudioContext: unknown }).AudioContext = MockAudioContext;
+
+    try {
+      const engine = new AudioEngine();
+      await engine.unlock();
+
+      const bufTap = makeMockBuffer('tap', 0.2);
+      const bufError = makeMockBuffer('error', 0.2);
+      const bufAirUp = makeMockBuffer('airUp', 0.3);
+      const bufAirDown = makeMockBuffer('airDown', 0.3);
+      const bufGuideBar = makeMockBuffer('guideBar', 0.1);
+      const bufGuideBeat = makeMockBuffer('guideBeat', 0.1);
+      const bufHoldLoop = makeMockBuffer('holdLoop', 3.2);
+      const bufSlideLoop = makeMockBuffer('slideLoop', 3.2);
+      const bufAirHoldLoop = makeMockBuffer('airHoldLoop', 4.0);
+
+      await engine.loadCustomSePack({
+        tap: { source: bufTap, gain: 0.5, releaseSec: 0.5 },
+        error: bufError,
+        airUp: bufAirUp,
+        airDown: bufAirDown,
+        guideBar: bufGuideBar,
+        guideBeat: bufGuideBeat,
+        holdLoop: { source: bufHoldLoop, loopStartSec: 2.0475, loopEndSec: 2.9044 },
+        slideLoop: { source: bufSlideLoop, loopStartSec: 2.0475, loopEndSec: 2.9044 },
+        airHoldLoop: { source: bufAirHoldLoop, loopStartSec: 1.9568, loopEndSec: 3.7134 },
+      });
+
+      // Extended slots omitted from custom pack cleanly fall back to core custom overrides
+      expect(engine.getSeBank().getBuffer('tapJustice')).toBe(bufTap);
+      expect(engine.getSeBank().getBuffer('tapAttack')).toBe(bufTap);
+      expect(engine.getSeBank().getBuffer('damageHit')).toBe(bufError);
+
+      // Activate ONLY airHoldLoop -> must spawn dedicated airHoldLoop voice with chu.acb loop points (not holdLoop!)
+      createdSources.length = 0;
+      const loops = { holdLoopActive: false, slideLoopActive: false, airHoldLoopActive: true };
+      engine.updateLoopVoices(loops, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources.length).toBe(1);
+      expect(createdSources[0].buffer?.tag).toBe('airHoldLoop');
+      expect(createdSources[0].loop).toBe(true);
+      expect(createdSources[0].loopStart).toBeCloseTo(1.9568, 4);
+      expect(createdSources[0].loopEnd).toBeCloseTo(3.7134, 4);
+
+      // Now also activate ground holdLoop -> spawns independent holdLoop voice with 2.0475..2.9044
+      const holding = { ...loops, holdLoopActive: true, holdLoopKeys: [3, -1, -1, -1] };
+      engine.updateLoopVoices(holding, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources.length).toBe(2);
+      expect(createdSources[1].buffer?.tag).toBe('holdLoop');
+      expect(createdSources[1].loopStart).toBeCloseTo(2.0475, 4);
+      expect(createdSources[1].loopEnd).toBeCloseTo(2.9044, 4);
+
+      // Dense 8-lane simultaneous TAP chord -> gated to 1 voice (no phase-locked clipping!)
+      createdSources.length = 0;
+      const chord: SeEvent[] = Array.from({ length: 8 }, (_, lane) => ({
+        kind: 'TAP',
+        frame: 60,
+        lane: lane * 2,
+        grade: 3,
+      }));
+      engine.playSeEvents(chord, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources.length).toBe(1);
+      expect(createdSources[0].buffer?.tag).toBe('tap');
+
+      expect(createdSources[0].stopped).toBe(false);
+
+      // A retrigger releases the sounding voice (cue limit 1); an ExTap layers the accent on a tap
+      mockTimeSec += 0.1;
+      createdGains.length = 0;
+      engine.playSeEvents([{ kind: 'EXTAP', frame: 66, lane: 4, grade: 3 }], {
+        ...DEFAULT_PLAY_OPTIONS,
+        tapSeVolume: 7,
+        exTapSeVolume: 0,
+      });
+      expect(createdSources.length).toBe(2);
+      expect(createdSources[0].stopped).toBe(true);
+      expect(createdSources[1].buffer?.tag).toBe('tap');
+      expect(createdGains[0].gain.values[0]).toBeCloseTo(0.5 * 1.2, 6);
+
+      // Simultaneous distinct cues keep their full level
+      mockTimeSec += 0.1;
+      createdSources.length = 0;
+      createdGains.length = 0;
+      const mixedChord: SeEvent[] = [
+        { kind: 'TAP', frame: 61, lane: 2, grade: 3 },
+        { kind: 'AIR', frame: 61, lane: 6, airDirection: 'ADW' },
+        { kind: 'AIR', frame: 61, lane: 10, airDirection: 'AIR' },
+        { kind: 'GUIDE', frame: 61, lane: 0, isBarDownbeat: true },
+      ];
+      engine.playSeEvents(mixedChord, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources.map((s) => s.buffer?.tag)).toEqual([
+        'tap',
+        'airDown',
+        'airUp',
+        'guideBar',
+      ]);
+      expect(createdGains[0].gain.values[0]).toBeCloseTo(0.5, 6);
+
+      // A second hold adds a voice, a released one fades out, both stop on pause
+      createdSources.length = 0;
+      engine.updateLoopVoices({ ...holding, holdLoopKeys: [3, 5, -1, -1] }, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources.length).toBe(1);
+      engine.updateLoopVoices({ ...holding, holdLoopKeys: [3, -1, -1, -1] }, DEFAULT_PLAY_OPTIONS);
+      expect(createdSources[0].stopped).toBe(true);
+
+      // loadSePackManifest handles 404 gracefully and parses structured cue loop points
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('missing.json')) {
+          return { ok: false, status: 404 } as Response;
+        }
+        if (url.endsWith('se-manifest.json')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              cues: {
+                hold_loop: {
+                  file: 'audio/se/hold.wav',
+                  loopStartSec: 2.0475,
+                  loopEndSec: 2.9044,
+                  gain: 0.3,
+                },
+              },
+              presets: {
+                A: { tap: { file: 'audio/se/a.audio.json', gain: 0.6 } },
+                B: { tap: { file: 'audio/se/b.audio.json', gain: 0.7 } },
+              },
+            }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => new ArrayBuffer(16),
+        } as Response;
+      }) as typeof fetch;
+
+      try {
+        expect(await engine.loadSePackManifest('/game-assets/missing.json')).toBe(false);
+        expect(await engine.loadSePackManifest('/game-assets/audio/se-manifest.json')).toBe(true);
+        const holdEntry = engine.getSeBank().getCueEntry('holdLoop');
+        expect(holdEntry?.loopStartSec).toBeCloseTo(2.0475, 4);
+        expect(holdEntry?.loopEndSec).toBeCloseTo(2.9044, 4);
+        expect(holdEntry?.gain).toBe(0.3);
+
+        // The pack's timbre wins over the plain tap and follows the option
+        expect(engine.getSeBank().getCueEntry('tap')?.gain).toBe(0.6);
+        await engine.setSePreset('B');
+        expect(engine.getSeBank().getCueEntry('tap')?.gain).toBe(0.7);
+        await engine.setSePreset('C');
+        expect(engine.getSeBank().getCueEntry('tap')?.gain).toBe(0.5);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      engine.dispose();
+    } finally {
+      (globalThis as unknown as { AudioContext: unknown }).AudioContext = origAC;
+    }
   });
 });

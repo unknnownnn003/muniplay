@@ -1,80 +1,47 @@
-import { CAMERA_MOTION_0, type ChartData, type JudgeEvent, type PlayOptions, SPACE, type SimulationSnapshot } from '@muniplay/core';
-import { computeOpticalViewport, createFieldRenderer } from '@muniplay/renderer';
+import { CAMERA_MOTION_0, SPACE } from '@muniplay/core';
+import {
+  type AspectMode,
+  type ChartIR,
+  type FieldRendererOptions,
+  type FieldWallId,
+  type GameAssetPack,
+  type IFieldRenderer,
+  type PointerUnprojection,
+  type RenderFrameState,
+  type RendererTelemetry,
+  computeOpticalViewport,
+  createFieldRenderer,
+} from '@muniplay/renderer';
 
-export type ChartIR = ChartData;
-export type RendererBackendType = 'auto' | 'webgl2' | 'canvas2d';
-export type AspectMode = 'locked-16-9' | 'wide-optical';
+export { computeOpticalViewport };
 
-export type FieldInfoMode =
-  | 'OFF'
-  | 'COMBO'
-  | 'SCORE'
-  | 'SCORE_MINUS'
-  | 'BORDER_S'
-  | 'BORDER_S_PLUS'
-  | 'BORDER_SS'
-  | 'BORDER_SS_PLUS'
-  | 'BORDER_SSS'
-  | 'BORDER_SSS_PLUS'
-  | 'FAST_LATE';
-
-export interface FieldRendererOptions {
-  canvas: HTMLCanvasElement | OffscreenCanvas;
-  backend?: RendererBackendType;
-  maxDpr?: number;
-  stagePalette?: number; // 0..9
-  aspectMode?: AspectMode;
-}
-
-export interface RenderInputVisualState {
-  /** 32-bit bitmask: bit (lane * 2 + row), lane 0..15 left-to-right, row 0=upper, 1=lower */
-  groundMask: number;
-  /** Optional 32-element normalized pressure [0..1] */
-  groundPressure?: Float32Array;
-  /** 6-bit IR air beam mask: bit 0 (lowest) .. bit 5 (highest) */
-  airMask: number;
-}
-
-export interface RenderFrameState {
-  curFrame: number;
-  curMs: number;
-  options: PlayOptions;
-  snapshot: SimulationSnapshot;
-  recentJudges: readonly JudgeEvent[];
-  input: RenderInputVisualState;
-  stagePalette?: number;
-  fieldInfoMode?: FieldInfoMode;
-  noteThickness?: number;
-}
-
-export interface RendererTelemetry {
-  backend: 'webgl2' | 'canvas2d';
-  drawCalls: number;
-  activeNotes: number;
-  activeRibbonQuads: number;
-  resourceAllocCount: number;
-}
-
-export interface PointerUnprojection {
-  /** Continuous lane coordinate [0..16] (clamped or unclamped rawLane) */
-  rawLane: number;
-  /** Discrete lane 0..15, or -1 if outside field */
-  lane: number;
-  /** 0 = upper half, 1 = lower half */
-  row: 0 | 1;
-  /** 0 = ground zone, 1..6 = air IR beam zone */
-  airZone: number;
-}
-
-export interface IFieldRenderer {
-  readonly backend: 'webgl2' | 'canvas2d';
-  setChart(chart: ChartIR | null): void;
-  resize(widthCssPx: number, heightCssPx: number, dpr?: number): void;
-  render(state: RenderFrameState): void;
-  unprojectPointer(normX: number, normY: number): PointerUnprojection;
-  getTelemetry(): RendererTelemetry;
-  dispose(): void;
-}
+export type {
+  ArcadeHudFrameState,
+  ArcadeHudFrameTheme,
+  ArcadeHudPlayerProfile,
+  ArcadeHudSongInfo,
+  ArcadeHudTrophyRarity,
+  AspectMode,
+  ChartIR,
+  FieldInfoMode,
+  FieldRendererOptions,
+  FieldWallId,
+  GameAssetManifest,
+  GameAssetPack,
+  IArcadeHudRenderer,
+  IFieldRenderer,
+  OfficialChartDifficultyMeta,
+  OfficialChartManifestEntry,
+  OfficialChartMeta,
+  OpticalViewport,
+  PointerUnprojection,
+  RenderFrameState,
+  RenderInputVisualState,
+  RendererBackendType,
+  RendererTelemetry,
+  StageManifestEntry,
+  StageMetadata,
+} from '@muniplay/renderer';
 
 export type FieldRendererFactory = (options: FieldRendererOptions) => IFieldRenderer;
 
@@ -211,6 +178,18 @@ export class FallbackFieldRenderer implements IFieldRenderer {
 
   setChart(chart: ChartIR | null): void {
     this.chart = chart;
+  }
+
+  setAssetPack(_pack: GameAssetPack | null): void {
+    // No-op in lightweight Canvas2D fallback renderer
+  }
+
+  setStageId(_stageId: string | null): void {
+    // No-op in lightweight Canvas2D fallback renderer
+  }
+
+  setFieldWallId(_wallId: FieldWallId): void {
+    // No-op in lightweight Canvas2D fallback renderer
   }
 
   resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {

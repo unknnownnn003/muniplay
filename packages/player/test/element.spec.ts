@@ -47,6 +47,8 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     const sr = el.shadowRoot!;
     expect(sr.querySelector('[part="stage"]')).not.toBeNull();
     expect(sr.querySelector('[part="canvas"]')).not.toBeNull();
+    expect(sr.querySelector('[part="hud"]')).not.toBeNull();
+    expect(sr.querySelector('.mp-hud-canvas')).not.toBeNull();
     expect(sr.querySelector('[part="touch-deck"]')).not.toBeNull();
     expect(sr.querySelector('[part="controls"]')).not.toBeNull();
     expect(sr.querySelectorAll('.mp-deck-cell').length).toBe(32);
@@ -289,5 +291,225 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     expect(verification.actualCounts.jhv).toBe(1);
     player.destroy();
     container.remove();
+  });
+
+  it('localizes Shadow DOM control buttons via setLocale() and locale property while defaulting to English', async () => {
+    defineMuniPlayer();
+    const el = document.createElement('muni-player') as MuniPlayerElement;
+    document.body.appendChild(el);
+
+    const sr = el.shadowRoot!;
+    const buttons = sr.querySelectorAll<HTMLButtonElement>('.mp-controls .mp-btn');
+    const playPauseBtn = buttons[0];
+    const stopBtn = buttons[1];
+
+    // Standalone default is English
+    expect(el.locale).toBe('en');
+    expect(playPauseBtn.textContent).toBe('Play');
+    expect(stopBtn.textContent).toBe('Stop');
+
+    // Switch to zh-CN via setLocale()
+    el.setLocale('zh-CN');
+    expect(el.locale).toBe('zh-CN');
+    expect(el.player!.getLocale()).toBe('zh-CN');
+    expect(playPauseBtn.textContent).toBe('播放');
+    expect(stopBtn.textContent).toBe('停止');
+
+    // Load & play -> button updates to localized Pause ('暂停')
+    await el.load(SAMPLE_C2S);
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+    try {
+      await el.play();
+      expect(playPauseBtn.textContent).toBe('暂停');
+
+      // Switch back to English via locale setter while playing -> updates immediately to 'Pause' / 'Stop'
+      el.locale = 'en';
+      expect(playPauseBtn.textContent).toBe('Pause');
+      expect(stopBtn.textContent).toBe('Stop');
+
+      el.pause();
+      expect(playPauseBtn.textContent).toBe('Play');
+
+      el.setLocale('zh-CN');
+      expect(playPauseBtn.textContent).toBe('播放');
+      expect(stopBtn.textContent).toBe('停止');
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+      el.remove();
+    }
+  });
+
+  it('mounts optical-viewport-locked HUD canvas, auto-toggles on setAssetPack, forwards stage/wall/songInfo, and renders on seek/stepFrame', async () => {
+    defineMuniPlayer();
+    const el = document.createElement('muni-player') as MuniPlayerElement;
+
+    const setAssetPackSpy = vi.fn();
+    const setStageIdSpy = vi.fn();
+    const setFieldWallIdSpy = vi.fn();
+    const rendererRenderSpy = vi.fn();
+    const mockRenderer = {
+      backend: 'canvas2d' as const,
+      setChart: vi.fn(),
+      setAssetPack: setAssetPackSpy,
+      setStageId: setStageIdSpy,
+      setFieldWallId: setFieldWallIdSpy,
+      resize: vi.fn(),
+      render: rendererRenderSpy,
+      unprojectPointer: () => ({ rawLane: -1, lane: -1, row: 0 as const, airZone: 0 }),
+      getTelemetry: () => ({
+        backend: 'canvas2d' as const,
+        drawCalls: 1,
+        activeNotes: 0,
+        activeRibbonQuads: 0,
+        resourceAllocCount: 0,
+      }),
+      dispose: vi.fn(),
+    };
+    el.renderer = mockRenderer;
+    document.body.appendChild(el);
+
+    const player = el.player!;
+    const hudCanvas = el.shadowRoot!.querySelector<HTMLCanvasElement>('.mp-hud-canvas')!;
+    expect(hudCanvas).not.toBeNull();
+
+    // Verify 16:9 optical viewport lock on wide pillarbox container (1920x800 -> width 1422, x = 249)
+    player.resize(1920, 800, 1);
+    expect(hudCanvas.style.width).toBe('1422px');
+    expect(hudCanvas.style.height).toBe('800px');
+    expect(hudCanvas.style.left).toBe('249px');
+    expect(hudCanvas.style.top).toBe('0px');
+
+    // Verify 16:9 optical viewport lock on tall letterbox container (800x900 -> height 450, y = 225)
+    player.resize(800, 900, 1);
+    expect(hudCanvas.style.width).toBe('800px');
+    expect(hudCanvas.style.height).toBe('450px');
+    expect(hudCanvas.style.left).toBe('0px');
+    expect(hudCanvas.style.top).toBe('225px');
+
+    // Without asset pack, Arcade HUD starts disabled
+    expect(el.isArcadeHudVisible()).toBe(false);
+    expect(el.getAssetPack()).toBeNull();
+
+    // Setting a non-null asset pack auto-enables Arcade HUD & forwards to 3D renderer
+    const mockPack = { baseUrl: '/game-assets', hudTextures: {} } as unknown as import('../src/index.js').GameAssetPack;
+    el.setAssetPack(mockPack);
+    expect(el.getAssetPack()).toBe(mockPack);
+    expect(el.isArcadeHudVisible()).toBe(true);
+    expect(setAssetPackSpy).toHaveBeenCalledWith(mockPack);
+
+    // Explicit user toggle to false must NOT be overridden by subsequent setAssetPack()
+    el.setArcadeHudVisible(false);
+    expect(el.isArcadeHudVisible()).toBe(false);
+    el.setAssetPack(mockPack);
+    expect(el.isArcadeHudVisible()).toBe(false);
+
+    // Re-enable HUD and verify stage/wall/profile/song info forwarding
+    el.setArcadeHudVisible(true);
+    el.setStageId('000011');
+    el.setFieldWallId('0003');
+    expect(setStageIdSpy).toHaveBeenCalledWith('000011');
+    expect(setFieldWallIdSpy).toHaveBeenCalledWith('0003');
+    expect(player.getStageId()).toBe('000011');
+    expect(player.getFieldWallId()).toBe('0003');
+
+    // Loading a chart auto-populates HUD song info defaults from ChartData.header
+    await el.load(SAMPLE_C2S);
+    const autoSong = player.getHudSongInfo();
+    expect(autoSong.level).toBe(10);
+    expect(autoSong.difficultyId).toBe(0);
+    expect(autoSong.difficultyName).toBe('BASIC');
+    expect(autoSong.artist).toBe('TestChart');
+
+    el.setHudSongInfo({ title: 'Test Arcade Track', artist: 'Muni Composer' });
+    el.setHudPlayerProfile({ playerName: 'MUNI', rating: 16.5 });
+    expect(player.getHudSongInfo().title).toBe('Test Arcade Track');
+    expect(player.getHudPlayerProfile().playerName).toBe('MUNI');
+
+    // Verify hudRenderer.render() is called on seek() and stepFrame()
+    const hudRenderer = player.getHudRenderer()!;
+    const hudRenderSpy = vi.spyOn(hudRenderer, 'render');
+    el.seek(1500);
+    expect(hudRenderSpy).toHaveBeenCalledTimes(1);
+    expect(hudRenderSpy.mock.calls[0][0].song.title).toBe('Test Arcade Track');
+
+    player.stepFrame(120, undefined, true);
+    expect(hudRenderSpy).toHaveBeenCalledTimes(2);
+    expect(hudRenderSpy.mock.calls[1][0].curFrame).toBeCloseTo(120, 4);
+
+    el.remove();
+  });
+
+  it('triggers resultAllJustice fanfare once when snapshot.finished transitions false -> true during playback', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const player = createMuniPlayer(container, {
+      mode: 'autoplay',
+      enableKeyboard: false,
+      enableCanvasPointer: false,
+    });
+    await player.load(SAMPLE_C2S);
+
+    const playCueSpy = vi.spyOn(player.getAudioEngine(), 'playCue');
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    let queuedCb: FrameRequestCallback | null = null;
+    globalThis.requestAnimationFrame = (cb) => {
+      queuedCb = cb;
+      return 1;
+    };
+    globalThis.cancelAnimationFrame = () => {
+      queuedCb = null;
+    };
+
+    try {
+      await player.play();
+      const now0 = performance.now();
+      player.getAudioEngine().getClock().startWallClock(1900, now0);
+      if (queuedCb) (queuedCb as FrameRequestCallback)(now0 + 250);
+      expect(playCueSpy).not.toHaveBeenCalledWith('resultAllJustice', expect.anything());
+
+      // Advance past final note -> snapshot.finished transitions false -> true with lamp 'AJC'
+      if (queuedCb) (queuedCb as FrameRequestCallback)(now0 + 3000);
+      expect(playCueSpy).toHaveBeenCalledWith('resultAllJustice', expect.anything(), 0.05);
+      const callCount = playCueSpy.mock.calls.filter((c) => c[0] === 'resultAllJustice').length;
+      expect(callCount).toBe(1);
+
+      // Additional frame while still finished must NOT re-trigger fanfare
+      if (queuedCb) (queuedCb as FrameRequestCallback)(now0 + 3200);
+      const callCountAfter = playCueSpy.mock.calls.filter((c) => c[0] === 'resultAllJustice').length;
+      expect(callCountAfter).toBe(1);
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+      player.destroy();
+      container.remove();
+    }
+  });
+
+  it('leads into the song by the HUD start sequence unless `songIntro` is off or a loop is set', async () => {
+    const leadFor = async (songIntro: boolean, loop = false) => {
+      const container = document.createElement('div');
+      const player = createMuniPlayer(container, { songIntro });
+      await player.load(SAMPLE_C2S);
+      const inner = player as unknown as {
+        arcadeHudVisible: boolean;
+        hudRenderer: { introLeadMs: number } | null;
+        introLeadMs(): number;
+      };
+      inner.arcadeHudVisible = true;
+      inner.hudRenderer = { introLeadMs: 3750 };
+      if (loop) player.setLoopRange(0, 1000);
+      const lead = inner.introLeadMs();
+      inner.hudRenderer = null;
+      player.destroy();
+      return lead;
+    };
+    expect(await leadFor(true)).toBe(3750);
+    expect(await leadFor(false)).toBe(0);
+    expect(await leadFor(true, true)).toBe(0);
   });
 });
