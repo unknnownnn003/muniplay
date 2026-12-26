@@ -109,6 +109,10 @@ export class MinimapScrubber {
     return this.durationMs;
   }
 
+  setAriaLabel(label: string): void {
+    this.canvas.setAttribute('aria-label', label);
+  }
+
   dispose(): void {
     this.resizeObserver?.disconnect();
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);

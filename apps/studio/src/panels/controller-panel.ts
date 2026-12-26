@@ -9,15 +9,18 @@ import {
   WebSerialControllerAdapter,
   WebUsbControllerAdapter,
 } from '@muniplay/player';
+import { type StudioLocale, t } from '../i18n/index.js';
 import type { StudioState, StudioStore } from '../store.js';
 import {
   type SegmentedControl,
+  type SelectControl,
   type SwitchControl,
   createButton,
   createSection,
   createSegmented,
   createSelect,
   createSwitch,
+  setButtonLabel,
 } from '../ui/primitives.js';
 
 function shortKeyLabel(code: string): string {
@@ -50,21 +53,43 @@ function shortKeyLabel(code: string): string {
 export class ControllerPanel {
   readonly element: HTMLDivElement;
 
+  private locale: StudioLocale;
+  private readonly hasHid = typeof navigator !== 'undefined' && 'hid' in navigator;
+  private readonly hasUsb = typeof navigator !== 'undefined' && 'usb' in navigator;
+  private readonly hasSerial = typeof navigator !== 'undefined' && 'serial' in navigator;
+
+  private readonly deckSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly kbSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly hwSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+
   private readonly touchDeckSwitch: SwitchControl;
+  private readonly rateLblEl: HTMLSpanElement;
   private readonly inputRateSeg: SegmentedControl<number>;
   private readonly laneCells: HTMLButtonElement[] = [];
   private readonly airButtons = new Map<AirKeyAction, HTMLButtonElement>();
   private readonly remapStatusEl: HTMLDivElement;
+  private readonly resetKbBtn: HTMLButtonElement;
 
+  private readonly wsTitleEl: HTMLSpanElement;
   private readonly wsUrlInput: HTMLInputElement;
   private readonly wsStatusDot: HTMLSpanElement;
   private readonly wsStatusText: HTMLSpanElement;
   private readonly wsConnectBtn: HTMLButtonElement;
 
+  private readonly hidTitleEl: HTMLSpanElement;
+  private readonly hidProfileSelect: SelectControl<'tasoller' | 'yuancon' | 'generic'>;
+  private readonly hidBtn: HTMLButtonElement;
   private readonly hidStatusDot: HTMLSpanElement;
   private readonly hidStatusText: HTMLSpanElement;
+
+  private readonly usbTitleEl: HTMLSpanElement;
+  private readonly usbBtn: HTMLButtonElement;
   private readonly usbStatusDot: HTMLSpanElement;
   private readonly usbStatusText: HTMLSpanElement;
+
+  private readonly serialTitleEl: HTMLSpanElement;
+  private readonly serialSelect: SelectControl<SerialProtocolMode>;
+  private readonly serialBtn: HTMLButtonElement;
   private readonly serialStatusDot: HTMLSpanElement;
   private readonly serialStatusText: HTMLSpanElement;
 
@@ -79,7 +104,10 @@ export class ControllerPanel {
   private hidProfileKey: 'tasoller' | 'yuancon' | 'generic' = 'tasoller';
   private serialProtocol: SerialProtocolMode = 'sega-slider';
 
-  private listeningTarget: { kind: 'lane'; lane: number } | { kind: 'air'; action: AirKeyAction } | null = null;
+  private listeningTarget:
+    | { kind: 'lane'; lane: number }
+    | { kind: 'air'; action: AirKeyAction }
+    | null = null;
 
   constructor(private readonly store: StudioStore) {
     this.element = document.createElement('div');
@@ -88,15 +116,17 @@ export class ControllerPanel {
     this.element.setAttribute('role', 'tabpanel');
 
     const s = store.getState();
+    this.locale = s.locale;
 
     // =========================================================================
     // 1. Virtual Touch Deck & Polling Rate
     // =========================================================================
-    const deckSec = createSection('Touch Deck & Polling', '60 / 120 HZ');
+    const deckSec = createSection(t(this.locale, 'inpSecDeckTitle'), t(this.locale, 'inpSecDeckTag'));
+    this.deckSecHead = deckSec;
 
     this.touchDeckSwitch = createSwitch({
-      label: 'Optical 16x2 Touch Deck + IR Wings',
-      description: 'Dock multi-touch slider strip below the 16:9 stage',
+      label: t(this.locale, 'inpTouchDeckLabel'),
+      description: t(this.locale, 'inpTouchDeckDesc'),
       checked: s.touchDeckVisible,
       testId: 'input-touch-deck-toggle',
       onChange: (v) => this.store.setTouchDeckVisible(v),
@@ -104,11 +134,11 @@ export class ControllerPanel {
 
     const rateRow = document.createElement('div');
     rateRow.className = 'ctrl-row';
-    const rateLbl = document.createElement('span');
-    rateLbl.className = 'ctrl-label';
-    rateLbl.textContent = 'AirInput Polling Rate';
+    this.rateLblEl = document.createElement('span');
+    this.rateLblEl.className = 'ctrl-label';
+    this.rateLblEl.textContent = t(this.locale, 'inpPollingRateLabel');
     this.inputRateSeg = createSegmented<number>({
-      ariaLabel: 'Input polling rate',
+      ariaLabel: t(this.locale, 'inpPollingRateAria'),
       value: s.playOptions.inputRateHz,
       testId: 'input-rate-seg',
       options: [
@@ -117,7 +147,7 @@ export class ControllerPanel {
       ],
       onChange: (hz) => this.store.setPlayOptions({ inputRateHz: hz === 120 ? 120 : 60 }),
     });
-    rateRow.appendChild(rateLbl);
+    rateRow.appendChild(this.rateLblEl);
     rateRow.appendChild(this.inputRateSeg.element);
 
     deckSec.section.appendChild(this.touchDeckSwitch.element);
@@ -127,11 +157,12 @@ export class ControllerPanel {
     // =========================================================================
     // 2. Interactive 16-Lane + Air Keyboard Remapper
     // =========================================================================
-    const kbSec = createSection('Keyboard Visualizer & Remapper', '16 LANES + AIR');
+    const kbSec = createSection(t(this.locale, 'inpSecKbTitle'), t(this.locale, 'inpSecKbTag'));
+    this.kbSecHead = kbSec;
 
     this.remapStatusEl = document.createElement('div');
     this.remapStatusEl.className = 'ctrl-desc';
-    this.remapStatusEl.textContent = 'Click any lane or Air action, then press a key to rebind (Esc cancels).';
+    this.remapStatusEl.textContent = t(this.locale, 'inpRemapIdle');
 
     const grid = document.createElement('div');
     grid.className = 'keybind-grid-16';
@@ -161,38 +192,37 @@ export class ControllerPanel {
     airRow.style.gridTemplateColumns = 'repeat(2, 1fr)';
     airRow.style.gap = '6px';
 
-    const airActions: ReadonlyArray<{ action: AirKeyAction; label: string }> = [
-      { action: 'hold-raise', label: 'Air Hold' },
-      { action: 'pulse-action', label: 'Air Action' },
-      { action: 'step-up', label: 'IR Step Up' },
-      { action: 'step-down', label: 'IR Step Down' },
+    const airActions: readonly AirKeyAction[] = [
+      'hold-raise',
+      'pulse-action',
+      'step-up',
+      'step-down',
     ];
 
-    for (const a of airActions) {
+    for (const action of airActions) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-ghost';
       btn.style.justifyContent = 'space-between';
-      btn.dataset.testid = `keybind-air-${a.action}`;
-      btn.addEventListener('click', () => this.startListening({ kind: 'air', action: a.action }));
-      this.airButtons.set(a.action, btn);
+      btn.dataset.testid = `keybind-air-${action}`;
+      btn.addEventListener('click', () => this.startListening({ kind: 'air', action }));
+      this.airButtons.set(action, btn);
       airRow.appendChild(btn);
     }
 
     const kbFooter = document.createElement('div');
     kbFooter.style.display = 'flex';
     kbFooter.style.justifyContent = 'flex-end';
-    kbFooter.appendChild(
-      createButton({
-        label: 'Reset Default Keybinds',
-        variant: 'ghost',
-        testId: 'keybind-reset-btn',
-        onClick: () => {
-          this.stopListening();
-          this.store.resetKeyboardBindings();
-        },
-      }),
-    );
+    this.resetKbBtn = createButton({
+      label: t(this.locale, 'inpResetKeybindsBtn'),
+      variant: 'ghost',
+      testId: 'keybind-reset-btn',
+      onClick: () => {
+        this.stopListening();
+        this.store.resetKeyboardBindings();
+      },
+    });
+    kbFooter.appendChild(this.resetKbBtn);
 
     kbSec.section.appendChild(this.remapStatusEl);
     kbSec.section.appendChild(grid);
@@ -203,16 +233,17 @@ export class ControllerPanel {
     // =========================================================================
     // 3. Hardware Controller Connectors
     // =========================================================================
-    const hwSec = createSection('Hardware Controllers', 'WS / HID / USB / SERIAL');
+    const hwSec = createSection(t(this.locale, 'inpSecHwTitle'), t(this.locale, 'inpSecHwTag'));
+    this.hwSecHead = hwSec;
 
     // --- Brokenithm WebSocket ---
     const wsCard = document.createElement('div');
     wsCard.className = 'controller-card';
     const wsTop = document.createElement('div');
     wsTop.className = 'ctrl-row';
-    const wsTitle = document.createElement('span');
-    wsTitle.className = 'ctrl-label';
-    wsTitle.textContent = 'Brokenithm WebSocket';
+    this.wsTitleEl = document.createElement('span');
+    this.wsTitleEl.className = 'ctrl-label';
+    this.wsTitleEl.textContent = t(this.locale, 'inpWsTitle');
     const wsBadge = document.createElement('span');
     wsBadge.style.display = 'inline-flex';
     wsBadge.style.alignItems = 'center';
@@ -221,10 +252,10 @@ export class ControllerPanel {
     this.wsStatusDot = document.createElement('span');
     this.wsStatusDot.className = 'status-dot';
     this.wsStatusText = document.createElement('span');
-    this.wsStatusText.textContent = 'Disconnected';
+    this.wsStatusText.textContent = t(this.locale, 'inpStatusDisconnected');
     wsBadge.appendChild(this.wsStatusDot);
     wsBadge.appendChild(this.wsStatusText);
-    wsTop.appendChild(wsTitle);
+    wsTop.appendChild(this.wsTitleEl);
     wsTop.appendChild(wsBadge);
 
     const wsRow = document.createElement('div');
@@ -242,7 +273,7 @@ export class ControllerPanel {
     });
 
     this.wsConnectBtn = createButton({
-      label: 'Connect',
+      label: t(this.locale, 'inpConnectBtn'),
       variant: 'primary',
       testId: 'brokenithm-connect-btn',
       onClick: () => this.toggleBrokenithm(),
@@ -253,14 +284,13 @@ export class ControllerPanel {
     wsCard.appendChild(wsRow);
 
     // --- WebHID (Tasoller / Yuancon) ---
-    const hasHid = typeof navigator !== 'undefined' && 'hid' in navigator;
     const hidCard = document.createElement('div');
     hidCard.className = 'controller-card';
     const hidTop = document.createElement('div');
     hidTop.className = 'ctrl-row';
-    const hidTitle = document.createElement('span');
-    hidTitle.className = 'ctrl-label';
-    hidTitle.textContent = 'WebHID (Tasoller / Yuancon)';
+    this.hidTitleEl = document.createElement('span');
+    this.hidTitleEl.className = 'ctrl-label';
+    this.hidTitleEl.textContent = t(this.locale, 'inpHidTitle');
     const hidBadge = document.createElement('span');
     hidBadge.style.display = 'inline-flex';
     hidBadge.style.alignItems = 'center';
@@ -268,20 +298,22 @@ export class ControllerPanel {
     hidBadge.className = 'section-tag';
     this.hidStatusDot = document.createElement('span');
     this.hidStatusDot.className = 'status-dot';
-    this.hidStatusDot.dataset.state = hasHid ? 'idle' : 'unsupported';
+    this.hidStatusDot.dataset.state = this.hasHid ? 'idle' : 'unsupported';
     this.hidStatusText = document.createElement('span');
-    this.hidStatusText.textContent = hasHid ? 'Ready' : 'Unavailable';
+    this.hidStatusText.textContent = this.hasHid
+      ? t(this.locale, 'inpStatusReady')
+      : t(this.locale, 'inpStatusUnavailable');
     hidBadge.appendChild(this.hidStatusDot);
     hidBadge.appendChild(this.hidStatusText);
-    hidTop.appendChild(hidTitle);
+    hidTop.appendChild(this.hidTitleEl);
     hidTop.appendChild(hidBadge);
 
-    const hidProfileSelect = createSelect<'tasoller' | 'yuancon' | 'generic'>({
-      label: 'Profile',
+    this.hidProfileSelect = createSelect<'tasoller' | 'yuancon' | 'generic'>({
+      label: t(this.locale, 'inpHidProfileLabel'),
       options: [
         { value: 'tasoller', label: 'Tasoller (HID)' },
         { value: 'yuancon', label: 'Yuancon CHUNITHM' },
-        { value: 'generic', label: 'Generic 32-Cell' },
+        { value: 'generic', label: t(this.locale, 'inpHidProfileGeneric') },
       ],
       value: this.hidProfileKey,
       onChange: (k) => {
@@ -289,27 +321,26 @@ export class ControllerPanel {
         this.hidAdapter?.setProfile(HID_CONTROLLER_PROFILES[k]);
       },
     });
-    const hidBtn = createButton({
-      label: 'Connect HID',
+    this.hidBtn = createButton({
+      label: t(this.locale, 'inpHidConnectBtn'),
       variant: 'ghost',
       onClick: () => void this.toggleHid(),
     });
-    hidBtn.disabled = !hasHid;
-    hidProfileSelect.element.appendChild(hidBtn);
+    this.hidBtn.disabled = !this.hasHid;
+    this.hidProfileSelect.element.appendChild(this.hidBtn);
     hidCard.appendChild(hidTop);
-    hidCard.appendChild(hidProfileSelect.element);
+    hidCard.appendChild(this.hidProfileSelect.element);
 
     // --- WebUSB (Tasoller Bulk/Interrupt) ---
-    const hasUsb = typeof navigator !== 'undefined' && 'usb' in navigator;
     const usbCard = document.createElement('div');
     usbCard.className = 'controller-card';
     const usbRow = document.createElement('div');
     usbRow.className = 'ctrl-row';
     const usbLeft = document.createElement('div');
     usbLeft.className = 'ctrl-label-wrap';
-    const usbTitle = document.createElement('span');
-    usbTitle.className = 'ctrl-label';
-    usbTitle.textContent = 'WebUSB (Tasoller Bulk)';
+    this.usbTitleEl = document.createElement('span');
+    this.usbTitleEl.className = 'ctrl-label';
+    this.usbTitleEl.textContent = t(this.locale, 'inpUsbTitle');
     const usbSub = document.createElement('span');
     usbSub.className = 'section-tag';
     usbSub.style.display = 'inline-flex';
@@ -317,33 +348,34 @@ export class ControllerPanel {
     usbSub.style.gap = '6px';
     this.usbStatusDot = document.createElement('span');
     this.usbStatusDot.className = 'status-dot';
-    this.usbStatusDot.dataset.state = hasUsb ? 'idle' : 'unsupported';
+    this.usbStatusDot.dataset.state = this.hasUsb ? 'idle' : 'unsupported';
     this.usbStatusText = document.createElement('span');
-    this.usbStatusText.textContent = hasUsb ? 'Ready' : 'Unavailable';
+    this.usbStatusText.textContent = this.hasUsb
+      ? t(this.locale, 'inpStatusReady')
+      : t(this.locale, 'inpStatusUnavailable');
     usbSub.appendChild(this.usbStatusDot);
     usbSub.appendChild(this.usbStatusText);
-    usbLeft.appendChild(usbTitle);
+    usbLeft.appendChild(this.usbTitleEl);
     usbLeft.appendChild(usbSub);
 
-    const usbBtn = createButton({
-      label: 'Connect USB',
+    this.usbBtn = createButton({
+      label: t(this.locale, 'inpUsbConnectBtn'),
       variant: 'ghost',
       onClick: () => void this.toggleUsb(),
     });
-    usbBtn.disabled = !hasUsb;
+    this.usbBtn.disabled = !this.hasUsb;
     usbRow.appendChild(usbLeft);
-    usbRow.appendChild(usbBtn);
+    usbRow.appendChild(this.usbBtn);
     usbCard.appendChild(usbRow);
 
     // --- WebSerial (SEGA Slider / OpeNITHM) ---
-    const hasSerial = typeof navigator !== 'undefined' && 'serial' in navigator;
     const serialCard = document.createElement('div');
     serialCard.className = 'controller-card';
     const serialTop = document.createElement('div');
     serialTop.className = 'ctrl-row';
-    const serialTitle = document.createElement('span');
-    serialTitle.className = 'ctrl-label';
-    serialTitle.textContent = 'WebSerial (SEGA / OpeNITHM)';
+    this.serialTitleEl = document.createElement('span');
+    this.serialTitleEl.className = 'ctrl-label';
+    this.serialTitleEl.textContent = t(this.locale, 'inpSerialTitle');
     const serialBadge = document.createElement('span');
     serialBadge.style.display = 'inline-flex';
     serialBadge.style.alignItems = 'center';
@@ -351,16 +383,18 @@ export class ControllerPanel {
     serialBadge.className = 'section-tag';
     this.serialStatusDot = document.createElement('span');
     this.serialStatusDot.className = 'status-dot';
-    this.serialStatusDot.dataset.state = hasSerial ? 'idle' : 'unsupported';
+    this.serialStatusDot.dataset.state = this.hasSerial ? 'idle' : 'unsupported';
     this.serialStatusText = document.createElement('span');
-    this.serialStatusText.textContent = hasSerial ? 'Ready' : 'Unavailable';
+    this.serialStatusText.textContent = this.hasSerial
+      ? t(this.locale, 'inpStatusReady')
+      : t(this.locale, 'inpStatusUnavailable');
     serialBadge.appendChild(this.serialStatusDot);
     serialBadge.appendChild(this.serialStatusText);
-    serialTop.appendChild(serialTitle);
+    serialTop.appendChild(this.serialTitleEl);
     serialTop.appendChild(serialBadge);
 
-    const serialSelect = createSelect<SerialProtocolMode>({
-      label: 'Protocol',
+    this.serialSelect = createSelect<SerialProtocolMode>({
+      label: t(this.locale, 'inpSerialProtocolLabel'),
       options: [
         { value: 'sega-slider', label: 'SEGA Slider' },
         { value: 'openithm', label: 'OpeNITHM' },
@@ -370,19 +404,23 @@ export class ControllerPanel {
         this.serialProtocol = p;
       },
     });
-    const serialBtn = createButton({
-      label: 'Connect Port',
+    this.serialBtn = createButton({
+      label: t(this.locale, 'inpSerialConnectBtn'),
       variant: 'ghost',
       onClick: () => void this.toggleSerial(),
     });
-    serialBtn.disabled = !hasSerial;
-    serialSelect.element.appendChild(serialBtn);
+    this.serialBtn.disabled = !this.hasSerial;
+    this.serialSelect.element.appendChild(this.serialBtn);
     serialCard.appendChild(serialTop);
-    serialCard.appendChild(serialSelect.element);
+    serialCard.appendChild(this.serialSelect.element);
 
     this.monitorEl = document.createElement('div');
     this.monitorEl.className = 'verify-badge';
-    this.monitorEl.textContent = 'Ground: 0x00000000 · Air IR: 000000 · Slots: 0';
+    this.monitorEl.textContent = t(this.locale, 'inpMonitorFmt', {
+      hex: '00000000',
+      air: '000000',
+      slots: 0,
+    });
 
     hwSec.section.appendChild(wsCard);
     hwSec.section.appendChild(hidCard);
@@ -394,6 +432,76 @@ export class ControllerPanel {
     this.syncState(s);
   }
 
+  private getAirActionLabel(action: AirKeyAction): string {
+    switch (action) {
+      case 'hold-raise':
+        return t(this.locale, 'inpAirHold');
+      case 'pulse-action':
+        return t(this.locale, 'inpAirAction');
+      case 'step-up':
+        return t(this.locale, 'inpIrStepUp');
+      case 'step-down':
+        return t(this.locale, 'inpIrStepDown');
+    }
+  }
+
+  private applyLocale(): void {
+    const loc = this.locale;
+    this.deckSecHead.titleEl.textContent = t(loc, 'inpSecDeckTitle');
+    if (this.deckSecHead.tagEl) this.deckSecHead.tagEl.textContent = t(loc, 'inpSecDeckTag');
+    this.touchDeckSwitch.setCopy(t(loc, 'inpTouchDeckLabel'), t(loc, 'inpTouchDeckDesc'));
+    this.rateLblEl.textContent = t(loc, 'inpPollingRateLabel');
+    this.inputRateSeg.setLabels([], t(loc, 'inpPollingRateAria'));
+
+    this.kbSecHead.titleEl.textContent = t(loc, 'inpSecKbTitle');
+    if (this.kbSecHead.tagEl) this.kbSecHead.tagEl.textContent = t(loc, 'inpSecKbTag');
+    if (!this.listeningTarget) {
+      this.remapStatusEl.textContent = t(loc, 'inpRemapIdle');
+    }
+    setButtonLabel(this.resetKbBtn, t(loc, 'inpResetKeybindsBtn'));
+
+    this.hwSecHead.titleEl.textContent = t(loc, 'inpSecHwTitle');
+    if (this.hwSecHead.tagEl) this.hwSecHead.tagEl.textContent = t(loc, 'inpSecHwTag');
+    this.wsTitleEl.textContent = t(loc, 'inpWsTitle');
+    if (!this.wsAdapter) {
+      this.wsStatusText.textContent = t(loc, 'inpStatusDisconnected');
+      setButtonLabel(this.wsConnectBtn, t(loc, 'inpConnectBtn'));
+    } else {
+      setButtonLabel(this.wsConnectBtn, t(loc, 'inpDisconnectBtn'));
+    }
+
+    this.hidTitleEl.textContent = t(loc, 'inpHidTitle');
+    this.hidProfileSelect.setCopy(t(loc, 'inpHidProfileLabel'));
+    this.hidProfileSelect.setOptions([
+      { value: 'tasoller', label: 'Tasoller (HID)' },
+      { value: 'yuancon', label: 'Yuancon CHUNITHM' },
+      { value: 'generic', label: t(loc, 'inpHidProfileGeneric') },
+    ]);
+    setButtonLabel(this.hidBtn, t(loc, 'inpHidConnectBtn'));
+    if (!this.hidAdapter?.getDevice()) {
+      this.hidStatusText.textContent = this.hasHid
+        ? t(loc, 'inpStatusReady')
+        : t(loc, 'inpStatusUnavailable');
+    }
+
+    this.usbTitleEl.textContent = t(loc, 'inpUsbTitle');
+    setButtonLabel(this.usbBtn, t(loc, 'inpUsbConnectBtn'));
+    if (!this.usbAdapter?.getDevice()) {
+      this.usbStatusText.textContent = this.hasUsb
+        ? t(loc, 'inpStatusReady')
+        : t(loc, 'inpStatusUnavailable');
+    }
+
+    this.serialTitleEl.textContent = t(loc, 'inpSerialTitle');
+    this.serialSelect.setCopy(t(loc, 'inpSerialProtocolLabel'));
+    setButtonLabel(this.serialBtn, t(loc, 'inpSerialConnectBtn'));
+    if (!this.serialAdapter?.getPort()) {
+      this.serialStatusText.textContent = this.hasSerial
+        ? t(loc, 'inpStatusReady')
+        : t(loc, 'inpStatusUnavailable');
+    }
+  }
+
   attachInputHub(hub: InputHub): void {
     this.hub = hub;
   }
@@ -403,6 +511,10 @@ export class ControllerPanel {
   }
 
   syncState(state: StudioState): void {
+    if (state.locale !== this.locale) {
+      this.locale = state.locale;
+      this.applyLocale();
+    }
     this.touchDeckSwitch.setChecked(state.touchDeckVisible);
     this.inputRateSeg.setValue(state.playOptions.inputRateHz);
     this.wsUrlInput.value = state.brokenithmUrl;
@@ -413,7 +525,7 @@ export class ControllerPanel {
     const hex = (groundMask >>> 0).toString(16).toUpperCase().padStart(8, '0');
     const airBin = (airMask & 0x3f).toString(2).padStart(6, '0');
     const slots = this.hub ? this.hub.getAdapterIds().length : 0;
-    this.monitorEl.textContent = `Ground: 0x${hex} · Air IR: ${airBin} · Adapters: ${slots}`;
+    this.monitorEl.textContent = t(this.locale, 'inpMonitorFmt', { hex, air: airBin, slots });
   }
 
   dispose(): void {
@@ -425,7 +537,6 @@ export class ControllerPanel {
   }
 
   private renderKeybindLabels(bindings: KeyboardBindingConfig): void {
-    // Find primary single-lane key for each lane 0..15
     const laneKeys = new Array<string>(16).fill('—');
     for (const [code, b] of Object.entries(bindings.lanes)) {
       if (b.lanes.length === 1) {
@@ -444,12 +555,6 @@ export class ControllerPanel {
       );
     }
 
-    const actionLabels: Record<AirKeyAction, string> = {
-      'hold-raise': 'Air Hold',
-      'pulse-action': 'Air Action',
-      'step-up': 'IR Step Up',
-      'step-down': 'IR Step Down',
-    };
     const actionKeys = new Map<AirKeyAction, string>();
     for (const [code, action] of Object.entries(bindings.air)) {
       if (!actionKeys.has(action)) {
@@ -462,7 +567,7 @@ export class ControllerPanel {
         this.listeningTarget?.kind === 'air' && this.listeningTarget.action === action;
       btn.dataset.active = String(listening);
       const k = listening ? '...' : (actionKeys.get(action) ?? '—');
-      btn.innerHTML = `<span>${actionLabels[action]}</span><span class="kbd-hint">${k}</span>`;
+      btn.innerHTML = `<span>${this.getAirActionLabel(action)}</span><span class="kbd-hint">${k}</span>`;
     }
   }
 
@@ -473,8 +578,8 @@ export class ControllerPanel {
     this.listeningTarget = target;
     this.remapStatusEl.textContent =
       target.kind === 'lane'
-        ? `Listening for Lane ${target.lane + 1} key... (press Esc to cancel)`
-        : `Listening for ${target.action} key... (press Esc to cancel)`;
+        ? t(this.locale, 'inpRemapListeningLane', { lane: target.lane + 1 })
+        : t(this.locale, 'inpRemapListeningAir', { action: this.getAirActionLabel(target.action) });
     this.renderKeybindLabels(this.store.getState().keyboardBindings);
     window.addEventListener('keydown', this.onCaptureKey, true);
   }
@@ -482,8 +587,7 @@ export class ControllerPanel {
   private stopListening(): void {
     this.listeningTarget = null;
     window.removeEventListener('keydown', this.onCaptureKey, true);
-    this.remapStatusEl.textContent =
-      'Click any lane or Air action, then press a key to rebind (Esc cancels).';
+    this.remapStatusEl.textContent = t(this.locale, 'inpRemapIdle');
     this.renderKeybindLabels(this.store.getState().keyboardBindings);
   }
 
@@ -504,7 +608,6 @@ export class ControllerPanel {
 
     if (this.listeningTarget.kind === 'lane') {
       const lane = this.listeningTarget.lane;
-      // Remove previous single-lane binding for this lane
       for (const [code, b] of Object.entries(nextLanes)) {
         if (b.lanes.length === 1 && b.lanes[0] === lane) {
           delete nextLanes[code];
@@ -531,9 +634,9 @@ export class ControllerPanel {
       const adapter = this.wsAdapter;
       this.wsAdapter = null;
       adapter.dispose();
-      this.wsConnectBtn.textContent = 'Connect';
+      setButtonLabel(this.wsConnectBtn, t(this.locale, 'inpConnectBtn'));
       this.wsStatusDot.dataset.state = 'idle';
-      this.wsStatusText.textContent = 'Disconnected';
+      this.wsStatusText.textContent = t(this.locale, 'inpStatusDisconnected');
       return;
     }
 
@@ -545,8 +648,18 @@ export class ControllerPanel {
         reconnectMs: 0,
         onStatusChange: (status) => {
           this.wsStatusDot.dataset.state = status;
-          this.wsStatusText.textContent = status.charAt(0).toUpperCase() + status.slice(1);
-          this.wsConnectBtn.textContent = status === 'disconnected' ? 'Connect' : 'Disconnect';
+          this.wsStatusText.textContent =
+            status === 'connected'
+              ? t(this.locale, 'inpStatusConnected')
+              : status === 'connecting'
+                ? t(this.locale, 'inpStatusConnecting')
+                : t(this.locale, 'inpStatusDisconnected');
+          setButtonLabel(
+            this.wsConnectBtn,
+            status === 'disconnected'
+              ? t(this.locale, 'inpConnectBtn')
+              : t(this.locale, 'inpDisconnectBtn'),
+          );
           if (status === 'disconnected' && this.wsAdapter) {
             const adapter = this.wsAdapter;
             this.wsAdapter = null;
@@ -567,7 +680,7 @@ export class ControllerPanel {
     if (this.hidAdapter?.getDevice()) {
       await this.hidAdapter.disconnect();
       this.hidStatusDot.dataset.state = 'idle';
-      this.hidStatusText.textContent = 'Disconnected';
+      this.hidStatusText.textContent = t(this.locale, 'inpStatusDisconnected');
       return;
     }
     try {
@@ -580,7 +693,7 @@ export class ControllerPanel {
       const dev = await this.hidAdapter.requestAndConnect();
       if (dev) {
         this.hidStatusDot.dataset.state = 'connected';
-        this.hidStatusText.textContent = dev.productName || 'Connected';
+        this.hidStatusText.textContent = dev.productName || t(this.locale, 'inpStatusConnected');
       }
     } catch (err) {
       this.hidStatusDot.dataset.state = 'unsupported';
@@ -593,7 +706,7 @@ export class ControllerPanel {
     if (this.usbAdapter?.getDevice()) {
       await this.usbAdapter.disconnect();
       this.usbStatusDot.dataset.state = 'idle';
-      this.usbStatusText.textContent = 'Disconnected';
+      this.usbStatusText.textContent = t(this.locale, 'inpStatusDisconnected');
       return;
     }
     try {
@@ -602,7 +715,7 @@ export class ControllerPanel {
       }
       await this.usbAdapter.requestAndConnect();
       this.usbStatusDot.dataset.state = 'connected';
-      this.usbStatusText.textContent = 'Connected';
+      this.usbStatusText.textContent = t(this.locale, 'inpStatusConnected');
     } catch (err) {
       this.usbStatusDot.dataset.state = 'unsupported';
       this.usbStatusText.textContent = (err as Error).message.slice(0, 32);
@@ -614,7 +727,7 @@ export class ControllerPanel {
     if (this.serialAdapter?.getPort()) {
       await this.serialAdapter.disconnect();
       this.serialStatusDot.dataset.state = 'idle';
-      this.serialStatusText.textContent = 'Disconnected';
+      this.serialStatusText.textContent = t(this.locale, 'inpStatusDisconnected');
       return;
     }
     try {
@@ -624,7 +737,7 @@ export class ControllerPanel {
       });
       await this.serialAdapter.requestAndConnect();
       this.serialStatusDot.dataset.state = 'connected';
-      this.serialStatusText.textContent = `Connected (${this.serialProtocol})`;
+      this.serialStatusText.textContent = `${t(this.locale, 'inpStatusConnected')} (${this.serialProtocol})`;
     } catch (err) {
       this.serialStatusDot.dataset.state = 'unsupported';
       this.serialStatusText.textContent = (err as Error).message.slice(0, 32);

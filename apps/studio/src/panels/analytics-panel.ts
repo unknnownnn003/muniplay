@@ -9,7 +9,8 @@ import {
   verifyReplay,
 } from '@muniplay/core';
 import type { JudgeHistoryEntry } from '@muniplay/player';
-import { createButton, createSection, formatScore } from '../ui/primitives.js';
+import { type StudioLocale, t } from '../i18n/index.js';
+import { createButton, createSection, formatScore, setButtonLabel } from '../ui/primitives.js';
 
 export interface AnalyticsPanelCallbacks {
   getChart: () => ChartData | null;
@@ -29,6 +30,13 @@ const BIN_COUNT = (HIST_MAX_MS - HIST_MIN_MS) / BIN_WIDTH_MS; // 100 bins
 export class AnalyticsPanel {
   readonly element: HTMLDivElement;
 
+  private locale: StudioLocale;
+  private lastSnapshot: SimulationSnapshot | null = null;
+
+  private readonly breakdownSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly timingSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly replaySecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+
   private readonly gradeRowMap = new Map<
     'jhv' | 'jcr' | 'jus' | 'atk' | 'mis',
     { fill: HTMLDivElement; count: HTMLSpanElement }
@@ -36,6 +44,9 @@ export class AnalyticsPanel {
   private readonly integrityEl: HTMLDivElement;
   private readonly fastLateEl: HTMLDivElement;
 
+  private readonly meanKeyEl: HTMLSpanElement;
+  private readonly stdDevKeyEl: HTMLSpanElement;
+  private readonly samplesKeyEl: HTMLSpanElement;
   private readonly meanEl: HTMLSpanElement;
   private readonly stdDevEl: HTMLSpanElement;
   private readonly samplesEl: HTMLSpanElement;
@@ -43,14 +54,23 @@ export class AnalyticsPanel {
   private readonly histCanvas: HTMLCanvasElement;
   private readonly histCtx: CanvasRenderingContext2D | null;
 
+  private readonly exportBtn: HTMLButtonElement;
+  private readonly importBtn: HTMLButtonElement;
+  private readonly verifyBtn: HTMLButtonElement;
   private readonly replayFileInput: HTMLInputElement;
   private readonly verifyBadgeEl: HTMLDivElement;
 
   private latestMeanMs = 0;
   private latestSampleCount = 0;
   private importedReplay: ReplayData | null = null;
+  private verifyIdle = true;
 
-  constructor(private readonly callbacks: AnalyticsPanelCallbacks) {
+  constructor(
+    initialLocale: StudioLocale,
+    private readonly callbacks: AnalyticsPanelCallbacks,
+  ) {
+    this.locale = initialLocale;
+
     this.element = document.createElement('div');
     this.element.className = 'drawer-panel';
     this.element.dataset.panel = 'analytics';
@@ -59,7 +79,11 @@ export class AnalyticsPanel {
     // =========================================================================
     // 1. Live Judgement Breakdown
     // =========================================================================
-    const breakdownSec = createSection('Judgement Breakdown', 'LIVE COUNTS');
+    const breakdownSec = createSection(
+      t(this.locale, 'anaSecBreakdownTitle'),
+      t(this.locale, 'anaSecBreakdownTag'),
+    );
+    this.breakdownSecHead = breakdownSec;
 
     const bars = document.createElement('div');
     bars.className = 'grade-bars';
@@ -110,7 +134,12 @@ export class AnalyticsPanel {
 
     this.integrityEl = document.createElement('div');
     this.integrityEl.className = 'ctrl-desc mono';
-    this.integrityEl.textContent = 'Ceiling: 1,010,000 · Deduction: -0';
+    this.integrityEl.textContent = t(this.locale, 'anaCeilingSummary', {
+      ceiling: '1,010,000',
+      deduction: '0',
+      combo: 0,
+      maxCombo: 0,
+    });
 
     breakdownSec.section.appendChild(bars);
     breakdownSec.section.appendChild(this.fastLateEl);
@@ -120,12 +149,19 @@ export class AnalyticsPanel {
     // =========================================================================
     // 2. Timing Offset Analysis & 2ms Histogram
     // =========================================================================
-    const timingSec = createSection('Timing Offset Distribution', '2MS BINS');
+    const timingSec = createSection(
+      t(this.locale, 'anaSecTimingTitle'),
+      t(this.locale, 'anaSecTimingTag'),
+    );
+    this.timingSecHead = timingSec;
 
     const statGrid = document.createElement('div');
     statGrid.className = 'stat-grid-3';
 
-    const makeStat = (label: string, testId: string): HTMLSpanElement => {
+    const makeStat = (
+      label: string,
+      testId: string,
+    ): { keyEl: HTMLSpanElement; valEl: HTMLSpanElement } => {
       const cell = document.createElement('div');
       cell.className = 'stat-cell';
       const k = document.createElement('span');
@@ -138,12 +174,18 @@ export class AnalyticsPanel {
       cell.appendChild(k);
       cell.appendChild(v);
       statGrid.appendChild(cell);
-      return v;
+      return { keyEl: k, valEl: v };
     };
 
-    this.meanEl = makeStat('Mean Offset', 'analytics-mean-ms');
-    this.stdDevEl = makeStat('Std Dev', 'analytics-stddev-ms');
-    this.samplesEl = makeStat('Samples', 'analytics-samples');
+    const meanStat = makeStat(t(this.locale, 'anaMeanOffset'), 'analytics-mean-ms');
+    const stdStat = makeStat(t(this.locale, 'anaStdDev'), 'analytics-stddev-ms');
+    const sampleStat = makeStat(t(this.locale, 'anaSamples'), 'analytics-samples');
+    this.meanKeyEl = meanStat.keyEl;
+    this.meanEl = meanStat.valEl;
+    this.stdDevKeyEl = stdStat.keyEl;
+    this.stdDevEl = stdStat.valEl;
+    this.samplesKeyEl = sampleStat.keyEl;
+    this.samplesEl = sampleStat.valEl;
 
     this.histCanvas = document.createElement('canvas');
     this.histCanvas.className = 'histogram-canvas';
@@ -152,13 +194,11 @@ export class AnalyticsPanel {
     this.histCtx = this.histCanvas.getContext('2d');
 
     this.applyOffsetBtn = createButton({
-      label: 'Apply Suggested Offset B',
+      label: t(this.locale, 'anaApplyOffsetBBtn'),
       variant: 'primary',
       testId: 'apply-suggested-offset-b',
       onClick: () => {
         if (this.latestSampleCount === 0) return;
-        // judgeFrame = curFrame + offsetB, deltaFrame = judgeFrame - tick.frame.
-        // Positive meanMs (LATE hits) requires decreasing Offset B so judgeFrame shifts earlier to zero out deltaFrame.
         const deltaFrames = this.latestMeanMs / MS_PER_FRAME;
         const next = Math.max(
           -2.0,
@@ -177,7 +217,11 @@ export class AnalyticsPanel {
     // =========================================================================
     // 3. Deterministic Replay Export / Import / Verify
     // =========================================================================
-    const replaySec = createSection('Deterministic Replay', 'VERIFYREPLAY()');
+    const replaySec = createSection(
+      t(this.locale, 'anaSecReplayTitle'),
+      t(this.locale, 'anaSecReplayTag'),
+    );
+    this.replaySecHead = replaySec;
 
     const replayBtns = document.createElement('div');
     replayBtns.style.display = 'flex';
@@ -198,52 +242,52 @@ export class AnalyticsPanel {
           this.callbacks.onImportReplay(replay);
           this.runVerify(replay);
         } catch (err) {
+          this.verifyIdle = false;
           this.verifyBadgeEl.dataset.status = 'fail';
-          this.verifyBadgeEl.textContent = `Import error: ${(err as Error).message}`;
+          this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyImportErr', {
+            msg: (err as Error).message,
+          });
         }
       });
       this.replayFileInput.value = '';
     });
 
-    replayBtns.appendChild(
-      createButton({
-        label: 'Export .json',
-        variant: 'ghost',
-        testId: 'replay-export-btn',
-        onClick: () => this.handleExport(),
-      }),
-    );
+    this.exportBtn = createButton({
+      label: t(this.locale, 'anaExportBtn'),
+      variant: 'ghost',
+      testId: 'replay-export-btn',
+      onClick: () => this.handleExport(),
+    });
+    this.importBtn = createButton({
+      label: t(this.locale, 'anaImportBtn'),
+      variant: 'ghost',
+      testId: 'replay-import-btn',
+      onClick: () => this.replayFileInput.click(),
+    });
+    this.verifyBtn = createButton({
+      label: t(this.locale, 'anaVerifyBtn'),
+      variant: 'primary',
+      testId: 'replay-verify-btn',
+      onClick: () => {
+        const r = this.callbacks.onExportReplay() ?? this.importedReplay;
+        if (!r) {
+          this.verifyIdle = false;
+          this.verifyBadgeEl.dataset.status = 'fail';
+          this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyNoReplay');
+          return;
+        }
+        this.runVerify(r);
+      },
+    });
 
-    replayBtns.appendChild(
-      createButton({
-        label: 'Import .json',
-        variant: 'ghost',
-        testId: 'replay-import-btn',
-        onClick: () => this.replayFileInput.click(),
-      }),
-    );
-
-    replayBtns.appendChild(
-      createButton({
-        label: 'verifyReplay()',
-        variant: 'primary',
-        testId: 'replay-verify-btn',
-        onClick: () => {
-          const r = this.callbacks.onExportReplay() ?? this.importedReplay;
-          if (!r) {
-            this.verifyBadgeEl.dataset.status = 'fail';
-            this.verifyBadgeEl.textContent = 'No replay recorded or imported yet.';
-            return;
-          }
-          this.runVerify(r);
-        },
-      }),
-    );
+    replayBtns.appendChild(this.exportBtn);
+    replayBtns.appendChild(this.importBtn);
+    replayBtns.appendChild(this.verifyBtn);
 
     this.verifyBadgeEl = document.createElement('div');
     this.verifyBadgeEl.className = 'verify-badge';
     this.verifyBadgeEl.dataset.testid = 'replay-verify-status';
-    this.verifyBadgeEl.textContent = 'Play in PLAY mode or import a .json replay to verify determinism.';
+    this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyIdle');
 
     replaySec.section.appendChild(replayBtns);
     replaySec.section.appendChild(this.replayFileInput);
@@ -253,7 +297,38 @@ export class AnalyticsPanel {
     this.drawHistogram([], 0);
   }
 
+  setLocale(locale: StudioLocale): void {
+    if (locale === this.locale) return;
+    this.locale = locale;
+    this.breakdownSecHead.titleEl.textContent = t(locale, 'anaSecBreakdownTitle');
+    if (this.breakdownSecHead.tagEl) {
+      this.breakdownSecHead.tagEl.textContent = t(locale, 'anaSecBreakdownTag');
+    }
+    this.timingSecHead.titleEl.textContent = t(locale, 'anaSecTimingTitle');
+    if (this.timingSecHead.tagEl) {
+      this.timingSecHead.tagEl.textContent = t(locale, 'anaSecTimingTag');
+    }
+    this.replaySecHead.titleEl.textContent = t(locale, 'anaSecReplayTitle');
+    if (this.replaySecHead.tagEl) {
+      this.replaySecHead.tagEl.textContent = t(locale, 'anaSecReplayTag');
+    }
+    this.meanKeyEl.textContent = t(locale, 'anaMeanOffset');
+    this.stdDevKeyEl.textContent = t(locale, 'anaStdDev');
+    this.samplesKeyEl.textContent = t(locale, 'anaSamples');
+    setButtonLabel(this.applyOffsetBtn, t(locale, 'anaApplyOffsetBBtn'));
+    setButtonLabel(this.exportBtn, t(locale, 'anaExportBtn'));
+    setButtonLabel(this.importBtn, t(locale, 'anaImportBtn'));
+    setButtonLabel(this.verifyBtn, t(locale, 'anaVerifyBtn'));
+    if (this.verifyIdle) {
+      this.verifyBadgeEl.textContent = t(locale, 'anaVerifyIdle');
+    }
+    if (this.lastSnapshot) {
+      this.update(this.lastSnapshot);
+    }
+  }
+
   update(snapshot: SimulationSnapshot | null): void {
+    this.lastSnapshot = snapshot;
     const history = this.callbacks.getJudgeHistory();
 
     if (snapshot) {
@@ -274,15 +349,19 @@ export class AnalyticsPanel {
       }
       this.fastLateEl.innerHTML = `<span style="color:var(--fast-cyan)">FAST ${counts.fast}</span><span style="color:var(--late-rose)">LATE ${counts.late}</span>`;
       const deduction = snapshot.maxScore - snapshot.ceilingScore;
-      this.integrityEl.textContent = `Ceiling: ${formatScore(snapshot.ceilingScore)} · Deduction: -${formatScore(deduction)} · Combo ${snapshot.combo}/${snapshot.maxCombo}`;
+      this.integrityEl.textContent = t(this.locale, 'anaCeilingSummary', {
+        ceiling: formatScore(snapshot.ceilingScore),
+        deduction: formatScore(deduction),
+        combo: snapshot.combo,
+        maxCombo: snapshot.maxCombo,
+      });
     }
 
-    // Compute mean & stdDev across non-miss timing samples
     let sum = 0;
     let n = 0;
     for (let i = 0; i < history.length; i++) {
       const h = history[i];
-      if (h.grade === 0) continue; // exclude MISS from hit-timing mean
+      if (h.grade === 0) continue;
       sum += h.deltaMs;
       n++;
     }
@@ -320,8 +399,9 @@ export class AnalyticsPanel {
   private handleExport(): void {
     const replay = this.callbacks.onExportReplay();
     if (!replay) {
+      this.verifyIdle = false;
       this.verifyBadgeEl.dataset.status = 'fail';
-      this.verifyBadgeEl.textContent = 'Nothing to export — load a chart first.';
+      this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyNothingToExport');
       return;
     }
     const json = serializeReplay(replay);
@@ -333,11 +413,16 @@ export class AnalyticsPanel {
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 
+    this.verifyIdle = false;
     this.verifyBadgeEl.dataset.status = 'pass';
-    this.verifyBadgeEl.textContent = `Exported replay (${replay.inputs.length} input frames, score ${formatScore(replay.expectedScore)}).`;
+    this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyExported', {
+      inputs: replay.inputs.length,
+      score: formatScore(replay.expectedScore),
+    });
   }
 
   private runVerify(replay: ReplayData): void {
+    this.verifyIdle = false;
     const res = this.callbacks.onVerifyReplay
       ? this.callbacks.onVerifyReplay(replay)
       : (() => {
@@ -346,15 +431,22 @@ export class AnalyticsPanel {
         })();
     if (!res) {
       this.verifyBadgeEl.dataset.status = 'fail';
-      this.verifyBadgeEl.textContent = 'Load a chart before running verifyReplay().';
+      this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyNoChart');
       return;
     }
     if (res.valid) {
       this.verifyBadgeEl.dataset.status = 'pass';
-      this.verifyBadgeEl.textContent = `PASS · Score ${formatScore(res.actualScore)} · MaxCombo ${res.actualMaxCombo} · Exact bit-for-bit match`;
+      this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyPass', {
+        score: formatScore(res.actualScore),
+        maxCombo: res.actualMaxCombo,
+      });
     } else {
       this.verifyBadgeEl.dataset.status = 'fail';
-      this.verifyBadgeEl.textContent = `FAIL · ${res.mismatchReason ?? 'Mismatch'} (actual ${formatScore(res.actualScore)} vs expected ${formatScore(res.expectedScore)})`;
+      this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyFail', {
+        reason: res.mismatchReason ?? 'Mismatch',
+        actual: formatScore(res.actualScore),
+        expected: formatScore(res.expectedScore),
+      });
     }
   }
 
@@ -366,7 +458,6 @@ export class AnalyticsPanel {
     const h = this.histCanvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Background
     ctx.fillStyle = '#080b12';
     ctx.fillRect(0, 0, w, h);
 
@@ -378,7 +469,6 @@ export class AnalyticsPanel {
     const plotH = h - padT - padB;
     const msToX = (ms: number) => padL + ((ms - HIST_MIN_MS) / (HIST_MAX_MS - HIST_MIN_MS)) * plotW;
 
-    // Timing window bands (JHV ±16.7ms, JCR ±33.3ms, JUS ±66.7ms)
     const drawBand = (halfMs: number, color: string) => {
       const x0 = msToX(-halfMs);
       const x1 = msToX(halfMs);
@@ -389,7 +479,6 @@ export class AnalyticsPanel {
     drawBand(33.3, 'rgba(245, 200, 76, 0.08)');
     drawBand(16.7, 'rgba(58, 196, 255, 0.09)');
 
-    // Axis ticks (-100, -50, 0, +50, +100) with edge alignment so labels never clip
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.lineWidth = 1;
     ctx.font = '500 18px JetBrains Mono, monospace';
@@ -406,14 +495,12 @@ export class AnalyticsPanel {
     }
     ctx.textAlign = 'center';
 
-    // Center 0ms hairline
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
     ctx.beginPath();
     ctx.moveTo(msToX(0), padT);
     ctx.lineTo(msToX(0), padT + plotH);
     ctx.stroke();
 
-    // Bin samples into 2ms buckets
     const bins = new Uint32Array(BIN_COUNT);
     let maxBin = 1;
     for (let i = 0; i < history.length; i++) {
@@ -441,7 +528,6 @@ export class AnalyticsPanel {
       ctx.fillRect(padL + i * binW, padT + plotH - bh, Math.max(2, binW - 1), bh);
     }
 
-    // Mean offset line
     if (history.length > 0 && meanMs >= HIST_MIN_MS && meanMs <= HIST_MAX_MS) {
       const mx = msToX(meanMs);
       ctx.strokeStyle = '#3ac4ff';

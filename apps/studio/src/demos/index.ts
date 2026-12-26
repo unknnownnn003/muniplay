@@ -6,6 +6,8 @@ import {
   midiToFreq,
   polyBlep,
   renderDemoAudioPcm,
+  synthesizeChartGuideAudio,
+  synthesizeChartGuidePcm,
 } from './dsp.js';
 import { HYPERION_120_C2S, HYPERION_120_RECIPE } from './hyperion-120.js';
 import { PARALLAX_PARADOX_C2S, PARALLAX_PARADOX_RECIPE } from './parallax-paradox.js';
@@ -21,7 +23,14 @@ export type {
   SynthNoteEvent,
   TempoSegment,
 } from './dsp.js';
-export { createMulberry32, midiToFreq, polyBlep, renderDemoAudioPcm };
+export {
+  createMulberry32,
+  midiToFreq,
+  polyBlep,
+  renderDemoAudioPcm,
+  synthesizeChartGuideAudio,
+  synthesizeChartGuidePcm,
+};
 export {
   HYPERION_120_C2S,
   HYPERION_120_RECIPE,

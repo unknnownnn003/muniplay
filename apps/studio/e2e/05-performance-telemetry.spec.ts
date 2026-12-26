@@ -9,7 +9,10 @@ test.describe('05 — Performance Telemetry on Demo 3 (Hyperion 120, 3,000 Judge
 
     await page.goto('/');
     await page.waitForFunction(() => Boolean(window.__MUNIPLAY__));
-    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    await page.evaluate(async () => {
+      await window.__MUNIPLAY__!.readyPromise;
+      await window.__MUNIPLAY__!.loadDemo('prism-calibration');
+    });
 
     // Load Demo 3 (Hyperion 120) via the Charts drawer UI
     await page.locator('[data-testid="drawer-trigger-charts"]').click();

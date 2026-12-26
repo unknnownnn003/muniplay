@@ -1,5 +1,5 @@
 import { CHART_RESOLUTION, buildBpmTable, resTickToMsec } from '@muniplay/core';
-import type { BpmChange } from '@muniplay/core';
+import type { BpmChange, ChartData } from '@muniplay/core';
 
 export interface DemoAudioPcm {
   readonly left: Float32Array;
@@ -875,4 +875,458 @@ export function renderDemoAudioPcm(
     sampleRate: safeRate,
     durationMs,
   };
+}
+
+// ============================================================================
+// Fast BPM-Timeline-Locked Stereo DSP Rhythmic Guide Track (< 60ms for 160s)
+// ============================================================================
+interface GuideVoiceBank {
+  readonly sampleRate: number;
+  readonly drums: DrumKitBuffers;
+  readonly bassLow: readonly Float32Array[]; // 4 progression roots
+  readonly bassHigh: readonly Float32Array[]; // +12 octave roots
+  readonly chordL: readonly Float32Array[]; // 4 stereo chord stabs (L)
+  readonly chordR: readonly Float32Array[]; // 4 stereo chord stabs (R)
+  readonly barPing: Float32Array;
+}
+
+const GUIDE_PROGRESSIONS: ReadonlyArray<{
+  readonly bassMidis: readonly [number, number, number, number];
+  readonly chords: readonly [
+    readonly number[],
+    readonly number[],
+    readonly number[],
+    readonly number[],
+  ];
+}> = [
+  // D minor (energetic arcade)
+  {
+    bassMidis: [38, 34, 36, 33],
+    chords: [
+      [62, 65, 69, 72],
+      [58, 62, 65, 69],
+      [60, 64, 67, 72],
+      [57, 60, 64, 69],
+    ],
+  },
+  // F# minor (trance / cyber)
+  {
+    bassMidis: [42, 38, 40, 37],
+    chords: [
+      [66, 69, 73, 76],
+      [62, 66, 69, 73],
+      [64, 68, 71, 76],
+      [61, 64, 68, 73],
+    ],
+  },
+  // C minor (dramatic boss)
+  {
+    bassMidis: [36, 32, 34, 31],
+    chords: [
+      [60, 63, 67, 70],
+      [56, 60, 63, 67],
+      [58, 62, 65, 70],
+      [55, 58, 62, 67],
+    ],
+  },
+  // A minor (bright uplifting)
+  {
+    bassMidis: [33, 41, 36, 43],
+    chords: [
+      [57, 60, 64, 69],
+      [60, 65, 69, 72],
+      [60, 64, 67, 72],
+      [59, 62, 67, 71],
+    ],
+  },
+];
+
+const STAB_FRACS_TIER3 = [0, 0.375, 0.75] as const;
+const STAB_FRACS_TIER2 = [0, 0.5] as const;
+
+const guideBankCache = new Map<string, GuideVoiceBank>();
+const guideDrumCache = new Map<number, DrumKitBuffers>();
+
+function getOrBuildGuideDrums(sampleRate: number): DrumKitBuffers {
+  const cached = guideDrumCache.get(sampleRate);
+  if (cached) return cached;
+  const rng = createMulberry32(0x51a7c0de);
+  const full = buildDrumKit(sampleRate, rng);
+  // Trim tails cleanly for tight punchy rhythmic guide stamping (< 25ms synthesis)
+  const trimmed: DrumKitBuffers = {
+    kick: full.kick.subarray(0, Math.min(full.kick.length, Math.floor(sampleRate * 0.16))),
+    snare: full.snare.subarray(0, Math.min(full.snare.length, Math.floor(sampleRate * 0.12))),
+    hatClosed: full.hatClosed.subarray(0, Math.min(full.hatClosed.length, Math.floor(sampleRate * 0.038))),
+    hatOpen: full.hatOpen.subarray(0, Math.min(full.hatOpen.length, Math.floor(sampleRate * 0.095))),
+    clap: full.clap.subarray(0, Math.min(full.clap.length, Math.floor(sampleRate * 0.11))),
+  };
+  guideDrumCache.set(sampleRate, trimmed);
+  return trimmed;
+}
+
+function getOrBuildGuideBank(sampleRate: number, keyIdx: number): GuideVoiceBank {
+  const safeKey = ((keyIdx % GUIDE_PROGRESSIONS.length) + GUIDE_PROGRESSIONS.length) % GUIDE_PROGRESSIONS.length;
+  const cacheKey = `${sampleRate}:${safeKey}`;
+  const cached = guideBankCache.get(cacheKey);
+  if (cached) return cached;
+
+  const prog = GUIDE_PROGRESSIONS[safeKey];
+  const drums = getOrBuildGuideDrums(sampleRate);
+
+  // Pre-render 4 bass root pulses + 4 octave pulses (~120ms each)
+  const bassSamples = Math.max(256, Math.floor(sampleRate * 0.12));
+  const bassLow: Float32Array[] = [];
+  const bassHigh: Float32Array[] = [];
+  for (let p = 0; p < 4; p++) {
+    const lowL = new Float32Array(bassSamples);
+    const lowR = new Float32Array(bassSamples);
+    renderPolyBlepBassNote(
+      lowL,
+      lowR,
+      0,
+      Math.floor(bassSamples * 0.78),
+      midiToFreq(prog.bassMidis[p]),
+      sampleRate,
+      0.42,
+    );
+    bassLow.push(lowL);
+
+    const hiL = new Float32Array(bassSamples);
+    const hiR = new Float32Array(bassSamples);
+    renderPolyBlepBassNote(
+      hiL,
+      hiR,
+      0,
+      Math.floor(bassSamples * 0.7),
+      midiToFreq(prog.bassMidis[p] + 12),
+      sampleRate,
+      0.34,
+    );
+    bassHigh.push(hiL);
+  }
+
+  // Pre-render 4 stereo chord stabs (~155ms each, warm low-passed detuned saw stack)
+  const chordSamples = Math.max(512, Math.floor(sampleRate * 0.155));
+  const chordL: Float32Array[] = [];
+  const chordR: Float32Array[] = [];
+  for (let p = 0; p < 4; p++) {
+    const cL = new Float32Array(chordSamples);
+    const cR = new Float32Array(chordSamples);
+    const midis = prog.chords[p];
+    const gain = 0.28 / Math.sqrt(midis.length);
+    for (let m = 0; m < midis.length; m++) {
+      const pan = midis.length > 1 ? (m / (midis.length - 1)) * 1.8 - 0.9 : 0;
+      renderPolyBlepChordNote(
+        cL,
+        cR,
+        0,
+        Math.floor(chordSamples * 0.56),
+        midiToFreq(midis[m]),
+        sampleRate,
+        gain,
+        pan,
+        true,
+      );
+    }
+    // Warm 1-pole smoothing + subtle 6ms Haas stereo widening on chord stab
+    const haas = Math.max(16, Math.floor(sampleRate * 0.006));
+    let lpL = 0;
+    let lpR = 0;
+    for (let i = 0; i < chordSamples; i++) {
+      lpL += (cL[i] - lpL) * 0.38;
+      lpR += (cR[i] - lpR) * 0.38;
+      cL[i] = lpL;
+      cR[i] = lpR;
+    }
+    for (let i = chordSamples - 1; i >= haas; i--) {
+      cR[i] = cR[i - haas];
+    }
+    for (let i = 0; i < haas; i++) {
+      cR[i] = 0;
+    }
+    chordL.push(cL);
+    chordR.push(cR);
+  }
+
+  // Crisp downbeat bell ping (~90ms)
+  const pingLen = Math.max(128, Math.floor(sampleRate * 0.09));
+  const barPing = new Float32Array(pingLen);
+  const pingFreq = midiToFreq(prog.chords[0][0] + 12);
+  let pPhase = 0;
+  let mPhase = 0;
+  const pInc = pingFreq / sampleRate;
+  const mInc = (pingFreq * 2.0) / sampleRate;
+  for (let i = 0; i < pingLen; i++) {
+    const t = i / sampleRate;
+    const env = Math.exp(-t * 32.0);
+    const mod = fastSinPhase(mPhase) * 0.35 * Math.exp(-t * 48.0);
+    barPing[i] = fastSinPhase(pPhase + mod + 4.0) * env * 0.24;
+    pPhase += pInc;
+    mPhase += mInc;
+  }
+
+  const bank: GuideVoiceBank = {
+    sampleRate,
+    drums,
+    bassLow,
+    bassHigh,
+    chordL,
+    chordR,
+    barPing,
+  };
+  guideBankCache.set(cacheKey, bank);
+  return bank;
+}
+
+function stampStereo(
+  left: Float32Array,
+  right: Float32Array,
+  bufL: Float32Array,
+  bufR: Float32Array,
+  startSample: number,
+  gain: number,
+): void {
+  const total = left.length;
+  if (startSample < 0 || startSample >= total) return;
+  const end = Math.min(total, startSample + bufL.length);
+  const len = end - startSample;
+  for (let i = 0; i < len; i++) {
+    left[startSample + i] += bufL[i] * gain;
+    right[startSample + i] += bufR[i] * gain;
+  }
+}
+
+/**
+ * Synthesizes a fast, BPM-timeline-locked Stereo DSP Rhythmic Guide Track directly from
+ * a parsed `ChartData` (following its exact `bpmTable`, `barLines`, and local note density).
+ * Designed to complete in < 60ms even for full 150s+ official charts.
+ */
+export function synthesizeChartGuidePcm(chart: ChartData, sampleRate = 22050): DemoAudioPcm {
+  const safeRate = Math.max(8000, Math.round(sampleRate));
+  const finalMs = Math.max(4000, Number.isFinite(chart.finalMsec) ? chart.finalMsec : 12000);
+  // Cap guide synthesis length safely at 240s to stay fast and memory-bounded
+  const cappedFinalMs = Math.min(240_000, finalMs);
+  const durationMs = cappedFinalMs + 1200;
+  const totalSamples = Math.max(1, Math.ceil((durationMs * safeRate) / 1000.0));
+
+  const left = new Float32Array(totalSamples);
+  const right = new Float32Array(totalSamples);
+
+  // Choose deterministic musical key from chart metadata / BPM
+  const titleStr = chart.header.title || chart.header.creator || '';
+  let keyHash = Math.round(chart.bpmTable[0]?.bpm ?? 140) * 31 + chart.notes.length;
+  for (let i = 0; i < titleStr.length; i++) {
+    keyHash = (keyHash * 33 + titleStr.charCodeAt(i)) | 0;
+  }
+  const bank = getOrBuildGuideBank(safeRate, Math.abs(keyHash));
+  const { drums } = bank;
+
+  // Build ordered measure boundaries from chart.barLines (major timeline-0 bars) or bpmTable
+  const barStartsMs: number[] = [];
+  if (chart.barLines && chart.barLines.length >= 2) {
+    for (let i = 0; i < chart.barLines.length; i++) {
+      const bl = chart.barLines[i];
+      if (bl.isMajor && bl.timelineId === 0 && bl.msec >= 0 && bl.msec <= cappedFinalMs + 2000) {
+        if (barStartsMs.length === 0 || bl.msec - barStartsMs[barStartsMs.length - 1] > 50) {
+          barStartsMs.push(bl.msec);
+        }
+      }
+    }
+  }
+
+  if (barStartsMs.length < 2) {
+    barStartsMs.length = 0;
+    const bpmTable =
+      chart.bpmTable.length > 0
+        ? chart.bpmTable
+        : buildBpmTable([{ bar: 0, tick: 0, bpm: 140 }], 140, CHART_RESOLUTION, false);
+    for (let bar = 0; bar < 600; bar++) {
+      const ms = resTickToMsec(bpmTable, bar * CHART_RESOLUTION, CHART_RESOLUTION, false);
+      barStartsMs.push(ms);
+      if (ms > cappedFinalMs + 500) break;
+    }
+  }
+
+  // Ensure terminal boundary covers cappedFinalMs
+  const lastBarMs = barStartsMs[barStartsMs.length - 1] ?? 0;
+  if (lastBarMs < cappedFinalMs) {
+    const prevSpan =
+      barStartsMs.length >= 2
+        ? Math.max(400, barStartsMs[barStartsMs.length - 1] - barStartsMs[barStartsMs.length - 2])
+        : 1600;
+    let cursor = lastBarMs + prevSpan;
+    while (cursor <= cappedFinalMs + prevSpan && barStartsMs.length < 700) {
+      barStartsMs.push(cursor);
+      cursor += prevSpan;
+    }
+  }
+
+  const notes = chart.notes;
+  const firstNoteMs = chart.firstMsec > 0 ? chart.firstMsec : (notes[0]?.msec ?? 0);
+  const msToSample = (ms: number): number => Math.round((ms * safeRate) / 1000.0);
+
+  let noteCursor = 0;
+  const numBars = Math.max(0, barStartsMs.length - 1);
+
+  for (let b = 0; b < numBars; b++) {
+    const barStart = barStartsMs[b];
+    const barEnd = barStartsMs[b + 1];
+    const barDur = barEnd - barStart;
+    if (barDur < 120 || barStart > cappedFinalMs + 300) continue;
+
+    while (noteCursor < notes.length && notes[noteCursor].msec < barStart) {
+      noteCursor++;
+    }
+    let notesInBar = 0;
+    let scan = noteCursor;
+    while (scan < notes.length && notes[scan].msec < barEnd) {
+      notesInBar++;
+      scan++;
+    }
+
+    const chordIdx = b & 3;
+    const isPreRoll = barEnd <= firstNoteMs && firstNoteMs - barStart <= barDur * 2.5;
+
+    if (notesInBar === 0 && !isPreRoll) {
+      // Quiet atmospheric pulse during empty breaks inside the song (after first note, before end)
+      if (barStart > firstNoteMs && barStart < cappedFinalMs) {
+        stampMono(left, right, drums.hatClosed, msToSample(barStart), 0.16, 0.16);
+        stampMono(left, right, drums.hatClosed, msToSample(barStart + barDur * 0.5), 0.14, 0.14);
+      }
+      continue;
+    }
+
+    if (isPreRoll) {
+      // Crisp 4-beat count-in click/hat before first note
+      for (let beat = 0; beat < 4; beat++) {
+        const s = msToSample(barStart + barDur * (beat * 0.25));
+        stampMono(left, right, beat === 0 ? bank.barPing : drums.hatClosed, s, 0.45, 0.45);
+      }
+      continue;
+    }
+
+    // Energy tier: 1 = light, 2 = medium groove, 3 = high-density climax
+    const tier = notesInBar >= 14 ? 3 : notesInBar >= 5 ? 2 : 1;
+
+    // Bar downbeat shimmer every 4-bar phrase
+    if ((b & 3) === 0) {
+      stampMono(left, right, bank.barPing, msToSample(barStart), 0.36, 0.42);
+    }
+
+    // 4-on-the-floor Kick + Backbeat Snare/Clap + Hi-Hats
+    for (let beat = 0; beat < 4; beat++) {
+      const beatMs = barStart + barDur * (beat * 0.25);
+      const beatSample = msToSample(beatMs);
+      const kickGain = tier === 3 ? 0.68 : tier === 2 ? 0.58 : 0.46;
+      stampMono(left, right, drums.kick, beatSample, kickGain, kickGain);
+
+      // Offbeat 8th hi-hat (alternating stereo width)
+      const eighthSample = msToSample(beatMs + barDur * 0.125);
+      if (tier === 3) {
+        stampMono(left, right, drums.hatOpen, eighthSample, 0.28, 0.16);
+        stampMono(left, right, drums.hatClosed, msToSample(beatMs + barDur * 0.0625), 0.11, 0.22);
+        stampMono(left, right, drums.hatClosed, msToSample(beatMs + barDur * 0.1875), 0.22, 0.11);
+      } else if (tier === 2) {
+        stampMono(left, right, drums.hatClosed, eighthSample, 0.16, 0.28);
+      } else {
+        stampMono(left, right, drums.hatClosed, eighthSample, 0.13, 0.2);
+      }
+
+      // Snare / clap on beats 2 and 4
+      if ((beat === 1 || beat === 3) && tier >= 2) {
+        const snGain = tier === 3 ? 0.52 : 0.42;
+        stampMono(left, right, drums.snare, beatSample, snGain, snGain * 0.94);
+        if (tier === 3) {
+          stampMono(left, right, drums.clap, beatSample, 0.26, 0.32);
+        }
+      }
+    }
+
+    // Bass pulse locked to 4ths/8ths
+    if (tier === 1) {
+      stampMono(left, right, bank.bassLow[chordIdx], msToSample(barStart), 0.42, 0.42);
+      stampMono(left, right, bank.bassLow[chordIdx], msToSample(barStart + barDur * 0.5), 0.38, 0.38);
+    } else {
+      const bassSteps = tier === 3 ? 8 : 4;
+      const stepFrac = 1.0 / bassSteps;
+      const g = tier === 3 ? 0.5 : 0.44;
+      for (let step = 0; step < bassSteps; step++) {
+        const s = msToSample(barStart + barDur * (step * stepFrac));
+        const buf = (step & 1) === 0 ? bank.bassLow[chordIdx] : bank.bassHigh[chordIdx];
+        stampMono(left, right, buf, s, g, g);
+      }
+    }
+
+    // Stereo Synth Chord Stabs on rhythmic syncopation
+    if (tier >= 2) {
+      const stabFracs = tier === 3 ? STAB_FRACS_TIER3 : STAB_FRACS_TIER2;
+      const stabGain = tier === 3 ? 0.68 : 0.52;
+      for (let st = 0; st < stabFracs.length; st++) {
+        stampStereo(
+          left,
+          right,
+          bank.chordL[chordIdx],
+          bank.chordR[chordIdx],
+          msToSample(barStart + barDur * stabFracs[st]),
+          stabGain,
+        );
+      }
+    } else {
+      stampStereo(left, right, bank.chordL[chordIdx], bank.chordR[chordIdx], msToSample(barStart), 0.42);
+    }
+  }
+
+  // Single-pass soft-clip + peak measurement + normalization
+  let peak = 0;
+  for (let i = 0; i < totalSamples; i++) {
+    let l = left[i];
+    let r = right[i];
+    l = l / (1.0 + 0.22 * (l < 0 ? -l : l));
+    r = r / (1.0 + 0.22 * (r < 0 ? -r : r));
+    left[i] = l;
+    right[i] = r;
+    const al = l < 0 ? -l : l;
+    const ar = r < 0 ? -r : r;
+    if (al > peak) peak = al;
+    if (ar > peak) peak = ar;
+  }
+
+  if (peak > 1e-6) {
+    const scale = 0.88 / peak;
+    for (let i = 0; i < totalSamples; i++) {
+      left[i] *= scale;
+      right[i] *= scale;
+    }
+  }
+
+  return {
+    left,
+    right,
+    sampleRate: safeRate,
+    durationMs,
+  };
+}
+
+/**
+ * Generates a browser `AudioBuffer` containing a BPM-timeline-locked stereo DSP rhythmic
+ * guide track for any parsed `ChartData`. Returns `null` cleanly if `AudioBuffer` is
+ * unavailable in the runtime environment.
+ */
+export function synthesizeChartGuideAudio(chart: ChartData, sampleRate = 22050): AudioBuffer | null {
+  if (typeof AudioBuffer !== 'function') {
+    return null;
+  }
+  const pcm = synthesizeChartGuidePcm(chart, sampleRate);
+  try {
+    const buf = new AudioBuffer({
+      length: pcm.left.length,
+      numberOfChannels: 2,
+      sampleRate: pcm.sampleRate,
+    });
+    buf.getChannelData(0).set(pcm.left);
+    buf.getChannelData(1).set(pcm.right);
+    return buf;
+  } catch {
+    return null;
+  }
 }

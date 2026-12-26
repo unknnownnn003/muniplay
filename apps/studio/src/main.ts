@@ -17,15 +17,24 @@ import {
 } from '@muniplay/core';
 import {
   type AudioSourceInput,
+  type CustomSePackSource,
   type JudgeHistoryEntry,
   type MuniPlayer,
   type MuniPlayerElement,
   type PlayerTelemetry,
+  SYSTEM_VOICE_GAIN,
   defineMuniPlayer,
 } from '@muniplay/player';
 import {
+  DEFAULT_STAGE_ID,
+  type ArcadeHudAvatarTextures,
+  type ArcadeHudPlayerProfile,
+  type GameAssetPack,
+  type OfficialChartMeta,
   type ProjectedPoint,
   createCameraMatrices,
+  loadGameAssetPack,
+  loadStageBackdropImage,
   projectWorldToScreen,
 } from '@muniplay/renderer';
 import {
@@ -34,6 +43,23 @@ import {
   type DemoEntry,
   getDemoById,
 } from './demos/index.js';
+import { type StudioLocale, t } from './i18n/index.js';
+import {
+  DEFAULT_GAME_ASSETS_BASE_URL,
+  encodePcmToWavBlob,
+  formatOfficialLevel,
+  loadOfficialChart,
+  loadOfficialChartCatalog,
+  resolveGameAssetUrl,
+} from './official-charts.js';
+import {
+  EMPTY_CATALOG,
+  type StudioCatalog,
+  loadCatalogImage,
+  loadStudioCatalog,
+  mapSkillHudIcon,
+  mapTrophyRarity,
+} from './catalog.js';
 import { AnalyticsPanel } from './panels/analytics-panel.js';
 import { BottomDock } from './panels/bottom-dock.js';
 import { ControllerPanel } from './panels/controller-panel.js';
@@ -41,12 +67,21 @@ import { HeaderBar } from './panels/header-bar.js';
 import { LoaderPanel, extractDroppedFiles } from './panels/loader-panel.js';
 import { OptionsPanel } from './panels/options-drawer.js';
 import {
+  applyPlayerAssetPack,
+  applyPlayerFieldWallId,
+  applyPlayerHudProfile,
+  applyPlayerHudSongInfo,
+  applyPlayerHudVisible,
+  applyPlayerLocale,
+  applyPlayerStageId,
+} from './player-bridge.js';
+import {
   type ActiveChartMetadata,
   type DrawerTab,
   StudioStore,
   noteThicknessStepToMultiplier,
 } from './store.js';
-import { getDifficultyLabel } from './ui/primitives.js';
+import { getDifficultyCode, getDifficultyLabel } from './ui/primitives.js';
 
 export interface StepToEndReport {
   readonly snapshot: SimulationSnapshot;
@@ -75,10 +110,10 @@ export interface MuniPlayStudioHandle {
   readonly element: MuniPlayerElement;
   readonly store: StudioStore;
   readonly readyPromise: Promise<void>;
-  loadDemo(
-    id: DemoEntry['id'],
-    format?: ChartFormat,
-  ): Promise<ChartData>;
+  loadDemo(id: DemoEntry['id'], format?: ChartFormat): Promise<ChartData>;
+  loadOfficial(musicId: string, diffId?: number): Promise<ChartData>;
+  getOfficialCatalog(): readonly OfficialChartMeta[];
+  getAssetPack(): GameAssetPack | null;
   setMode(mode: SimulationMode, replay?: ReplayData): void;
   stepFrame(curFrame: number, input?: FrameInputEvent, render?: boolean): StepResult | null;
   stepToEnd(stepFrames?: number, renderEvery?: number): StepToEndReport;
@@ -114,38 +149,7 @@ function pcmToAudioSource(pcm: DemoAudioPcm): AudioSourceInput {
       // Fallback to WAV Blob below
     }
   }
-
-  // Fallback PCM16 WAV Blob
-  const numFrames = pcm.left.length;
-  const dataSize = numFrames * 4;
-  const ab = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(ab);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 2, true);
-  view.setUint32(24, pcm.sampleRate, true);
-  view.setUint32(28, pcm.sampleRate * 4, true);
-  view.setUint16(32, 4, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, 'data');
-  view.setUint32(40, dataSize, true);
-
-  let off = 44;
-  for (let i = 0; i < numFrames; i++) {
-    const l = Math.max(-1, Math.min(1, pcm.left[i]));
-    const r = Math.max(-1, Math.min(1, pcm.right[i]));
-    view.setInt16(off, l < 0 ? l * 0x8000 : l * 0x7fff, true);
-    view.setInt16(off + 2, r < 0 ? r * 0x8000 : r * 0x7fff, true);
-    off += 4;
-  }
-  return new Blob([ab], { type: 'audio/wav' });
+  return encodePcmToWavBlob(pcm);
 }
 
 function computeMeasureMs(chart: ChartData | null, curMs: number, deltaBars: number): number {
@@ -221,11 +225,17 @@ function bootstrapStudio(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
-  // Register `<muni-player>` Web Component (uses `@muniplay/renderer` WebGL2 default factory out of the box)
   defineMuniPlayer('muni-player');
 
   const store = new StudioStore();
   const initialState = store.getState();
+
+  let assetPack: GameAssetPack | null = null;
+  let officialCatalog: OfficialChartMeta[] = [];
+  let appliedStageId: string | null = null;
+  let studioCatalog: StudioCatalog = EMPTY_CATALOG;
+  let profileApplyGen = 0;
+  let openingTimer: number | null = null;
 
   // Audio cache for bundled clean-room demos
   const demoAudioCache = new Map<string, AudioSourceInput>();
@@ -270,13 +280,45 @@ function bootstrapStudio(): void {
   const playerEl = document.createElement('muni-player') as MuniPlayerElement;
   playerEl.setAttribute('mode', initialState.mode);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
+  playerEl.setAttribute('lang', initialState.locale);
 
   const dropOverlay = document.createElement('div');
   dropOverlay.className = 'stage-drop-overlay';
-  dropOverlay.innerHTML =
-    '<div class="stage-drop-title">Drop CHUNITHM Chart, Music.xml, or Audio</div><div class="stage-drop-sub">.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a</div>';
+  const dropTitleEl = document.createElement('div');
+  dropTitleEl.className = 'stage-drop-title';
+  const dropSubEl = document.createElement('div');
+  dropSubEl.className = 'stage-drop-sub';
+  dropOverlay.appendChild(dropTitleEl);
+  dropOverlay.appendChild(dropSubEl);
 
+  const openingOverlay = document.createElement('div');
+  openingOverlay.className = 'opening-overlay';
+  openingOverlay.dataset.testid = 'opening-overlay';
+  openingOverlay.dataset.visible = 'false';
+  openingOverlay.innerHTML = `
+    <div class="opening-card">
+      <img class="opening-jacket" alt="" />
+      <div class="opening-info">
+        <div class="opening-kicker mono"></div>
+        <div class="opening-title"></div>
+        <div class="opening-artist"></div>
+        <div class="opening-chips">
+          <span class="opening-diff mono"></span>
+          <span class="opening-level mono"></span>
+          <span class="opening-stage"></span>
+        </div>
+      </div>
+      <div class="opening-chara">
+        <img class="opening-chara-art" alt="" />
+        <div class="opening-chara-meta">
+          <div class="opening-chara-name"></div>
+          <div class="opening-skill-name mono"></div>
+          <div class="opening-skill-desc"></div>
+        </div>
+      </div>
+    </div>`;
   stageViewport.appendChild(playerEl);
+  stageViewport.appendChild(openingOverlay);
   stageViewport.appendChild(dropOverlay);
   stageViewport.appendChild(toastEl);
 
@@ -284,7 +326,6 @@ function bootstrapStudio(): void {
   const theaterExitBtn = document.createElement('button');
   theaterExitBtn.type = 'button';
   theaterExitBtn.className = 'theater-exit-pill';
-  theaterExitBtn.innerHTML = 'Exit Theater <span class="kbd-hint">F</span>';
   theaterExitBtn.addEventListener('click', () => store.setTheaterMode(false));
 
   // --- Right Slide-Over Drawer (380px, 4 Tabs) ---
@@ -292,7 +333,6 @@ function bootstrapStudio(): void {
   drawerEl.className = 'studio-drawer';
   drawerEl.dataset.open = 'false';
   drawerEl.dataset.testid = 'studio-drawer';
-  drawerEl.setAttribute('aria-label', 'Workbench inspector drawer');
 
   const drawerHeader = document.createElement('div');
   drawerHeader.className = 'drawer-header';
@@ -302,31 +342,23 @@ function bootstrapStudio(): void {
   drawerTabList.setAttribute('role', 'tablist');
 
   const drawerTabBtns = new Map<DrawerTab, HTMLButtonElement>();
-  const drawerTabDefs: ReadonlyArray<{ id: DrawerTab; label: string }> = [
-    { id: 'options', label: 'Options' },
-    { id: 'charts', label: 'Charts' },
-    { id: 'analytics', label: 'Analytics' },
-    { id: 'input', label: 'Input' },
-  ];
+  const drawerTabIds: readonly DrawerTab[] = ['options', 'charts', 'analytics', 'input'];
 
-  for (const t of drawerTabDefs) {
+  for (const id of drawerTabIds) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'drawer-tab-btn';
     btn.setAttribute('role', 'tab');
     btn.setAttribute('aria-selected', 'false');
-    btn.textContent = t.label;
-    btn.dataset.testid = `drawer-tab-${t.id}`;
-    btn.addEventListener('click', () => store.setDrawerTab(t.id));
-    drawerTabBtns.set(t.id, btn);
+    btn.dataset.testid = `drawer-tab-${id}`;
+    btn.addEventListener('click', () => store.setDrawerTab(id));
+    drawerTabBtns.set(id, btn);
     drawerTabList.appendChild(btn);
   }
 
   const closeDrawerBtn = document.createElement('button');
   closeDrawerBtn.type = 'button';
   closeDrawerBtn.className = 'btn btn-ghost btn-icon';
-  closeDrawerBtn.title = 'Close Drawer (Esc)';
-  closeDrawerBtn.setAttribute('aria-label', 'Close drawer');
   closeDrawerBtn.textContent = '×';
   closeDrawerBtn.addEventListener('click', () => store.setDrawerTab(null));
 
@@ -345,12 +377,93 @@ function bootstrapStudio(): void {
   // --- Header & Bottom Dock ---
   let player!: MuniPlayer;
 
+  async function syncStageForChart(chartStageId?: string): Promise<void> {
+    const override = store.getState().stageIdOverride;
+    const targetStageId = override !== 'auto' ? override : chartStageId || DEFAULT_STAGE_ID;
+    if (targetStageId === appliedStageId) return;
+    if (assetPack) {
+      await loadStageBackdropImage(assetPack, targetStageId);
+    }
+    appliedStageId = targetStageId;
+    applyPlayerStageId(player, targetStageId);
+    if (player.getState() !== 'playing') {
+      player.renderNow();
+    }
+  }
+
+  async function loadOfficialSong(
+    song: OfficialChartMeta,
+    difficultyIndex: number,
+    attachedBgm?: File | null,
+  ): Promise<ChartData> {
+    try {
+      const bgmFile = attachedBgm ?? loaderPanel.getAttachedOfficialBgm(song.musicId);
+      const res = await loadOfficialChart(song, difficultyIndex, {
+        player,
+        assetPack,
+        stageIdOverride: store.getState().stageIdOverride,
+        attachedBgmFile: bgmFile,
+        baseUrl: DEFAULT_GAME_ASSETS_BASE_URL,
+      });
+      appliedStageId = res.stageId;
+      const diff = res.difficulty;
+      const levelDisplay = formatOfficialLevel(diff.level, diff.levelDecimal);
+      store.setActiveChart({
+        id: `${song.musicId}_${diff.id}`,
+        title: song.title,
+        subtitle: song.stageName || `Stage ${song.stageId}`,
+        artist: song.artist,
+        designer: diff.creator,
+        difficulty: diff.id,
+        difficultyLabel: getDifficultyLabel(diff.id),
+        level: diff.constant,
+        levelDecimal: diff.levelDecimal,
+        levelDisplay,
+        bpmDisplay: diff.bpmDef > 0 ? String(Math.round(diff.bpmDef)) : '—',
+        format: 'c2s',
+        isDemo: false,
+        isOfficial: true,
+        musicId: song.musicId,
+        officialDiffId: diff.id,
+        stageId: song.stageId,
+        stageName: song.stageName,
+        jacketUrl: res.jacketUrl,
+      });
+      bottomDock.setChart(res.chart, player.getAudioEngine().getDurationMs());
+      loaderPanel.updateChartTelemetry(res.chart);
+      headerBar.updateSnapshot(player.getSnapshot());
+      analyticsPanel.update(player.getSnapshot());
+      showToast(
+        t(store.getState().locale, 'toastLoadedOfficial', {
+          title: song.title,
+          diff: getDifficultyCode(diff.id),
+          lv: levelDisplay,
+        }),
+      );
+      return res.chart;
+    } catch (err) {
+      showToast(
+        t(store.getState().locale, 'toastOfficialLoadError', {
+          msg: (err as Error).message,
+        }),
+      );
+      throw err;
+    }
+  }
+
   const headerBar = new HeaderBar(initialState, {
     onModeChange: (mode) => {
       store.setMode(mode);
     },
     onToggleDrawer: (tab) => store.toggleDrawerTab(tab),
     onToggleTheater: () => store.setTheaterMode(!store.getState().theaterMode),
+    onToggleLocale: () => {
+      const next: StudioLocale = store.getState().locale === 'zh-CN' ? 'en' : 'zh-CN';
+      store.setLocale(next);
+    },
+    onSelectOfficialChart: (song, diffIdx) => {
+      void loadOfficialSong(song, diffIdx);
+    },
   });
 
   const bottomDock = new BottomDock(initialState, {
@@ -379,21 +492,26 @@ function bootstrapStudio(): void {
       const curB = store.getState().loopEndMs;
       const nextB = curB !== null && curB > curMs + 250 ? curB : null;
       store.setLoopRange(curMs, nextB);
-      showToast(`Loop A set at ${(curMs / 1000).toFixed(2)}s`);
+      showToast(t(store.getState().locale, 'toastLoopASet', { sec: (curMs / 1000).toFixed(2) }));
     },
     onSetLoopB: () => {
       const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
       const curA = store.getState().loopStartMs ?? 0;
       if (curMs > curA + 250) {
         store.setLoopRange(curA, curMs);
-        showToast(`Loop A–B active (${(curA / 1000).toFixed(2)}s – ${(curMs / 1000).toFixed(2)}s)`);
+        showToast(
+          t(store.getState().locale, 'toastLoopABActive', {
+            a: (curA / 1000).toFixed(2),
+            b: (curMs / 1000).toFixed(2),
+          }),
+        );
       } else {
-        showToast('Loop B must be after Loop A');
+        showToast(t(store.getState().locale, 'toastLoopBError'));
       }
     },
     onClearLoop: () => {
       store.setLoopRange(null, null);
-      showToast('A–B Loop cleared');
+      showToast(t(store.getState().locale, 'toastLoopCleared'));
     },
     onLoopRangeDrag: (startMs, endMs) => {
       store.setLoopRange(startMs, endMs);
@@ -404,7 +522,11 @@ function bootstrapStudio(): void {
     onPitchModeToggle: () => {
       const next = store.getState().pitchMode === 'preserve-pitch' ? 'varispeed' : 'preserve-pitch';
       store.setPitchMode(next);
-      showToast(next === 'preserve-pitch' ? 'Pitch Preservation ON' : 'Varispeed Mode');
+      showToast(
+        next === 'preserve-pitch'
+          ? t(store.getState().locale, 'toastPitchOn')
+          : t(store.getState().locale, 'toastPitchOff'),
+      );
     },
   });
 
@@ -441,6 +563,25 @@ function bootstrapStudio(): void {
       bgm,
     );
 
+    const activeStageId =
+      store.getState().stageIdOverride !== 'auto'
+        ? store.getState().stageIdOverride
+        : DEFAULT_STAGE_ID;
+    await syncStageForChart(DEFAULT_STAGE_ID);
+
+    applyPlayerHudSongInfo(player, {
+      title: demo.title,
+      artist: demo.artist,
+      difficultyId: demo.difficulty,
+      difficultyName: demo.difficultyLabel,
+      level: Math.floor(demo.level),
+      levelDecimal: Math.round((demo.level % 1) * 100),
+      levelDisplay: demo.level.toFixed(1),
+      stageId: activeStageId,
+      jacketImage: null,
+      jacketUrl: null,
+    });
+
     store.setActiveChart({
       id: `${demo.id}.${actualFormat}`,
       title: demo.title,
@@ -454,16 +595,33 @@ function bootstrapStudio(): void {
       format: actualFormat,
       isDemo: true,
       demoId: demo.id,
+      stageId: DEFAULT_STAGE_ID,
     });
     bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
     loaderPanel.updateChartTelemetry(chart);
     headerBar.updateSnapshot(player.getSnapshot());
     analyticsPanel.update(player.getSnapshot());
-    showToast(`Loaded ${demo.title} (.${actualFormat.toUpperCase()})`);
+    showToast(
+      t(store.getState().locale, 'toastLoadedDemo', {
+        title: demo.title,
+        fmt: actualFormat.toUpperCase(),
+      }),
+    );
     return chart;
   }
 
   const loaderPanel = new LoaderPanel(initialState, {
+    onLoadOfficialChart: async (song, diffIdx, attachedBgm) => {
+      await loadOfficialSong(song, diffIdx, attachedBgm);
+    },
+    onAttachOfficialBgm: async (song, audioFile) => {
+      const active = store.getState().activeChart;
+      if (active.isOfficial && active.musicId === song.musicId) {
+        await player.getAudioEngine().loadBgm(audioFile);
+        bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
+      }
+      showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
+    },
     onLoadDemo: async (demo, format) => {
       await loadDemoByEntry(demo, format);
     },
@@ -476,46 +634,71 @@ function bootstrapStudio(): void {
       );
       const bpm0 = chart.bpmTable[0]?.bpm ?? chart.header.bpmDef[0] ?? 120;
       const diff = metaOverride?.difficulty ?? chart.header.difficulty ?? 3;
+      const title =
+        metaOverride?.title ?? chart.header.title ?? filename.replace(/\.(c2s|sus|ugc)$/i, '');
+      const artist =
+        metaOverride?.artist ?? chart.header.artist ?? t(store.getState().locale, 'localChartArtist');
+      const level = metaOverride?.level ?? chart.header.level ?? 0;
+
+      await syncStageForChart(DEFAULT_STAGE_ID);
+      applyPlayerHudSongInfo(player, {
+        title,
+        artist,
+        difficultyId: diff,
+        difficultyName: metaOverride?.difficultyLabel ?? getDifficultyLabel(diff),
+        level: Math.floor(level),
+        levelDecimal: Math.round((level % 1) * 100),
+        levelDisplay: level > 0 ? level.toFixed(1) : '—',
+        stageId:
+          store.getState().stageIdOverride !== 'auto'
+            ? store.getState().stageIdOverride
+            : DEFAULT_STAGE_ID,
+        jacketImage: null,
+        jacketUrl: null,
+      });
+
       store.setActiveChart({
         id: filename,
-        title: metaOverride?.title ?? chart.header.title ?? filename.replace(/\.(c2s|sus|ugc)$/i, ''),
+        title,
         subtitle: filename,
-        artist: metaOverride?.artist ?? chart.header.artist ?? 'Local Chart',
+        artist,
         designer: metaOverride?.designer ?? chart.header.creator ?? '',
         difficulty: diff,
         difficultyLabel: metaOverride?.difficultyLabel ?? getDifficultyLabel(diff),
-        level: metaOverride?.level ?? chart.header.level ?? 0,
+        level,
         bpmDisplay: metaOverride?.bpmDisplay ?? String(Math.round(bpm0)),
         format,
         isDemo: false,
+        stageId: DEFAULT_STAGE_ID,
         musicXml: metaOverride?.musicXml,
       });
       bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
       loaderPanel.updateChartTelemetry(chart);
       headerBar.updateSnapshot(player.getSnapshot());
       analyticsPanel.update(player.getSnapshot());
-      showToast(`Loaded ${filename}`);
+      showToast(t(store.getState().locale, 'toastLoadedLocal', { name: filename }));
     },
     onLoadLocalAudio: async (audioFile) => {
       await player.getAudioEngine().loadBgm(audioFile);
       bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
-      showToast(`Attached BGM: ${audioFile.name}`);
+      showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
     },
   });
 
-  const analyticsPanel = new AnalyticsPanel({
+  const analyticsPanel = new AnalyticsPanel(initialState.locale, {
     getChart: () => player.getChart(),
     getJudgeHistory: () => player.getJudgeHistory(),
     getOffsetB: () => store.getState().playOptions.offsetB,
     onApplyOffsetB: (nextOffsetB) => {
       store.setPlayOptions({ offsetB: nextOffsetB });
-      showToast(`Applied Offset B = ${nextOffsetB >= 0 ? '+' : ''}${nextOffsetB.toFixed(1)}f`);
+      const formatted = `${nextOffsetB >= 0 ? '+' : ''}${nextOffsetB.toFixed(1)}`;
+      showToast(t(store.getState().locale, 'toastAppliedOffsetB', { val: formatted }));
     },
     onExportReplay: () => player.exportReplay(),
     onImportReplay: (replay) => {
       player.setMode('replay', replay);
       store.setMode('replay');
-      showToast(`Loaded Replay (${replay.inputs.length} inputs)`);
+      showToast(t(store.getState().locale, 'toastLoadedReplay', { count: replay.inputs.length }));
     },
     onVerifyReplay: (replay) => player.verifyReplay(replay),
   });
@@ -545,6 +728,197 @@ function bootstrapStudio(): void {
   player.getAudioEngine().setMasterSeVolume(initialState.masterSeVolume);
   void player.setSePreset(initialState.sePreset);
   player.getKeyboardAdapter()?.setBindings(initialState.keyboardBindings);
+  applyPlayerFieldWallId(player, initialState.fieldWallTheme);
+  applyPlayerHudVisible(player, initialState.arcadeHudVisible);
+  applyPlayerHudProfile(player, {
+    frameTheme: initialState.hudFrameTheme,
+    showCharacterWing: initialState.arcadeHudWingVisible,
+  });
+
+  async function buildHudProfileFromState(): Promise<Partial<ArcadeHudPlayerProfile>> {
+    const st = store.getState();
+    const assetUrl = (rel: string | null | undefined) =>
+      rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : null;
+    const ch =
+      studioCatalog.characters.find((c) => c.id === st.characterId) ??
+      studioCatalog.characters.find((c) => c.defaultHave) ??
+      null;
+    const imageId = st.characterImageId ?? ch?.defaultImageId ?? null;
+    const trophyEntry = studioCatalog.trophies.find((x) => x.id === st.titleId) ?? null;
+    const [bust, icon, nameplate, trophyImage] = await Promise.all([
+      imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_bust.png`)) : Promise.resolve(null),
+      imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_icon.png`)) : Promise.resolve(null),
+      st.nameplateId
+        ? loadCatalogImage(assetUrl(`catalog/nameplate/${st.nameplateId}.png`))
+        : Promise.resolve(null),
+      trophyEntry?.image ? loadCatalogImage(assetUrl(trophyEntry.image)) : Promise.resolve(null),
+    ]);
+
+    const avatar: ArcadeHudAvatarTextures = {};
+    const keyByCategory: Record<number, keyof ArcadeHudAvatarTextures> = {
+      1: 'wear',
+      2: 'head',
+      3: 'face',
+      4: 'skin',
+      5: 'item',
+      6: 'front',
+      7: 'back',
+    };
+    await Promise.all(
+      Object.entries(st.avatarSelections).map(async ([catKey, accessoryId]) => {
+        const key = keyByCategory[Number(catKey)];
+        const acc = studioCatalog.avatars.find((a) => a.id === accessoryId);
+        if (!key || !acc?.texture) return;
+        const img = await loadCatalogImage(assetUrl(acc.texture));
+        if (img) avatar[key] = img;
+      }),
+    );
+
+    const skillDef = studioCatalog.skills.find((sk) => sk.id === st.skillId);
+    return {
+      frameTheme: st.hudFrameTheme,
+      showCharacterWing: st.arcadeHudWingVisible,
+      characterBust: bust,
+      characterIcon: icon,
+      nameplateImage: nameplate,
+      trophyImage,
+      ...(studioCatalog.trophies.length > 0
+        ? { trophyText: trophyEntry?.name ?? '', trophyRarity: mapTrophyRarity(trophyEntry?.rareType ?? 0) }
+        : {}),
+      avatarTextures: avatar,
+      skill: mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never)),
+    };
+  }
+
+  async function applyProfileFromState(): Promise<void> {
+    const gen = ++profileApplyGen;
+    const st = store.getState();
+    const profile = await buildHudProfileFromState();
+    if (gen !== profileApplyGen) return;
+    applyPlayerHudProfile(player, profile);
+    if (st.skillId === '000000') {
+      player.setSkill(null, 1);
+    } else {
+      const def = studioCatalog.skills.find((sk) => sk.id === st.skillId);
+      if (def) player.setSkill(def, st.skillGrade);
+      else player.setSkill(st.skillId, st.skillGrade);
+    }
+    if (player.getState() !== 'playing') player.renderNow();
+  }
+
+  function showOpeningSequence(): void {
+    const st = store.getState();
+    const meta = st.activeChart;
+    const assetUrl = (rel: string | null | undefined) =>
+      rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : '';
+    const ch =
+      studioCatalog.characters.find((c) => c.id === st.characterId) ??
+      studioCatalog.characters.find((c) => c.defaultHave) ??
+      null;
+    const imageId = st.characterImageId ?? ch?.defaultImageId ?? null;
+    const skillDef = studioCatalog.skills.find((sk) => sk.id === st.skillId);
+    const hudSkill = mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never));
+    const q = <T extends Element>(sel: string) => openingOverlay.querySelector<T>(sel);
+    const jacketEl = q<HTMLImageElement>('.opening-jacket');
+    const artEl = q<HTMLImageElement>('.opening-chara-art');
+    const kicker = q<HTMLDivElement>('.opening-kicker');
+    const title = q<HTMLDivElement>('.opening-title');
+    const artist = q<HTMLDivElement>('.opening-artist');
+    const diff = q<HTMLSpanElement>('.opening-diff');
+    const level = q<HTMLSpanElement>('.opening-level');
+    const stage = q<HTMLSpanElement>('.opening-stage');
+    const charaName = q<HTMLDivElement>('.opening-chara-name');
+    const skillName = q<HTMLDivElement>('.opening-skill-name');
+    const skillDesc = q<HTMLDivElement>('.opening-skill-desc');
+    if (!jacketEl || !artEl || !kicker || !title || !artist || !diff || !level || !stage || !charaName || !skillName || !skillDesc) return;
+
+    const loc = st.locale;
+    kicker.textContent = `${t(loc, 'openingTrackStart')} · TRACK ${meta.officialDiffId ?? 1}`;
+    title.textContent = meta.title;
+    artist.textContent = meta.artist;
+    diff.textContent = meta.difficultyLabel;
+    level.textContent = meta.levelDisplay ?? (meta.level > 0 ? meta.level.toFixed(1) : '—');
+    stage.textContent = meta.stageName ?? meta.subtitle ?? '';
+    jacketEl.src = meta.jacketUrl ?? assetUrl(`charts/${meta.musicId ?? ''}/jacket.png`);
+    jacketEl.style.visibility = meta.jacketUrl || meta.isOfficial ? 'visible' : 'hidden';
+    artEl.src = imageId ? assetUrl(`catalog/chara/${imageId}_art.png`) : '';
+    artEl.style.visibility = imageId ? 'visible' : 'hidden';
+    charaName.textContent = ch?.name ?? '';
+    skillName.textContent =
+      st.skillId === '000000'
+        ? ''
+        : `${t(loc, 'openingSkillReady')} · ${skillDef?.name ?? st.skillId}${st.skillGrade > 1 ? ` G${st.skillGrade}` : ''}`;
+    skillDesc.textContent = skillDef?.description ?? '';
+
+    openingOverlay.dataset.visible = 'true';
+    if (openingTimer !== null) window.clearTimeout(openingTimer);
+    openingTimer = window.setTimeout(() => {
+      openingOverlay.dataset.visible = 'false';
+      openingTimer = null;
+    }, 2500);
+
+    const audio = player.getAudioEngine();
+    const cue =
+      st.skillId === '000000'
+        ? 'transition'
+        : hudSkill === 'hard'
+          ? 'skillStartDanger'
+          : hudSkill === 'combo'
+            ? 'skillStartSupport'
+            : hudSkill === 'brave' || hudSkill === 'absolute' || hudSkill === 'catastrophy'
+              ? 'skillStartDanger'
+              : 'skillStart';
+    audio.playUiCue(cue, 0.85);
+  }
+
+  let voiceLoad: Promise<void> = Promise.resolve();
+
+  /** Loads the FULL COMBO / ALL JUSTICE lines of the selected system voice. */
+  async function applySystemVoice(preview: boolean): Promise<void> {
+    const voice = studioCatalog.voices.find((v) => v.id === store.getState().systemVoiceId);
+    if (!voice) return;
+    const audio = player.getAudioEngine();
+    const previewUrl = studioCatalog.voiceAudio[voice.cue];
+    if (preview && previewUrl) void audio.playSystemVoice(previewUrl);
+    // A voice without its own lines uses those of the first system voice.
+    const lines = studioCatalog.voiceLines[voice.cue] ?? studioCatalog.voiceLines[studioCatalog.voices[0].cue];
+    const pack: CustomSePackSource = {};
+    if (lines?.fullCombo) pack.resultFullCombo = { source: lines.fullCombo, gain: SYSTEM_VOICE_GAIN };
+    if (lines?.allJustice) pack.resultAllJustice = { source: lines.allJustice, gain: SYSTEM_VOICE_GAIN };
+    // Loads run in order so that a quick second selection wins.
+    voiceLoad = voiceLoad.then(() => audio.loadCustomSePack(pack));
+    try {
+      await voiceLoad;
+    } catch {
+      voiceLoad = Promise.resolve();
+      // Missing lines keep the default voice of the SE pack.
+    }
+  }
+
+  const applyShellLocale = (locale: StudioLocale) => {
+    document.documentElement.lang = locale;
+    document.title = t(locale, 'pageTitle');
+    drawerEl.setAttribute('aria-label', t(locale, 'drawerAriaLabel'));
+    closeDrawerBtn.title = t(locale, 'closeDrawerTitle');
+    closeDrawerBtn.setAttribute('aria-label', t(locale, 'closeDrawerAria'));
+    theaterExitBtn.innerHTML = `${t(locale, 'exitTheater')} <span class="kbd-hint">F</span>`;
+    dropTitleEl.textContent = t(locale, 'dropOverlayTitle');
+    dropSubEl.textContent = t(locale, 'dropOverlaySub');
+
+    const tabKeys: Record<DrawerTab, 'tabOptions' | 'tabCharts' | 'tabAnalytics' | 'tabInput'> = {
+      options: 'tabOptions',
+      charts: 'tabCharts',
+      analytics: 'tabAnalytics',
+      input: 'tabInput',
+    };
+    for (const [id, btn] of drawerTabBtns) {
+      btn.textContent = t(locale, tabKeys[id]);
+    }
+    analyticsPanel.setLocale(locale);
+    applyPlayerLocale(player, playerEl, locale);
+  };
+
+  applyShellLocale(initialState.locale);
 
   // Wire optical touch deck & hardware controllers into MuniPlayer's InputHub
   bottomDock.attachInputHub(player.getInputHub());
@@ -588,6 +962,9 @@ function bootstrapStudio(): void {
     root.dataset.theater = String(next.theaterMode);
     syncDrawerDom(next.activeDrawerTab);
 
+    if (next.locale !== prev.locale) {
+      applyShellLocale(next.locale);
+    }
     if (next.playOptions !== prev.playOptions) {
       player.setPlayOptions(next.playOptions);
     }
@@ -606,11 +983,35 @@ function bootstrapStudio(): void {
     if (next.noteThicknessStep !== prev.noteThicknessStep) {
       player.setNoteThickness(noteThicknessStepToMultiplier(next.noteThicknessStep));
     }
+    if (next.arcadeHudVisible !== prev.arcadeHudVisible) {
+      applyPlayerHudVisible(player, next.arcadeHudVisible);
+      if (player.getState() !== 'playing') player.renderNow();
+    }
+    if (
+      next.arcadeHudWingVisible !== prev.arcadeHudWingVisible ||
+      next.hudFrameTheme !== prev.hudFrameTheme
+    ) {
+      applyPlayerHudProfile(player, {
+        frameTheme: next.hudFrameTheme,
+        showCharacterWing: next.arcadeHudWingVisible,
+      });
+      if (player.getState() !== 'playing') player.renderNow();
+    }
+    if (next.fieldWallTheme !== prev.fieldWallTheme) {
+      applyPlayerFieldWallId(player, next.fieldWallTheme);
+      if (player.getState() !== 'playing') player.renderNow();
+    }
+    if (next.stageIdOverride !== prev.stageIdOverride) {
+      void syncStageForChart(next.activeChart.stageId);
+    }
     if (next.bgmVolume !== prev.bgmVolume) {
       player.getAudioEngine().setBgmVolume(next.bgmVolume);
     }
     if (next.masterSeVolume !== prev.masterSeVolume) {
       player.getAudioEngine().setMasterSeVolume(next.masterSeVolume);
+    }
+    if (next.systemVoiceId !== prev.systemVoiceId) {
+      void applySystemVoice(true);
     }
     if (next.sePreset !== prev.sePreset) {
       void player.setSePreset(next.sePreset);
@@ -638,6 +1039,21 @@ function bootstrapStudio(): void {
       });
     }
 
+    if (
+      next.skillId !== prev.skillId ||
+      next.skillGrade !== prev.skillGrade ||
+      next.characterId !== prev.characterId ||
+      next.characterImageId !== prev.characterImageId ||
+      next.avatarSelections !== prev.avatarSelections ||
+      next.nameplateId !== prev.nameplateId ||
+      next.titleId !== prev.titleId ||
+      next.systemVoiceId !== prev.systemVoiceId ||
+      next.hudFrameTheme !== prev.hudFrameTheme ||
+      next.arcadeHudWingVisible !== prev.arcadeHudWingVisible
+    ) {
+      void applyProfileFromState();
+    }
+
     headerBar.syncState(next);
     bottomDock.syncState(next);
     optionsPanel.syncState(next);
@@ -653,6 +1069,8 @@ function bootstrapStudio(): void {
   player.on('play', () => {
     bottomDock.setPlaying(true);
     hideToast();
+    const mediaMs = player.getAudioEngine().getMediaMs();
+    if (mediaMs < 120) showOpeningSequence();
   });
   player.on('pause', () => bottomDock.setPlaying(false));
   player.on('stop', () => {
@@ -719,7 +1137,12 @@ function bootstrapStudio(): void {
     let autoGround = 0;
     let autoAir = 0;
     if (player.getMode() !== 'play' && player.getState() === 'playing') {
-      const autoMasks = computeAutoplayVisualMasks(player.getChart(), curMs, activeAutoHits, nowPerfMs);
+      const autoMasks = computeAutoplayVisualMasks(
+        player.getChart(),
+        curMs,
+        activeAutoHits,
+        nowPerfMs,
+      );
       autoGround = autoMasks.groundMask;
       autoAir = autoMasks.airMask;
     }
@@ -783,9 +1206,10 @@ function bootstrapStudio(): void {
     const kb = player.getKeyboardAdapter()?.getBindings();
     const isGameplayKey = Boolean(kb && (kb.lanes[ev.code] || kb.air[ev.code]));
 
-    // Always allow Escape to exit theater, close drawer, or pause
     if (ev.code === 'Escape') {
-      if (state.theaterMode) {
+      if (headerBar.isPopoverOpen()) {
+        headerBar.setPopoverOpen(false);
+      } else if (state.theaterMode) {
         store.setTheaterMode(false);
       } else if (state.activeDrawerTab !== null) {
         store.setDrawerTab(null);
@@ -795,8 +1219,6 @@ function bootstrapStudio(): void {
       return;
     }
 
-    // During active PLAY gameplay, suppress ALL single-key Studio hotkeys (Space/R/O/L/A/I/F/arrows/brackets)
-    // so gameplay keys never pause or open drawers mid-song; allow dedicated KeyP pause if unbound.
     if (isPlayMode && isPlaying) {
       if (ev.code === 'KeyP' && !isGameplayKey) {
         ev.preventDefault();
@@ -805,14 +1227,12 @@ function bootstrapStudio(): void {
       return;
     }
 
-    // In PLAY mode while paused, allow Space to start/resume playback unless the Input drawer is open for testing
     if (ev.code === 'Space' && isPlayMode && !isPlaying && state.activeDrawerTab !== 'input') {
       ev.preventDefault();
       void player.play();
       return;
     }
 
-    // Otherwise in PLAY mode, never hijack keys bound to gameplay lanes/air
     if (isPlayMode && isGameplayKey) {
       return;
     }
@@ -883,10 +1303,63 @@ function bootstrapStudio(): void {
     }
   });
 
-  // --- Load Initial Showcase Demo 1 (Prism Calibration .c2s) ---
-  const readyPromise = loadDemoByEntry(DEMO_CATALOG[0], 'c2s').then(() => {
+  // --- Boot: Load Real Game-Asset Pack + Official Catalog + Prism Calibration BEFORE readyPromise resolves ---
+  // All WebGL2 textures are uploaded BEFORE frame 0 telemetry baselines are recorded (resourceAllocDelta === 0).
+  const readyPromise = (async () => {
+    const pack = await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL);
+    assetPack = pack;
+    if (pack) {
+      const initialStageId =
+        initialState.stageIdOverride !== 'auto' ? initialState.stageIdOverride : DEFAULT_STAGE_ID;
+      await loadStageBackdropImage(pack, initialStageId);
+      applyPlayerAssetPack(player, pack);
+      applyPlayerFieldWallId(player, initialState.fieldWallTheme);
+      appliedStageId = initialStageId;
+      applyPlayerStageId(player, initialStageId);
+      applyPlayerHudVisible(player, initialState.arcadeHudVisible);
+      applyPlayerHudProfile(player, {
+        frameTheme: initialState.hudFrameTheme,
+        showCharacterWing: initialState.arcadeHudWingVisible,
+      });
+    }
+
+    const catalog = await loadOfficialChartCatalog(DEFAULT_GAME_ASSETS_BASE_URL, pack);
+    officialCatalog = catalog;
+
+    // Load the full extracted catalog (all songs, stages, characters, avatars, nameplates,
+    // trophies, system voices, Skill.xml definitions) and decoded SE / voice manifests.
+    studioCatalog = await loadStudioCatalog(DEFAULT_GAME_ASSETS_BASE_URL, catalog);
+    optionsPanel.setCatalog(studioCatalog);
+    loaderPanel.setOfficialCatalog(catalog);
+    headerBar.setOfficialCatalog(catalog);
+
+    if (pack) {
+      try {
+        await player
+          .getAudioEngine()
+          .loadSePackManifest(
+            resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, 'audio/se-manifest.json'),
+          );
+      } catch {
+        // No SE manifest: procedural SynthSeBank fallback remains active.
+      }
+      await applySystemVoice(false);
+    }
+    await applyProfileFromState();
+
+    if (catalog.length > 0) {
+      try {
+        await loadOfficialSong(catalog[0], catalog[0].difficulties.length - 1);
+      } catch {
+        await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
+      }
+    } else {
+      await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
+    }
+
+    // Synchronous baseline render ensures all GPU textures & VAOs are uploaded before readyPromise resolves
     player.renderNow(0);
-  });
+  })();
 
   // --- Expose `window.__MUNIPLAY__` SDK & E2E Telemetry Handle ---
   const camOracle = createCameraMatrices(CAMERA_MOTION_0.aspect);
@@ -901,6 +1374,14 @@ function bootstrapStudio(): void {
       if (!entry) throw new Error(`Unknown demo id "${id}"`);
       return loadDemoByEntry(entry, format);
     },
+    async loadOfficial(musicId, diffId = 3) {
+      const song = officialCatalog.find((s) => s.musicId === String(musicId));
+      if (!song) throw new Error(`Unknown official musicId "${musicId}"`);
+      const idx = song.difficulties.findIndex((d) => d.id === diffId);
+      return loadOfficialSong(song, idx >= 0 ? idx : song.difficulties.length - 1);
+    },
+    getOfficialCatalog: () => officialCatalog,
+    getAssetPack: () => assetPack,
     setMode(mode, replay) {
       player.setMode(mode, replay);
       store.setMode(mode);
@@ -915,7 +1396,6 @@ function bootstrapStudio(): void {
       }
       player.pause();
       player.stop();
-      // Force one baseline render so all steady-state GPU resources are already initialized
       player.renderNow(0);
       const resourceAllocBefore = player.getTelemetry().renderer.resourceAllocCount;
 
@@ -943,7 +1423,6 @@ function bootstrapStudio(): void {
       } finally {
         batchStepping = false;
       }
-      // Final render at chart end
       player.renderNow(endFrame * MS_PER_FRAME);
       renderedFrames++;
       const finalTel = player.getTelemetry().renderer;
@@ -987,7 +1466,6 @@ function bootstrapStudio(): void {
       const backend = player.getRenderer().backend;
       const w = canvas.width;
       const h = canvas.height;
-      // Render synchronously in this turn before reading framebuffer pixels
       player.renderNow();
 
       const unique = new Set<number>();

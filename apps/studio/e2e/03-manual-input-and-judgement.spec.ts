@@ -23,7 +23,10 @@ test.describe('03 — Manual PLAY Mode Input, Timing Grades, Combo & Score Conse
 
     await page.goto('/');
     await page.waitForFunction(() => Boolean(window.__MUNIPLAY__));
-    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    await page.evaluate(async () => {
+      await window.__MUNIPLAY__!.readyPromise;
+      await window.__MUNIPLAY__!.loadDemo('prism-calibration');
+    });
 
     // Switch to PLAY mode via the real header segmented control
     await page.locator('[data-testid="mode-switch"] button[data-value="play"]').click();

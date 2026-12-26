@@ -9,7 +9,10 @@ test.describe('04 — Play Options Drawer Live Wiring & WebGL2 Visual Diff', () 
 
     await page.goto('/');
     await page.waitForFunction(() => Boolean(window.__MUNIPLAY__));
-    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    await page.evaluate(async () => {
+      await window.__MUNIPLAY__!.readyPromise;
+      await window.__MUNIPLAY__!.loadDemo('prism-calibration');
+    });
 
     // Position playhead mid-chart where notes & field deck are prominent
     await page.evaluate(() => {

@@ -8,14 +8,20 @@ import {
   type JudgePresetName,
   MS_PER_FRAME,
   PLAY_OPTION_SPEED_TABLE,
-  SE_VOLUME_CURVE,
+  SE_VOLUME_GAIN,
   SPACE,
   type SpeedOption,
   type TrackSkipMode,
   resolveSpeedValue,
 } from '@muniplay/core';
 import { type FieldInfoMode, SE_PRESETS, type SePresetId } from '@muniplay/player';
-import { STAGE_PALETTES } from '@muniplay/renderer';
+import {
+  type ArcadeHudFrameTheme,
+  type FieldWallId,
+  STAGE_PALETTES,
+} from '@muniplay/renderer';
+import { OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
+import { EMPTY_CATALOG, type StudioCatalog } from '../catalog.js';
 import {
   type JudgeTierDetail,
   type StudioState,
@@ -33,11 +39,26 @@ import {
   createSelect,
   createSlider,
   createSwitch,
+  setButtonLabel,
 } from '../ui/primitives.js';
 
 export interface OptionsPanelCallbacks {
   onPreviewSe: (preset: SePresetId) => void;
 }
+
+type NoteSeKey = 'exTapSeVolume' | 'slideHoldSeVolume' | 'airSeVolume' | 'flickSeVolume';
+type NoteSeLabel =
+  | 'optExTapSeLabel'
+  | 'optSlideHoldSeLabel'
+  | 'optAirSeLabel'
+  | 'optFlickSeLabel';
+
+const NOTE_SE_OPTIONS: ReadonlyArray<{ key: NoteSeKey; label: NoteSeLabel; testId: string }> = [
+  { key: 'exTapSeVolume', label: 'optExTapSeLabel', testId: 'opt-extap-se' },
+  { key: 'slideHoldSeVolume', label: 'optSlideHoldSeLabel', testId: 'opt-slidehold-se' },
+  { key: 'airSeVolume', label: 'optAirSeLabel', testId: 'opt-air-se' },
+  { key: 'flickSeVolume', label: 'optFlickSeLabel', testId: 'opt-flick-se' },
+];
 
 function speedToTableIndex(speed: SpeedOption): number {
   if (speed === 'SONIC') return PLAY_OPTION_SPEED_TABLE.length - 1;
@@ -51,69 +72,114 @@ function rgbTupleCss(rgb: readonly [number, number, number]): string {
   return `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
 }
 
-const JUDGE_POS_LABELS = [
-  { value: 0, label: '下 Low', title: 'World Z = -65.0' },
-  { value: 1, label: '中 Mid', title: 'World Z = -105.0' },
-  { value: 2, label: '上 High', title: 'World Z = -145.0' },
-  { value: 3, label: '天 Sky', title: 'World Z = -165.0' },
-] as const;
+function getTrackSkipOptions(locale: StudioLocale): ReadonlyArray<{ value: TrackSkipMode; label: string }> {
+  return [
+    { value: 'OFF', label: t(locale, 'trackSkipOff') },
+    { value: 'BORDER', label: t(locale, 'trackSkipBorder') },
+    { value: 'S', label: t(locale, 'trackSkipS') },
+    { value: 'S+', label: t(locale, 'trackSkipSPlus') },
+    { value: 'SS', label: t(locale, 'trackSkipSS') },
+    { value: 'SS+', label: t(locale, 'trackSkipSSPlus') },
+    { value: 'SSS', label: t(locale, 'trackSkipSSS') },
+    { value: 'SSS+', label: t(locale, 'trackSkipSSSPlus') },
+    { value: 'FC', label: t(locale, 'trackSkipFC') },
+    { value: 'AJ', label: t(locale, 'trackSkipAJ') },
+    { value: 'AJC', label: t(locale, 'trackSkipAJC') },
+  ];
+}
 
-const TRACK_SKIP_OPTIONS: ReadonlyArray<{ value: TrackSkipMode; label: string }> = [
-  { value: 'OFF', label: 'OFF' },
-  { value: 'BORDER', label: 'Clear Border (70%)' },
-  { value: 'S', label: 'Rank S (975,000)' },
-  { value: 'S+', label: 'Rank S+ (990,000)' },
-  { value: 'SS', label: 'Rank SS (1,000,000)' },
-  { value: 'SS+', label: 'Rank SS+ (1,005,000)' },
-  { value: 'SSS', label: 'Rank SSS (1,007,500)' },
-  { value: 'SSS+', label: 'Rank SSS+ (1,009,000)' },
-  { value: 'FC', label: 'Full Combo (FC)' },
-  { value: 'AJ', label: 'All Justice (AJ)' },
-  { value: 'AJC', label: 'All Justice Critical (AJC)' },
-];
+function getJudgePresetOptions(locale: StudioLocale): ReadonlyArray<{ value: JudgePresetName; label: string }> {
+  return [
+    { value: 'normal', label: t(locale, 'presetNormal') },
+    { value: 'lv1', label: t(locale, 'presetLv1') },
+    { value: 'lv2', label: t(locale, 'presetLv2') },
+    { value: 'lv3', label: t(locale, 'presetLv3') },
+    { value: 'air', label: t(locale, 'presetAir') },
+    { value: 'lv2air', label: t(locale, 'presetLv2Air') },
+  ];
+}
 
-const JUDGE_PRESET_OPTIONS: ReadonlyArray<{ value: JudgePresetName; label: string }> = [
-  { value: 'normal', label: 'Normal (Arcade Standard)' },
-  { value: 'lv1', label: 'Lv.1 (Strict Tap 1.5f)' },
-  { value: 'lv2', label: 'Lv.2 (Strict Tap 1.0f)' },
-  { value: 'lv3', label: 'Lv.3 (Ultra Tap 0.5f)' },
-  { value: 'air', label: 'Air (Strict Air)' },
-  { value: 'lv2air', label: 'Lv.2 + Strict Air' },
-];
+function getOfficialStageSelectOptions(locale: StudioLocale): ReadonlyArray<{ value: string; label: string }> {
+  return [
+    { value: 'auto', label: t(locale, 'stageAutoOption') },
+    ...OFFICIAL_STAGE_OPTIONS.map((st) => ({
+      value: st.id,
+      label: `${st.id} · ${st.name}`,
+    })),
+  ];
+}
 
-const FIELD_INFO_OPTIONS: ReadonlyArray<{ value: FieldInfoMode; label: string }> = [
-  { value: 'OFF', label: 'OFF' },
-  { value: 'COMBO', label: 'Combo' },
-  { value: 'SCORE', label: 'Score (+)' },
-  { value: 'SCORE_MINUS', label: 'Score Minus (-)' },
-  { value: 'BORDER_S', label: 'Border S (975k)' },
-  { value: 'BORDER_S_PLUS', label: 'Border S+ (990k)' },
-  { value: 'BORDER_SS', label: 'Border SS (1,000k)' },
-  { value: 'BORDER_SS_PLUS', label: 'Border SS+ (1,005k)' },
-  { value: 'BORDER_SSS', label: 'Border SSS (1,007.5k)' },
-  { value: 'BORDER_SSS_PLUS', label: 'Border SSS+ (1,009k)' },
-  { value: 'FAST_LATE', label: 'FAST / LATE Count' },
-];
+function getFieldWallSkinOptions(locale: StudioLocale): ReadonlyArray<{ value: FieldWallId; label: string }> {
+  return [
+    { value: '0001', label: t(locale, 'fieldWallSkin0001') },
+    { value: '0002', label: t(locale, 'fieldWallSkin0002') },
+    { value: '0003', label: t(locale, 'fieldWallSkin0003') },
+  ];
+}
 
-const JUDGE_APPEND_SE_OPTIONS: ReadonlyArray<{ value: JudgeAppendSeMode; label: string }> = [
-  { value: 'OFF', label: 'OFF' },
-  { value: 'MISS', label: 'MISS Only' },
-  { value: 'ATTACK', label: 'ATTACK & Below' },
-  { value: 'JUSTICE', label: 'JUSTICE & Below' },
-  { value: 'ALL', label: 'All Non-JHV' },
-];
+function getHudFrameThemeOptions(
+  locale: StudioLocale,
+): ReadonlyArray<{ value: ArcadeHudFrameTheme; label: string }> {
+  return [
+    { value: 'mate', label: t(locale, 'hudThemeMate') },
+    { value: 'verse', label: t(locale, 'hudThemeVerse') },
+    { value: 'sun', label: t(locale, 'hudThemeSun') },
+  ];
+}
 
-const JUDGE_TIER_OPTIONS: ReadonlyArray<{ value: JudgeTierDetail; label: string }> = [
-  { value: 'ALL', label: 'All' },
-  { value: 'JUDGE', label: 'Judge' },
-  { value: 'FASTLATE', label: 'F/L' },
-  { value: 'OFF', label: 'OFF' },
-];
+function getFieldInfoOptions(locale: StudioLocale): ReadonlyArray<{ value: FieldInfoMode; label: string }> {
+  return [
+    { value: 'OFF', label: t(locale, 'fieldInfoOff') },
+    { value: 'COMBO', label: t(locale, 'fieldInfoCombo') },
+    { value: 'SCORE', label: t(locale, 'fieldInfoScore') },
+    { value: 'SCORE_MINUS', label: t(locale, 'fieldInfoScoreMinus') },
+    { value: 'BORDER_S', label: t(locale, 'fieldInfoBorderS') },
+    { value: 'BORDER_S_PLUS', label: t(locale, 'fieldInfoBorderSPlus') },
+    { value: 'BORDER_SS', label: t(locale, 'fieldInfoBorderSS') },
+    { value: 'BORDER_SS_PLUS', label: t(locale, 'fieldInfoBorderSSPlus') },
+    { value: 'BORDER_SSS', label: t(locale, 'fieldInfoBorderSSS') },
+    { value: 'BORDER_SSS_PLUS', label: t(locale, 'fieldInfoBorderSSSPlus') },
+    { value: 'FAST_LATE', label: t(locale, 'fieldInfoFastLate') },
+  ];
+}
+
+function getJudgeAppendSeOptions(
+  locale: StudioLocale,
+): ReadonlyArray<{ value: JudgeAppendSeMode; label: string }> {
+  return [
+    { value: 'OFF', label: t(locale, 'appendSeOff') },
+    { value: 'MISS', label: t(locale, 'appendSeMiss') },
+    { value: 'ATTACK', label: t(locale, 'appendSeAttack') },
+    { value: 'JUSTICE', label: t(locale, 'appendSeJustice') },
+    { value: 'ALL', label: t(locale, 'appendSeAll') },
+  ];
+}
+
+function getJudgeTierOptions(
+  locale: StudioLocale,
+): ReadonlyArray<{ value: JudgeTierDetail; label: string }> {
+  return [
+    { value: 'ALL', label: t(locale, 'judgeTierAll') },
+    { value: 'JUDGE', label: t(locale, 'judgeTierJudge') },
+    { value: 'FASTLATE', label: t(locale, 'judgeTierFastLate') },
+    { value: 'OFF', label: t(locale, 'judgeTierOff') },
+  ];
+}
 
 export class OptionsPanel {
   readonly element: HTMLDivElement;
 
+  private locale: StudioLocale;
+
+  // Section headings
+  private readonly scrollSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly timingSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly fieldSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly hudSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly audioSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+
   private readonly speedSlider: SliderControl;
+  private readonly speedQuickLbl: HTMLSpanElement;
   private readonly speedSonicBtn: HTMLButtonElement;
   private readonly mirrorSwitch: SwitchControl;
   private readonly trackSkipSelect: SelectControl<TrackSkipMode>;
@@ -121,19 +187,32 @@ export class OptionsPanel {
   private readonly offsetASlider: SliderControl;
   private readonly offsetBSlider: SliderControl;
   private readonly presetSelect: SelectControl<JudgePresetName>;
+  private readonly windowTableHeadRow: HTMLTableRowElement;
   private readonly windowTableBody: HTMLTableSectionElement;
+
+  // Arcade Visual Controls
+  private readonly arcadeHudSwitch: SwitchControl;
+  private readonly arcadeWingSwitch: SwitchControl;
+  private readonly hudFrameThemeSelect: SelectControl<ArcadeHudFrameTheme>;
+  private readonly officialStageSelect: SelectControl<string>;
+  private readonly fieldWallSkinSelect: SelectControl<FieldWallId>;
 
   private readonly fieldWallSlider: SliderControl;
   private readonly fieldColorSlider: SliderControl;
+  private readonly guideLbl: HTMLSpanElement;
   private readonly guideLineSeg: SegmentedControl<number>;
   private readonly thicknessSlider: SliderControl;
+  private readonly palLbl: HTMLSpanElement;
   private readonly paletteButtons: HTMLButtonElement[] = [];
 
+  private readonly jpLbl: HTMLSpanElement;
   private readonly judgePosSeg: SegmentedControl<number>;
   private readonly judgePosTag: HTMLSpanElement | null;
+  private readonly detailLbl: HTMLSpanElement;
   private readonly detailJcrSeg: SegmentedControl<JudgeTierDetail>;
   private readonly detailJusSeg: SegmentedControl<JudgeTierDetail>;
   private readonly detailAtkSeg: SegmentedControl<JudgeTierDetail>;
+  private readonly jhvNoteEl: HTMLDivElement;
   private readonly showJhvSwitch: SwitchControl;
   private readonly fieldInfoSelect: SelectControl<FieldInfoMode>;
 
@@ -141,8 +220,30 @@ export class OptionsPanel {
   private readonly masterSeSlider: SliderControl;
   private readonly guideSeSlider: SliderControl;
   private readonly tapSeSlider: SliderControl;
+  private readonly noteSeSliders: ReadonlyArray<{
+    key: NoteSeKey;
+    label: NoteSeLabel;
+    slider: SliderControl;
+  }>;
   private readonly appendSeSelect: SelectControl<JudgeAppendSeMode>;
   private readonly sePresetSelect: SelectControl<SePresetId>;
+  private readonly previewSeBtn: HTMLButtonElement;
+  private readonly resetAllBtn: HTMLButtonElement;
+
+  // Catalog-driven profile / skill / appearance controls (populated by setCatalog).
+  private catalog: StudioCatalog = EMPTY_CATALOG;
+  private profileSection: HTMLElement | null = null;
+  private profileControls: {
+    character: SelectControl<string>;
+    characterImage: SelectControl<string>;
+    skill: SelectControl<string>;
+    skillGrade: SliderControl;
+    skillDesc: HTMLDivElement;
+    avatars: Array<SelectControl<string>>;
+    nameplate: SelectControl<string>;
+    title: SelectControl<string>;
+    voice: SelectControl<string>;
+  } | null = null;
 
   constructor(
     private readonly store: StudioStore,
@@ -154,14 +255,19 @@ export class OptionsPanel {
     this.element.setAttribute('role', 'tabpanel');
 
     const s = store.getState();
+    this.locale = s.locale;
 
     // =========================================================================
     // 1. Scroll & Gameplay
     // =========================================================================
-    const scrollSec = createSection('Scroll & Gameplay', 'SPEED / MIRROR');
+    const scrollSec = createSection(
+      t(this.locale, 'optSecScrollTitle'),
+      t(this.locale, 'optSecScrollTag'),
+    );
+    this.scrollSecHead = scrollSec;
 
     this.speedSlider = createSlider({
-      label: 'Note Speed',
+      label: t(this.locale, 'optSpeedLabel'),
       min: 0,
       max: PLAY_OPTION_SPEED_TABLE.length - 1,
       step: 1,
@@ -188,9 +294,9 @@ export class OptionsPanel {
 
     const speedQuickRow = document.createElement('div');
     speedQuickRow.className = 'ctrl-row';
-    const quickLbl = document.createElement('span');
-    quickLbl.className = 'ctrl-desc';
-    quickLbl.textContent = 'Quick presets (1.00..15.00 / 16..19 / SONIC)';
+    this.speedQuickLbl = document.createElement('span');
+    this.speedQuickLbl.className = 'ctrl-desc';
+    this.speedQuickLbl.textContent = t(this.locale, 'optSpeedQuickDesc');
     const quickBtns = document.createElement('div');
     quickBtns.style.display = 'flex';
     quickBtns.style.gap = '4px';
@@ -211,21 +317,21 @@ export class OptionsPanel {
       onClick: () => this.store.setPlayOptions({ speed: 'SONIC' }),
     });
     quickBtns.appendChild(this.speedSonicBtn);
-    speedQuickRow.appendChild(quickLbl);
+    speedQuickRow.appendChild(this.speedQuickLbl);
     speedQuickRow.appendChild(quickBtns);
 
     this.mirrorSwitch = createSwitch({
-      label: 'Mirror Field',
-      description: 'Lossless horizontal involution (16 - lane - width)',
+      label: t(this.locale, 'optMirrorLabel'),
+      description: t(this.locale, 'optMirrorDesc'),
       checked: s.playOptions.mirror,
       testId: 'opt-mirror',
       onChange: (mirror) => this.store.setPlayOptions({ mirror }),
     });
 
     this.trackSkipSelect = createSelect<TrackSkipMode>({
-      label: 'Track Skip',
-      description: 'Triggers when ceiling score cannot reach target',
-      options: TRACK_SKIP_OPTIONS,
+      label: t(this.locale, 'optTrackSkipLabel'),
+      description: t(this.locale, 'optTrackSkipDesc'),
+      options: getTrackSkipOptions(this.locale),
       value: s.playOptions.trackSkip,
       testId: 'opt-track-skip',
       onChange: (trackSkip) => this.store.setPlayOptions({ trackSkip }),
@@ -240,10 +346,14 @@ export class OptionsPanel {
     // =========================================================================
     // 2. Timing Offsets & Judge Windows
     // =========================================================================
-    const timingSec = createSection('Timing & Judge Preset', 'FRAMES / MS');
+    const timingSec = createSection(
+      t(this.locale, 'optSecTimingTitle'),
+      t(this.locale, 'optSecTimingTag'),
+    );
+    this.timingSecHead = timingSec;
 
     this.offsetASlider = createSlider({
-      label: 'Offset A (Visual)',
+      label: t(this.locale, 'optOffsetALabel'),
       min: -2.0,
       max: 2.0,
       step: 0.1,
@@ -256,7 +366,7 @@ export class OptionsPanel {
     });
 
     this.offsetBSlider = createSlider({
-      label: 'Offset B (Judgement)',
+      label: t(this.locale, 'optOffsetBLabel'),
       min: -2.0,
       max: 2.0,
       step: 0.1,
@@ -269,8 +379,8 @@ export class OptionsPanel {
     });
 
     this.presetSelect = createSelect<JudgePresetName>({
-      label: 'Judge Preset',
-      options: JUDGE_PRESET_OPTIONS,
+      label: t(this.locale, 'optJudgePresetLabel'),
+      options: getJudgePresetOptions(this.locale),
       value: s.playOptions.judgePreset,
       testId: 'opt-judge-preset',
       onChange: (judgePreset) => this.store.setPlayOptions({ judgePreset }),
@@ -278,8 +388,10 @@ export class OptionsPanel {
 
     const table = document.createElement('table');
     table.className = 'window-table';
-    table.innerHTML =
-      '<thead><tr><th>Grade</th><th>Tap Hard</th><th>Tap Easy</th><th>Air Up</th></tr></thead>';
+    const thead = document.createElement('thead');
+    this.windowTableHeadRow = document.createElement('tr');
+    thead.appendChild(this.windowTableHeadRow);
+    table.appendChild(thead);
     this.windowTableBody = document.createElement('tbody');
     table.appendChild(this.windowTableBody);
 
@@ -290,19 +402,58 @@ export class OptionsPanel {
     this.element.appendChild(timingSec.section);
 
     // =========================================================================
-    // 3. Field Geometry & Stage Palette
+    // 3. Field & Stage Visuals (Arcade HUD, Official Stages, Field Wall Skin)
     // =========================================================================
-    const fieldSec = createSection('Field & Stage Visuals', 'WORLD Z');
+    const fieldSec = createSection(
+      t(this.locale, 'optSecFieldTitle'),
+      t(this.locale, 'optSecFieldTag'),
+    );
+    this.fieldSecHead = fieldSec;
+
+    this.arcadeHudSwitch = createSwitch({
+      label: t(this.locale, 'optArcadeHudLabel'),
+      description: t(this.locale, 'optArcadeHudDesc'),
+      checked: s.arcadeHudVisible,
+      testId: 'opt-arcade-hud',
+      onChange: (v) => this.store.setArcadeHudVisible(v),
+    });
+
+    this.arcadeWingSwitch = createSwitch({
+      label: t(this.locale, 'optArcadeWingLabel'),
+      description: t(this.locale, 'optArcadeWingDesc'),
+      checked: s.arcadeHudWingVisible,
+      testId: 'opt-arcade-wing',
+      onChange: (v) => this.store.setArcadeHudWingVisible(v),
+    });
+
+    this.hudFrameThemeSelect = createSelect<ArcadeHudFrameTheme>({
+      label: t(this.locale, 'optHudFrameThemeLabel'),
+      description: t(this.locale, 'optHudFrameThemeDesc'),
+      options: getHudFrameThemeOptions(this.locale),
+      value: s.hudFrameTheme,
+      testId: 'opt-hud-frame-theme',
+      onChange: (theme) => this.store.setHudFrameTheme(theme),
+    });
+
+    this.officialStageSelect = createSelect<string>({
+      label: t(this.locale, 'optOfficialStageLabel'),
+      description: t(this.locale, 'optOfficialStageDesc'),
+      options: this.getStageOptions(),
+      value: s.stageIdOverride,
+      testId: 'opt-official-stage',
+      onChange: (stageId) => this.store.setStageIdOverride(stageId),
+    });
 
     this.fieldWallSlider = createSlider({
-      label: 'Field Wall (Lane Cover)',
+      label: t(this.locale, 'optFieldWallLabel'),
       min: 0,
       max: 16,
       step: 1,
       value: s.playOptions.fieldWallLevel,
       defaultValue: 0,
       testId: 'opt-field-wall',
-      formatValue: (v) => (Math.round(v) === 0 ? 'OFF (0)' : `Lv.${Math.round(v)}`),
+      formatValue: (v) =>
+        Math.round(v) === 0 ? t(this.locale, 'optFieldWallOff') : `Lv.${Math.round(v)}`,
       formatSub: (v) => {
         const z = FIELD_WALL_Z_TABLE[Math.round(v)] ?? FIELD_WALL_Z_TABLE[0];
         return `Z = ${z.toFixed(1)}`;
@@ -310,8 +461,17 @@ export class OptionsPanel {
       onChange: (fieldWallLevel) => this.store.setPlayOptions({ fieldWallLevel }),
     });
 
+    this.fieldWallSkinSelect = createSelect<FieldWallId>({
+      label: t(this.locale, 'optFieldWallSkinLabel'),
+      description: t(this.locale, 'optFieldWallSkinDesc'),
+      options: getFieldWallSkinOptions(this.locale),
+      value: s.fieldWallTheme,
+      testId: 'opt-field-wall-skin',
+      onChange: (wallId) => this.store.setFieldWallTheme(wallId),
+    });
+
     this.fieldColorSlider = createSlider({
-      label: 'Field Color (Deck Brightness)',
+      label: t(this.locale, 'optFieldColorLabel'),
       min: -5,
       max: 0,
       step: 1,
@@ -321,22 +481,22 @@ export class OptionsPanel {
       formatValue: (v) => `${Math.round(v)}`,
       formatSub: (v) => {
         const tint = FIELD_COLOR_TINTS[Math.round(v)] ?? 1.0;
-        return `${Math.round(tint * 100)}% tint`;
+        return `${Math.round(tint * 100)}% ${t(this.locale, 'optFieldColorTintSuffix')}`;
       },
       onChange: (fieldColorLevel) => this.store.setPlayOptions({ fieldColorLevel }),
     });
 
     const guideRow = document.createElement('div');
     guideRow.className = 'ctrl-row';
-    const guideLbl = document.createElement('span');
-    guideLbl.className = 'ctrl-label';
-    guideLbl.textContent = 'Guide Line';
+    this.guideLbl = document.createElement('span');
+    this.guideLbl.className = 'ctrl-label';
+    this.guideLbl.textContent = t(this.locale, 'optGuideLineLabel');
     this.guideLineSeg = createSegmented<number>({
-      ariaLabel: 'Guide line division',
+      ariaLabel: t(this.locale, 'optGuideLineAria'),
       value: s.playOptions.guideLineDivision,
       testId: 'opt-guide-line',
       options: [
-        { value: 0, label: 'OFF', tone: 'accent' },
+        { value: 0, label: t(this.locale, 'optGuideLineOff'), tone: 'accent' },
         { value: 2, label: '2', tone: 'accent' },
         { value: 4, label: '4', tone: 'accent' },
         { value: 8, label: '8', tone: 'accent' },
@@ -344,11 +504,11 @@ export class OptionsPanel {
       ],
       onChange: (guideLineDivision) => this.store.setPlayOptions({ guideLineDivision }),
     });
-    guideRow.appendChild(guideLbl);
+    guideRow.appendChild(this.guideLbl);
     guideRow.appendChild(this.guideLineSeg.element);
 
     this.thicknessSlider = createSlider({
-      label: 'Note Thickness',
+      label: t(this.locale, 'optNoteThicknessLabel'),
       min: -10,
       max: 10,
       step: 1,
@@ -360,9 +520,9 @@ export class OptionsPanel {
       onChange: (step) => this.store.setNoteThicknessStep(step),
     });
 
-    const palLbl = document.createElement('span');
-    palLbl.className = 'ctrl-label';
-    palLbl.textContent = 'Stage Palette (10 Themes)';
+    this.palLbl = document.createElement('span');
+    this.palLbl.className = 'ctrl-label';
+    this.palLbl.textContent = t(this.locale, 'optStagePaletteLabel');
     const palGrid = document.createElement('div');
     palGrid.className = 'palette-grid';
     palGrid.dataset.testid = 'opt-stage-palette';
@@ -389,46 +549,53 @@ export class OptionsPanel {
       palGrid.appendChild(btn);
     }
 
+    fieldSec.section.appendChild(this.arcadeHudSwitch.element);
+    fieldSec.section.appendChild(this.arcadeWingSwitch.element);
+    fieldSec.section.appendChild(this.hudFrameThemeSelect.element);
+    fieldSec.section.appendChild(this.officialStageSelect.element);
     fieldSec.section.appendChild(this.fieldWallSlider.element);
+    fieldSec.section.appendChild(this.fieldWallSkinSelect.element);
     fieldSec.section.appendChild(this.fieldColorSlider.element);
     fieldSec.section.appendChild(guideRow);
     fieldSec.section.appendChild(this.thicknessSlider.element);
-    fieldSec.section.appendChild(palLbl);
+    fieldSec.section.appendChild(this.palLbl);
     fieldSec.section.appendChild(palGrid);
     this.element.appendChild(fieldSec.section);
 
     // =========================================================================
     // 4. Judge Position, Judge Detail & Layer 14 Field Info
     // =========================================================================
-    const hudSec = createSection('Judgement & Layer 14 Field Info', 'Z = -105');
+    const hudSec = createSection(t(this.locale, 'optSecHudTitle'), 'Z = -105');
+    this.hudSecHead = hudSec;
     this.judgePosTag = hudSec.tagEl;
 
     const jpRow = document.createElement('div');
     jpRow.className = 'ctrl-row';
-    const jpLbl = document.createElement('span');
-    jpLbl.className = 'ctrl-label';
-    jpLbl.textContent = 'Judge Pos';
+    this.jpLbl = document.createElement('span');
+    this.jpLbl.className = 'ctrl-label';
+    this.jpLbl.textContent = t(this.locale, 'optJudgePosLabel');
     this.judgePosSeg = createSegmented<number>({
-      ariaLabel: 'Judge position',
+      ariaLabel: t(this.locale, 'optJudgePosAria'),
       value: s.playOptions.judgePosIndex,
       testId: 'opt-judge-pos',
-      options: JUDGE_POS_LABELS.map((p) => ({
-        value: p.value,
-        label: p.label,
-        title: p.title,
-        tone: 'accent',
-      })),
+      options: [
+        { value: 0, label: t(this.locale, 'judgePos0'), title: 'World Z = -65.0', tone: 'accent' },
+        { value: 1, label: t(this.locale, 'judgePos1'), title: 'World Z = -105.0', tone: 'accent' },
+        { value: 2, label: t(this.locale, 'judgePos2'), title: 'World Z = -145.0', tone: 'accent' },
+        { value: 3, label: t(this.locale, 'judgePos3'), title: 'World Z = -165.0', tone: 'accent' },
+      ],
       onChange: (judgePosIndex) => this.store.setPlayOptions({ judgePosIndex }),
     });
-    jpRow.appendChild(jpLbl);
+    jpRow.appendChild(this.jpLbl);
     jpRow.appendChild(this.judgePosSeg.element);
 
-    const detailLbl = document.createElement('span');
-    detailLbl.className = 'ctrl-label';
-    detailLbl.textContent = 'Judge Detail Matrix (JCR / JUS / ATK)';
+    this.detailLbl = document.createElement('span');
+    this.detailLbl.className = 'ctrl-label';
+    this.detailLbl.textContent = t(this.locale, 'optJudgeDetailLabel');
 
     const detailGrid = document.createElement('div');
     detailGrid.className = 'judge-detail-grid';
+    const tierOpts = getJudgeTierOptions(this.locale);
 
     const jcrLbl = document.createElement('span');
     jcrLbl.className = 'judge-detail-row-label';
@@ -437,7 +604,7 @@ export class OptionsPanel {
       ariaLabel: 'JCR judge detail',
       value: s.judgeDetail.jcr,
       testId: 'opt-judge-detail-jcr',
-      options: JUDGE_TIER_OPTIONS.map((o) => ({ ...o, tone: 'accent' })),
+      options: tierOpts.map((o) => ({ ...o, tone: 'accent' })),
       onChange: (jcr) => this.store.setJudgeDetail({ jcr }),
     });
 
@@ -448,7 +615,7 @@ export class OptionsPanel {
       ariaLabel: 'JUSTICE judge detail',
       value: s.judgeDetail.jus,
       testId: 'opt-judge-detail-jus',
-      options: JUDGE_TIER_OPTIONS.map((o) => ({ ...o, tone: 'accent' })),
+      options: tierOpts.map((o) => ({ ...o, tone: 'accent' })),
       onChange: (jus) => this.store.setJudgeDetail({ jus }),
     });
 
@@ -459,7 +626,7 @@ export class OptionsPanel {
       ariaLabel: 'ATTACK judge detail',
       value: s.judgeDetail.atk,
       testId: 'opt-judge-detail-atk',
-      options: JUDGE_TIER_OPTIONS.map((o) => ({ ...o, tone: 'accent' })),
+      options: tierOpts.map((o) => ({ ...o, tone: 'accent' })),
       onChange: (atk) => this.store.setJudgeDetail({ atk }),
     });
 
@@ -470,32 +637,30 @@ export class OptionsPanel {
     detailGrid.appendChild(atkLbl);
     detailGrid.appendChild(this.detailAtkSeg.element);
 
-    const jhvNote = document.createElement('div');
-    jhvNote.className = 'callout-note';
-    jhvNote.innerHTML =
-      '<strong>JHV (±1.0f) Rule:</strong> Justice Heaven unconditionally suppresses FAST/LATE indicators, matching cabinet SDHD behavior.';
+    this.jhvNoteEl = document.createElement('div');
+    this.jhvNoteEl.className = 'callout-note';
 
     this.showJhvSwitch = createSwitch({
-      label: 'Distinguish Justice Heaven (JHV)',
-      description: 'Highlight ±1.0f JHV separately from ±2.0f JCR',
+      label: t(this.locale, 'optShowJhvLabel'),
+      description: t(this.locale, 'optShowJhvDesc'),
       checked: s.playOptions.showJusticeHeaven,
       testId: 'opt-show-jhv',
       onChange: (showJusticeHeaven) => this.store.setPlayOptions({ showJusticeHeaven }),
     });
 
     this.fieldInfoSelect = createSelect<FieldInfoMode>({
-      label: 'Field Info (Layer 14)',
-      description: 'On-track center watermark display',
-      options: FIELD_INFO_OPTIONS,
+      label: t(this.locale, 'optFieldInfoLabel'),
+      description: t(this.locale, 'optFieldInfoDesc'),
+      options: getFieldInfoOptions(this.locale),
       value: s.fieldInfoMode,
       testId: 'opt-field-info',
       onChange: (mode) => this.store.setFieldInfoMode(mode),
     });
 
     hudSec.section.appendChild(jpRow);
-    hudSec.section.appendChild(detailLbl);
+    hudSec.section.appendChild(this.detailLbl);
     hudSec.section.appendChild(detailGrid);
-    hudSec.section.appendChild(jhvNote);
+    hudSec.section.appendChild(this.jhvNoteEl);
     hudSec.section.appendChild(this.showJhvSwitch.element);
     hudSec.section.appendChild(this.fieldInfoSelect.element);
     this.element.appendChild(hudSec.section);
@@ -503,10 +668,14 @@ export class OptionsPanel {
     // =========================================================================
     // 5. Audio & SE Synthesizer
     // =========================================================================
-    const audioSec = createSection('Audio & SE Synthesis', 'PRESETS A–J');
+    const audioSec = createSection(
+      t(this.locale, 'optSecAudioTitle'),
+      t(this.locale, 'optSecAudioTag'),
+    );
+    this.audioSecHead = audioSec;
 
     this.bgmVolSlider = createSlider({
-      label: 'BGM Volume',
+      label: t(this.locale, 'optBgmVolLabel'),
       min: 0,
       max: 100,
       step: 5,
@@ -518,19 +687,19 @@ export class OptionsPanel {
     });
 
     this.masterSeSlider = createSlider({
-      label: 'Master SE Volume',
+      label: t(this.locale, 'optMasterSeLabel'),
       min: 0,
       max: 100,
       step: 5,
       value: Math.round(s.masterSeVolume * 100),
-      defaultValue: 90,
+      defaultValue: 85,
       testId: 'opt-se-master',
       formatValue: (v) => `${Math.round(v)}%`,
       onChange: (v) => this.store.setMasterSeVolume(v / 100),
     });
 
     this.guideSeSlider = createSlider({
-      label: 'Guide / Answer SE',
+      label: t(this.locale, 'optGuideSeLabel'),
       min: 0,
       max: 10,
       step: 1,
@@ -538,12 +707,13 @@ export class OptionsPanel {
       defaultValue: DEFAULT_PLAY_OPTIONS.guideSeVolume,
       testId: 'opt-guide-se',
       formatValue: (v) => `${Math.round(v)}`,
-      formatSub: (v) => `${Math.round((SE_VOLUME_CURVE[Math.round(v)] ?? 0) * 100)}% gain`,
+      formatSub: (v) =>
+        `${Math.round((SE_VOLUME_GAIN[Math.round(v)] ?? 0) * 100)}% ${t(this.locale, 'optGainSuffix')}`,
       onChange: (guideSeVolume) => this.store.setPlayOptions({ guideSeVolume }),
     });
 
     this.tapSeSlider = createSlider({
-      label: 'Tap / Hit SE',
+      label: t(this.locale, 'optTapSeLabel'),
       min: 0,
       max: 10,
       step: 1,
@@ -551,13 +721,32 @@ export class OptionsPanel {
       defaultValue: DEFAULT_PLAY_OPTIONS.tapSeVolume,
       testId: 'opt-tap-se',
       formatValue: (v) => `${Math.round(v)}`,
-      formatSub: (v) => `${Math.round((SE_VOLUME_CURVE[Math.round(v)] ?? 0) * 100)}% gain`,
+      formatSub: (v) =>
+        `${Math.round((SE_VOLUME_GAIN[Math.round(v)] ?? 0) * 100)}% ${t(this.locale, 'optGainSuffix')}`,
       onChange: (tapSeVolume) => this.store.setPlayOptions({ tapSeVolume }),
     });
 
+    this.noteSeSliders = NOTE_SE_OPTIONS.map(({ key, label, testId }) => ({
+      key,
+      label,
+      slider: createSlider({
+        label: t(this.locale, label),
+        min: 0,
+        max: 10,
+        step: 1,
+        value: s.playOptions[key],
+        defaultValue: DEFAULT_PLAY_OPTIONS[key],
+        testId,
+        formatValue: (v) => `${Math.round(v)}`,
+        formatSub: (v) =>
+          `${Math.round((SE_VOLUME_GAIN[Math.round(v)] ?? 0) * 100)}% ${t(this.locale, 'optGainSuffix')}`,
+        onChange: (step) => this.store.setPlayOptions({ [key]: step }),
+      }),
+    }));
+
     this.appendSeSelect = createSelect<JudgeAppendSeMode>({
-      label: 'Judge Append SE',
-      options: JUDGE_APPEND_SE_OPTIONS,
+      label: t(this.locale, 'optAppendSeLabel'),
+      options: getJudgeAppendSeOptions(this.locale),
       value: s.playOptions.judgeAppendSe,
       testId: 'opt-append-se',
       onChange: (judgeAppendSe) => this.store.setPlayOptions({ judgeAppendSe }),
@@ -566,7 +755,7 @@ export class OptionsPanel {
     const presetRow = document.createElement('div');
     presetRow.className = 'ctrl-row';
     this.sePresetSelect = createSelect<SePresetId>({
-      label: 'SE Synth Preset',
+      label: t(this.locale, 'optSePresetLabel'),
       options: SE_PRESETS.map((p) => ({ value: p.id, label: `${p.id} · ${p.name}` })),
       value: s.sePreset,
       testId: 'opt-se-preset',
@@ -575,40 +764,138 @@ export class OptionsPanel {
         this.callbacks.onPreviewSe(preset);
       },
     });
-    const previewBtn = createButton({
-      label: 'Test',
+    this.previewSeBtn = createButton({
+      label: t(this.locale, 'optSeTestBtn'),
       variant: 'ghost',
       onClick: () => this.callbacks.onPreviewSe(this.store.getState().sePreset),
     });
-    this.sePresetSelect.element.appendChild(previewBtn);
+    this.sePresetSelect.element.appendChild(this.previewSeBtn);
     presetRow.appendChild(this.sePresetSelect.element);
     this.sePresetSelect.element.style.width = '100%';
 
     const resetRow = document.createElement('div');
     resetRow.style.display = 'flex';
     resetRow.style.justifyContent = 'flex-end';
-    resetRow.appendChild(
-      createButton({
-        label: 'Reset All Options to Defaults',
-        variant: 'ghost',
-        testId: 'opt-reset-all',
-        onClick: () => this.store.resetPlayOptions(),
-      }),
-    );
+    this.resetAllBtn = createButton({
+      label: t(this.locale, 'optResetAllBtn'),
+      variant: 'ghost',
+      testId: 'opt-reset-all',
+      onClick: () => this.store.resetPlayOptions(),
+    });
+    resetRow.appendChild(this.resetAllBtn);
 
     audioSec.section.appendChild(this.bgmVolSlider.element);
     audioSec.section.appendChild(this.masterSeSlider.element);
     audioSec.section.appendChild(this.guideSeSlider.element);
     audioSec.section.appendChild(this.tapSeSlider.element);
+    for (const { slider } of this.noteSeSliders) audioSec.section.appendChild(slider.element);
     audioSec.section.appendChild(this.appendSeSelect.element);
     audioSec.section.appendChild(presetRow);
     this.element.appendChild(audioSec.section);
     this.element.appendChild(resetRow);
 
+    this.applyLocale();
     this.syncState(s);
   }
 
+  private applyLocale(): void {
+    const loc = this.locale;
+    const resetTitle = t(loc, 'sliderResetTitle');
+
+    this.scrollSecHead.titleEl.textContent = t(loc, 'optSecScrollTitle');
+    if (this.scrollSecHead.tagEl) this.scrollSecHead.tagEl.textContent = t(loc, 'optSecScrollTag');
+    this.speedSlider.setLabel(t(loc, 'optSpeedLabel'), resetTitle);
+    this.speedQuickLbl.textContent = t(loc, 'optSpeedQuickDesc');
+    this.mirrorSwitch.setCopy(t(loc, 'optMirrorLabel'), t(loc, 'optMirrorDesc'));
+    this.trackSkipSelect.setCopy(t(loc, 'optTrackSkipLabel'), t(loc, 'optTrackSkipDesc'));
+    this.trackSkipSelect.setOptions(getTrackSkipOptions(loc));
+
+    this.timingSecHead.titleEl.textContent = t(loc, 'optSecTimingTitle');
+    if (this.timingSecHead.tagEl) this.timingSecHead.tagEl.textContent = t(loc, 'optSecTimingTag');
+    this.offsetASlider.setLabel(t(loc, 'optOffsetALabel'), resetTitle);
+    this.offsetBSlider.setLabel(t(loc, 'optOffsetBLabel'), resetTitle);
+    this.presetSelect.setCopy(t(loc, 'optJudgePresetLabel'));
+    this.presetSelect.setOptions(getJudgePresetOptions(loc));
+    this.windowTableHeadRow.innerHTML = `<th>${t(loc, 'winColGrade')}</th><th>${t(loc, 'winColTapHard')}</th><th>${t(loc, 'winColTapEasy')}</th><th>${t(loc, 'winColAirUp')}</th>`;
+
+    this.fieldSecHead.titleEl.textContent = t(loc, 'optSecFieldTitle');
+    if (this.fieldSecHead.tagEl) this.fieldSecHead.tagEl.textContent = t(loc, 'optSecFieldTag');
+    this.arcadeHudSwitch.setCopy(t(loc, 'optArcadeHudLabel'), t(loc, 'optArcadeHudDesc'));
+    this.arcadeWingSwitch.setCopy(t(loc, 'optArcadeWingLabel'), t(loc, 'optArcadeWingDesc'));
+    this.hudFrameThemeSelect.setCopy(
+      t(loc, 'optHudFrameThemeLabel'),
+      t(loc, 'optHudFrameThemeDesc'),
+    );
+    this.hudFrameThemeSelect.setOptions(getHudFrameThemeOptions(loc));
+    this.officialStageSelect.setCopy(
+      t(loc, 'optOfficialStageLabel'),
+      t(loc, 'optOfficialStageDesc'),
+    );
+    this.officialStageSelect.setOptions(this.getStageOptions());
+    if (this.profileControls) this.renderProfileSection();
+    this.fieldWallSlider.setLabel(t(loc, 'optFieldWallLabel'), resetTitle);
+    this.fieldWallSlider.refreshReadout();
+    this.fieldWallSkinSelect.setCopy(
+      t(loc, 'optFieldWallSkinLabel'),
+      t(loc, 'optFieldWallSkinDesc'),
+    );
+    this.fieldWallSkinSelect.setOptions(getFieldWallSkinOptions(loc));
+    this.fieldColorSlider.setLabel(t(loc, 'optFieldColorLabel'), resetTitle);
+    this.fieldColorSlider.refreshReadout();
+    this.guideLbl.textContent = t(loc, 'optGuideLineLabel');
+    this.guideLineSeg.setLabels(
+      [{ value: 0, label: t(loc, 'optGuideLineOff') }],
+      t(loc, 'optGuideLineAria'),
+    );
+    this.thicknessSlider.setLabel(t(loc, 'optNoteThicknessLabel'), resetTitle);
+    this.palLbl.textContent = t(loc, 'optStagePaletteLabel');
+
+    this.hudSecHead.titleEl.textContent = t(loc, 'optSecHudTitle');
+    this.jpLbl.textContent = t(loc, 'optJudgePosLabel');
+    this.judgePosSeg.setLabels(
+      [
+        { value: 0, label: t(loc, 'judgePos0'), title: 'World Z = -65.0' },
+        { value: 1, label: t(loc, 'judgePos1'), title: 'World Z = -105.0' },
+        { value: 2, label: t(loc, 'judgePos2'), title: 'World Z = -145.0' },
+        { value: 3, label: t(loc, 'judgePos3'), title: 'World Z = -165.0' },
+      ],
+      t(loc, 'optJudgePosAria'),
+    );
+    this.detailLbl.textContent = t(loc, 'optJudgeDetailLabel');
+    const tierOpts = getJudgeTierOptions(loc);
+    this.detailJcrSeg.setLabels(tierOpts);
+    this.detailJusSeg.setLabels(tierOpts);
+    this.detailAtkSeg.setLabels(tierOpts);
+    this.jhvNoteEl.innerHTML = `<strong>${t(loc, 'jhvRuleLead')}</strong> ${t(loc, 'jhvRuleBody')}`;
+    this.showJhvSwitch.setCopy(t(loc, 'optShowJhvLabel'), t(loc, 'optShowJhvDesc'));
+    this.fieldInfoSelect.setCopy(t(loc, 'optFieldInfoLabel'), t(loc, 'optFieldInfoDesc'));
+    this.fieldInfoSelect.setOptions(getFieldInfoOptions(loc));
+
+    this.audioSecHead.titleEl.textContent = t(loc, 'optSecAudioTitle');
+    if (this.audioSecHead.tagEl) this.audioSecHead.tagEl.textContent = t(loc, 'optSecAudioTag');
+    this.bgmVolSlider.setLabel(t(loc, 'optBgmVolLabel'), resetTitle);
+    this.masterSeSlider.setLabel(t(loc, 'optMasterSeLabel'), resetTitle);
+    this.guideSeSlider.setLabel(t(loc, 'optGuideSeLabel'), resetTitle);
+    this.guideSeSlider.refreshReadout();
+    this.tapSeSlider.setLabel(t(loc, 'optTapSeLabel'), resetTitle);
+    this.tapSeSlider.refreshReadout();
+    for (const { slider, label } of this.noteSeSliders) {
+      slider.setLabel(t(loc, label), resetTitle);
+      slider.refreshReadout();
+    }
+    this.appendSeSelect.setCopy(t(loc, 'optAppendSeLabel'));
+    this.appendSeSelect.setOptions(getJudgeAppendSeOptions(loc));
+    this.sePresetSelect.setCopy(t(loc, 'optSePresetLabel'));
+    setButtonLabel(this.previewSeBtn, t(loc, 'optSeTestBtn'));
+    setButtonLabel(this.resetAllBtn, t(loc, 'optResetAllBtn'));
+  }
+
   syncState(state: StudioState): void {
+    if (state.locale !== this.locale) {
+      this.locale = state.locale;
+      this.applyLocale();
+    }
+
     const o = state.playOptions;
     this.speedSlider.setValue(speedToTableIndex(o.speed));
     this.speedSonicBtn.dataset.active = String(o.speed === 'SONIC');
@@ -620,7 +907,12 @@ export class OptionsPanel {
     this.presetSelect.setValue(o.judgePreset);
     this.renderWindowTable(o.judgePreset);
 
+    this.arcadeHudSwitch.setChecked(state.arcadeHudVisible);
+    this.arcadeWingSwitch.setChecked(state.arcadeHudWingVisible);
+    this.hudFrameThemeSelect.setValue(state.hudFrameTheme);
+    this.officialStageSelect.setValue(state.stageIdOverride);
     this.fieldWallSlider.setValue(o.fieldWallLevel);
+    this.fieldWallSkinSelect.setValue(state.fieldWallTheme);
     this.fieldColorSlider.setValue(o.fieldColorLevel);
     this.guideLineSeg.setValue(o.guideLineDivision);
     this.thicknessSlider.setValue(state.noteThicknessStep);
@@ -644,24 +936,278 @@ export class OptionsPanel {
     this.masterSeSlider.setValue(Math.round(state.masterSeVolume * 100));
     this.guideSeSlider.setValue(o.guideSeVolume);
     this.tapSeSlider.setValue(o.tapSeVolume);
+    for (const { slider, key } of this.noteSeSliders) slider.setValue(o[key]);
     this.appendSeSelect.setValue(o.judgeAppendSe);
     this.sePresetSelect.setValue(state.sePreset);
 
     // Reference resolveSpeedValue so speed readout stays synced with exact SDHD table
     void resolveSpeedValue(o.speed);
+
+    this.syncProfileControls(state);
+  }
+
+  private getStageOptions(): ReadonlyArray<{ value: string; label: string }> {
+    const base: Array<{ value: string; label: string }> = [
+      { value: 'auto', label: t(this.locale, 'stageAutoOption') },
+    ];
+    if (this.catalog.stages.length > 0) {
+      for (const st of this.catalog.stages) {
+        base.push({ value: st.stageId, label: `${st.stageId} · ${st.name}` });
+      }
+    } else {
+      for (const st of OFFICIAL_STAGE_OPTIONS) {
+        base.push({ value: st.id, label: `${st.id} · ${st.name}` });
+      }
+    }
+    return base;
+  }
+
+  /** Populates the catalog-driven Character / Skill / Costume / Nameplate / Trophy / Voice controls. */
+  setCatalog(catalog: StudioCatalog): void {
+    this.catalog = catalog;
+    this.officialStageSelect.setOptions(this.getStageOptions());
+    this.renderProfileSection();
+    this.syncProfileControls(this.store.getState());
+  }
+
+  private categoryLabel(category: number): string {
+    const zh = ['服装 (WEAR)', '头饰 (HEAD)', '脸部 (FACE)', '皮肤 (SKIN)', '手持道具 (ITEM)', '前景 (FRONT)', '背景 (BACK)'];
+    const en = ['Costume (WEAR)', 'Head (HEAD)', 'Face (FACE)', 'Skin (SKIN)', 'Item (ITEM)', 'Front (FRONT)', 'Back (BACK)'];
+    const list = this.locale === 'en' ? en : zh;
+    return list[Math.max(0, Math.min(6, category - 1))] ?? `#${category}`;
+  }
+
+  private characterImageOptions(characterId: string): Array<{ value: string; label: string }> {
+    const ch = this.catalog.characters.find((c) => c.id === characterId);
+    const def = this.catalog.characters.find((c) => c.defaultHave);
+    const opts: Array<{ value: string; label: string }> = [
+      { value: '', label: t(this.locale, 'optProfileDefault') },
+    ];
+    if (ch) {
+      for (const img of ch.addImages) {
+        opts.push({ value: img.imageId, label: `${img.name || img.imageId} (RANK ${img.rank})` });
+      }
+    } else if (def) {
+      opts.push({ value: def.defaultImageId ?? '', label: def.name });
+    }
+    return opts;
+  }
+
+  private renderProfileSection(): void {
+    if (this.profileSection) {
+      this.profileSection.remove();
+      this.profileSection = null;
+      this.profileControls = null;
+    }
+    const loc = this.locale;
+    const s = this.store.getState();
+    const sec = createSection(t(loc, 'optSecProfileTitle'), t(loc, 'optSecProfileTag'));
+
+    const characterOptions: Array<{ value: string; label: string }> =
+      this.catalog.characters.length > 0
+        ? this.catalog.characters.map((c) => ({
+            value: c.id,
+            label: `${c.id} · ${c.name}${c.works ? ` [${c.works}]` : ''}`,
+          }))
+        : [{ value: '000000', label: '000000 · チュウニペンギン' }];
+
+    const character = createSelect<string>({
+      label: t(loc, 'optCharacterLabel'),
+      description: t(loc, 'optCharacterDesc'),
+      options: characterOptions,
+      value: s.characterId,
+      testId: 'opt-character',
+      onChange: (id) => {
+        this.store.setCharacter(id, null);
+      },
+    });
+
+    const characterImage = createSelect<string>({
+      label: t(loc, 'optCharacterImageLabel'),
+      options: this.characterImageOptions(s.characterId),
+      value: s.characterImageId ?? '',
+      testId: 'opt-character-image',
+      onChange: (imageId) => {
+        this.store.setCharacter(this.store.getState().characterId, imageId || null);
+      },
+    });
+
+    const playableSkills = this.catalog.skills.filter(
+      (sk) => sk.id === '000000' || sk.substances.length > 0,
+    );
+    const skillOptions: Array<{ value: string; label: string }> =
+      playableSkills.length > 0
+        ? playableSkills.map((sk) => ({
+            value: sk.id,
+            label: `${sk.name}${sk.category && sk.category !== 'None' ? ` [${sk.category}]` : ''}`,
+          }))
+        : [{ value: '000000', label: 'スキルなし' }];
+    const skillDef = playableSkills.find((sk) => sk.id === s.skillId);
+
+    const skill = createSelect<string>({
+      label: t(loc, 'optSkillLabel'),
+      description: t(loc, 'optSkillDesc'),
+      options: skillOptions,
+      value: s.skillId,
+      testId: 'opt-skill',
+      onChange: (id) => {
+        this.store.setSkill(id);
+        const def = this.catalog.skills.find((sk) => sk.id === id);
+        if (this.profileControls) {
+          this.profileControls.skillDesc.textContent = def?.description ?? '';
+        }
+      },
+    });
+
+    const skillGrade = createSlider({
+      label: t(loc, 'optSkillGradeLabel'),
+      min: 1,
+      max: Math.max(1, skillDef?.maxLv ?? 500),
+      step: 1,
+      value: s.skillGrade,
+      defaultValue: 1,
+      testId: 'opt-skill-grade',
+      formatValue: (v) => `GRADE ${Math.round(v)}`,
+      onChange: (v) => this.store.setSkillGrade(v),
+    });
+
+    const skillDesc = document.createElement('div');
+    skillDesc.className = 'ctrl-desc';
+    skillDesc.dataset.testid = 'opt-skill-desc';
+    skillDesc.textContent = skillDef?.description ?? '';
+
+    sec.section.appendChild(character.element);
+    sec.section.appendChild(characterImage.element);
+    sec.section.appendChild(skill.element);
+    sec.section.appendChild(skillDesc);
+    sec.section.appendChild(skillGrade.element);
+
+    const avatarControls: Array<SelectControl<string>> = [];
+    for (let category = 1; category <= 7; category++) {
+      const opts: Array<{ value: string; label: string }> = [
+        { value: '', label: t(loc, 'optProfileDefault') },
+      ];
+      for (const av of this.catalog.avatars) {
+        if (av.category !== category) continue;
+        opts.push({ value: av.id, label: `${av.name} (${av.id})` });
+      }
+      if (opts.length <= 1) continue;
+      const ctrl = createSelect<string>({
+        label: `${t(loc, 'optAvatarLabel')} · ${this.categoryLabel(category)}`,
+        options: opts,
+        value: s.avatarSelections[category] ?? '',
+        testId: `opt-avatar-${category}`,
+        onChange: (id) => this.store.setAvatarPart(category, id || null),
+      });
+      avatarControls.push(ctrl);
+      sec.section.appendChild(ctrl.element);
+    }
+
+    const nameplate = createSelect<string>({
+      label: t(loc, 'optNameplateLabel'),
+      options:
+        this.catalog.nameplates.length > 0
+          ? this.catalog.nameplates.map((n) => ({ value: n.id, label: `${n.id} · ${n.name}` }))
+          : [{ value: '00000001', label: '00000001 · ノーマル' }],
+      value: s.nameplateId,
+      testId: 'opt-nameplate',
+      onChange: (id) => this.store.setNameplateId(id),
+    });
+
+    const title = createSelect<string>({
+      label: t(loc, 'optTitleLabel'),
+      options:
+        this.catalog.trophies.length > 0
+          ? this.catalog.trophies.map((tr) => ({ value: tr.id, label: `${tr.id} · ${tr.name}` }))
+          : [{ value: '000000', label: '000000 · NEW COMER' }],
+      value: s.titleId,
+      testId: 'opt-title',
+      onChange: (id) => this.store.setTitleId(id),
+    });
+
+    const voice = createSelect<string>({
+      label: t(loc, 'optVoiceLabel'),
+      options:
+        this.catalog.voices.length > 0
+          ? this.catalog.voices.map((v) => ({ value: v.id, label: `${v.name} (${v.id})` }))
+          : [{ value: '0001', label: 'チュウニペンギン (0001)' }],
+      value: s.systemVoiceId,
+      testId: 'opt-system-voice',
+      onChange: (id) => this.store.setSystemVoiceId(id),
+    });
+
+    sec.section.appendChild(nameplate.element);
+    sec.section.appendChild(title.element);
+    sec.section.appendChild(voice.element);
+
+    this.element.appendChild(sec.section);
+    this.profileSection = sec.section;
+    this.profileControls = {
+      character,
+      characterImage,
+      skill,
+      skillGrade,
+      skillDesc,
+      avatars: avatarControls,
+      nameplate,
+      title,
+      voice,
+    };
+  }
+
+  private syncProfileControls(state: StudioState): void {
+    const pc = this.profileControls;
+    if (!pc) return;
+    const prevChar = pc.character.selectEl.value;
+    pc.character.setValue(state.characterId);
+    if (prevChar !== state.characterId || pc.characterImage.selectEl.options.length === 0) {
+      pc.characterImage.setOptions(this.characterImageOptions(state.characterId));
+    }
+    pc.characterImage.setValue(state.characterImageId ?? '');
+    pc.skill.setValue(state.skillId);
+    pc.skillGrade.setValue(state.skillGrade);
+    let ai = 0;
+    for (let category = 1; category <= 7; category++) {
+      if (this.catalog.avatars.some((a) => a.category === category)) {
+        const ctrl = pc.avatars[ai++];
+        if (ctrl) ctrl.setValue(state.avatarSelections[category] ?? '');
+      }
+    }
+    pc.nameplate.setValue(state.nameplateId);
+    pc.title.setValue(state.titleId);
+    pc.voice.setValue(state.systemVoiceId);
   }
 
   private renderWindowTable(presetName: JudgePresetName): void {
     const p = JUDGE_TIMING_PRESETS[presetName];
     const fmt = (f: number) => `±${f.toFixed(1)}f (${(f * MS_PER_FRAME).toFixed(0)}ms)`;
-    const fmtAsym = (fast: number, late: number) =>
-      `${fast.toFixed(0)}/+${late.toFixed(0)}f`;
+    const fmtAsym = (fast: number, late: number) => `${fast.toFixed(0)}/+${late.toFixed(0)}f`;
 
     const rows: ReadonlyArray<[string, string, string, string]> = [
-      ['JHV', fmt(p.TAP.HARD.LATE_JHV), fmt(p.TAP.EASY.LATE_JHV), fmtAsym(p.AIR.TAPUP.FAST_JHV, p.AIR.TAPUP.LATE_JHV)],
-      ['JCR', fmt(p.TAP.HARD.LATE_JCR), fmt(p.TAP.EASY.LATE_JCR), fmtAsym(p.AIR.TAPUP.FAST_JCR, p.AIR.TAPUP.LATE_JCR)],
-      ['JUS', fmt(p.TAP.HARD.LATE_JUS), fmt(p.TAP.EASY.LATE_JUS), fmtAsym(p.AIR.TAPUP.FAST_JUS, p.AIR.TAPUP.LATE_JUS)],
-      ['ATK', fmt(p.TAP.HARD.LATE_ATK), fmt(p.TAP.EASY.LATE_ATK), fmtAsym(p.AIR.TAPUP.FAST_ATK, p.AIR.TAPUP.LATE_ATK)],
+      [
+        'JHV',
+        fmt(p.TAP.HARD.LATE_JHV),
+        fmt(p.TAP.EASY.LATE_JHV),
+        fmtAsym(p.AIR.TAPUP.FAST_JHV, p.AIR.TAPUP.LATE_JHV),
+      ],
+      [
+        'JCR',
+        fmt(p.TAP.HARD.LATE_JCR),
+        fmt(p.TAP.EASY.LATE_JCR),
+        fmtAsym(p.AIR.TAPUP.FAST_JCR, p.AIR.TAPUP.LATE_JCR),
+      ],
+      [
+        'JUS',
+        fmt(p.TAP.HARD.LATE_JUS),
+        fmt(p.TAP.EASY.LATE_JUS),
+        fmtAsym(p.AIR.TAPUP.FAST_JUS, p.AIR.TAPUP.LATE_JUS),
+      ],
+      [
+        'ATK',
+        fmt(p.TAP.HARD.LATE_ATK),
+        fmt(p.TAP.EASY.LATE_ATK),
+        fmtAsym(p.AIR.TAPUP.FAST_ATK, p.AIR.TAPUP.LATE_ATK),
+      ],
     ];
 
     this.windowTableBody.innerHTML = rows

@@ -31,6 +31,7 @@ export function createButton(props: ButtonProps): HTMLButtonElement {
   }
   if (props.label) {
     const lbl = document.createElement('span');
+    lbl.className = 'btn-label';
     lbl.textContent = props.label;
     btn.appendChild(lbl);
   }
@@ -44,6 +45,18 @@ export function createButton(props: ButtonProps): HTMLButtonElement {
   return btn;
 }
 
+export function setButtonLabel(btn: HTMLButtonElement, label: string, title?: string): void {
+  const lbl = btn.querySelector<HTMLSpanElement>('.btn-label');
+  if (lbl) {
+    lbl.textContent = label;
+  } else {
+    btn.textContent = label;
+  }
+  if (title !== undefined) {
+    btn.title = title;
+  }
+}
+
 export interface SegmentedOption<T extends string | number> {
   readonly value: T;
   readonly label: string;
@@ -54,6 +67,10 @@ export interface SegmentedOption<T extends string | number> {
 export interface SegmentedControl<T extends string | number> {
   readonly element: HTMLDivElement;
   setValue(value: T): void;
+  setLabels(
+    labels: ReadonlyArray<{ value: T; label: string; title?: string }>,
+    ariaLabel?: string,
+  ): void;
 }
 
 export function createSegmented<T extends string | number>(props: {
@@ -118,12 +135,29 @@ export function createSegmented<T extends string | number>(props: {
     }
   }
 
-  return { element: root, setValue };
+  function setLabels(
+    labels: ReadonlyArray<{ value: T; label: string; title?: string }>,
+    ariaLabel?: string,
+  ): void {
+    if (ariaLabel !== undefined) {
+      root.setAttribute('aria-label', ariaLabel);
+    }
+    for (const item of labels) {
+      const btn = buttons.get(item.value);
+      if (btn) {
+        btn.textContent = item.label;
+        if (item.title !== undefined) btn.title = item.title;
+      }
+    }
+  }
+
+  return { element: root, setValue, setLabels };
 }
 
 export interface SwitchControl {
   readonly element: HTMLDivElement;
   setChecked(checked: boolean): void;
+  setCopy(label: string, description?: string): void;
 }
 
 export function createSwitch(props: {
@@ -143,11 +177,12 @@ export function createSwitch(props: {
   lbl.textContent = props.label;
   labelWrap.appendChild(lbl);
 
+  let descEl: HTMLSpanElement | null = null;
   if (props.description) {
-    const desc = document.createElement('span');
-    desc.className = 'ctrl-desc';
-    desc.textContent = props.description;
-    labelWrap.appendChild(desc);
+    descEl = document.createElement('span');
+    descEl.className = 'ctrl-desc';
+    descEl.textContent = props.description;
+    labelWrap.appendChild(descEl);
   }
 
   const sw = document.createElement('button');
@@ -178,12 +213,26 @@ export function createSwitch(props: {
       state = checked;
       sw.setAttribute('aria-checked', String(checked));
     },
+    setCopy(label: string, description?: string): void {
+      lbl.textContent = label;
+      sw.setAttribute('aria-label', label);
+      if (description !== undefined) {
+        if (!descEl) {
+          descEl = document.createElement('span');
+          descEl.className = 'ctrl-desc';
+          labelWrap.appendChild(descEl);
+        }
+        descEl.textContent = description;
+      }
+    },
   };
 }
 
 export interface SliderControl {
   readonly element: HTMLDivElement;
   setValue(value: number): void;
+  setLabel(label: string, resetTitle?: string): void;
+  refreshReadout(): void;
 }
 
 export function createSlider(props: {
@@ -267,6 +316,16 @@ export function createSlider(props: {
       input.value = String(v);
       renderReadouts(v);
     },
+    setLabel(label: string, resetTitle?: string): void {
+      lbl.textContent = label;
+      input.setAttribute('aria-label', label);
+      if (resetTitle !== undefined) {
+        valEl.title = resetTitle;
+      }
+    },
+    refreshReadout(): void {
+      renderReadouts(Number(input.value));
+    },
   };
 }
 
@@ -274,6 +333,8 @@ export interface SelectControl<T extends string> {
   readonly element: HTMLDivElement;
   readonly selectEl: HTMLSelectElement;
   setValue(value: T): void;
+  setCopy(label: string, description?: string): void;
+  setOptions(options: ReadonlyArray<{ value: T; label: string }>): void;
 }
 
 export function createSelect<T extends string>(props: {
@@ -293,11 +354,12 @@ export function createSelect<T extends string>(props: {
   lbl.className = 'ctrl-label';
   lbl.textContent = props.label;
   labelWrap.appendChild(lbl);
+  let descEl: HTMLSpanElement | null = null;
   if (props.description) {
-    const desc = document.createElement('span');
-    desc.className = 'ctrl-desc';
-    desc.textContent = props.description;
-    labelWrap.appendChild(desc);
+    descEl = document.createElement('span');
+    descEl.className = 'ctrl-desc';
+    descEl.textContent = props.description;
+    labelWrap.appendChild(descEl);
   }
 
   const select = document.createElement('select');
@@ -305,13 +367,18 @@ export function createSelect<T extends string>(props: {
   select.setAttribute('aria-label', props.label);
   if (props.testId) select.dataset.testid = props.testId;
 
-  for (const opt of props.options) {
-    const o = document.createElement('option');
-    o.value = opt.value;
-    o.textContent = opt.label;
-    select.appendChild(o);
+  function populateOptions(opts: ReadonlyArray<{ value: T; label: string }>, keepValue: string): void {
+    select.innerHTML = '';
+    for (const opt of opts) {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      select.appendChild(o);
+    }
+    select.value = keepValue;
   }
-  select.value = props.value;
+
+  populateOptions(props.options, props.value);
 
   select.addEventListener('change', () => {
     props.onChange(select.value as T);
@@ -326,11 +393,28 @@ export function createSelect<T extends string>(props: {
     setValue(v: T): void {
       select.value = v;
     },
+    setCopy(label: string, description?: string): void {
+      lbl.textContent = label;
+      select.setAttribute('aria-label', label);
+      if (description !== undefined) {
+        if (!descEl) {
+          descEl = document.createElement('span');
+          descEl.className = 'ctrl-desc';
+          labelWrap.appendChild(descEl);
+        }
+        descEl.textContent = description;
+      }
+    },
+    setOptions(options: ReadonlyArray<{ value: T; label: string }>): void {
+      const cur = select.value;
+      populateOptions(options, cur);
+    },
   };
 }
 
 export function createSection(title: string, tag?: string): {
   section: HTMLElement;
+  titleEl: HTMLHeadingElement;
   tagEl: HTMLSpanElement | null;
 } {
   const section = document.createElement('section');
@@ -353,7 +437,7 @@ export function createSection(title: string, tag?: string): {
   }
 
   section.appendChild(head);
-  return { section, tagEl };
+  return { section, titleEl: h, tagEl };
 }
 
 export function formatScore(score: number): string {

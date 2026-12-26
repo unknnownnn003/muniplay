@@ -15,12 +15,18 @@ test.describe('06 — UX Polish, Hotkey Safety, Docked Drawer & Visual Audit Cap
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.goto('/');
     await page.waitForFunction(() => Boolean(window.__MUNIPLAY__));
-    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    await page.evaluate(async () => {
+      await window.__MUNIPLAY__!.readyPromise;
+      await window.__MUNIPLAY__!.loadDemo('prism-calibration');
+    });
 
-    // 1. Verify status toast is anchored at top (far from bottom GoalLine)
+    // 1. Verify the status toast covers neither the field nor the HUD panels
     const toastBox = await page.locator('.stage-status-toast').boundingBox();
     expect(toastBox).not.toBeNull();
-    expect(toastBox!.y).toBeLessThan(120);
+    // Below the arcade HUD panels and right of the field
+    const stageBox = (await page.locator('.stage-viewport').boundingBox())!;
+    expect(toastBox!.y).toBeGreaterThan(stageBox.y + stageBox.height * 0.75);
+    expect(toastBox!.x).toBeGreaterThan(stageBox.x + stageBox.width * 0.75);
 
     // 2. Capture after-01: Prism Calibration mid-play (seek near 15.5s, step 30 frames so particles, popups, COMBO gold, & transport time are live)
     await page.evaluate(() => {

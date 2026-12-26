@@ -15,6 +15,8 @@ import {
   type PitchMode,
   type SePresetId,
 } from '@muniplay/player';
+import type { ArcadeHudFrameTheme, FieldWallId } from '@muniplay/renderer';
+import type { StudioLocale } from './i18n/index.js';
 
 export type DrawerTab = 'options' | 'charts' | 'analytics' | 'input';
 
@@ -39,14 +41,28 @@ export interface ActiveChartMetadata {
   readonly difficulty: number;
   readonly difficultyLabel: string;
   readonly level: number;
+  readonly levelDecimal?: number;
+  readonly levelDisplay?: string;
   readonly bpmDisplay: string;
   readonly format: ChartFormat;
   readonly isDemo: boolean;
   readonly demoId?: 'prism-calibration' | 'parallax-paradox' | 'hyperion-120';
+  readonly isOfficial?: boolean;
+  readonly musicId?: string;
+  readonly officialDiffId?: number;
+  readonly stageId?: string;
+  readonly stageName?: string;
+  readonly jacketUrl?: string | null;
   readonly musicXml?: MusicMetadata;
 }
 
 export interface StudioState {
+  readonly locale: StudioLocale;
+  readonly arcadeHudVisible: boolean;
+  readonly arcadeHudWingVisible: boolean;
+  readonly stageIdOverride: string | 'auto';
+  readonly fieldWallTheme: FieldWallId;
+  readonly hudFrameTheme: ArcadeHudFrameTheme;
   readonly playOptions: PlayOptions;
   readonly judgeDetail: JudgeDetailMatrix;
   readonly mode: SimulationMode;
@@ -66,9 +82,26 @@ export interface StudioState {
   readonly loopStartMs: number | null;
   readonly loopEndMs: number | null;
   readonly activeChart: ActiveChartMetadata;
+  /** Character skill id from `skills.json` (`'000000'` = no skill) and grade (1..maxLv). */
+  readonly skillId: string;
+  readonly skillGrade: number;
+  /** Selected character (`catalog/characters.json` id) and optional art variation (ddsImage id). */
+  readonly characterId: string;
+  readonly characterImageId: string | null;
+  /** Chuni Penguin costume selections: avatar accessory category (1..7) -> accessory id. */
+  readonly avatarSelections: Readonly<Record<number, string>>;
+  readonly nameplateId: string;
+  readonly titleId: string;
+  readonly systemVoiceId: string;
 }
 
 interface PersistedPreferences {
+  locale?: StudioLocale;
+  arcadeHudVisible?: boolean;
+  arcadeHudWingVisible?: boolean;
+  stageIdOverride?: string | 'auto';
+  fieldWallTheme?: FieldWallId;
+  hudFrameTheme?: ArcadeHudFrameTheme;
   playOptions?: Partial<PlayOptions>;
   judgeDetail?: Partial<JudgeDetailMatrix>;
   stagePalette?: number;
@@ -80,9 +113,21 @@ interface PersistedPreferences {
   touchDeckVisible?: boolean;
   keyboardBindings?: KeyboardBindingConfig;
   brokenithmUrl?: string;
+  skillId?: string;
+  skillGrade?: number;
+  characterId?: string;
+  characterImageId?: string | null;
+  avatarSelections?: Record<number, string>;
+  nameplateId?: string;
+  titleId?: string;
+  systemVoiceId?: string;
 }
 
 const STORAGE_KEY = 'muniplay.studio.prefs.v1';
+
+const VALID_LOCALES = new Set<StudioLocale>(['zh-CN', 'en']);
+const VALID_FIELD_WALL_THEMES = new Set<FieldWallId>(['0001', '0002', '0003']);
+const VALID_HUD_FRAME_THEMES = new Set<ArcadeHudFrameTheme>(['mate', 'verse', 'sun']);
 
 const VALID_FIELD_INFO = new Set<FieldInfoMode>([
   'OFF',
@@ -169,6 +214,12 @@ function savePersisted(state: StudioState): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     const payload: PersistedPreferences = {
+      locale: state.locale,
+      arcadeHudVisible: state.arcadeHudVisible,
+      arcadeHudWingVisible: state.arcadeHudWingVisible,
+      stageIdOverride: state.stageIdOverride,
+      fieldWallTheme: state.fieldWallTheme,
+      hudFrameTheme: state.hudFrameTheme,
       playOptions: state.playOptions,
       judgeDetail: state.judgeDetail,
       stagePalette: state.stagePalette,
@@ -180,6 +231,14 @@ function savePersisted(state: StudioState): void {
       touchDeckVisible: state.touchDeckVisible,
       keyboardBindings: state.keyboardBindings,
       brokenithmUrl: state.brokenithmUrl,
+      skillId: state.skillId,
+      skillGrade: state.skillGrade,
+      characterId: state.characterId,
+      characterImageId: state.characterImageId,
+      avatarSelections: { ...state.avatarSelections },
+      nameplateId: state.nameplateId,
+      titleId: state.titleId,
+      systemVoiceId: state.systemVoiceId,
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
@@ -229,7 +288,31 @@ export class StudioStore {
         ? cloneBindings(saved.keyboardBindings)
         : cloneBindings(DEFAULT_KEYBOARD_BINDINGS);
 
+    const locale: StudioLocale =
+      saved.locale && VALID_LOCALES.has(saved.locale) ? saved.locale : 'zh-CN';
+
+    const fieldWallTheme: FieldWallId =
+      saved.fieldWallTheme && VALID_FIELD_WALL_THEMES.has(saved.fieldWallTheme)
+        ? saved.fieldWallTheme
+        : '0001';
+
+    const hudFrameTheme: ArcadeHudFrameTheme =
+      saved.hudFrameTheme && VALID_HUD_FRAME_THEMES.has(saved.hudFrameTheme)
+        ? saved.hudFrameTheme
+        : 'mate';
+
+    const stageIdOverride: string | 'auto' =
+      typeof saved.stageIdOverride === 'string' && saved.stageIdOverride.length > 0
+        ? saved.stageIdOverride
+        : 'auto';
+
     this.state = {
+      locale,
+      arcadeHudVisible: saved.arcadeHudVisible ?? true,
+      arcadeHudWingVisible: saved.arcadeHudWingVisible ?? true,
+      stageIdOverride,
+      fieldWallTheme,
+      hudFrameTheme,
       playOptions,
       judgeDetail,
       mode: 'autoplay',
@@ -241,7 +324,7 @@ export class StudioStore {
       masterSeVolume:
         typeof saved.masterSeVolume === 'number'
           ? Math.max(0, Math.min(1, saved.masterSeVolume))
-          : 0.9,
+          : 0.85,
       sePreset,
       playbackRate: 1.0,
       pitchMode: 'varispeed',
@@ -252,6 +335,29 @@ export class StudioStore {
       theaterMode: false,
       loopStartMs: null,
       loopEndMs: null,
+      skillId: typeof saved.skillId === 'string' && saved.skillId ? saved.skillId : '000000',
+      skillGrade:
+        typeof saved.skillGrade === 'number' && Number.isFinite(saved.skillGrade)
+          ? Math.max(1, Math.min(500, Math.floor(saved.skillGrade)))
+          : 1,
+      characterId:
+        typeof saved.characterId === 'string' && saved.characterId ? saved.characterId : '000000',
+      characterImageId: typeof saved.characterImageId === 'string' ? saved.characterImageId : null,
+      avatarSelections:
+        saved.avatarSelections && typeof saved.avatarSelections === 'object'
+          ? Object.fromEntries(
+              Object.entries(saved.avatarSelections).filter(
+                ([k, v]) => /^[1-7]$/.test(k) && typeof v === 'string' && v.length > 0,
+              ),
+            )
+          : {},
+      nameplateId:
+        typeof saved.nameplateId === 'string' && saved.nameplateId
+          ? saved.nameplateId
+          : '00000001',
+      titleId: typeof saved.titleId === 'string' && saved.titleId ? saved.titleId : '000000',
+      systemVoiceId:
+        typeof saved.systemVoiceId === 'string' && saved.systemVoiceId ? saved.systemVoiceId : '0001',
       activeChart: {
         id: 'prism-calibration',
         title: 'Prism Calibration',
@@ -308,17 +414,57 @@ export class StudioStore {
     this.commit(
       {
         ...this.state,
+        arcadeHudVisible: true,
+        arcadeHudWingVisible: true,
+        stageIdOverride: 'auto',
+        fieldWallTheme: '0001',
+        hudFrameTheme: 'mate',
         playOptions: normalizePlayOptions(DEFAULT_PLAY_OPTIONS),
         judgeDetail,
         stagePalette: 0,
         fieldInfoMode: 'COMBO',
         noteThicknessStep: 0,
         bgmVolume: 0.85,
-        masterSeVolume: 0.9,
+        masterSeVolume: 0.85,
         sePreset: 'A',
+        skillId: '000000',
+        skillGrade: 1,
+        characterId: '000000',
+        characterImageId: null,
+        avatarSelections: {},
+        nameplateId: '00000001',
+        titleId: '000000',
+        systemVoiceId: '0001',
       },
       true,
     );
+  }
+
+  setLocale(locale: StudioLocale): void {
+    if (locale === this.state.locale || !VALID_LOCALES.has(locale)) return;
+    this.commit({ ...this.state, locale }, true);
+  }
+
+  setArcadeHudVisible(arcadeHudVisible: boolean): void {
+    this.commit({ ...this.state, arcadeHudVisible }, true);
+  }
+
+  setArcadeHudWingVisible(arcadeHudWingVisible: boolean): void {
+    this.commit({ ...this.state, arcadeHudWingVisible }, true);
+  }
+
+  setStageIdOverride(stageIdOverride: string | 'auto'): void {
+    this.commit({ ...this.state, stageIdOverride }, true);
+  }
+
+  setFieldWallTheme(fieldWallTheme: FieldWallId): void {
+    if (!VALID_FIELD_WALL_THEMES.has(fieldWallTheme)) return;
+    this.commit({ ...this.state, fieldWallTheme }, true);
+  }
+
+  setHudFrameTheme(hudFrameTheme: ArcadeHudFrameTheme): void {
+    if (!VALID_HUD_FRAME_THEMES.has(hudFrameTheme)) return;
+    this.commit({ ...this.state, hudFrameTheme }, true);
   }
 
   setMode(mode: SimulationMode): void {
@@ -408,5 +554,38 @@ export class StudioStore {
 
   setActiveChart(activeChart: ActiveChartMetadata): void {
     this.commit({ ...this.state, activeChart, loopStartMs: null, loopEndMs: null }, false);
+  }
+
+  setSkill(skillId: string, skillGrade = this.state.skillGrade): void {
+    const grade = Math.max(1, Math.min(500, Math.floor(Number.isFinite(skillGrade) ? skillGrade : 1)));
+    this.commit({ ...this.state, skillId, skillGrade: grade }, true);
+  }
+
+  setSkillGrade(skillGrade: number): void {
+    const grade = Math.max(1, Math.min(500, Math.floor(Number.isFinite(skillGrade) ? skillGrade : 1)));
+    this.commit({ ...this.state, skillGrade: grade }, true);
+  }
+
+  setCharacter(characterId: string, characterImageId: string | null = null): void {
+    this.commit({ ...this.state, characterId, characterImageId }, true);
+  }
+
+  setAvatarPart(category: number, accessoryId: string | null): void {
+    const next = { ...this.state.avatarSelections };
+    if (accessoryId) next[category] = accessoryId;
+    else delete next[category];
+    this.commit({ ...this.state, avatarSelections: next }, true);
+  }
+
+  setNameplateId(nameplateId: string): void {
+    this.commit({ ...this.state, nameplateId }, true);
+  }
+
+  setTitleId(titleId: string): void {
+    this.commit({ ...this.state, titleId }, true);
+  }
+
+  setSystemVoiceId(systemVoiceId: string): void {
+    this.commit({ ...this.state, systemVoiceId }, true);
   }
 }

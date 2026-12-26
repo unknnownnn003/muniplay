@@ -1,12 +1,12 @@
 import { CHART_RESOLUTION, type ChartData } from '@muniplay/core';
 import {
   type InputHub,
-  type PitchMode,
   VirtualTouchDeckAdapter,
 } from '@muniplay/player';
+import { type StudioLocale, t } from '../i18n/index.js';
 import type { StudioState } from '../store.js';
 import { MinimapScrubber } from '../ui/minimap-scrubber.js';
-import { createButton, formatTimeMs } from '../ui/primitives.js';
+import { createButton, formatTimeMs, setButtonLabel } from '../ui/primitives.js';
 
 export interface BottomDockCallbacks {
   onTogglePlay: () => void;
@@ -42,7 +42,6 @@ function sampleChartTelemetry(
     return { bar: 0, tick: 0, bpm: 120, sfl: 1.0 };
   }
 
-  // Binary search active BPM segment
   const bpms = chart.bpmTable;
   let lo = 0;
   let hi = bpms.length - 1;
@@ -59,7 +58,6 @@ function sampleChartTelemetry(
   const bar = Math.floor(resTick / CHART_RESOLUTION);
   const tick = resTick % CHART_RESOLUTION;
 
-  // Evaluate active main timeline (0) Soflan speedRate
   let sfl = 1.0;
   const intervals = chart.soflanIntervals;
   for (let i = 0; i < intervals.length; i++) {
@@ -76,6 +74,8 @@ export class BottomDock {
   readonly element: HTMLElement;
   readonly scrubber: MinimapScrubber;
 
+  private locale: StudioLocale;
+
   private readonly touchBandEl: HTMLDivElement;
   private readonly opticalContainerEl: HTMLDivElement;
   private readonly leftAirWingEl: HTMLDivElement;
@@ -86,12 +86,16 @@ export class BottomDock {
   private readonly rightBeamEls: HTMLDivElement[] = [];
 
   private readonly playBtn: HTMLButtonElement;
+  private readonly restartBtn: HTMLButtonElement;
+  private readonly prevBarBtn: HTMLButtonElement;
+  private readonly nextBarBtn: HTMLButtonElement;
   private readonly timeEl: HTMLDivElement;
   private readonly barTickEl: HTMLElement;
   private readonly bpmSflEl: HTMLElement;
   private readonly loopABtn: HTMLButtonElement;
   private readonly loopBBtn: HTMLButtonElement;
   private readonly loopClearBtn: HTMLButtonElement;
+  private readonly rateLblEl: HTMLSpanElement;
   private readonly rateSelect: HTMLSelectElement;
   private readonly pitchBtn: HTMLButtonElement;
 
@@ -101,6 +105,8 @@ export class BottomDock {
   private durationMs = 1000;
 
   constructor(initialState: StudioState, callbacks: BottomDockCallbacks) {
+    this.locale = initialState.locale;
+
     this.element = document.createElement('footer');
     this.element.className = 'studio-dock';
 
@@ -115,7 +121,7 @@ export class BottomDock {
     this.leftAirWingEl = document.createElement('div');
     this.leftAirWingEl.className = 'ir-wing';
     this.leftAirWingEl.dataset.side = 'left';
-    this.leftAirWingEl.title = 'Left 6-Beam IR Air Sensor (drag vertically)';
+    this.leftAirWingEl.title = t(this.locale, 'leftIrWingTitle');
     for (let b = 0; b < 6; b++) {
       const beam = document.createElement('div');
       beam.className = 'ir-beam';
@@ -126,8 +132,7 @@ export class BottomDock {
 
     this.sliderGridEl = document.createElement('div');
     this.sliderGridEl.className = 'slider-grid-16x2';
-    this.sliderGridEl.setAttribute('aria-label', '16x2 Capacitive Touch Slider');
-    // Pre-allocate padEls indexed by (lane * 2 + row)
+    this.sliderGridEl.setAttribute('aria-label', t(this.locale, 'sliderGridAria'));
     this.padEls.length = 32;
     for (let row = 0; row < 2; row++) {
       for (let lane = 0; lane < 16; lane++) {
@@ -146,7 +151,7 @@ export class BottomDock {
     this.rightAirWingEl = document.createElement('div');
     this.rightAirWingEl.className = 'ir-wing';
     this.rightAirWingEl.dataset.side = 'right';
-    this.rightAirWingEl.title = 'Right 6-Beam IR Air Sensor (drag vertically)';
+    this.rightAirWingEl.title = t(this.locale, 'rightIrWingTitle');
     for (let b = 0; b < 6; b++) {
       const beam = document.createElement('div');
       beam.className = 'ir-beam';
@@ -171,46 +176,46 @@ export class BottomDock {
       iconSvg: PLAY_ICON,
       variant: 'primary',
       className: 'btn-play',
-      title: 'Play / Pause (Space · Esc or P pauses in PLAY mode)',
+      title: t(this.locale, 'playPauseTitle'),
       testId: 'transport-play',
       onClick: callbacks.onTogglePlay,
     });
-    this.playBtn.setAttribute('aria-label', 'Play or Pause');
+    this.playBtn.setAttribute('aria-label', t(this.locale, 'playPauseAria'));
 
-    const restartBtn = createButton({
+    this.restartBtn = createButton({
       iconSvg: RESTART_ICON,
       variant: 'ghost',
       className: 'btn-icon',
-      title: 'Restart (R)',
+      title: t(this.locale, 'restartTitle'),
       testId: 'transport-restart',
       onClick: callbacks.onRestart,
     });
-    restartBtn.setAttribute('aria-label', 'Restart chart');
+    this.restartBtn.setAttribute('aria-label', t(this.locale, 'restartAria'));
 
-    const prevBarBtn = createButton({
+    this.prevBarBtn = createButton({
       iconSvg: PREV_ICON,
       variant: 'ghost',
       className: 'btn-icon',
-      title: 'Step -1 Measure (←)',
+      title: t(this.locale, 'prevBarTitle'),
       testId: 'transport-prev-bar',
       onClick: () => callbacks.onStepMeasure(-1),
     });
-    prevBarBtn.setAttribute('aria-label', 'Previous measure');
+    this.prevBarBtn.setAttribute('aria-label', t(this.locale, 'prevBarAria'));
 
-    const nextBarBtn = createButton({
+    this.nextBarBtn = createButton({
       iconSvg: NEXT_ICON,
       variant: 'ghost',
       className: 'btn-icon',
-      title: 'Step +1 Measure (→)',
+      title: t(this.locale, 'nextBarTitle'),
       testId: 'transport-next-bar',
       onClick: () => callbacks.onStepMeasure(1),
     });
-    nextBarBtn.setAttribute('aria-label', 'Next measure');
+    this.nextBarBtn.setAttribute('aria-label', t(this.locale, 'nextBarAria'));
 
     controls.appendChild(this.playBtn);
-    controls.appendChild(restartBtn);
-    controls.appendChild(prevBarBtn);
-    controls.appendChild(nextBarBtn);
+    controls.appendChild(this.restartBtn);
+    controls.appendChild(this.prevBarBtn);
+    controls.appendChild(this.nextBarBtn);
 
     // Time + Bar:Tick + BPM/SFL Readout
     const readout = document.createElement('div');
@@ -237,6 +242,7 @@ export class BottomDock {
       onSeek: callbacks.onSeek,
       onLoopChange: callbacks.onLoopRangeDrag,
     });
+    this.scrubber.setAriaLabel(t(this.locale, 'scrubberAria'));
 
     // A-B Loop Controls
     const loopGroup = document.createElement('div');
@@ -245,7 +251,7 @@ export class BottomDock {
       label: 'A',
       shortcut: '[',
       variant: 'ghost',
-      title: 'Set A-B loop start ([)',
+      title: t(this.locale, 'loopATitle'),
       testId: 'loop-set-a',
       onClick: callbacks.onSetLoopA,
     });
@@ -253,15 +259,15 @@ export class BottomDock {
       label: 'B',
       shortcut: ']',
       variant: 'ghost',
-      title: 'Set A-B loop end (])',
+      title: t(this.locale, 'loopBTitle'),
       testId: 'loop-set-b',
       onClick: callbacks.onSetLoopB,
     });
     this.loopClearBtn = createButton({
-      label: 'Clr',
+      label: t(this.locale, 'loopClearBtn'),
       shortcut: '\\',
       variant: 'ghost',
-      title: 'Clear A-B loop (\\)',
+      title: t(this.locale, 'loopClearTitle'),
       testId: 'loop-clear',
       onClick: callbacks.onClearLoop,
     });
@@ -275,13 +281,13 @@ export class BottomDock {
 
     const rateChip = document.createElement('div');
     rateChip.className = 'rate-chip';
-    const rateLbl = document.createElement('span');
-    rateLbl.className = 'section-tag';
-    rateLbl.textContent = 'RATE';
+    this.rateLblEl = document.createElement('span');
+    this.rateLblEl.className = 'section-tag';
+    this.rateLblEl.textContent = t(this.locale, 'rateLabel');
 
     this.rateSelect = document.createElement('select');
     this.rateSelect.className = 'rate-select';
-    this.rateSelect.setAttribute('aria-label', 'Playback rate');
+    this.rateSelect.setAttribute('aria-label', t(this.locale, 'rateAria'));
     this.rateSelect.dataset.testid = 'playback-rate-select';
     for (const r of PLAYBACK_RATES) {
       const opt = document.createElement('option');
@@ -294,13 +300,13 @@ export class BottomDock {
       callbacks.onPlaybackRateChange(Number(this.rateSelect.value));
     });
 
-    rateChip.appendChild(rateLbl);
+    rateChip.appendChild(this.rateLblEl);
     rateChip.appendChild(this.rateSelect);
 
     this.pitchBtn = createButton({
-      label: 'Pitch',
+      label: t(this.locale, 'pitchBtn'),
       variant: 'ghost',
-      title: 'Toggle Pitch Preservation for practice rates',
+      title: t(this.locale, 'pitchTitle'),
       testId: 'pitch-preserve-toggle',
       onClick: callbacks.onPitchModeToggle,
     });
@@ -320,9 +326,30 @@ export class BottomDock {
     this.syncState(initialState);
   }
 
+  private applyLocale(): void {
+    const loc = this.locale;
+    this.leftAirWingEl.title = t(loc, 'leftIrWingTitle');
+    this.rightAirWingEl.title = t(loc, 'rightIrWingTitle');
+    this.sliderGridEl.setAttribute('aria-label', t(loc, 'sliderGridAria'));
+    this.playBtn.title = t(loc, 'playPauseTitle');
+    this.playBtn.setAttribute('aria-label', t(loc, 'playPauseAria'));
+    this.restartBtn.title = t(loc, 'restartTitle');
+    this.restartBtn.setAttribute('aria-label', t(loc, 'restartAria'));
+    this.prevBarBtn.title = t(loc, 'prevBarTitle');
+    this.prevBarBtn.setAttribute('aria-label', t(loc, 'prevBarAria'));
+    this.nextBarBtn.title = t(loc, 'nextBarTitle');
+    this.nextBarBtn.setAttribute('aria-label', t(loc, 'nextBarAria'));
+    this.scrubber.setAriaLabel(t(loc, 'scrubberAria'));
+    this.loopABtn.title = t(loc, 'loopATitle');
+    this.loopBBtn.title = t(loc, 'loopBTitle');
+    setButtonLabel(this.loopClearBtn, t(loc, 'loopClearBtn'), t(loc, 'loopClearTitle'));
+    this.rateLblEl.textContent = t(loc, 'rateLabel');
+    this.rateSelect.setAttribute('aria-label', t(loc, 'rateAria'));
+    setButtonLabel(this.pitchBtn, t(loc, 'pitchBtn'), t(loc, 'pitchTitle'));
+  }
+
   attachInputHub(hub: InputHub): void {
     this.detachInputHub();
-    // Left air wing + 16x2 ground slider
     this.touchDeckLeftAdapter = new VirtualTouchDeckAdapter(this.sliderGridEl, hub, {
       slotId: 'studio-touch-deck-ground-left',
       groundElement: this.sliderGridEl,
@@ -330,7 +357,6 @@ export class BottomDock {
     });
     this.touchDeckLeftAdapter.attach();
 
-    // Right air wing shares an isolated slot so dual-hand air drags merge cleanly via bitwise OR
     const dummyGround = document.createElement('div');
     this.touchDeckRightAirAdapter = new VirtualTouchDeckAdapter(dummyGround, hub, {
       slotId: 'studio-touch-deck-air-right',
@@ -347,13 +373,9 @@ export class BottomDock {
     this.touchDeckRightAirAdapter = null;
   }
 
-  /**
-   * Optically aligns the 16x2 slider + IR wings beneath the 16:9 playfield width.
-   */
   syncOpticalWidth(stageWidthPx: number, stageHeightPx: number): void {
     if (stageWidthPx <= 0 || stageHeightPx <= 0) return;
     const optical16x9Width = Math.min(stageWidthPx, stageHeightPx * (16 / 9));
-    // Judge line spans 61.1% of 16:9 width in CAMERA_MOTION_0, plus IR wings -> ~72% of 16:9 viewport
     const deckWidth = Math.max(320, Math.min(stageWidthPx - 24, Math.round(optical16x9Width * 0.72)));
     this.opticalContainerEl.style.setProperty('--optical-deck-width', `${deckWidth}px`);
   }
@@ -375,6 +397,10 @@ export class BottomDock {
   }
 
   syncState(state: StudioState): void {
+    if (state.locale !== this.locale) {
+      this.locale = state.locale;
+      this.applyLocale();
+    }
     this.touchBandEl.dataset.hidden = String(!state.touchDeckVisible);
     this.scrubber.setLoopRange(state.loopStartMs, state.loopEndMs);
     this.loopABtn.dataset.active = String(state.loopStartMs !== null);
@@ -394,15 +420,11 @@ export class BottomDock {
     this.lastPlaybackMs = clamped;
     this.scrubber.setProgress(clamped);
     this.timeEl.textContent = `${formatTimeMs(clamped)} / ${formatTimeMs(this.durationMs)}`;
-    const t = sampleChartTelemetry(this.chart, clamped);
-    this.barTickEl.innerHTML = `<strong>${String(t.bar).padStart(3, '0')}:${String(t.tick).padStart(3, '0')}</strong>`;
-    this.bpmSflEl.textContent = `${Math.round(t.bpm)} BPM · ${t.sfl.toFixed(2)}x`;
+    const tel = sampleChartTelemetry(this.chart, clamped);
+    this.barTickEl.innerHTML = `<strong>${String(tel.bar).padStart(3, '0')}:${String(tel.tick).padStart(3, '0')}</strong>`;
+    this.bpmSflEl.textContent = `${Math.round(tel.bpm)} BPM · ${tel.sfl.toFixed(2)}x`;
   }
 
-  /**
-   * Updates the 16x2 slider LEDs and both 6-beam IR wings from live manual input
-   * (touch/keyboard/controller) and optional autoplay lane/air masks.
-   */
   updateSensorLights(
     manualGroundMask: number,
     manualAirMask: number,

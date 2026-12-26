@@ -1,4 +1,11 @@
 import type { SimulationMode, SimulationSnapshot } from '@muniplay/core';
+import type { OfficialChartMeta } from '@muniplay/renderer';
+import { type StudioLocale, t } from '../i18n/index.js';
+import {
+  DEFAULT_GAME_ASSETS_BASE_URL,
+  formatOfficialLevel,
+  resolveGameAssetUrl,
+} from '../official-charts.js';
 import type { ActiveChartMetadata, DrawerTab, StudioState } from '../store.js';
 import {
   type SegmentedControl,
@@ -7,12 +14,15 @@ import {
   formatScore,
   getDifficultyCode,
   getRankTier,
+  setButtonLabel,
 } from '../ui/primitives.js';
 
 export interface HeaderBarCallbacks {
   onModeChange: (mode: SimulationMode) => void;
   onToggleDrawer: (tab: DrawerTab) => void;
   onToggleTheater: () => void;
+  onToggleLocale: () => void;
+  onSelectOfficialChart: (song: OfficialChartMeta, difficultyIndex: number) => void;
 }
 
 export class HeaderBar {
@@ -25,12 +35,26 @@ export class HeaderBar {
   private readonly scoreEl: HTMLSpanElement;
   private readonly rankEl: HTMLSpanElement;
   private readonly lampEl: HTMLSpanElement;
+  private readonly gaugeLblEl: HTMLSpanElement;
+  private readonly gaugeNotchEl: HTMLDivElement;
   private readonly gaugePctEl: HTMLSpanElement;
   private readonly gaugeFillEl: HTMLDivElement;
 
   private readonly modeSegmented: SegmentedControl<SimulationMode>;
+  private readonly officialQuickWrap: HTMLDivElement;
+  private readonly officialQuickBtn: HTMLButtonElement;
+  private readonly officialPopoverEl: HTMLDivElement;
+  private readonly officialPopoverHeadEl: HTMLDivElement;
+  private readonly officialPopoverListEl: HTMLDivElement;
+  private readonly officialPopoverFooterBtn: HTMLButtonElement;
   private readonly drawerButtons = new Map<DrawerTab, HTMLButtonElement>();
+  private readonly localeBtn: HTMLButtonElement;
   private readonly theaterBtn: HTMLButtonElement;
+
+  private locale: StudioLocale;
+  private officialCatalog: OfficialChartMeta[] = [];
+  private activeChart: ActiveChartMetadata;
+  private popoverOpen = false;
 
   private lastScoreText = '';
   private lastRank = '';
@@ -39,7 +63,13 @@ export class HeaderBar {
   private lastGaugePct = -1;
   private lastCleared = false;
 
-  constructor(initialState: StudioState, callbacks: HeaderBarCallbacks) {
+  constructor(
+    initialState: StudioState,
+    private readonly callbacks: HeaderBarCallbacks,
+  ) {
+    this.locale = initialState.locale;
+    this.activeChart = initialState.activeChart;
+
     this.element = document.createElement('header');
     this.element.className = 'studio-header';
 
@@ -111,22 +141,22 @@ export class HeaderBar {
     gaugeWrap.className = 'gauge-wrap';
     const gaugeHead = document.createElement('div');
     gaugeHead.className = 'gauge-head mono';
-    const gaugeLbl = document.createElement('span');
-    gaugeLbl.textContent = 'GAUGE';
+    this.gaugeLblEl = document.createElement('span');
+    this.gaugeLblEl.textContent = t(this.locale, 'headerGaugeLabel');
     this.gaugePctEl = document.createElement('span');
     this.gaugePctEl.textContent = '0%';
-    gaugeHead.appendChild(gaugeLbl);
+    gaugeHead.appendChild(this.gaugeLblEl);
     gaugeHead.appendChild(this.gaugePctEl);
 
     const gaugeTrack = document.createElement('div');
     gaugeTrack.className = 'gauge-track';
     this.gaugeFillEl = document.createElement('div');
     this.gaugeFillEl.className = 'gauge-fill';
-    const notch = document.createElement('div');
-    notch.className = 'gauge-notch';
-    notch.title = '70% Clear Border';
+    this.gaugeNotchEl = document.createElement('div');
+    this.gaugeNotchEl.className = 'gauge-notch';
+    this.gaugeNotchEl.title = t(this.locale, 'headerGaugeBorderTitle');
     gaugeTrack.appendChild(this.gaugeFillEl);
-    gaugeTrack.appendChild(notch);
+    gaugeTrack.appendChild(this.gaugeNotchEl);
 
     gaugeWrap.appendChild(gaugeHead);
     gaugeWrap.appendChild(gaugeTrack);
@@ -134,18 +164,77 @@ export class HeaderBar {
     center.appendChild(scoreBlock);
     center.appendChild(gaugeWrap);
 
-    // --- Right: Mode Switch + Drawer Triggers + Theater ---
+    // --- Right: Official Quick-Picker + Mode Switch + Drawer Triggers + Locale + Theater ---
     const right = document.createElement('div');
     right.className = 'header-right';
 
+    // 1-Click Official Showcase Quick-Switcher Popover
+    this.officialQuickWrap = document.createElement('div');
+    this.officialQuickWrap.className = 'official-quick-wrap';
+
+    this.officialQuickBtn = createButton({
+      label: t(this.locale, 'officialQuickBtn'),
+      variant: 'primary',
+      className: 'btn-official-quick',
+      title: t(this.locale, 'officialQuickTitle'),
+      testId: 'official-charts-quick',
+      onClick: () => this.setPopoverOpen(!this.popoverOpen),
+    });
+
+    this.officialPopoverEl = document.createElement('div');
+    this.officialPopoverEl.className = 'official-quick-popover';
+    this.officialPopoverEl.dataset.open = 'false';
+    this.officialPopoverEl.setAttribute('role', 'dialog');
+
+    this.officialPopoverHeadEl = document.createElement('div');
+    this.officialPopoverHeadEl.className = 'official-quick-head';
+
+    this.officialPopoverListEl = document.createElement('div');
+    this.officialPopoverListEl.className = 'official-quick-list';
+
+    const popFoot = document.createElement('div');
+    popFoot.className = 'official-quick-foot';
+    this.officialPopoverFooterBtn = createButton({
+      label: t(this.locale, 'officialQuickOpenDrawer'),
+      variant: 'ghost',
+      onClick: () => {
+        this.setPopoverOpen(false);
+        this.callbacks.onToggleDrawer('charts');
+      },
+    });
+    this.officialPopoverFooterBtn.style.width = '100%';
+    popFoot.appendChild(this.officialPopoverFooterBtn);
+
+    this.officialPopoverEl.appendChild(this.officialPopoverHeadEl);
+    this.officialPopoverEl.appendChild(this.officialPopoverListEl);
+    this.officialPopoverEl.appendChild(popFoot);
+
+    this.officialQuickWrap.appendChild(this.officialQuickBtn);
+    this.officialQuickWrap.appendChild(this.officialPopoverEl);
+
     this.modeSegmented = createSegmented<SimulationMode>({
-      ariaLabel: 'Simulation mode',
+      ariaLabel: t(this.locale, 'modeAriaLabel'),
       value: initialState.mode,
       testId: 'mode-switch',
       options: [
-        { value: 'play', label: 'PLAY', tone: 'accent', title: 'Interactive gameplay mode' },
-        { value: 'autoplay', label: 'AUTO', tone: 'accent', title: 'Perfect AJC Autoplay mode' },
-        { value: 'replay', label: 'REPLAY', tone: 'accent', title: 'Deterministic Replay playback' },
+        {
+          value: 'play',
+          label: t(this.locale, 'modePlay'),
+          tone: 'accent',
+          title: t(this.locale, 'modePlayTitle'),
+        },
+        {
+          value: 'autoplay',
+          label: t(this.locale, 'modeAuto'),
+          tone: 'accent',
+          title: t(this.locale, 'modeAutoTitle'),
+        },
+        {
+          value: 'replay',
+          label: t(this.locale, 'modeReplay'),
+          tone: 'accent',
+          title: t(this.locale, 'modeReplayTitle'),
+        },
       ],
       onChange: callbacks.onModeChange,
     });
@@ -154,56 +243,228 @@ export class HeaderBar {
     drawerGroup.className = 'drawer-trigger-group';
 
     const tabs: ReadonlyArray<{ id: DrawerTab; label: string; key: string }> = [
-      { id: 'options', label: 'Options', key: 'O' },
-      { id: 'charts', label: 'Charts', key: 'L' },
-      { id: 'analytics', label: 'Analytics', key: 'A' },
-      { id: 'input', label: 'Input', key: 'I' },
+      { id: 'options', label: t(this.locale, 'tabOptions'), key: 'O' },
+      { id: 'charts', label: t(this.locale, 'tabCharts'), key: 'L' },
+      { id: 'analytics', label: t(this.locale, 'tabAnalytics'), key: 'A' },
+      { id: 'input', label: t(this.locale, 'tabInput'), key: 'I' },
     ];
 
-    for (const t of tabs) {
+    for (const tab of tabs) {
       const btn = createButton({
-        label: t.label,
-        shortcut: t.key,
+        label: tab.label,
+        shortcut: tab.key,
         variant: 'ghost',
-        testId: `drawer-trigger-${t.id}`,
-        onClick: () => callbacks.onToggleDrawer(t.id),
+        testId: `drawer-trigger-${tab.id}`,
+        onClick: () => {
+          this.setPopoverOpen(false);
+          callbacks.onToggleDrawer(tab.id);
+        },
       });
-      this.drawerButtons.set(t.id, btn);
+      this.drawerButtons.set(tab.id, btn);
       drawerGroup.appendChild(btn);
     }
 
-    this.theaterBtn = createButton({
-      label: 'Theater',
-      shortcut: 'F',
+    this.localeBtn = createButton({
+      label: this.locale === 'zh-CN' ? '中文 / EN' : 'EN / 中文',
       variant: 'ghost',
-      title: 'Toggle distraction-free Theater mode (F)',
-      testId: 'theater-toggle',
-      onClick: callbacks.onToggleTheater,
+      className: 'btn-locale-switch',
+      title: t(this.locale, 'localeSwitchTitle'),
+      testId: 'locale-switch',
+      onClick: callbacks.onToggleLocale,
     });
 
+    this.theaterBtn = createButton({
+      label: t(this.locale, 'theaterBtn'),
+      shortcut: 'F',
+      variant: 'ghost',
+      title: t(this.locale, 'theaterTitle'),
+      testId: 'theater-toggle',
+      onClick: () => {
+        this.setPopoverOpen(false);
+        callbacks.onToggleTheater();
+      },
+    });
+
+    right.appendChild(this.officialQuickWrap);
     right.appendChild(this.modeSegmented.element);
     right.appendChild(drawerGroup);
+    right.appendChild(this.localeBtn);
     right.appendChild(this.theaterBtn);
 
     this.element.appendChild(left);
     this.element.appendChild(center);
     this.element.appendChild(right);
 
+    // Close quick popover on outside pointerdown or Escape
+    window.addEventListener('pointerdown', (ev) => {
+      if (!this.popoverOpen) return;
+      const target = ev.target as Node | null;
+      if (target && !this.officialQuickWrap.contains(target)) {
+        this.setPopoverOpen(false);
+      }
+    });
+    window.addEventListener('keydown', (ev) => {
+      if (this.popoverOpen && ev.code === 'Escape') {
+        this.setPopoverOpen(false);
+      }
+    });
+
+    this.renderOfficialPopover();
     this.syncState(initialState);
   }
 
+  setOfficialCatalog(catalog: OfficialChartMeta[]): void {
+    this.officialCatalog = catalog;
+    this.renderOfficialPopover();
+  }
+
+  setPopoverOpen(open: boolean): void {
+    this.popoverOpen = open;
+    this.officialPopoverEl.dataset.open = String(open);
+    this.officialQuickBtn.dataset.active = String(open);
+  }
+
+  isPopoverOpen(): boolean {
+    return this.popoverOpen;
+  }
+
   syncState(state: StudioState): void {
+    const localeChanged = state.locale !== this.locale;
+    this.locale = state.locale;
+    this.activeChart = state.activeChart;
+
+    if (localeChanged) {
+      this.applyLocale();
+    }
+
     this.updateChartMeta(state.activeChart);
     this.modeSegmented.setValue(state.mode);
     for (const [id, btn] of this.drawerButtons) {
       btn.dataset.active = String(state.activeDrawerTab === id);
     }
     this.theaterBtn.dataset.active = String(state.theaterMode);
+    this.syncOfficialPopoverActive();
+  }
+
+  private applyLocale(): void {
+    const loc = this.locale;
+    this.gaugeLblEl.textContent = t(loc, 'headerGaugeLabel');
+    this.gaugeNotchEl.title = t(loc, 'headerGaugeBorderTitle');
+    this.modeSegmented.setLabels(
+      [
+        { value: 'play', label: t(loc, 'modePlay'), title: t(loc, 'modePlayTitle') },
+        { value: 'autoplay', label: t(loc, 'modeAuto'), title: t(loc, 'modeAutoTitle') },
+        { value: 'replay', label: t(loc, 'modeReplay'), title: t(loc, 'modeReplayTitle') },
+      ],
+      t(loc, 'modeAriaLabel'),
+    );
+
+    const tabKeyMap: Record<DrawerTab, 'tabOptions' | 'tabCharts' | 'tabAnalytics' | 'tabInput'> = {
+      options: 'tabOptions',
+      charts: 'tabCharts',
+      analytics: 'tabAnalytics',
+      input: 'tabInput',
+    };
+    for (const [id, btn] of this.drawerButtons) {
+      setButtonLabel(btn, t(loc, tabKeyMap[id]));
+    }
+
+    setButtonLabel(this.officialQuickBtn, t(loc, 'officialQuickBtn'), t(loc, 'officialQuickTitle'));
+    setButtonLabel(this.officialPopoverFooterBtn, t(loc, 'officialQuickOpenDrawer'));
+    setButtonLabel(
+      this.localeBtn,
+      loc === 'zh-CN' ? '中文 / EN' : 'EN / 中文',
+      t(loc, 'localeSwitchTitle'),
+    );
+    setButtonLabel(this.theaterBtn, t(loc, 'theaterBtn'), t(loc, 'theaterTitle'));
+    this.renderOfficialPopover();
+  }
+
+  private renderOfficialPopover(): void {
+    const loc = this.locale;
+    this.officialPopoverHeadEl.textContent = t(loc, 'officialQuickHeader');
+    this.officialPopoverListEl.innerHTML = '';
+
+    if (this.officialCatalog.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ctrl-desc';
+      empty.style.padding = '10px 8px';
+      empty.textContent = t(loc, 'officialQuickEmpty');
+      this.officialPopoverListEl.appendChild(empty);
+      return;
+    }
+
+    for (const song of this.officialCatalog) {
+      const row = document.createElement('div');
+      row.className = 'official-quick-row';
+      row.dataset.musicId = song.musicId;
+
+      const thumb = document.createElement('img');
+      thumb.className = 'official-quick-thumb';
+      thumb.alt = song.title;
+      thumb.loading = 'lazy';
+      thumb.src = resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, song.jacket);
+
+      const meta = document.createElement('div');
+      meta.className = 'official-quick-meta';
+
+      const title = document.createElement('div');
+      title.className = 'official-quick-title';
+      title.textContent = song.title;
+
+      const sub = document.createElement('div');
+      sub.className = 'official-quick-sub mono';
+      sub.textContent = `${song.artist} · ${song.stageName || song.stageId}`;
+
+      const pills = document.createElement('div');
+      pills.className = 'official-diff-pills';
+      song.difficulties.forEach((diff, idx) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'diff-pill-btn tabular';
+        pill.dataset.diff = String(diff.id);
+        pill.dataset.musicId = song.musicId;
+        pill.dataset.diffId = String(diff.id);
+        pill.textContent = `${getDifficultyCode(diff.id)} ${formatOfficialLevel(diff.level, diff.levelDecimal)}`;
+        pill.title = `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes`;
+        pill.addEventListener('click', () => {
+          this.setPopoverOpen(false);
+          this.callbacks.onSelectOfficialChart(song, idx);
+        });
+        pills.appendChild(pill);
+      });
+
+      meta.appendChild(title);
+      meta.appendChild(sub);
+      meta.appendChild(pills);
+
+      row.appendChild(thumb);
+      row.appendChild(meta);
+      this.officialPopoverListEl.appendChild(row);
+    }
+
+    this.syncOfficialPopoverActive();
+  }
+
+  private syncOfficialPopoverActive(): void {
+    const pills = this.officialPopoverListEl.querySelectorAll<HTMLButtonElement>('.diff-pill-btn');
+    for (let i = 0; i < pills.length; i++) {
+      const p = pills[i];
+      const active =
+        Boolean(this.activeChart.isOfficial) &&
+        this.activeChart.musicId === p.dataset.musicId &&
+        String(this.activeChart.officialDiffId) === p.dataset.diffId;
+      p.dataset.active = String(active);
+    }
   }
 
   updateChartMeta(meta: ActiveChartMetadata): void {
     this.diffPillEl.dataset.diff = String(meta.difficulty);
-    const lv = Number.isFinite(meta.level) && meta.level > 0 ? ` ${meta.level.toFixed(1)}` : '';
+    const lv = meta.levelDisplay
+      ? ` ${meta.levelDisplay}`
+      : Number.isFinite(meta.level) && meta.level > 0
+        ? ` ${meta.level.toFixed(1)}`
+        : '';
     this.diffPillEl.textContent = `${getDifficultyCode(meta.difficulty)}${lv}`;
     this.songTitleEl.textContent = meta.title;
     this.songSubEl.textContent = `${meta.artist} · BPM ${meta.bpmDisplay} · .${meta.format}`;

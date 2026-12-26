@@ -1,0 +1,975 @@
+export type StudioLocale = 'zh-CN' | 'en';
+
+export interface I18nDictionary {
+  // Document & Shell
+  readonly pageTitle: string;
+  readonly drawerAriaLabel: string;
+  readonly closeDrawerTitle: string;
+  readonly closeDrawerAria: string;
+  readonly exitTheater: string;
+  readonly dropOverlayTitle: string;
+  readonly dropOverlaySub: string;
+
+  // Header Bar
+  readonly headerGaugeLabel: string;
+  readonly headerGaugeBorderTitle: string;
+  readonly modeAriaLabel: string;
+  readonly modePlay: string;
+  readonly modePlayTitle: string;
+  readonly modeAuto: string;
+  readonly modeAutoTitle: string;
+  readonly modeReplay: string;
+  readonly modeReplayTitle: string;
+  readonly tabOptions: string;
+  readonly tabCharts: string;
+  readonly tabAnalytics: string;
+  readonly tabInput: string;
+  readonly theaterBtn: string;
+  readonly theaterTitle: string;
+  readonly localeSwitchTitle: string;
+  readonly officialQuickBtn: string;
+  readonly officialQuickTitle: string;
+  readonly officialQuickHeader: string;
+  readonly officialQuickEmpty: string;
+  readonly officialQuickOpenDrawer: string;
+
+  // Bottom Dock & Transport
+  readonly leftIrWingTitle: string;
+  readonly rightIrWingTitle: string;
+  readonly sliderGridAria: string;
+  readonly playPauseTitle: string;
+  readonly playPauseAria: string;
+  readonly restartTitle: string;
+  readonly restartAria: string;
+  readonly prevBarTitle: string;
+  readonly prevBarAria: string;
+  readonly nextBarTitle: string;
+  readonly nextBarAria: string;
+  readonly scrubberAria: string;
+  readonly loopATitle: string;
+  readonly loopBTitle: string;
+  readonly loopClearBtn: string;
+  readonly loopClearTitle: string;
+  readonly rateLabel: string;
+  readonly rateAria: string;
+  readonly pitchBtn: string;
+  readonly pitchTitle: string;
+
+  // Toast Messages
+  readonly toastLoopASet: string;
+  readonly toastLoopABActive: string;
+  readonly toastLoopBError: string;
+  readonly toastLoopCleared: string;
+  readonly toastPitchOn: string;
+  readonly toastPitchOff: string;
+  readonly toastLoadedDemo: string;
+  readonly toastLoadedOfficial: string;
+  readonly toastLoadedLocal: string;
+  readonly toastAttachedBgm: string;
+  readonly toastAppliedOffsetB: string;
+  readonly toastLoadedReplay: string;
+  readonly toastOfficialLoadError: string;
+
+  // Options Drawer — Section 1: Scroll & Gameplay
+  readonly optSecScrollTitle: string;
+  readonly optSecScrollTag: string;
+  readonly optSpeedLabel: string;
+  readonly optSpeedQuickDesc: string;
+  readonly optMirrorLabel: string;
+  readonly optMirrorDesc: string;
+  readonly optTrackSkipLabel: string;
+  readonly optTrackSkipDesc: string;
+  readonly trackSkipOff: string;
+  readonly trackSkipBorder: string;
+  readonly trackSkipS: string;
+  readonly trackSkipSPlus: string;
+  readonly trackSkipSS: string;
+  readonly trackSkipSSPlus: string;
+  readonly trackSkipSSS: string;
+  readonly trackSkipSSSPlus: string;
+  readonly trackSkipFC: string;
+  readonly trackSkipAJ: string;
+  readonly trackSkipAJC: string;
+
+  // Options Drawer — Section 2: Timing & Judge Preset
+  readonly optSecTimingTitle: string;
+  readonly optSecTimingTag: string;
+  readonly optOffsetALabel: string;
+  readonly optOffsetBLabel: string;
+  readonly optJudgePresetLabel: string;
+  readonly presetNormal: string;
+  readonly presetLv1: string;
+  readonly presetLv2: string;
+  readonly presetLv3: string;
+  readonly presetAir: string;
+  readonly presetLv2Air: string;
+  readonly winColGrade: string;
+  readonly winColTapHard: string;
+  readonly winColTapEasy: string;
+  readonly winColAirUp: string;
+
+  // Options Drawer — Section 3: Field & Stage Visuals
+  readonly optSecFieldTitle: string;
+  readonly optSecFieldTag: string;
+  readonly optArcadeHudLabel: string;
+  readonly optArcadeHudDesc: string;
+  readonly optArcadeWingLabel: string;
+  readonly optArcadeWingDesc: string;
+  readonly optHudFrameThemeLabel: string;
+  readonly optHudFrameThemeDesc: string;
+  readonly hudThemeMate: string;
+  readonly hudThemeVerse: string;
+  readonly hudThemeSun: string;
+  readonly optOfficialStageLabel: string;
+  readonly optOfficialStageDesc: string;
+  readonly stageAutoOption: string;
+  readonly optSecProfileTitle: string;
+  readonly optSecProfileTag: string;
+  readonly optCharacterLabel: string;
+  readonly optCharacterDesc: string;
+  readonly optCharacterImageLabel: string;
+  readonly optSkillLabel: string;
+  readonly optSkillDesc: string;
+  readonly optSkillGradeLabel: string;
+  readonly optAvatarLabel: string;
+  readonly optNameplateLabel: string;
+  readonly optTitleLabel: string;
+  readonly optVoiceLabel: string;
+  readonly optProfileDefault: string;
+  readonly openingTrackStart: string;
+  readonly openingSkipHint: string;
+  readonly openingSkillReady: string;
+  readonly loadSearchPlaceholder: string;
+  readonly loadShowMore: string;
+  readonly loadNoResults: string;
+  readonly optFieldWallLabel: string;
+  readonly optFieldWallOff: string;
+  readonly optFieldWallSkinLabel: string;
+  readonly optFieldWallSkinDesc: string;
+  readonly fieldWallSkin0001: string;
+  readonly fieldWallSkin0002: string;
+  readonly fieldWallSkin0003: string;
+  readonly optFieldColorLabel: string;
+  readonly optFieldColorTintSuffix: string;
+  readonly optGuideLineLabel: string;
+  readonly optGuideLineAria: string;
+  readonly optGuideLineOff: string;
+  readonly optNoteThicknessLabel: string;
+  readonly optStagePaletteLabel: string;
+
+  // Options Drawer — Section 4: Judgement & Layer 14 Field Info
+  readonly optSecHudTitle: string;
+  readonly optJudgePosLabel: string;
+  readonly optJudgePosAria: string;
+  readonly judgePos0: string;
+  readonly judgePos1: string;
+  readonly judgePos2: string;
+  readonly judgePos3: string;
+  readonly optJudgeDetailLabel: string;
+  readonly judgeTierAll: string;
+  readonly judgeTierJudge: string;
+  readonly judgeTierFastLate: string;
+  readonly judgeTierOff: string;
+  readonly jhvRuleLead: string;
+  readonly jhvRuleBody: string;
+  readonly optShowJhvLabel: string;
+  readonly optShowJhvDesc: string;
+  readonly optFieldInfoLabel: string;
+  readonly optFieldInfoDesc: string;
+  readonly fieldInfoOff: string;
+  readonly fieldInfoCombo: string;
+  readonly fieldInfoScore: string;
+  readonly fieldInfoScoreMinus: string;
+  readonly fieldInfoBorderS: string;
+  readonly fieldInfoBorderSPlus: string;
+  readonly fieldInfoBorderSS: string;
+  readonly fieldInfoBorderSSPlus: string;
+  readonly fieldInfoBorderSSS: string;
+  readonly fieldInfoBorderSSSPlus: string;
+  readonly fieldInfoFastLate: string;
+
+  // Options Drawer — Section 5: Audio & SE
+  readonly optSecAudioTitle: string;
+  readonly optSecAudioTag: string;
+  readonly optBgmVolLabel: string;
+  readonly optMasterSeLabel: string;
+  readonly optGuideSeLabel: string;
+  readonly optTapSeLabel: string;
+  readonly optExTapSeLabel: string;
+  readonly optSlideHoldSeLabel: string;
+  readonly optAirSeLabel: string;
+  readonly optFlickSeLabel: string;
+  readonly optGainSuffix: string;
+  readonly optAppendSeLabel: string;
+  readonly appendSeOff: string;
+  readonly appendSeMiss: string;
+  readonly appendSeAttack: string;
+  readonly appendSeJustice: string;
+  readonly appendSeAll: string;
+  readonly optSePresetLabel: string;
+  readonly optSeTestBtn: string;
+  readonly optResetAllBtn: string;
+  readonly sliderResetTitle: string;
+
+  // Charts Drawer (Loader Panel)
+  readonly chartsSecOfficialTitle: string;
+  readonly chartsSecOfficialTag: string;
+  readonly chartsOfficialLoading: string;
+  readonly chartsOfficialUnavailable: string;
+  readonly chartsOfficialAttachBgm: string;
+  readonly chartsOfficialBgmReady: string;
+  readonly chartsOfficialGuideAudio: string;
+  readonly chartsOfficialDesignerPrefix: string;
+  readonly chartsSecDemosTitle: string;
+  readonly chartsSecDemosTag: string;
+  readonly chartsLoadDemoBtn: string;
+  readonly chartsSecLocalTitle: string;
+  readonly chartsSecLocalTag: string;
+  readonly chartsDropzoneDesc: string;
+  readonly chartsSelectFilesBtn: string;
+  readonly chartsSelectFolderBtn: string;
+  readonly chartsSecFumenTitle: string;
+  readonly chartsSecFumenTag: string;
+  readonly chartsFumenMissing: string;
+  readonly chartsFolderCount: string;
+  readonly chartsStatusBgm: string;
+  readonly chartsStatusLoaded: string;
+  readonly chartsStatusXmlOnly: string;
+  readonly chartsStatusNoneFound: string;
+  readonly chartsSecStatsTitle: string;
+  readonly chartsSecStatsTag: string;
+  readonly statJudges: string;
+  readonly statNotes: string;
+  readonly statDuration: string;
+  readonly statBpmSegs: string;
+  readonly statSoflan: string;
+  readonly statDcmGates: string;
+  readonly localChartArtist: string;
+
+  // Analytics Drawer
+  readonly anaSecBreakdownTitle: string;
+  readonly anaSecBreakdownTag: string;
+  readonly anaCeilingSummary: string;
+  readonly anaSecTimingTitle: string;
+  readonly anaSecTimingTag: string;
+  readonly anaMeanOffset: string;
+  readonly anaStdDev: string;
+  readonly anaSamples: string;
+  readonly anaApplyOffsetBBtn: string;
+  readonly anaSecReplayTitle: string;
+  readonly anaSecReplayTag: string;
+  readonly anaExportBtn: string;
+  readonly anaImportBtn: string;
+  readonly anaVerifyBtn: string;
+  readonly anaVerifyIdle: string;
+  readonly anaVerifyNoReplay: string;
+  readonly anaVerifyNoChart: string;
+  readonly anaVerifyNothingToExport: string;
+  readonly anaVerifyExported: string;
+  readonly anaVerifyImportErr: string;
+  readonly anaVerifyPass: string;
+  readonly anaVerifyFail: string;
+
+  // Input & Controller Drawer
+  readonly inpSecDeckTitle: string;
+  readonly inpSecDeckTag: string;
+  readonly inpTouchDeckLabel: string;
+  readonly inpTouchDeckDesc: string;
+  readonly inpPollingRateLabel: string;
+  readonly inpPollingRateAria: string;
+  readonly inpSecKbTitle: string;
+  readonly inpSecKbTag: string;
+  readonly inpRemapIdle: string;
+  readonly inpRemapListeningLane: string;
+  readonly inpRemapListeningAir: string;
+  readonly inpAirHold: string;
+  readonly inpAirAction: string;
+  readonly inpIrStepUp: string;
+  readonly inpIrStepDown: string;
+  readonly inpResetKeybindsBtn: string;
+  readonly inpSecHwTitle: string;
+  readonly inpSecHwTag: string;
+  readonly inpWsTitle: string;
+  readonly inpHidTitle: string;
+  readonly inpHidProfileLabel: string;
+  readonly inpHidProfileGeneric: string;
+  readonly inpHidConnectBtn: string;
+  readonly inpUsbTitle: string;
+  readonly inpUsbConnectBtn: string;
+  readonly inpSerialTitle: string;
+  readonly inpSerialProtocolLabel: string;
+  readonly inpSerialConnectBtn: string;
+  readonly inpConnectBtn: string;
+  readonly inpDisconnectBtn: string;
+  readonly inpStatusDisconnected: string;
+  readonly inpStatusConnected: string;
+  readonly inpStatusConnecting: string;
+  readonly inpStatusReady: string;
+  readonly inpStatusUnavailable: string;
+  readonly inpMonitorFmt: string;
+}
+
+export const ZH_CN_DICT: I18nDictionary = {
+  // Document & Shell
+  pageTitle: 'MuniPlay Studio — 中二节奏 (CHUNITHM) 街机谱面游玩与仿真工作台',
+  drawerAriaLabel: '工作台侧边栏面板',
+  closeDrawerTitle: '关闭面板 (Esc)',
+  closeDrawerAria: '关闭面板',
+  exitTheater: '退出影院',
+  dropOverlayTitle: '拖入 CHUNITHM 谱面、Music.xml 或音频文件',
+  dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+
+  // Header Bar
+  headerGaugeLabel: '血条',
+  headerGaugeBorderTitle: '70% 通关判定线',
+  modeAriaLabel: '仿真模式切换',
+  modePlay: '手动游玩',
+  modePlayTitle: '实时交互手动游玩模式',
+  modeAuto: '自动演奏',
+  modeAutoTitle: '理论值 AJC 自动演示模式',
+  modeReplay: '回放校验',
+  modeReplayTitle: '确定性回放重演与校验模式',
+  tabOptions: '选项',
+  tabCharts: '谱面',
+  tabAnalytics: '分析',
+  tabInput: '输入',
+  theaterBtn: '影院',
+  theaterTitle: '切换沉浸式影院模式 (F)',
+  localeSwitchTitle: '切换界面语言 (中文 / English)',
+  officialQuickBtn: '官方谱面',
+  officialQuickTitle: '快速切换 8 首 CHUNITHM MATE 官方示例谱面',
+  officialQuickHeader: 'CHUNITHM MATE 官方示例谱面 (8 曲 / 35 谱)',
+  officialQuickEmpty: '未检测到本地街机资源包 (/game-assets/)',
+  officialQuickOpenDrawer: '打开完整选曲抽屉',
+
+  // Bottom Dock & Transport
+  leftIrWingTitle: '左侧 6 光束红外 AIR 感应区（上下拖动抬手）',
+  rightIrWingTitle: '右侧 6 光束红外 AIR 感应区（上下拖动抬手）',
+  sliderGridAria: '16×2 电容滑条触控区',
+  playPauseTitle: '播放 / 暂停（Space · 手动模式下按 Esc 或 P 暂停）',
+  playPauseAria: '播放或暂停',
+  restartTitle: '重新开始 (R)',
+  restartAria: '重新开始当前谱面',
+  prevBarTitle: '后退 1 小节 (←)',
+  prevBarAria: '上一小节',
+  nextBarTitle: '前进 1 小节 (→)',
+  nextBarAria: '下一小节',
+  scrubberAria: '谱面密度与变速时间轴进度条',
+  loopATitle: '设置 A-B 循环起点 ([)',
+  loopBTitle: '设置 A-B 循环终点 (])',
+  loopClearBtn: '清除',
+  loopClearTitle: '清除 A-B 循环 (\\)',
+  rateLabel: '倍速',
+  rateAria: '练习播放倍速',
+  pitchBtn: '保调',
+  pitchTitle: '切换变速保调 (Pitch Preservation) 练习模式',
+
+  // Toast Messages
+  toastLoopASet: '已设置 A-B 循环起点：{sec}s',
+  toastLoopABActive: 'A-B 循环已启用（{a}s – {b}s）',
+  toastLoopBError: '循环终点 B 必须晚于起点 A',
+  toastLoopCleared: '已清除 A-B 循环区间',
+  toastPitchOn: '变速保调：开启',
+  toastPitchOff: '变速模式：跟随变调 (Varispeed)',
+  toastLoadedDemo: '已加载测试谱面：{title} (.{fmt})',
+  toastLoadedOfficial: '已加载官方谱面：{title} [{diff} {lv}]',
+  toastLoadedLocal: '已加载本地谱面：{name}',
+  toastAttachedBgm: '已挂载原曲音频：{name}',
+  toastAppliedOffsetB: '已应用判定偏移 B = {val}f',
+  toastLoadedReplay: '已导入回放记录（{count} 帧输入）',
+  toastOfficialLoadError: '加载官方谱面失败：{msg}',
+
+  // Options Drawer — Section 1: Scroll & Gameplay
+  optSecScrollTitle: '流速与玩法设置',
+  optSecScrollTag: '流速 / 镜像',
+  optSpeedLabel: '流速 (Note Speed)',
+  optSpeedQuickDesc: '快捷流速预设（1.00–15.00 / 16–19 / SONIC）',
+  optMirrorLabel: '镜像 (Mirror)',
+  optMirrorDesc: '无损水平镜像翻转 (16 - lane - width)',
+  optTrackSkipLabel: '提前跳过 (Track Skip)',
+  optTrackSkipDesc: '当理论最高分低于目标线时立即结束',
+  trackSkipOff: '关闭 (OFF)',
+  trackSkipBorder: '通关线 Clear Border (70%)',
+  trackSkipS: 'Rank S (975,000)',
+  trackSkipSPlus: 'Rank S+ (990,000)',
+  trackSkipSS: 'Rank SS (1,000,000)',
+  trackSkipSSPlus: 'Rank SS+ (1,005,000)',
+  trackSkipSSS: 'Rank SSS (1,007,500)',
+  trackSkipSSSPlus: 'Rank SSS+ (1,009,000)',
+  trackSkipFC: '全连 Full Combo (FC)',
+  trackSkipAJ: '全正义 All Justice (AJ)',
+  trackSkipAJC: '理论值 All Justice Critical (AJC)',
+
+  // Options Drawer — Section 2: Timing & Judge Preset
+  optSecTimingTitle: '延时偏移与判定预设',
+  optSecTimingTag: '帧 / 毫秒',
+  optOffsetALabel: '谱面延时 A（画面同步）',
+  optOffsetBLabel: '判定偏移 B（判定窗口）',
+  optJudgePresetLabel: '判定严苛预设',
+  presetNormal: 'Normal（街机标准判定）',
+  presetLv1: 'Lv.1（严格 Tap ±1.5f）',
+  presetLv2: 'Lv.2（严格 Tap ±1.0f）',
+  presetLv3: 'Lv.3（极限 Tap ±0.5f）',
+  presetAir: 'Air（严格抬手判定）',
+  presetLv2Air: 'Lv.2 + 严格抬手判定',
+  winColGrade: '判定',
+  winColTapHard: 'Tap 严',
+  winColTapEasy: 'Tap 宽',
+  winColAirUp: 'Air 上抬',
+
+  // Options Drawer — Section 3: Field & Stage Visuals
+  optSecFieldTitle: '场地与舞台视觉',
+  optSecFieldTag: '3D 舞台 / 挡板',
+  optArcadeHudLabel: '街机游玩界面 (Arcade HUD)',
+  optArcadeHudDesc: '显示原版 1920×1080 街机顶部信息栏、血条与分数框',
+  optArcadeWingLabel: '角色与企鹅伴侣',
+  optArcadeWingDesc: '显示左下角角色立绘名牌与右下角中二企鹅形象',
+  optHudFrameThemeLabel: '界面主题框',
+  optHudFrameThemeDesc: '切换 CHUNITHM 世代街机顶框装饰样式',
+  hudThemeMate: 'CHUNITHM Mate',
+  hudThemeVerse: 'CHUNITHM VERSE',
+  hudThemeSun: 'CHUNITHM SUN',
+  optOfficialStageLabel: '官方舞台背景',
+  optOfficialStageDesc: '使用官方实机提取的 3D 舞台背景与轨道配色',
+  stageAutoOption: '跟随曲目 (Auto)',
+  optSecProfileTitle: '角色 · 技能 · 外观',
+  optSecProfileTag: 'SKILL / LOOK',
+  optCharacterLabel: '角色',
+  optCharacterDesc: '选择 HUD 角色立绘与头像 (Chara.xml 全量目录)',
+  optCharacterImageLabel: '角色差分立绘',
+  optSkillLabel: '角色技能 (Skill.xml)',
+  optSkillDesc: '技能按官方 Gauge Assist / Damage Guard / Death Penalty 规则影响血条',
+  optSkillGradeLabel: '技能等级 (GRADE)',
+  optAvatarLabel: '企鹅装扮',
+  optNameplateLabel: '姓名框 (NamePlate)',
+  optTitleLabel: '称号 (Trophy)',
+  optVoiceLabel: '系统语音 (System Voice)',
+  optProfileDefault: '默认',
+  openingTrackStart: 'TRACK START',
+  openingSkipHint: '点击 / 按任意键跳过开场演出',
+  openingSkillReady: '技能发动',
+  loadSearchPlaceholder: '搜索曲名 / 曲师 / ID…',
+  loadShowMore: '加载更多 ({count})',
+  loadNoResults: '没有匹配的曲目',
+  optFieldWallLabel: '挡板高度 (Field Wall)',
+  optFieldWallOff: '关闭 (0)',
+  optFieldWallSkinLabel: '挡板贴图样式',
+  optFieldWallSkinDesc: '切换官方 ddsFieldWall 实体挡板纹理',
+  fieldWallSkin0001: '0001 默认深灰',
+  fieldWallSkin0002: '0002 晴空浅蓝',
+  fieldWallSkin0003: '0003 夜幕深紫',
+  optFieldColorLabel: '轨道亮度 (Field Color)',
+  optFieldColorTintSuffix: '亮度',
+  optGuideLineLabel: '分轨线 (Guide Line)',
+  optGuideLineAria: '分轨线等分数',
+  optGuideLineOff: '关闭',
+  optNoteThicknessLabel: '音符厚度',
+  optStagePaletteLabel: '程序化回退配色（无资源包时生效）',
+
+  // Options Drawer — Section 4: Judgement & Layer 14 Field Info
+  optSecHudTitle: '判定文字与轨道中央信息',
+  optJudgePosLabel: '判定文字位置',
+  optJudgePosAria: '判定文字高度位置',
+  judgePos0: '下',
+  judgePos1: '中',
+  judgePos2: '上',
+  judgePos3: '天',
+  optJudgeDetailLabel: '判定详情矩阵（JCR / JUS / ATK）',
+  judgeTierAll: '全部',
+  judgeTierJudge: '仅判定',
+  judgeTierFastLate: '仅快慢',
+  judgeTierOff: '关闭',
+  jhvRuleLead: 'JHV (±1.0f) 规则：',
+  jhvRuleBody: 'Justice Heaven 内部精准判定无条件隐藏 FAST/LATE 提示，与实机 SDHD 行为一致。',
+  optShowJhvLabel: '区分 Justice Heaven (JHV)',
+  optShowJhvDesc: '将 ±1.0f 的 JHV 与 ±2.0f 的 JCR 分色显示',
+  optFieldInfoLabel: '轨道中央信息 (Layer 14)',
+  optFieldInfoDesc: '轨道正中水印信息显示内容',
+  fieldInfoOff: '关闭 (OFF)',
+  fieldInfoCombo: '连击数 (Combo)',
+  fieldInfoScore: '当前分数 (Score +)',
+  fieldInfoScoreMinus: '理论扣分 (Score -)',
+  fieldInfoBorderS: 'S 线余量 (975k)',
+  fieldInfoBorderSPlus: 'S+ 线余量 (990k)',
+  fieldInfoBorderSS: 'SS 线余量 (1,000k)',
+  fieldInfoBorderSSPlus: 'SS+ 线余量 (1,005k)',
+  fieldInfoBorderSSS: 'SSS 线余量 (1,007.5k)',
+  fieldInfoBorderSSSPlus: 'SSS+ 线余量 (1,009k)',
+  fieldInfoFastLate: 'FAST / LATE 计数',
+
+  // Options Drawer — Section 5: Audio & SE
+  optSecAudioTitle: '音频与打击音合成',
+  optSecAudioTag: '预设 A–J',
+  optBgmVolLabel: '背景音乐音量 (BGM)',
+  optMasterSeLabel: '总打击音音量 (Master SE)',
+  optGuideSeLabel: '导引音音量 (Guide SE)',
+  optTapSeLabel: 'TAP 音量 (Tap SE)',
+  optExTapSeLabel: 'ExTAP 音量 (ExTap SE)',
+  optSlideHoldSeLabel: 'SLIDE / HOLD 音量 (Slide/Hold SE)',
+  optAirSeLabel: 'AIR 音量 (Air SE)',
+  optFlickSeLabel: 'FLICK 音量 (Flick SE)',
+  optGainSuffix: '增益',
+  optAppendSeLabel: '判定附加音效',
+  appendSeOff: '关闭 (OFF)',
+  appendSeMiss: '仅 MISS',
+  appendSeAttack: 'ATTACK 及以下',
+  appendSeJustice: 'JUSTICE 及以下',
+  appendSeAll: '所有非 JHV 判定',
+  optSePresetLabel: '打击音预设',
+  optSeTestBtn: '试听',
+  optResetAllBtn: '恢复全部默认选项',
+  sliderResetTitle: '双击滑块或数值恢复默认值',
+
+  // Charts Drawer (Loader Panel)
+  chartsSecOfficialTitle: '官方示例谱面',
+  chartsSecOfficialTag: '8 曲 · 35 谱',
+  chartsOfficialLoading: '正在加载 CHUNITHM MATE 官方示例谱面目录...',
+  chartsOfficialUnavailable: '未找到 /game-assets/manifest.json，运行资源提取脚本后即可启用 8 首官方示例曲目。',
+  chartsOfficialAttachBgm: '挂载原曲音频',
+  chartsOfficialBgmReady: '已挂载原曲',
+  chartsOfficialGuideAudio: '合成节拍引导音',
+  chartsOfficialDesignerPrefix: '谱师',
+  chartsSecDemosTitle: '内置测试谱面',
+  chartsSecDemosTag: '3 首内置',
+  chartsLoadDemoBtn: '加载谱面',
+  chartsSecLocalTitle: '本地谱面与音频加载',
+  chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
+  chartsDropzoneDesc: '拖入 .c2s、.sus、.ugc、Music.xml 或音频（.mp3/.ogg/.wav/.flac/.m4a），支持整目录拖入。',
+  chartsSelectFilesBtn: '选择文件',
+  chartsSelectFolderBtn: '选择曲目文件夹',
+  chartsSecFumenTitle: 'Music.xml 多难度列表',
+  chartsSecFumenTag: '多难度切换',
+  chartsFumenMissing: '缺少谱面',
+  chartsFolderCount: '目录内共 {count} 张谱面',
+  chartsStatusBgm: '已加载背景音频：{name}',
+  chartsStatusLoaded: '已加载 {name}',
+  chartsStatusXmlOnly: '已解析 Music.xml（{title}）— 请拖入对应的 .c2s 文件以游玩。',
+  chartsStatusNoneFound: '未检测到受支持的 .c2s / .sus / .ugc / Music.xml 或音频文件。',
+  chartsSecStatsTitle: '当前谱面结构概览',
+  chartsSecStatsTag: 'IR 统计',
+  statJudges: '总物量',
+  statNotes: '音符对象',
+  statDuration: '谱面时长',
+  statBpmSegs: 'BPM 段数',
+  statSoflan: '变速区间',
+  statDcmGates: 'DCM 门控',
+  localChartArtist: '本地谱面',
+
+  // Analytics Drawer
+  anaSecBreakdownTitle: '实时判定分布',
+  anaSecBreakdownTag: '实时统计',
+  anaCeilingSummary: '理论上限：{ceiling} · 扣分：-{deduction} · 连击 {combo}/{maxCombo}',
+  anaSecTimingTitle: '打击偏移分布图',
+  anaSecTimingTag: '2ms 分桶',
+  anaMeanOffset: '平均偏移',
+  anaStdDev: '标准差',
+  anaSamples: '有效样本',
+  anaApplyOffsetBBtn: '一键应用推荐判定偏移 B',
+  anaSecReplayTitle: '确定性回放校验',
+  anaSecReplayTag: 'VERIFYREPLAY()',
+  anaExportBtn: '导出 .json',
+  anaImportBtn: '导入 .json',
+  anaVerifyBtn: '校验回放',
+  anaVerifyIdle: '在「手动游玩」模式游玩或导入 .json 回放文件后，即可执行逐帧确定性校验。',
+  anaVerifyNoReplay: '当前暂无已录制或导入的回放数据。',
+  anaVerifyNoChart: '请先加载谱面后再执行回放校验。',
+  anaVerifyNothingToExport: '暂无可导出的回放，请先加载谱面。',
+  anaVerifyExported: '已导出回放（共 {inputs} 帧输入，分数 {score}）。',
+  anaVerifyImportErr: '导入失败：{msg}',
+  anaVerifyPass: '校验通过 · 分数 {score} · 最大连击 {maxCombo} · 逐位完全一致',
+  anaVerifyFail: '校验未通过 · {reason}（实测 {actual} / 预期 {expected}）',
+
+  // Input & Controller Drawer
+  inpSecDeckTitle: '虚拟触控条与轮询率',
+  inpSecDeckTag: '60 / 120 HZ',
+  inpTouchDeckLabel: '光学 16×2 触控滑条与红外翼',
+  inpTouchDeckDesc: '在 16:9 舞台下方停靠多点触控滑条与双侧抬手感应条',
+  inpPollingRateLabel: 'AirInput 轮询率',
+  inpPollingRateAria: '输入轮询频率',
+  inpSecKbTitle: '键盘映射与改键',
+  inpSecKbTag: '16 轨 + AIR',
+  inpRemapIdle: '点击任意轨道或 AIR 动作，再按下目标按键即可改键（按 Esc 取消）。',
+  inpRemapListeningLane: '请按下轨道 {lane} 的绑定按键...（按 Esc 取消）',
+  inpRemapListeningAir: '请按下「{action}」的绑定按键...（按 Esc 取消）',
+  inpAirHold: '持续抬手 (Air Hold)',
+  inpAirAction: '拍打判定 (Air Action)',
+  inpIrStepUp: '红外上移 (IR Up)',
+  inpIrStepDown: '红外下移 (IR Down)',
+  inpResetKeybindsBtn: '恢复默认键位',
+  inpSecHwTitle: '硬件手台接入',
+  inpSecHwTag: 'WS / HID / USB / 串口',
+  inpWsTitle: 'Brokenithm WebSocket',
+  inpHidTitle: 'WebHID 手台 (Tasoller / 源控)',
+  inpHidProfileLabel: '手台配置',
+  inpHidProfileGeneric: '通用 32 键电容滑条',
+  inpHidConnectBtn: '连接 HID',
+  inpUsbTitle: 'WebUSB 手台 (Tasoller Bulk)',
+  inpUsbConnectBtn: '连接 USB',
+  inpSerialTitle: 'WebSerial 串口 (SEGA / OpeNITHM)',
+  inpSerialProtocolLabel: '通讯协议',
+  inpSerialConnectBtn: '连接串口',
+  inpConnectBtn: '连接',
+  inpDisconnectBtn: '断开',
+  inpStatusDisconnected: '未连接',
+  inpStatusConnected: '已连接',
+  inpStatusConnecting: '连接中',
+  inpStatusReady: '就绪',
+  inpStatusUnavailable: '浏览器不支持',
+  inpMonitorFmt: '滑条掩码: 0x{hex} · 红外 IR: {air} · 设备数: {slots}',
+};
+
+export const EN_DICT: I18nDictionary = {
+  // Document & Shell
+  pageTitle: 'MuniPlay Studio — CHUNITHM Arcade Chart Workbench',
+  drawerAriaLabel: 'Workbench inspector drawer',
+  closeDrawerTitle: 'Close Drawer (Esc)',
+  closeDrawerAria: 'Close drawer',
+  exitTheater: 'Exit Theater',
+  dropOverlayTitle: 'Drop CHUNITHM Chart, Music.xml, or Audio',
+  dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+
+  // Header Bar
+  headerGaugeLabel: 'GAUGE',
+  headerGaugeBorderTitle: '70% Clear Border',
+  modeAriaLabel: 'Simulation mode',
+  modePlay: 'PLAY',
+  modePlayTitle: 'Interactive gameplay mode',
+  modeAuto: 'AUTO',
+  modeAutoTitle: 'Perfect AJC Autoplay mode',
+  modeReplay: 'REPLAY',
+  modeReplayTitle: 'Deterministic Replay playback',
+  tabOptions: 'Options',
+  tabCharts: 'Charts',
+  tabAnalytics: 'Analytics',
+  tabInput: 'Input',
+  theaterBtn: 'Theater',
+  theaterTitle: 'Toggle distraction-free Theater mode (F)',
+  localeSwitchTitle: 'Switch UI language (中文 / English)',
+  officialQuickBtn: 'Official',
+  officialQuickTitle: 'Quick-select from 8 CHUNITHM MATE Official Showcase Charts',
+  officialQuickHeader: 'CHUNITHM MATE Official Showcase (8 Songs / 35 Charts)',
+  officialQuickEmpty: 'No local game-asset pack found (/game-assets/)',
+  officialQuickOpenDrawer: 'Open Full Charts Drawer',
+
+  // Bottom Dock & Transport
+  leftIrWingTitle: 'Left 6-Beam IR Air Sensor (drag vertically)',
+  rightIrWingTitle: 'Right 6-Beam IR Air Sensor (drag vertically)',
+  sliderGridAria: '16x2 Capacitive Touch Slider',
+  playPauseTitle: 'Play / Pause (Space · Esc or P pauses in PLAY mode)',
+  playPauseAria: 'Play or Pause',
+  restartTitle: 'Restart (R)',
+  restartAria: 'Restart chart',
+  prevBarTitle: 'Step -1 Measure (←)',
+  prevBarAria: 'Previous measure',
+  nextBarTitle: 'Step +1 Measure (→)',
+  nextBarAria: 'Next measure',
+  scrubberAria: 'Timeline minimap scrubber',
+  loopATitle: 'Set A-B loop start ([)',
+  loopBTitle: 'Set A-B loop end (])',
+  loopClearBtn: 'Clr',
+  loopClearTitle: 'Clear A-B loop (\\)',
+  rateLabel: 'RATE',
+  rateAria: 'Playback rate',
+  pitchBtn: 'Pitch',
+  pitchTitle: 'Toggle Pitch Preservation for practice rates',
+
+  // Toast Messages
+  toastLoopASet: 'Loop A set at {sec}s',
+  toastLoopABActive: 'Loop A–B active ({a}s – {b}s)',
+  toastLoopBError: 'Loop B must be after Loop A',
+  toastLoopCleared: 'A–B Loop cleared',
+  toastPitchOn: 'Pitch Preservation ON',
+  toastPitchOff: 'Varispeed Mode',
+  toastLoadedDemo: 'Loaded {title} (.{fmt})',
+  toastLoadedOfficial: 'Loaded Official: {title} [{diff} {lv}]',
+  toastLoadedLocal: 'Loaded {name}',
+  toastAttachedBgm: 'Attached BGM: {name}',
+  toastAppliedOffsetB: 'Applied Offset B = {val}f',
+  toastLoadedReplay: 'Loaded Replay ({count} inputs)',
+  toastOfficialLoadError: 'Failed to load official chart: {msg}',
+
+  // Options Drawer — Section 1: Scroll & Gameplay
+  optSecScrollTitle: 'Scroll & Gameplay',
+  optSecScrollTag: 'SPEED / MIRROR',
+  optSpeedLabel: 'Note Speed',
+  optSpeedQuickDesc: 'Quick presets (1.00..15.00 / 16..19 / SONIC)',
+  optMirrorLabel: 'Mirror Field',
+  optMirrorDesc: 'Lossless horizontal involution (16 - lane - width)',
+  optTrackSkipLabel: 'Track Skip',
+  optTrackSkipDesc: 'Triggers when ceiling score cannot reach target',
+  trackSkipOff: 'OFF',
+  trackSkipBorder: 'Clear Border (70%)',
+  trackSkipS: 'Rank S (975,000)',
+  trackSkipSPlus: 'Rank S+ (990,000)',
+  trackSkipSS: 'Rank SS (1,000,000)',
+  trackSkipSSPlus: 'Rank SS+ (1,005,000)',
+  trackSkipSSS: 'Rank SSS (1,007,500)',
+  trackSkipSSSPlus: 'Rank SSS+ (1,009,000)',
+  trackSkipFC: 'Full Combo (FC)',
+  trackSkipAJ: 'All Justice (AJ)',
+  trackSkipAJC: 'All Justice Critical (AJC)',
+
+  // Options Drawer — Section 2: Timing & Judge Preset
+  optSecTimingTitle: 'Timing & Judge Preset',
+  optSecTimingTag: 'FRAMES / MS',
+  optOffsetALabel: 'Offset A (Visual)',
+  optOffsetBLabel: 'Offset B (Judgement)',
+  optJudgePresetLabel: 'Judge Preset',
+  presetNormal: 'Normal (Arcade Standard)',
+  presetLv1: 'Lv.1 (Strict Tap 1.5f)',
+  presetLv2: 'Lv.2 (Strict Tap 1.0f)',
+  presetLv3: 'Lv.3 (Ultra Tap 0.5f)',
+  presetAir: 'Air (Strict Air)',
+  presetLv2Air: 'Lv.2 + Strict Air',
+  winColGrade: 'Grade',
+  winColTapHard: 'Tap Hard',
+  winColTapEasy: 'Tap Easy',
+  winColAirUp: 'Air Up',
+
+  // Options Drawer — Section 3: Field & Stage Visuals
+  optSecFieldTitle: 'Field & Stage Visuals',
+  optSecFieldTag: 'STAGE / WALL',
+  optArcadeHudLabel: 'Arcade HUD',
+  optArcadeHudDesc: 'Show authentic 1920×1080 Surfboard top bar, Clear Gauge & Score frame',
+  optArcadeWingLabel: 'Character & Penguin Wing',
+  optArcadeWingDesc: 'Show bottom-left character nameplate and bottom-right Chuni Penguin avatar',
+  optHudFrameThemeLabel: 'HUD Theme Frame',
+  optHudFrameThemeDesc: 'Switch CHUNITHM arcade header frame artwork',
+  hudThemeMate: 'CHUNITHM Mate',
+  hudThemeVerse: 'CHUNITHM VERSE',
+  hudThemeSun: 'CHUNITHM SUN',
+  optOfficialStageLabel: 'Official Stage',
+  optOfficialStageDesc: 'Use extracted official 3D stage backdrop and lane line colors',
+  stageAutoOption: 'Auto (Follow Song)',
+  optSecProfileTitle: 'Character · Skill · Appearance',
+  optSecProfileTag: 'SKILL / LOOK',
+  optCharacterLabel: 'Character',
+  optCharacterDesc: 'Select the HUD character bust & icon (full Chara.xml catalog)',
+  optCharacterImageLabel: 'Character Art Variation',
+  optSkillLabel: 'Character Skill (Skill.xml)',
+  optSkillDesc: 'Skills modify the Clear Gauge via official Gauge Assist / Damage Guard / Death Penalty rules',
+  optSkillGradeLabel: 'Skill Grade',
+  optAvatarLabel: 'Chuni Penguin Costume',
+  optNameplateLabel: 'Nameplate',
+  optTitleLabel: 'Trophy / Title',
+  optVoiceLabel: 'System Voice',
+  optProfileDefault: 'Default',
+  openingTrackStart: 'TRACK START',
+  openingSkipHint: 'Click or press any key to skip the opening',
+  openingSkillReady: 'SKILL READY',
+  loadSearchPlaceholder: 'Search title / artist / ID…',
+  loadShowMore: 'Show more ({count})',
+  loadNoResults: 'No matching songs',
+  optFieldWallLabel: 'Field Wall (Lane Cover)',
+  optFieldWallOff: 'OFF (0)',
+  optFieldWallSkinLabel: 'Field Wall Skin',
+  optFieldWallSkinDesc: 'Switch official ddsFieldWall lane-cover texture',
+  fieldWallSkin0001: '0001 Classic Dark',
+  fieldWallSkin0002: '0002 Sky Light',
+  fieldWallSkin0003: '0003 Night Violet',
+  optFieldColorLabel: 'Field Color (Deck Brightness)',
+  optFieldColorTintSuffix: 'tint',
+  optGuideLineLabel: 'Guide Line',
+  optGuideLineAria: 'Guide line division',
+  optGuideLineOff: 'OFF',
+  optNoteThicknessLabel: 'Note Thickness',
+  optStagePaletteLabel: 'Fallback Stage Palette (Procedural)',
+
+  // Options Drawer — Section 4: Judgement & Layer 14 Field Info
+  optSecHudTitle: 'Judgement & Layer 14 Field Info',
+  optJudgePosLabel: 'Judge Pos',
+  optJudgePosAria: 'Judge position',
+  judgePos0: 'Low',
+  judgePos1: 'Mid',
+  judgePos2: 'High',
+  judgePos3: 'Sky',
+  optJudgeDetailLabel: 'Judge Detail Matrix (JCR / JUS / ATK)',
+  judgeTierAll: 'All',
+  judgeTierJudge: 'Judge',
+  judgeTierFastLate: 'F/L',
+  judgeTierOff: 'OFF',
+  jhvRuleLead: 'JHV (±1.0f) Rule:',
+  jhvRuleBody: 'Justice Heaven unconditionally suppresses FAST/LATE indicators, matching cabinet SDHD behavior.',
+  optShowJhvLabel: 'Distinguish Justice Heaven (JHV)',
+  optShowJhvDesc: 'Highlight ±1.0f JHV separately from ±2.0f JCR',
+  optFieldInfoLabel: 'Field Info (Layer 14)',
+  optFieldInfoDesc: 'On-track center watermark display',
+  fieldInfoOff: 'OFF',
+  fieldInfoCombo: 'Combo',
+  fieldInfoScore: 'Score (+)',
+  fieldInfoScoreMinus: 'Score Minus (-)',
+  fieldInfoBorderS: 'Border S (975k)',
+  fieldInfoBorderSPlus: 'Border S+ (990k)',
+  fieldInfoBorderSS: 'Border SS (1,000k)',
+  fieldInfoBorderSSPlus: 'Border SS+ (1,005k)',
+  fieldInfoBorderSSS: 'Border SSS (1,007.5k)',
+  fieldInfoBorderSSSPlus: 'Border SSS+ (1,009k)',
+  fieldInfoFastLate: 'FAST / LATE Count',
+
+  // Options Drawer — Section 5: Audio & SE
+  optSecAudioTitle: 'Audio & SE Synthesis',
+  optSecAudioTag: 'PRESETS A–J',
+  optBgmVolLabel: 'BGM Volume',
+  optMasterSeLabel: 'Master SE Volume',
+  optGuideSeLabel: 'Guide / Answer SE',
+  optTapSeLabel: 'Tap SE',
+  optExTapSeLabel: 'ExTap SE',
+  optSlideHoldSeLabel: 'Slide / Hold SE',
+  optAirSeLabel: 'Air SE',
+  optFlickSeLabel: 'Flick SE',
+  optGainSuffix: 'gain',
+  optAppendSeLabel: 'Judge Append SE',
+  appendSeOff: 'OFF',
+  appendSeMiss: 'MISS Only',
+  appendSeAttack: 'ATTACK & Below',
+  appendSeJustice: 'JUSTICE & Below',
+  appendSeAll: 'All Non-JHV',
+  optSePresetLabel: 'SE Synth Preset',
+  optSeTestBtn: 'Test',
+  optResetAllBtn: 'Reset All Options to Defaults',
+  sliderResetTitle: 'Double-click to reset to default',
+
+  // Charts Drawer (Loader Panel)
+  chartsSecOfficialTitle: 'Official Showcase Charts',
+  chartsSecOfficialTag: '8 SONGS · 35 CHARTS',
+  chartsOfficialLoading: 'Loading CHUNITHM MATE official showcase catalog...',
+  chartsOfficialUnavailable: 'No /game-assets/manifest.json found. Run the asset extractor to enable the 8 official showcase songs.',
+  chartsOfficialAttachBgm: 'Attach BGM',
+  chartsOfficialBgmReady: 'BGM Attached',
+  chartsOfficialGuideAudio: 'Synth Guide Track',
+  chartsOfficialDesignerPrefix: 'Chart',
+  chartsSecDemosTitle: 'Clean-Room Showcase Demos',
+  chartsSecDemosTag: '3 BUILT-IN',
+  chartsLoadDemoBtn: 'Load Demo',
+  chartsSecLocalTitle: 'Local Chart & Audio Loader',
+  chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
+  chartsDropzoneDesc: 'Drop .c2s, .sus, .ugc, Music.xml, or audio (.mp3/.ogg/.wav/.flac/.m4a) files or an entire song folder.',
+  chartsSelectFilesBtn: 'Select Files',
+  chartsSelectFolderBtn: 'Select Folder',
+  chartsSecFumenTitle: 'Music.xml Difficulties',
+  chartsSecFumenTag: 'MULTI-CHART',
+  chartsFumenMissing: 'missing',
+  chartsFolderCount: '{count} charts in folder',
+  chartsStatusBgm: 'Loaded BGM: {name}',
+  chartsStatusLoaded: 'Loaded {name}',
+  chartsStatusXmlOnly: 'Parsed Music.xml ({title}) — drop matching .c2s files to play.',
+  chartsStatusNoneFound: 'No supported .c2s/.sus/.ugc/Music.xml/audio files found.',
+  chartsSecStatsTitle: 'Active Chart Telemetry',
+  chartsSecStatsTag: 'IR SUMMARY',
+  statJudges: 'Judges',
+  statNotes: 'Notes',
+  statDuration: 'Duration',
+  statBpmSegs: 'BPM Segs',
+  statSoflan: 'Soflan',
+  statDcmGates: 'DCM Gates',
+  localChartArtist: 'Local Chart',
+
+  // Analytics Drawer
+  anaSecBreakdownTitle: 'Judgement Breakdown',
+  anaSecBreakdownTag: 'LIVE COUNTS',
+  anaCeilingSummary: 'Ceiling: {ceiling} · Deduction: -{deduction} · Combo {combo}/{maxCombo}',
+  anaSecTimingTitle: 'Timing Offset Distribution',
+  anaSecTimingTag: '2MS BINS',
+  anaMeanOffset: 'Mean Offset',
+  anaStdDev: 'Std Dev',
+  anaSamples: 'Samples',
+  anaApplyOffsetBBtn: 'Apply Suggested Offset B',
+  anaSecReplayTitle: 'Deterministic Replay',
+  anaSecReplayTag: 'VERIFYREPLAY()',
+  anaExportBtn: 'Export .json',
+  anaImportBtn: 'Import .json',
+  anaVerifyBtn: 'verifyReplay()',
+  anaVerifyIdle: 'Play in PLAY mode or import a .json replay to verify determinism.',
+  anaVerifyNoReplay: 'No replay recorded or imported yet.',
+  anaVerifyNoChart: 'Load a chart before running verifyReplay().',
+  anaVerifyNothingToExport: 'Nothing to export — load a chart first.',
+  anaVerifyExported: 'Exported replay ({inputs} input frames, score {score}).',
+  anaVerifyImportErr: 'Import error: {msg}',
+  anaVerifyPass: 'PASS · Score {score} · MaxCombo {maxCombo} · Exact bit-for-bit match',
+  anaVerifyFail: 'FAIL · {reason} (actual {actual} vs expected {expected})',
+
+  // Input & Controller Drawer
+  inpSecDeckTitle: 'Touch Deck & Polling',
+  inpSecDeckTag: '60 / 120 HZ',
+  inpTouchDeckLabel: 'Optical 16x2 Touch Deck + IR Wings',
+  inpTouchDeckDesc: 'Dock multi-touch slider strip below the 16:9 stage',
+  inpPollingRateLabel: 'AirInput Polling Rate',
+  inpPollingRateAria: 'Input polling rate',
+  inpSecKbTitle: 'Keyboard Visualizer & Remapper',
+  inpSecKbTag: '16 LANES + AIR',
+  inpRemapIdle: 'Click any lane or Air action, then press a key to rebind (Esc cancels).',
+  inpRemapListeningLane: 'Listening for Lane {lane} key... (press Esc to cancel)',
+  inpRemapListeningAir: 'Listening for {action} key... (press Esc to cancel)',
+  inpAirHold: 'Air Hold',
+  inpAirAction: 'Air Action',
+  inpIrStepUp: 'IR Step Up',
+  inpIrStepDown: 'IR Step Down',
+  inpResetKeybindsBtn: 'Reset Default Keybinds',
+  inpSecHwTitle: 'Hardware Controllers',
+  inpSecHwTag: 'WS / HID / USB / SERIAL',
+  inpWsTitle: 'Brokenithm WebSocket',
+  inpHidTitle: 'WebHID (Tasoller / Yuancon)',
+  inpHidProfileLabel: 'Profile',
+  inpHidProfileGeneric: 'Generic 32-Cell',
+  inpHidConnectBtn: 'Connect HID',
+  inpUsbTitle: 'WebUSB (Tasoller Bulk)',
+  inpUsbConnectBtn: 'Connect USB',
+  inpSerialTitle: 'WebSerial (SEGA / OpeNITHM)',
+  inpSerialProtocolLabel: 'Protocol',
+  inpSerialConnectBtn: 'Connect Port',
+  inpConnectBtn: 'Connect',
+  inpDisconnectBtn: 'Disconnect',
+  inpStatusDisconnected: 'Disconnected',
+  inpStatusConnected: 'Connected',
+  inpStatusConnecting: 'Connecting',
+  inpStatusReady: 'Ready',
+  inpStatusUnavailable: 'Unavailable',
+  inpMonitorFmt: 'Ground: 0x{hex} · Air IR: {air} · Adapters: {slots}',
+};
+
+export const DICTIONARIES: Record<StudioLocale, I18nDictionary> = {
+  'zh-CN': ZH_CN_DICT,
+  en: EN_DICT,
+};
+
+export type I18nKey = keyof I18nDictionary;
+
+export function t(
+  locale: StudioLocale,
+  key: I18nKey,
+  params?: Record<string, string | number>,
+): string {
+  const dict = DICTIONARIES[locale] ?? ZH_CN_DICT;
+  let template = dict[key];
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      template = template.replaceAll(`{${k}}`, String(v));
+    }
+  }
+  return template;
+}
+
+/**
+ * Formats CHUNITHM official level display (`levelDecimal >= 50` -> `"15+"`, else `"15"`).
+ */
+export function formatOfficialLevel(level: number, levelDecimal = 0): string {
+  const safeLevel = Math.max(0, Math.floor(level));
+  if (safeLevel === 0) return '—';
+  return levelDecimal >= 50 ? `${safeLevel}+` : String(safeLevel);
+}
+
+export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{
+  readonly id: string;
+  readonly name: string;
+  readonly lineColor: string;
+}> = Object.freeze([
+  { id: '000012', name: 'CHUNITHM Mate', lineColor: 'orange' },
+  { id: '000011', name: 'CHUNITHM VERSE', lineColor: 'skyblue' },
+  { id: '000057', name: 'Metaverse 【2】', lineColor: 'white' },
+  { id: '000055', name: 'アニマリア 【1】', lineColor: 'orange' },
+  { id: '000510', name: 'Linked VERSE 裏ボス', lineColor: 'white' },
+  { id: '000052', name: 'Metaverse 【1】', lineColor: 'blue' },
+  { id: '000050', name: 'SeelischTact 【1】', lineColor: 'white' },
+  { id: '000059', name: 'Genesis Of Destiny 【2】', lineColor: 'orange' },
+  { id: '000009', name: 'CHUNITHM SUN', lineColor: 'skyblue' },
+]);

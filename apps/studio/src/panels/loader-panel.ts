@@ -5,13 +5,21 @@ import {
   type MusicMetadata,
   parseMusicXml,
 } from '@muniplay/core';
+import type { OfficialChartMeta } from '@muniplay/renderer';
 import { DEMO_CATALOG, type DemoEntry } from '../demos/index.js';
+import { type StudioLocale, t } from '../i18n/index.js';
+import {
+  DEFAULT_GAME_ASSETS_BASE_URL,
+  formatOfficialLevel,
+  resolveGameAssetUrl,
+} from '../official-charts.js';
 import type { ActiveChartMetadata, StudioState } from '../store.js';
 import {
   createButton,
   createSection,
   formatTimeMs,
   getDifficultyCode,
+  setButtonLabel,
 } from '../ui/primitives.js';
 
 export interface LoadedLocalBundle {
@@ -21,6 +29,12 @@ export interface LoadedLocalBundle {
 }
 
 export interface LoaderPanelCallbacks {
+  onLoadOfficialChart: (
+    song: OfficialChartMeta,
+    difficultyIndex: number,
+    attachedBgm?: File | null,
+  ) => Promise<void>;
+  onAttachOfficialBgm: (song: OfficialChartMeta, audioFile: File) => Promise<void>;
   onLoadDemo: (demo: DemoEntry, format: ChartFormat) => Promise<void>;
   onLoadLocalChart: (
     text: string,
@@ -122,14 +136,42 @@ export async function extractDroppedFiles(dataTransfer: DataTransfer | null): Pr
 export class LoaderPanel {
   readonly element: HTMLDivElement;
 
+  private locale: StudioLocale;
+  private activeChartMeta: ActiveChartMetadata;
+  private officialCatalog: OfficialChartMeta[] = [];
+  private officialCatalogLoaded = false;
+  private readonly attachedOfficialBgm = new Map<string, File>();
+  private pendingBgmSong: OfficialChartMeta | null = null;
+  private lastTelemetryChart: ChartData | null = null;
+
+  // Section headings
+  private readonly officialSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly officialListEl: HTMLDivElement;
+  private readonly officialSearchEl: HTMLInputElement;
+  private readonly officialPagerEl: HTMLDivElement;
+  private officialQuery = '';
+  private officialVisibleLimit = 48;
+  private readonly officialBgmInput: HTMLInputElement;
+
+  private readonly demosSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
   private readonly demoCards = new Map<string, HTMLDivElement>();
+  private readonly demoLoadButtons: HTMLButtonElement[] = [];
   private readonly prismFormatButtons = new Map<ChartFormat, HTMLButtonElement>();
+
+  private readonly localSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
   private readonly dropzoneEl: HTMLDivElement;
+  private readonly dzTextEl: HTMLDivElement;
+  private readonly pickFilesBtn: HTMLButtonElement;
+  private readonly pickFolderBtn: HTMLButtonElement;
   private readonly fileInput: HTMLInputElement;
   private readonly dirInput: HTMLInputElement;
+
+  private readonly fumenSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
   private readonly fumenSection: HTMLElement;
   private readonly fumenListEl: HTMLDivElement;
   private readonly fumenTitleEl: HTMLSpanElement;
+
+  private readonly statsSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
   private readonly statsGridEl: HTMLDivElement;
   private readonly statusEl: HTMLDivElement;
 
@@ -141,15 +183,76 @@ export class LoaderPanel {
     initialState: StudioState,
     private readonly callbacks: LoaderPanelCallbacks,
   ) {
+    this.locale = initialState.locale;
+    this.activeChartMeta = initialState.activeChart;
+
     this.element = document.createElement('div');
     this.element.className = 'drawer-panel';
     this.element.dataset.panel = 'charts';
     this.element.setAttribute('role', 'tabpanel');
 
     // =========================================================================
-    // 1. Bundled Clean-Room Showcase Demos
+    // 1. Official CHUNITHM MATE Showcase Gallery (Top of Charts Drawer!)
     // =========================================================================
-    const demosSec = createSection('Clean-Room Showcase Demos', '3 BUILT-IN');
+    const officialSec = createSection(
+      t(this.locale, 'chartsSecOfficialTitle'),
+      t(this.locale, 'chartsSecOfficialTag'),
+    );
+    this.officialSecHead = officialSec;
+
+    this.officialSearchEl = document.createElement('input');
+    this.officialSearchEl.type = 'search';
+    this.officialSearchEl.className = 'select-field';
+    this.officialSearchEl.dataset.testid = 'official-search';
+    this.officialSearchEl.placeholder = t(this.locale, 'loadSearchPlaceholder');
+    this.officialSearchEl.style.width = '100%';
+    this.officialSearchEl.style.marginBottom = '8px';
+    this.officialSearchEl.addEventListener('input', () => {
+      this.officialQuery = this.officialSearchEl.value.trim().toLowerCase();
+      this.officialVisibleLimit = 48;
+      this.renderOfficialGallery();
+    });
+
+    this.officialPagerEl = document.createElement('div');
+    this.officialPagerEl.style.display = 'flex';
+    this.officialPagerEl.style.justifyContent = 'center';
+    this.officialPagerEl.style.marginTop = '8px';
+
+    this.officialListEl = document.createElement('div');
+    this.officialListEl.className = 'official-gallery';
+    this.officialListEl.dataset.testid = 'official-charts-gallery';
+
+    this.officialBgmInput = document.createElement('input');
+    this.officialBgmInput.type = 'file';
+    this.officialBgmInput.accept = '.mp3,.ogg,.wav,.flac,.m4a,.opus,.aac';
+    this.officialBgmInput.style.display = 'none';
+    this.officialBgmInput.addEventListener('change', () => {
+      const f = this.officialBgmInput.files?.[0];
+      const song = this.pendingBgmSong;
+      this.officialBgmInput.value = '';
+      this.pendingBgmSong = null;
+      if (f && song) {
+        this.attachedOfficialBgm.set(song.musicId, f);
+        this.renderOfficialGallery();
+        void this.callbacks.onAttachOfficialBgm(song, f);
+      }
+    });
+
+    officialSec.section.appendChild(this.officialSearchEl);
+    officialSec.section.appendChild(this.officialListEl);
+    officialSec.section.appendChild(this.officialPagerEl);
+    officialSec.section.appendChild(this.officialBgmInput);
+    this.element.appendChild(officialSec.section);
+    this.renderOfficialGallery();
+
+    // =========================================================================
+    // 2. Bundled Clean-Room Showcase Demos (3 Built-In)
+    // =========================================================================
+    const demosSec = createSection(
+      t(this.locale, 'chartsSecDemosTitle'),
+      t(this.locale, 'chartsSecDemosTag'),
+    );
+    this.demosSecHead = demosSec;
 
     for (const demo of DEMO_CATALOG) {
       const card = document.createElement('div');
@@ -180,10 +283,10 @@ export class LoaderPanel {
 
       const tags = document.createElement('div');
       tags.className = 'demo-tags';
-      for (const t of demo.tags) {
+      for (const tg of demo.tags) {
         const chip = document.createElement('span');
         chip.className = 'tag-chip';
-        chip.textContent = t;
+        chip.textContent = tg;
         tags.appendChild(chip);
       }
 
@@ -214,16 +317,16 @@ export class LoaderPanel {
           btnWrap.appendChild(btn);
         }
       } else {
-        btnWrap.appendChild(
-          createButton({
-            label: 'Load Demo',
-            variant: 'primary',
-            testId: `load-demo-${demo.id}`,
-            onClick: () => {
-              void this.callbacks.onLoadDemo(demo, demo.defaultFormat);
-            },
-          }),
-        );
+        const loadBtn = createButton({
+          label: t(this.locale, 'chartsLoadDemoBtn'),
+          variant: 'primary',
+          testId: `load-demo-${demo.id}`,
+          onClick: () => {
+            void this.callbacks.onLoadDemo(demo, demo.defaultFormat);
+          },
+        });
+        this.demoLoadButtons.push(loadBtn);
+        btnWrap.appendChild(loadBtn);
       }
 
       actions.appendChild(btnWrap);
@@ -239,18 +342,21 @@ export class LoaderPanel {
     this.element.appendChild(demosSec.section);
 
     // =========================================================================
-    // 2. Local Chart / Music.xml / Audio Loader
+    // 3. Local Chart / Music.xml / Audio Loader
     // =========================================================================
-    const localSec = createSection('Local Chart & Audio Loader', '.C2S / .SUS / .UGC / XML');
+    const localSec = createSection(
+      t(this.locale, 'chartsSecLocalTitle'),
+      t(this.locale, 'chartsSecLocalTag'),
+    );
+    this.localSecHead = localSec;
 
     this.dropzoneEl = document.createElement('div');
     this.dropzoneEl.className = 'dropzone';
     this.dropzoneEl.dataset.testid = 'chart-dropzone';
 
-    const dzText = document.createElement('div');
-    dzText.className = 'ctrl-desc';
-    dzText.textContent =
-      'Drop .c2s, .sus, .ugc, Music.xml, or audio (.mp3/.ogg/.wav/.flac/.m4a) files or an entire song folder.';
+    this.dzTextEl = document.createElement('div');
+    this.dzTextEl.className = 'ctrl-desc';
+    this.dzTextEl.textContent = t(this.locale, 'chartsDropzoneDesc');
 
     this.fileInput = document.createElement('input');
     this.fileInput.type = 'file';
@@ -278,28 +384,26 @@ export class LoaderPanel {
 
     const dzBtns = document.createElement('div');
     dzBtns.className = 'dropzone-actions';
-    dzBtns.appendChild(
-      createButton({
-        label: 'Select Files',
-        variant: 'primary',
-        testId: 'pick-files-btn',
-        onClick: () => this.fileInput.click(),
-      }),
-    );
-    dzBtns.appendChild(
-      createButton({
-        label: 'Select Folder',
-        variant: 'ghost',
-        testId: 'pick-folder-btn',
-        onClick: () => this.dirInput.click(),
-      }),
-    );
+    this.pickFilesBtn = createButton({
+      label: t(this.locale, 'chartsSelectFilesBtn'),
+      variant: 'primary',
+      testId: 'pick-files-btn',
+      onClick: () => this.fileInput.click(),
+    });
+    this.pickFolderBtn = createButton({
+      label: t(this.locale, 'chartsSelectFolderBtn'),
+      variant: 'ghost',
+      testId: 'pick-folder-btn',
+      onClick: () => this.dirInput.click(),
+    });
+    dzBtns.appendChild(this.pickFilesBtn);
+    dzBtns.appendChild(this.pickFolderBtn);
 
     this.statusEl = document.createElement('div');
     this.statusEl.className = 'ctrl-desc mono';
     this.statusEl.textContent = '';
 
-    this.dropzoneEl.appendChild(dzText);
+    this.dropzoneEl.appendChild(this.dzTextEl);
     this.dropzoneEl.appendChild(dzBtns);
     this.dropzoneEl.appendChild(this.statusEl);
     this.dropzoneEl.appendChild(this.fileInput);
@@ -327,9 +431,13 @@ export class LoaderPanel {
     this.element.appendChild(localSec.section);
 
     // =========================================================================
-    // 3. Music.xml Multi-Difficulty Selector (auto-populated when XML present)
+    // 4. Music.xml Multi-Difficulty Selector (auto-populated when XML present)
     // =========================================================================
-    const fumenSec = createSection('Music.xml Difficulties', 'MULTI-CHART');
+    const fumenSec = createSection(
+      t(this.locale, 'chartsSecFumenTitle'),
+      t(this.locale, 'chartsSecFumenTag'),
+    );
+    this.fumenSecHead = fumenSec;
     this.fumenSection = fumenSec.section;
     this.fumenSection.style.display = 'none';
     this.fumenTitleEl = document.createElement('span');
@@ -341,15 +449,248 @@ export class LoaderPanel {
     this.element.appendChild(this.fumenSection);
 
     // =========================================================================
-    // 4. Active Chart Inspection Telemetry
+    // 5. Active Chart Inspection Telemetry
     // =========================================================================
-    const statsSec = createSection('Active Chart Telemetry', 'IR SUMMARY');
+    const statsSec = createSection(
+      t(this.locale, 'chartsSecStatsTitle'),
+      t(this.locale, 'chartsSecStatsTag'),
+    );
+    this.statsSecHead = statsSec;
     this.statsGridEl = document.createElement('div');
     this.statsGridEl.className = 'stat-grid-3';
     statsSec.section.appendChild(this.statsGridEl);
     this.element.appendChild(statsSec.section);
 
     this.syncState(initialState);
+  }
+
+  getAttachedOfficialBgm(musicId: string): File | null {
+    return this.attachedOfficialBgm.get(musicId) ?? null;
+  }
+
+  setOfficialCatalog(catalog: OfficialChartMeta[]): void {
+    this.officialCatalog = catalog;
+    this.officialCatalogLoaded = true;
+    const totalDiffs = catalog.reduce((acc, s) => acc + s.difficulties.length, 0);
+    if (this.officialSecHead.tagEl && catalog.length > 0) {
+      this.officialSecHead.tagEl.textContent =
+        this.locale === 'zh-CN'
+          ? `${catalog.length} 曲 · ${totalDiffs} 谱`
+          : `${catalog.length} SONGS · ${totalDiffs} CHARTS`;
+    }
+    this.renderOfficialGallery();
+  }
+
+  private renderOfficialGallery(): void {
+    const loc = this.locale;
+    this.officialListEl.innerHTML = '';
+
+    if (!this.officialCatalogLoaded) {
+      const loading = document.createElement('div');
+      loading.className = 'ctrl-desc';
+      loading.textContent = t(loc, 'chartsOfficialLoading');
+      this.officialListEl.appendChild(loading);
+      return;
+    }
+
+    if (this.officialCatalog.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ctrl-desc';
+      empty.textContent = t(loc, 'chartsOfficialUnavailable');
+      this.officialListEl.appendChild(empty);
+      return;
+    }
+
+    const q = this.officialQuery;
+    const filtered = q
+      ? this.officialCatalog.filter(
+          (song) =>
+            song.musicId.toLowerCase().includes(q) ||
+            song.title.toLowerCase().includes(q) ||
+            song.artist.toLowerCase().includes(q) ||
+            (song.genre ?? '').toLowerCase().includes(q),
+        )
+      : this.officialCatalog;
+    const visible = filtered.slice(0, this.officialVisibleLimit);
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ctrl-desc';
+      empty.textContent = t(loc, 'loadNoResults');
+      this.officialListEl.appendChild(empty);
+      this.officialPagerEl.innerHTML = '';
+      return;
+    }
+
+    for (const song of visible) {
+      const isSongActive =
+        Boolean(this.activeChartMeta.isOfficial) && this.activeChartMeta.musicId === song.musicId;
+      const attachedBgm = this.attachedOfficialBgm.get(song.musicId) ?? null;
+      const topDiff = song.difficulties[song.difficulties.length - 1];
+      const activeDiff =
+        isSongActive
+          ? song.difficulties.find((d) => d.id === this.activeChartMeta.officialDiffId) ?? topDiff
+          : topDiff;
+
+      const card = document.createElement('div');
+      card.className = 'official-card';
+      card.dataset.musicId = song.musicId;
+      card.dataset.active = String(isSongActive);
+
+      const header = document.createElement('div');
+      header.className = 'official-card-head';
+
+      const jacket = document.createElement('img');
+      jacket.className = 'official-jacket';
+      jacket.alt = song.title;
+      jacket.loading = 'lazy';
+      jacket.src = resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, song.jacket);
+
+      const info = document.createElement('div');
+      info.className = 'official-info';
+
+      const title = document.createElement('div');
+      title.className = 'official-title';
+      title.textContent = song.title;
+      title.title = song.title;
+
+      const artist = document.createElement('div');
+      artist.className = 'official-artist';
+      artist.textContent = song.artist;
+
+      const badges = document.createElement('div');
+      badges.className = 'official-badges';
+
+      const stageBadge = document.createElement('span');
+      stageBadge.className = 'tag-chip official-stage-chip';
+      stageBadge.textContent = song.stageName || `Stage ${song.stageId}`;
+
+      const bpmChip = document.createElement('span');
+      bpmChip.className = 'tag-chip';
+      const bpmVal = activeDiff?.bpmDef ? Math.round(activeDiff.bpmDef) : '—';
+      bpmChip.textContent = `BPM ${bpmVal}`;
+
+      badges.appendChild(stageBadge);
+      badges.appendChild(bpmChip);
+
+      info.appendChild(title);
+      info.appendChild(artist);
+      info.appendChild(badges);
+
+      header.appendChild(jacket);
+      header.appendChild(info);
+
+      // Note designer & Audio source row
+      const metaRow = document.createElement('div');
+      metaRow.className = 'official-meta-row';
+
+      const creator = document.createElement('span');
+      creator.className = 'official-creator mono';
+      creator.textContent = activeDiff?.creator
+        ? `${t(loc, 'chartsOfficialDesignerPrefix')}: ${activeDiff.creator}`
+        : `ID ${song.musicId}`;
+      creator.title = creator.textContent;
+
+      const bgmBtn = createButton({
+        label: attachedBgm || song.bgmFile
+          ? t(loc, 'chartsOfficialBgmReady')
+          : t(loc, 'chartsOfficialAttachBgm'),
+        variant: 'ghost',
+        className: 'btn-attach-bgm',
+        testId: `attach-bgm-${song.musicId}`,
+        onClick: () => {
+          this.pendingBgmSong = song;
+          this.officialBgmInput.click();
+        },
+      });
+      if (attachedBgm || song.bgmFile) {
+        bgmBtn.dataset.active = 'true';
+        bgmBtn.title = attachedBgm ? attachedBgm.name : (song.bgmFile ?? '');
+      } else {
+        bgmBtn.title = t(loc, 'chartsOfficialGuideAudio');
+      }
+
+      metaRow.appendChild(creator);
+      metaRow.appendChild(bgmBtn);
+
+      // Difficulty pills row (BAS / ADV / EXP / MAS / ULT)
+      const pills = document.createElement('div');
+      pills.className = 'official-diff-pills';
+      song.difficulties.forEach((diff, idx) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'diff-pill-btn tabular';
+        pill.dataset.diff = String(diff.id);
+        pill.dataset.testid = `load-official-${song.musicId}-${diff.id}`;
+        const pillActive = isSongActive && this.activeChartMeta.officialDiffId === diff.id;
+        pill.dataset.active = String(pillActive);
+        pill.textContent = `${getDifficultyCode(diff.id)} ${formatOfficialLevel(diff.level, diff.levelDecimal)}`;
+        pill.title = `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes · ${diff.creator || ''}`;
+        pill.addEventListener('click', () => {
+          void this.callbacks.onLoadOfficialChart(
+            song,
+            idx,
+            this.attachedOfficialBgm.get(song.musicId) ?? null,
+          );
+        });
+        pills.appendChild(pill);
+      });
+
+      card.appendChild(header);
+      card.appendChild(metaRow);
+      card.appendChild(pills);
+      this.officialListEl.appendChild(card);
+    }
+
+    this.officialPagerEl.innerHTML = '';
+    if (filtered.length > visible.length) {
+      const more = createButton({
+        label: t(loc, 'loadShowMore', { count: filtered.length - visible.length }),
+        testId: 'official-show-more',
+        onClick: () => {
+          this.officialVisibleLimit += 96;
+          this.renderOfficialGallery();
+        },
+      });
+      this.officialPagerEl.appendChild(more);
+    }
+  }
+
+  private applyLocale(): void {
+    const loc = this.locale;
+    this.officialSecHead.titleEl.textContent = t(loc, 'chartsSecOfficialTitle');
+    if (this.officialSearchEl) this.officialSearchEl.placeholder = t(loc, 'loadSearchPlaceholder');
+    if (this.officialSecHead.tagEl) {
+      const totalDiffs = this.officialCatalog.reduce((acc, s) => acc + s.difficulties.length, 0);
+      this.officialSecHead.tagEl.textContent =
+        this.officialCatalog.length > 0
+          ? loc === 'zh-CN'
+            ? `${this.officialCatalog.length} 曲 · ${totalDiffs} 谱`
+            : `${this.officialCatalog.length} SONGS · ${totalDiffs} CHARTS`
+          : t(loc, 'chartsSecOfficialTag');
+    }
+    this.demosSecHead.titleEl.textContent = t(loc, 'chartsSecDemosTitle');
+    if (this.demosSecHead.tagEl) this.demosSecHead.tagEl.textContent = t(loc, 'chartsSecDemosTag');
+    for (const btn of this.demoLoadButtons) {
+      setButtonLabel(btn, t(loc, 'chartsLoadDemoBtn'));
+    }
+
+    this.localSecHead.titleEl.textContent = t(loc, 'chartsSecLocalTitle');
+    if (this.localSecHead.tagEl) this.localSecHead.tagEl.textContent = t(loc, 'chartsSecLocalTag');
+    this.dzTextEl.textContent = t(loc, 'chartsDropzoneDesc');
+    setButtonLabel(this.pickFilesBtn, t(loc, 'chartsSelectFilesBtn'));
+    setButtonLabel(this.pickFolderBtn, t(loc, 'chartsSelectFolderBtn'));
+
+    this.fumenSecHead.titleEl.textContent = t(loc, 'chartsSecFumenTitle');
+    if (this.fumenSecHead.tagEl) this.fumenSecHead.tagEl.textContent = t(loc, 'chartsSecFumenTag');
+
+    this.statsSecHead.titleEl.textContent = t(loc, 'chartsSecStatsTitle');
+    if (this.statsSecHead.tagEl) this.statsSecHead.tagEl.textContent = t(loc, 'chartsSecStatsTag');
+
+    this.renderOfficialGallery();
+    if (this.lastTelemetryChart) {
+      this.updateChartTelemetry(this.lastTelemetryChart);
+    }
   }
 
   async handleFiles(files: File[]): Promise<void> {
@@ -386,7 +727,7 @@ export class LoaderPanel {
       }
       this.lastLoadedAudioFile = audioFile;
       await this.callbacks.onLoadLocalAudio(audioFile);
-      this.statusEl.textContent = `Loaded BGM: ${audioFile.name}`;
+      this.statusEl.textContent = t(this.locale, 'chartsStatusBgm', { name: audioFile.name });
       return;
     }
 
@@ -416,7 +757,7 @@ export class LoaderPanel {
       }
     }
 
-    // Direct single/multi chart load (populate switcher if multiple chart files dropped without Music.xml)
+    // Direct single/multi chart load
     const firstChart = chartFiles.values().next().value;
     if (firstChart) {
       if (!xmlMeta && chartFiles.size > 1) {
@@ -433,18 +774,19 @@ export class LoaderPanel {
       }
       const audioArg = this.resolveAudioForLoad(audioFile);
       await this.callbacks.onLoadLocalChart(firstChart.text, firstChart.name, undefined, audioArg);
-      this.statusEl.textContent = `Loaded ${firstChart.name}${audioFile ? ` + ${audioFile.name}` : ''}`;
+      this.statusEl.textContent = t(this.locale, 'chartsStatusLoaded', {
+        name: `${firstChart.name}${audioFile ? ` + ${audioFile.name}` : ''}`,
+      });
     } else if (xmlMeta) {
-      this.statusEl.textContent = `Parsed Music.xml (${xmlMeta.title}) — drop matching .c2s files to play.`;
+      this.statusEl.textContent = t(this.locale, 'chartsStatusXmlOnly', { title: xmlMeta.title });
     } else {
-      this.statusEl.textContent = 'No supported .c2s/.sus/.ugc/Music.xml/audio files found.';
+      this.statusEl.textContent = t(this.locale, 'chartsStatusNoneFound');
     }
   }
 
   private resolveAudioForLoad(audioFile: File | undefined): File | null | undefined {
     if (audioFile) {
       if (audioFile === this.lastLoadedAudioFile) {
-        // Same audio already decoded & loaded -> keep existing BGM without re-decoding
         return undefined;
       }
       this.lastLoadedAudioFile = audioFile;
@@ -458,7 +800,7 @@ export class LoaderPanel {
     chartFiles: Map<string, { name: string; text: string }>,
   ): void {
     this.fumenSection.style.display = 'flex';
-    this.fumenTitleEl.textContent = `${chartFiles.size} charts in folder`;
+    this.fumenTitleEl.textContent = t(this.locale, 'chartsFolderCount', { count: chartFiles.size });
     this.fumenListEl.innerHTML = '';
 
     for (const [key, entry] of chartFiles) {
@@ -503,7 +845,9 @@ export class LoaderPanel {
     for (let i = 0; i < rows.length; i++) {
       rows[i].dataset.active = String(rows[i].dataset.fumenFile === this.activeFumenFile);
     }
-    this.statusEl.textContent = `Loaded ${entry.name}${this.activeBundle.audioFile ? ` + ${this.activeBundle.audioFile.name}` : ''}`;
+    this.statusEl.textContent = t(this.locale, 'chartsStatusLoaded', {
+      name: `${entry.name}${this.activeBundle.audioFile ? ` + ${this.activeBundle.audioFile.name}` : ''}`,
+    });
   }
 
   private renderFumenSelector(
@@ -543,7 +887,7 @@ export class LoaderPanel {
 
       const right = document.createElement('span');
       right.className = 'section-tag';
-      right.textContent = hasFile ? slot.file : 'missing';
+      right.textContent = hasFile ? slot.file : t(this.locale, 'chartsFumenMissing');
 
       btn.appendChild(left);
       btn.appendChild(right);
@@ -568,7 +912,7 @@ export class LoaderPanel {
       entry.name,
       {
         title: meta.title || entry.name,
-        artist: meta.artist || 'Local Chart',
+        artist: meta.artist || t(this.locale, 'localChartArtist'),
         designer: slot.notesDesigner,
         difficulty: slot.typeId,
         difficultyLabel: slot.typeName,
@@ -583,10 +927,23 @@ export class LoaderPanel {
     for (let i = 0; i < rows.length; i++) {
       rows[i].dataset.active = String(rows[i].dataset.fumenFile === this.activeFumenFile);
     }
-    this.statusEl.textContent = `Loaded ${meta.title} [${getDifficultyCode(slot.typeId)} ${slot.level.toFixed(1)}]`;
+    this.statusEl.textContent = t(this.locale, 'chartsStatusLoaded', {
+      name: `${meta.title} [${getDifficultyCode(slot.typeId)} ${slot.level.toFixed(1)}]`,
+    });
   }
 
   syncState(state: StudioState): void {
+    const localeChanged = state.locale !== this.locale;
+    const chartChanged = state.activeChart !== this.activeChartMeta;
+    this.locale = state.locale;
+    this.activeChartMeta = state.activeChart;
+
+    if (localeChanged) {
+      this.applyLocale();
+    } else if (chartChanged && this.officialCatalogLoaded) {
+      this.renderOfficialGallery();
+    }
+
     for (const [id, card] of this.demoCards) {
       card.dataset.active = String(state.activeChart.isDemo && state.activeChart.demoId === id);
     }
@@ -600,21 +957,23 @@ export class LoaderPanel {
   }
 
   updateChartTelemetry(chart: ChartData | null): void {
+    this.lastTelemetryChart = chart;
     if (!chart) {
       this.statsGridEl.innerHTML = '';
       return;
     }
+    const loc = this.locale;
     const c = chart.judgeCounts;
     const items: ReadonlyArray<[string, string]> = [
-      ['Judges', String(c.all)],
-      ['Notes', String(chart.notes.length)],
-      ['Duration', formatTimeMs(chart.finalMsec)],
+      [t(loc, 'statJudges'), String(c.all)],
+      [t(loc, 'statNotes'), String(chart.notes.length)],
+      [t(loc, 'statDuration'), formatTimeMs(chart.finalMsec)],
       ['TAP / FLK', `${c.tap} / ${c.flk}`],
       ['HLD / SLD', `${c.hld} / ${c.sld}`],
       ['AIR / MNE', `${c.air} / ${c.mne}`],
-      ['BPM Segs', String(chart.bpmTable.length)],
-      ['Soflan', String(chart.soflanIntervals.length)],
-      ['DCM Gates', String(chart.dcmIntervals.length)],
+      [t(loc, 'statBpmSegs'), String(chart.bpmTable.length)],
+      [t(loc, 'statSoflan'), String(chart.soflanIntervals.length)],
+      [t(loc, 'statDcmGates'), String(chart.dcmIntervals.length)],
     ];
 
     this.statsGridEl.innerHTML = items

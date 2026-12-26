@@ -1,0 +1,289 @@
+import { type ChartData, parseC2s } from '@muniplay/core';
+import type { AudioSourceInput, MuniPlayer } from '@muniplay/player';
+import {
+  type GameAssetManifest,
+  type GameAssetPack,
+  type OfficialChartDifficultyMeta,
+  type OfficialChartMeta,
+  loadStageBackdropImage,
+} from '@muniplay/renderer';
+import {
+  type DemoAudioPcm,
+  synthesizeChartGuideAudio,
+  synthesizeChartGuidePcm,
+} from './demos/dsp.js';
+import { formatOfficialLevel } from './i18n/index.js';
+import { applyPlayerHudSongInfo, applyPlayerStageId } from './player-bridge.js';
+
+export { formatOfficialLevel };
+
+export const DEFAULT_GAME_ASSETS_BASE_URL = '/game-assets';
+
+const c2sTextCache = new Map<string, string>();
+const jacketImageCache = new Map<string, Promise<HTMLImageElement | null>>();
+const guideAudioCache = new Map<string, AudioSourceInput>();
+
+function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, '');
+}
+
+export function resolveGameAssetUrl(baseUrl: string, relativePath: string): string {
+  const cleanBase = normalizeBaseUrl(baseUrl);
+  const cleanRel = relativePath.replace(/^\/+/, '');
+  return cleanBase ? `${cleanBase}/${cleanRel}` : cleanRel;
+}
+
+export function encodePcmToWavBlob(pcm: DemoAudioPcm): Blob {
+  const numFrames = pcm.left.length;
+  const dataSize = numFrames * 4;
+  const ab = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(ab);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 2, true);
+  view.setUint32(24, pcm.sampleRate, true);
+  view.setUint32(28, pcm.sampleRate * 4, true);
+  view.setUint16(32, 4, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  let off = 44;
+  for (let i = 0; i < numFrames; i++) {
+    const l = Math.max(-1, Math.min(1, pcm.left[i]));
+    const r = Math.max(-1, Math.min(1, pcm.right[i]));
+    view.setInt16(off, l < 0 ? l * 0x8000 : l * 0x7fff, true);
+    view.setInt16(off + 2, r < 0 ? r * 0x8000 : r * 0x7fff, true);
+    off += 4;
+  }
+  return new Blob([ab], { type: 'audio/wav' });
+}
+
+/**
+ * Loads the official CHUNITHM MATE Showcase Gallery catalog from `/game-assets/manifest.json`
+ * and each song's `charts/<musicId>/meta.json`. Gracefully returns `[]` if `/game-assets/` is absent.
+ */
+export async function loadOfficialChartCatalog(
+  baseUrl = DEFAULT_GAME_ASSETS_BASE_URL,
+  existingPack?: GameAssetPack | null,
+): Promise<OfficialChartMeta[]> {
+  if (typeof fetch !== 'function') return [];
+
+  try {
+    let entries = existingPack?.officialCharts;
+    let manifest: GameAssetManifest | null = existingPack?.manifest ?? null;
+    if (!manifest) {
+      const resp = await fetch(resolveGameAssetUrl(baseUrl, 'manifest.json'));
+      if (resp.ok) manifest = (await resp.json()) as GameAssetManifest;
+    }
+    if (!entries) entries = manifest?.officialCharts ?? [];
+
+    // Prefer the full extracted catalog index (`charts/index.json`, ~1,700 songs) when present.
+    const catalogFile = manifest?.catalog?.songs?.file;
+    if (catalogFile) {
+      try {
+        const idxResp = await fetch(resolveGameAssetUrl(baseUrl, catalogFile));
+        if (idxResp.ok) {
+          const idx = (await idxResp.json()) as { songs?: OfficialChartMeta[] };
+          if (idx.songs && idx.songs.length > 0) {
+            const songs = idx.songs.filter(
+              (s) => Array.isArray(s.difficulties) && s.difficulties.length > 0,
+            );
+            // Keep the 9 Showcase songs first (boot chart = 3030) so existing flows stay stable.
+            const featured = ['3030', '3069', '3025', '3078', '2999', '2846', '2712', '2614', '2400'];
+            const rank = (id: string) => {
+              const i = featured.indexOf(id);
+              return i < 0 ? featured.length : i;
+            };
+            songs.sort((a, b) => rank(a.musicId) - rank(b.musicId) || a.musicId.localeCompare(b.musicId));
+            return songs;
+          }
+        }
+      } catch {
+        // fall through to the showcase list
+      }
+    }
+
+    if (!entries || entries.length === 0) return [];
+
+    const settled = await Promise.allSettled(
+      entries.map(async (entry) => {
+        const metaUrl = resolveGameAssetUrl(baseUrl, entry.metadata);
+        const resp = await fetch(metaUrl);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status} for ${metaUrl}`);
+        }
+        return (await resp.json()) as OfficialChartMeta;
+      }),
+    );
+
+    const catalog: OfficialChartMeta[] = [];
+    for (let i = 0; i < settled.length; i++) {
+      const item = settled[i];
+      if (item.status === 'fulfilled' && item.value && item.value.difficulties?.length > 0) {
+        catalog.push(item.value);
+      }
+    }
+    return catalog;
+  } catch {
+    return [];
+  }
+}
+
+export function loadJacketImage(url: string): Promise<HTMLImageElement | null> {
+  if (!url || typeof Image !== 'function') {
+    return Promise.resolve(null);
+  }
+  const cached = jacketImageCache.get(url);
+  if (cached) return cached;
+
+  const promise = new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = () => resolve(img);
+    img.onerror = () => {
+      jacketImageCache.delete(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+  jacketImageCache.set(url, promise);
+  return promise;
+}
+
+export interface LoadOfficialChartOptions {
+  readonly player: MuniPlayer;
+  readonly assetPack: GameAssetPack | null;
+  readonly stageIdOverride: string | 'auto';
+  readonly attachedBgmFile?: File | null;
+  readonly baseUrl?: string;
+}
+
+export interface LoadOfficialChartResult {
+  readonly chart: ChartData;
+  readonly difficulty: OfficialChartDifficultyMeta;
+  readonly stageId: string;
+  readonly jacketUrl: string | null;
+  readonly jacketImage: HTMLImageElement | null;
+  readonly usedGuideAudio: boolean;
+}
+
+/**
+ * Fetches an official `.c2s` chart & 300×300 jacket, switches the 3D stage & Surfboard HUD
+ * metadata, and loads either the song's real/attached BGM or a fast BPM-timeline-locked
+ * Stereo DSP Rhythmic Guide Track (< 60ms) into `MuniPlayer`.
+ */
+export async function loadOfficialChart(
+  songMeta: OfficialChartMeta,
+  difficultyIndex: number,
+  options: LoadOfficialChartOptions,
+): Promise<LoadOfficialChartResult> {
+  const baseUrl = options.baseUrl ?? DEFAULT_GAME_ASSETS_BASE_URL;
+  const diff =
+    songMeta.difficulties[difficultyIndex] ??
+    songMeta.difficulties.find((d) => d.id === difficultyIndex) ??
+    songMeta.difficulties[songMeta.difficulties.length - 1];
+
+  if (!diff) {
+    throw new Error(`No difficulty found for official song ${songMeta.musicId}`);
+  }
+
+  const c2sUrl = resolveGameAssetUrl(baseUrl, diff.file);
+  const jacketUrl = songMeta.jacket ? resolveGameAssetUrl(baseUrl, songMeta.jacket) : null;
+  const targetStageId =
+    options.stageIdOverride !== 'auto' ? options.stageIdOverride : songMeta.stageId || '000012';
+
+  // Fetch .c2s, decode 300x300 jacket, and preload stage backdrop concurrently
+  const [c2sText, jacketImage] = await Promise.all([
+    (async () => {
+      const cached = c2sTextCache.get(c2sUrl);
+      if (cached !== undefined) return cached;
+      const resp = await fetch(c2sUrl);
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} fetching ${c2sUrl}`);
+      }
+      const txt = await resp.text();
+      c2sTextCache.set(c2sUrl, txt);
+      return txt;
+    })(),
+    jacketUrl ? loadJacketImage(jacketUrl) : Promise.resolve(null),
+    options.assetPack ? loadStageBackdropImage(options.assetPack, targetStageId) : Promise.resolve(null),
+  ]);
+
+  // Apply official stage backdrop before loading chart so initial frame uses the target stage
+  applyPlayerStageId(options.player, targetStageId);
+
+  // Audio source priority: 1) User-attached local BGM, 2) Extracted song.bgmFile, 3) BPM-locked Stereo DSP Guide Track
+  let audioSource: AudioSourceInput;
+  let usedGuideAudio = false;
+  let chart: ChartData;
+
+  const loadWithAudio = async (source: AudioSourceInput): Promise<ChartData> =>
+    options.player.load(
+      { text: c2sText, format: 'c2s', filename: `${songMeta.musicId}_0${diff.id}.c2s` },
+      source,
+    );
+
+  let loadedViaAudio: ChartData | null = null;
+  if (options.attachedBgmFile) {
+    try {
+      loadedViaAudio = await loadWithAudio(options.attachedBgmFile);
+    } catch {
+      loadedViaAudio = null;
+    }
+  } else if (songMeta.bgmFile) {
+    try {
+      loadedViaAudio = await loadWithAudio(resolveGameAssetUrl(baseUrl, songMeta.bgmFile));
+    } catch {
+      loadedViaAudio = null;
+    }
+  }
+
+  if (loadedViaAudio) {
+    chart = loadedViaAudio;
+  } else {
+    // Fallback: BPM-timeline-locked Stereo DSP guide track (always decodable, < 60 ms).
+    usedGuideAudio = true;
+    const parsed = parseC2s(c2sText);
+    const cacheKey = `${songMeta.musicId}:${diff.id}`;
+    let guide = guideAudioCache.get(cacheKey);
+    if (!guide) {
+      const buf = synthesizeChartGuideAudio(parsed);
+      guide = buf ?? encodePcmToWavBlob(synthesizeChartGuidePcm(parsed));
+      guideAudioCache.set(cacheKey, guide);
+    }
+    chart = await options.player.load(parsed, guide);
+  }
+
+  // Apply Surfboard HUD song metadata AFTER player.load() (which resets defaults from ChartData.header)
+  applyPlayerHudSongInfo(options.player, {
+    musicId: songMeta.musicId,
+    title: songMeta.title,
+    artist: songMeta.artist,
+    difficultyId: diff.id,
+    difficultyName: diff.type,
+    level: diff.level,
+    levelDecimal: diff.levelDecimal,
+    levelDisplay: formatOfficialLevel(diff.level, diff.levelDecimal),
+    stageId: targetStageId,
+    jacketImage,
+    jacketUrl,
+  });
+
+  return {
+    chart,
+    difficulty: diff,
+    stageId: targetStageId,
+    jacketUrl,
+    jacketImage,
+    usedGuideAudio,
+  };
+}

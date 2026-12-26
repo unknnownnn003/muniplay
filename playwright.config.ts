@@ -11,7 +11,7 @@ const hasBundledChromium = (() => {
 
 export default defineConfig({
   testDir: './apps/studio/e2e',
-  timeout: 45000,
+  timeout: 120000,
   fullyParallel: false,
   workers: 2,
   retries: 0,

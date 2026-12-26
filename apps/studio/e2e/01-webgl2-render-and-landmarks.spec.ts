@@ -16,7 +16,10 @@ test.describe('01 — WebGL2 Render, Zero Console Errors & CAMERA_MOTION_0 Landm
 
     await page.goto('/');
     await page.waitForFunction(() => Boolean(window.__MUNIPLAY__));
-    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    await page.evaluate(async () => {
+      await window.__MUNIPLAY__!.readyPromise;
+      await window.__MUNIPLAY__!.loadDemo('prism-calibration');
+    });
 
     // Seek into an active note region so notes, deck, barlines, and sky are all visible
     await page.evaluate(() => {
