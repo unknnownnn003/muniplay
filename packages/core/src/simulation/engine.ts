@@ -1265,7 +1265,7 @@ export class SimulationEngine {
       // c4474c checks timeout before sampling the slash.
       if (t.category === 'FLICK' && state === TICK_FLICK_TAPPED) {
         if (elapsed >= Math.fround(offset + preset.FLICK.SLASH.LATE_MIS)) {
-          this.resolveTick(i, t, JudgeGrade.ATTACK, 'LATE', delta, curFrame, true);
+          this.resolveTick(i, t, JudgeGrade.ATTACK, 'LATE', delta, curFrame, true, 'NONE');
           continue;
         }
         const fb = getExpandedFlickBounds(
@@ -1277,7 +1277,7 @@ export class SimulationEngine {
         // c44831..c44a56 tracks the union and each row independently.
         const raw = input?.touch.groundMask;
         const range = this.flickExtrema;
-        let slash = false;
+        let slash: 'L' | 'R' | undefined;
         for (let channel = 0; channel < (raw === undefined ? 1 : 3); channel++) {
           const mask = channel === 0 ? lanesMask : rowLanes(raw! >>> (channel - 1));
           const j = 3 * i + channel;
@@ -1300,7 +1300,8 @@ export class SimulationEngine {
           range[base] = Math.min(range[base], c);
           range[base + 1] = Math.max(range[base + 1], c);
           if (Math.fround(range[base + 1] - range[base]) >= Math.fround(fb.moveThreshold)) {
-            slash = true;
+            // 0xc44a0b..0xc44a79 uses the first channel to cross a new extremum.
+            slash = c === range[base] ? 'L' : 'R';
             break;
           }
         }
@@ -1310,7 +1311,7 @@ export class SimulationEngine {
           const sum = this.flickTapGrade[i] + this.evalScratch.grade;
           const grade = sum >= 5 ? JudgeGrade.JUSTICE_HEAVEN : JudgeGrade.JUSTICE;
           const side = grade === JudgeGrade.JUSTICE_HEAVEN ? 'NONE' : decodeTimingSide(this.flickTapSide[i]);
-          this.resolveTick(i, t, grade, side, delta, curFrame);
+          this.resolveTick(i, t, grade, side, delta, curFrame, false, slash);
         }
         continue;
       }
@@ -1491,6 +1492,7 @@ export class SimulationEngine {
     deltaFrame: number,
     curFrame: number,
     silent = false,
+    flickMotion?: JudgeEvent['flickMotion'],
   ): void {
     if (this.scoreTracker.isSkillFailed()) return;
     this.markLoopHead(tick, getPlayFrame(curFrame, this.options));
@@ -1518,6 +1520,7 @@ export class SimulationEngine {
     ev.tickId = tick.id;
     ev.noteId = tick.noteId;
     ev.category = tick.category;
+    ev.flickMotion = flickMotion;
     ev.grade = grade;
     ev.timingSide = safeSide;
     ev.deltaFrame = deltaFrame;

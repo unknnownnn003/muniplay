@@ -318,6 +318,31 @@ describe('ArcadeHudRenderer: gauge box math, marquee scroll & difficulty/avatar 
 });
 
 describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-alloc rendering', () => {
+  it('uses only the large trophy crop and the ticket name cast after the icon slot', () => {
+    const mock = createMockCanvas2D();
+    const rects: number[][] = [];
+    mock.ctx.rect = (x, y, w, h) => { rects.push([x, y, w, h]); };
+    const { pack } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    const trophyImage = {} as CanvasImageSource;
+    hud.render(createBaseFrameState({ profile: { trophyImage, ticketName: 'チケット'.repeat(10) } }));
+    expect(mock.drawCalls.find(c => c.img === trophyImage)?.args).toEqual([0, 0, 608, 72, 135.2, 38.8, 425.6, 50.4]);
+    expect(rects.some(([x, , width]) => x === 226 && width === 214)).toBe(true);
+    hud.dispose();
+  });
+
+  it('uses the rating dot crop of each row', () => {
+    const mock = createMockCanvas2D();
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    for (const [rating, dotY] of [[12, 89], [13.25, 61], [14.5, 33], [15.25, 5], [16, 146], [17, 174]]) {
+      mock.resetCounts();
+      hud.render(createBaseFrameState({ profile: { rating } }));
+      expect(mock.drawCalls.find(c => c.img === tags.common_01 && c.args[0] === 792)?.args[1]).toBe(dotY);
+    }
+    hud.dispose();
+  });
+
   it('places the speed dot inside the 9.00 readout at the measured pixel', () => {
     const mock = createMockCanvas2D();
     const { pack } = createMockAssetPack();
@@ -674,4 +699,55 @@ it('tracks gauge points once per frame and animates both CLEAR crossings', () =>
   expect(bar(28, 18000)[2]).toBeCloseTo(544 * 0.025);
   expect(bar(80, 180000)[2]).toBe(544);
   hud.dispose();
+});
+
+describe('L_Common_Avatar_00 accessories', () => {
+  function render(curFrame: number) {
+    const mock = createMockCanvas2D();
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    const back = {} as CanvasImageSource;
+    const face = {} as CanvasImageSource;
+    const item = {} as CanvasImageSource;
+    const moves: number[][] = [];
+    const rotations: number[] = [];
+    mock.ctx.translate = (x, y) => { moves.push([x, y]); };
+    mock.ctx.rotate = (angle) => { rotations.push(angle); };
+    hud.render(createBaseFrameState({ curFrame, profile: { avatarTextures: { back, face, item } } }));
+    hud.dispose();
+    return { calls: mock.drawCalls, tags, back, face, item, moves, rotations };
+  }
+
+  it('keeps PAT_Face blinking under the separate face cover', () => {
+    for (const frame of [60, 70]) {
+      const { calls, tags, face } = render(frame);
+      const eyes = calls.findIndex(c => c.img === tags.avatar_face);
+      const cover = calls.findIndex(c => c.img === face);
+      expect(eyes).toBeGreaterThanOrEqual(0);
+      expect(calls[eyes].args[0]).toBe(frame === 60 ? 224 : 0);
+      expect(cover).toBeGreaterThan(eyes);
+      expect(calls[cover].args).toEqual([0, 0, 232, 208, -119, -377, 232, 208]);
+    }
+  });
+
+  it('attaches each unmirrored item crop to its own hand', () => {
+    const { calls, moves, rotations, item } = render(50);
+    expect(calls.filter(c => c.img === item).map(c => c.args)).toEqual([
+      [0, 0, 200, 544, -100, -381, 200, 544],
+      [200, 0, 200, 544, -100, -381, 200, 544],
+    ]);
+    expect(moves).toContainEqual([-42, 119]);
+    expect(moves).toContainEqual([42, 119]);
+    expect(rotations).toContain(910 * Math.PI / 32768);
+    expect(rotations).toContain(-910 * Math.PI / 32768);
+  });
+
+  it('moves the full back sprite behind the feet with Pos_Knee_back', () => {
+    for (const frame of [0, 50]) {
+      const { calls, tags, back } = render(frame);
+      const index = calls.findIndex(c => c.img === back);
+      expect(index).toBeLessThan(calls.findIndex(c => c.img === tags.avatar_skin));
+      expect(calls[index].args).toEqual([0, 0, 544, 588, -275, frame === 0 ? -398 : -393, 544, 588]);
+    }
+  });
 });

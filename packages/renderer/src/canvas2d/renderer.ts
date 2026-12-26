@@ -32,6 +32,8 @@ import {
   RIBBON_FLAG,
   RIBBON_VERTEX_FLOATS,
   RibbonBatcher,
+  holdGlowPhase,
+  noteAnimationFrame,
 } from '../geometry/ribbon-batcher.js';
 import {
   STANDARD_AIR_WORLD_Y,
@@ -338,7 +340,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     const wallZ = FIELD_WALL_Z_TABLE[opts.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0];
     const fieldColorTint = FIELD_COLOR_TINTS[opts.fieldColorLevel] ?? 1.0;
     const noteThickness = state.noteThickness ?? 1.0;
-    const glowPhase = (state.curMs * 0.0032) % 1.0;
+    const glowPhase = this.chart ? holdGlowPhase(noteAnimationFrame(this.chart, visualMs)) : 0;
 
     let drawCalls = 0;
     let activeNotes = 0;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseC2s, SPACE, type ChartData } from '@muniplay/core';
+import { calcActiveHoldGlow, holdGlowPhase, noteAnimationFrame } from '../src/geometry/ribbon-batcher.js';
 import { NOTE_MODEL_VERTEX_FLOATS } from '../src/geometry/note-model-batcher.js';
 import type { GameAssetPack, NoteModelPartData } from '../src/types.js';
 import { ArcadeNoteCollector, createArcadeFrame } from '../src/webgl2/arcade-notes.js';
@@ -183,6 +184,39 @@ describe('ArcadeNoteCollector Air notes', () => {
     const arrow = rects.findIndex((u) => Math.abs(u - FAMILY.ntt_airup) < 1e-6);
     expect(line).toBeGreaterThanOrEqual(0);
     expect(arrow).toBeGreaterThan(line);
+  });
+
+  it('samples scrolling UVs on the play clock even when media time advances separately', () => {
+    const chart = parse('TAP\t1\t0\t0\t4', 'AIR\t1\t0\t0\t4\tTAP\tDEF');
+    const notes = new ArcadeNoteCollector(createPack());
+    notes.setChart(chart);
+    const frame = createArcadeFrame();
+    frame.speedValue = 0.8;
+    const sample = (media: number, visual: number) => {
+      frame.curFrame = media;
+      frame.timeSec = media / 60;
+      frame.visualFrame = visual;
+      frame.visualMs = visual * 1000 / 60;
+      notes.collect(chart, frame);
+      expect(notes.airModels.vertexCount).toBeGreaterThan(0);
+      return notes.airModels.vertices[V];
+    };
+    expect(sample(-30, 0)).toBeCloseTo(0, 6);
+    expect(sample(14, 12)).toBeCloseTo(0.5, 6);
+    expect(sample(14, 16)).toBeCloseTo(16 / 24, 6);
+    expect(sample(14, 12.1)).toBeCloseTo(12.09375 / 24, 6);
+  });
+
+  it('pulses held joints once per 20 scroll frames and freezes on SFL stops', () => {
+    const plain = parse('HLD\t0\t0\t4\t4\t384');
+    const stopped = parse('SFL\t0\t0\t384\t0.000000', 'HLD\t0\t0\t4\t4\t384');
+    const glow = (chart: ChartData, frame: number) =>
+      calcActiveHoldGlow(holdGlowPhase(noteAnimationFrame(chart, frame * 1000 / 60)));
+    expect(glow(plain, 5)).toBeCloseTo(1.75, 6);
+    expect(glow(plain, 15)).toBeCloseTo(1.25, 6);
+    expect(glow(plain, 25)).toBeCloseTo(1.75, 6);
+    expect(glow(stopped, 5)).toBeCloseTo(1.5, 6);
+    expect(glow(stopped, 15)).toBeCloseTo(1.5, 6);
   });
 
   it('scrolls arrows on the soflan clock, downward ones at 0.4x', () => {

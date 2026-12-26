@@ -138,7 +138,7 @@ Primary-verified against `chusanApp.exe` (SDHD 2.50.00), `data/svo/*.svo` (`AVTS
 
 - Models: selected by width-1, then scaled in X by width / (lanes the model was built for, `ModelTableRecord` column 4). Those lanes are 1, 2, 3, 4, 6, 6, 8, 8, then 16 for widths 9..16; `ntt_slideend` has 1, 2, 3, 4, 5, 6, 8, 8, 10, 10, 12, 12, 14, 14, 16, 16. The exe's model ids are those of `ModelSetTableRecord`.
 - A TAP, Flick or ExTap keeps its colour under an AIR [F]. Only the end of a HOLD / SLIDE that carries an AIR, AirHold or AirSlide changes, to the green `ntt_ahtapend` [F]. `ntt_ahtap` is unused. Slide relays and ends use `ntt_slideend`.
-- Scroll clock: animFrame = 0.06 * (song ms integrated through SFL on timeline 0) (+216000, a multiple of every period). Texture V: arrows 5 cycles per 120 frames [F]; downward arrows use animFrame * 0.4; Air-Action bar glow 1 cycle per 20 frames; shadow wall 3 cycles per 60 frames; AirCrush bar glow 1 cycle per 20 frames.
+- Scroll clock (0xb4430c–0xb44371, 0xb42370) uses play time after Offset A. Integrate that time in ms through SFL on timeline 0, multiply by 0.06 and add 216000 in float32 before sampling. The shift is a multiple of every period. Texture V: arrows 5 cycles per 120 frames [F]; downward arrows use animFrame * 0.4; Air-Action bar glow 1 cycle per 20 frames; shadow wall 3 cycles per 60 frames; AirCrush bar glow 1 cycle per 20 frames.
 - Heights: node y = (h-1) * 3.8935; Air-Action bar y = node y + 0.15. The bar shadow model is scaled in Y by barY / 15.724.
 - Draw layers (`LayerTableRecord`): GoalLine 13 < ComboScore 14 < HoldJoint 15 < SlideJoint 16 < HoldEnd 17 < SlideEnd 18 < AirTapNotes 19 (`ntt_ahtapend`) < NormalNotesHold 20 (Hold and Slide heads) < FlickNotesHold 21 < ExTapNotesHold 22 < NormalNotes 23 < FlickNotes 24 < ExTapNotes 25 < MineNotesHold 26 < MineNotes 27 < AirNotesShadow 28 < AirNotesLeg 29 < AirNotes 30 < AirNotesRing 31. Sort mode of each model (`ModelSetTableRecord`): ground notes and AirNotesRing near first; arrows, upright lines and Air-Action shadows far first.
 - Hold and Slide bodies add their light onto the judge line; the Slide guide line covers it [F].
@@ -167,7 +167,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
   - Nodes behind the judge line move on in real time; scroll changes only affect nodes ahead of it. Bar lines follow the same rule, on timeline 0 (exe `0xDD92F0`).
   - **Slide**: the segment being played is split at the judge line, held or not. Lane and `V` at the split follow time, so the gradient keeps moving while scrolling is stopped [F]. A held Slide hides everything before the split.
   - **Hold**: the body starts at the judge line only while held, or once its tail has scrolled past the line; `V` there is the share of time left. Otherwise it runs on past the line.
-  - Brightness is 1 until the head is judged, then 0.4 if missed; an unhit head stays bright through its late window [F].
+  - A held Hold or Slide pulses at 1.5 + 0.25 sin(2π × scrollFrame / 20) (0xc2e328, 0xc2ed92, 0xc2f145). Brightness is 1 until the head is judged, then 0.4 if missed; an unhit head stays bright through its late window [F].
   - **AirSlide arrow**: its height is scaled by (head height - 1) / 4, so it is flat and unseen at height 1.0 and taller than usual above 5.0 (exe `0xC4C86C`, [F]). AIR and AirHold arrows keep their size.
   - **AirSlide and AirCrush**: the segment being played is split at the judge line, with centre, width and height there following time (exe `0xC27DAE`, joint kinds 8 and 9). Both halves are always drawn, held or not. This shows where the two ends lie on different scroll timelines (YOUNITHM ULTIMA, bar 139); 2999 ULTIMA at 20.75 s confirms that the passed half keeps its slope [F].
 - AirHold, AirSlide and AirCrush joints are part of the note models (section 6.1).
@@ -185,12 +185,12 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 **Verified (exe tables, .afb data, or measured in footage)**
 - Effects per judgement type (NotesEffectTable):
   - Tap: Tap_bomb + Tap_reaction + Tap_text.
-  - ExTap: Tap_reaction + Tap_text + exnt_nml + direction background; no Tap_bomb.
+  - ExTap, including HXD and SXD/SXC heads (0xc4e521, 0xc32cad), selects Chara. It plays Tap_reaction + Tap_text + exnt_nml + direction background, without Tap_bomb.
   - Hold tick/end, Slide tick/chain/end: Tap_bomb + Tap_text; no reaction. Slide_Keep loops (40 f) on held Slides only; Holds have no keep effect.
   - Air / AirDown / Air Hold start: air_bomb_XX or airdown_bomb_XX + AirAction text.
   - Air Hold tick: Tap_bomb at y 15.574 + plain Tap_text. Air Slide tick: plain Tap_text only.
-  - Air Action, not last: Tap_bomb at y 15.574 + AirAction text. Last: AirBounce_BombFin at y 15.574 + AirAction text. Each non-miss also plays airhold_section_XX at y 15.724 and AirBounce_KeyBeam (id 400, 25 f) at y -15.574.
-  - Flick: Flick_bomb + Flick_reaction + Tap_text; FlickRight is mirrored in x; autoplay alternates, left first.
+  - Air Hold marks the last action checker even before an AHX tail (0xc488ad, 0xc4664d). Air Slide marks the final segment (0xc4ca13, 0xc4a95b). Earlier actions play Tap_bomb + AirAction text. The marked action plays AirBounce_BombFin + AirAction text. Bomb height is 15.574 for Air Hold. Each non-miss also plays airhold_section_XX at y 15.724 and AirBounce_KeyBeam (id 400, 25 f) at y -15.574.
+  - Flick uses the manual slash direction (0xc44a0b–0xc44a79, 0xc44c48, table 0x1c1ee14). Rows 14 and 15 play Flick_bomb + Flick_reaction + Tap_text, mirrored in X for rightward motion. A press without a slash times out to state 3 (0xc44755), row 16 FlickNone, with Tap_bomb + Tap_text and no reaction. Autoplay alternates, left first (0xc44558).
   - Air Crush: airlad_bombfin + plain Tap_text.
   - Mine, avoided: Tap_bomb + Tap_reaction [F]. See §6.8 for the sound request and recording discrepancy. The ordinary judgement path also requests Tap_text (MineNote 0xc433ab → 0xc43a60 → 0xc40e50 → 0xc404b0, NotesEffectTable row 17). Grade 4 uses the critical display option at 0xc406a4–0xc406d5. Option 2 or 3 changes the text grade to 5 with no timing side. No Mine-specific text suppression was found. A touched Mine plays the lightning of the Mine model (inferred, not in the recordings).
 - Width buckets are 1, 2, 3, 4, 6, 8, 16. Air bomb x scale = width / bucket. Section x scale for widths 1..16 = 1, 1, 1, 1, float32(5/6), 1, .875, 1, .5625, .625, .6875, .75, .8125, .875, .9375, 1. Other effects are not scaled.
@@ -257,7 +257,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - Sheet track 401: +24 columns, +28 rows (0 = as many as columns), +32 frames per cell (-1 = stay on +48), +36 first and +40 last cell. Track 402 is a uv rectangle.
 - Track 250: the node is carried along by the node with id +12. It drives cameras, lights and models. Goal track 106 repeats when +16 is -1.
 - About 40 of the original stage select pictures show the real stage (the rest are dummies); they confirm the picture placement, cells and deck colours.
-- Goal line: chu_goalline_v10, 64 x 5.366 units centred on z = -65, alpha blended, with a gold halo on both sides of the white core.
+- Goal line: chu_goalline_v10, 64 x 5.365751 units centred on z = -65 at y = 0.0001, V = 0.011315584..0.988684416, alpha blended, with a gold halo on both sides of the white core.
 
 **Inferred (fitted or chosen from footage)**
 - The stage clock starts 420 frames before the song. Fitting all 75 pictures of the 3030 recording gives 422-423.

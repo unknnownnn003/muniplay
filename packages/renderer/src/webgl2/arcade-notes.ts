@@ -27,7 +27,7 @@ import {
   type NoteModelFamily,
   type NoteModelSet,
 } from '../geometry/note-model-batcher.js';
-import { RibbonBatcher, calcAirHeightTaper } from '../geometry/ribbon-batcher.js';
+import { RibbonBatcher, calcAirHeightTaper, noteAnimationFrame } from '../geometry/ribbon-batcher.js';
 import { STANDARD_AIR_WORLD_Y, airHeightToWorldY, airHeightToWorldYBar } from '../math.js';
 import type { GameAssetPack } from '../types.js';
 
@@ -224,12 +224,12 @@ export class ArcadeNoteCollector {
     }
   }
 
-  collect(chart: ChartData, f: ArcadeFrame): number {
+  collect(chart: ChartData, f: ArcadeFrame, animationFrame = noteAnimationFrame(chart, f.visualMs)): number {
     this.groundRibbons.reset();
     this.groundModels.reset();
     this.airModels.reset();
     this.heldCount = 0;
-    this.animFrame = getEffectiveDeltaFrame(chart, 0, 0, f.timeSec * 1000, true);
+    this.animFrame = animationFrame;
 
     let visible = 0;
     const notes = chart.notes;

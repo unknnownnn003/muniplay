@@ -42,6 +42,8 @@ import { NOTE_LAYER, NOTE_MODEL_VERTEX_FLOATS, findLayerRect } from '../geometry
 import {
   RIBBON_VERTEX_FLOATS,
   RibbonBatcher,
+  holdGlowPhase,
+  noteAnimationFrame,
   calcActiveHoldGlow,
   unpackRgbHex,
 } from '../geometry/ribbon-batcher.js';
@@ -122,7 +124,9 @@ const NOTE_INSTANCE_FLOATS = 12;
 const AIR_INSTANCE_FLOATS = 12;
 const POPUP_QUADS = 256;
 const GOAL_LINE_LAYER = 16;
-const GOAL_LINE_HALF_DEPTH = 2.6829;
+// chu_goalline_v10.svo uses a cropped V range on a lower plane than chu_barline_*.
+const GOAL_LINE_HALF_DEPTH = 2.682875633239746;
+const GOAL_LINE_V_INSET = 0.011315584182739258;
 const BARLINE_HALF_DEPTH = 1.45;
 
 const RIBBON_LAYER_WIDTH = 256;
@@ -446,7 +450,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       'uRibbonArray',
       'uTile[0]',
       'uHasAssets',
-      'uHalfDepth',
+      'uLineGeometry',
       'uBarlineLayer',
     ]);
     this.uRibbon = this.cacheUniforms(this.ribbonProg, [
@@ -1482,7 +1486,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     const wallZ = FIELD_WALL_Z_TABLE[opts.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0];
     const fieldColorTint = FIELD_COLOR_TINTS[opts.fieldColorLevel] ?? 1.0;
     const noteThickness = state.noteThickness ?? 1.0;
-    const glowPhase = (state.curMs * 0.0032) % 1.0;
+    const animationFrame = this.chart ? noteAnimationFrame(this.chart, visualMs) : 0;
+    const glowPhase = holdGlowPhase(animationFrame);
 
     // Bind offscreen MSAA FBO if available
     if (this.msaaFbo) {
@@ -1653,7 +1658,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         gl.uniform1f(this.uBarline.uWallFeather, SPACE.FIELD_WALL_FEATHER);
         gl.uniform1i(this.uBarline.uRibbonArray, 0);
         gl.uniform1f(this.uBarline.uHasAssets, hasAssets);
-        gl.uniform1f(this.uBarline.uHalfDepth, BARLINE_HALF_DEPTH);
+        gl.uniform3f(this.uBarline.uLineGeometry, BARLINE_HALF_DEPTH, 0.03, 0);
         gl.uniform1f(this.uBarline.uBarlineLayer, this.stageBarlineLayer);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
@@ -1739,7 +1744,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       f.airHoldLoopActive = state.snapshot.airHoldLoopActive;
       drawCalls += this.drawGoalLine();
       if (chart) {
-        activeNotes = notes.collect(chart, f);
+        activeNotes = notes.collect(chart, f, animationFrame);
       }
       ribbonQuads = notes.groundRibbons.quadCount;
     } else if (chart) {
@@ -1770,6 +1775,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     this.judgePopupBatcher.ingestJudges(
       state.recentJudges, state.curMs, opts, chart?.notes, state.snapshot.mode === 'autoplay' ? AUTOPLAY_EFFECT_DELAY : 0,
+      chart?.judgeTicks,
     );
     this.judgePopupBatcher.reset();
     if (pack) {
@@ -2003,7 +2009,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.uniform1f(this.uBarline.uWallEnabled, 0);
     gl.uniform1i(this.uBarline.uRibbonArray, 0);
     gl.uniform1f(this.uBarline.uHasAssets, 1);
-    gl.uniform1f(this.uBarline.uHalfDepth, GOAL_LINE_HALF_DEPTH);
+    gl.uniform3f(this.uBarline.uLineGeometry, GOAL_LINE_HALF_DEPTH, 0.0001, GOAL_LINE_V_INSET);
     gl.uniform1f(this.uBarline.uBarlineLayer, GOAL_LINE_LAYER);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
@@ -2118,7 +2124,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         break;
       }
       case 'AIR_ACTION':
-        effect = isLastAirAction(ev, source) ? effects.airAction[grade] : effects.tap[grade];
+        effect = isLastAirAction(ev, source, this.chart?.judgeTicks[ev.tickId]) ? effects.airAction[grade] : effects.tap[grade];
         // Only Air Slides carry a height of their own.
         y = source?.airType === 8 ? airHeightToWorldY(ev.height) : STANDARD_AIR_WORLD_Y;
         pool.spawn(
@@ -2133,9 +2139,13 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         y = airHeightToWorldY(ev.height) - STANDARD_AIR_WORLD_Y;
         break;
       case 'FLICK': {
-        // Autoplay swipes left and right in turn.
-        const mirrored = isAutoplay ? this.flickMirrored : source?.flickDirection === 'R';
-        this.flickMirrored = !this.flickMirrored;
+        // 0x1c1ee14 maps state 3 to FlickNone, then 4/5 to FlickLeft/Right.
+        if (!isAutoplay && ev.flickMotion === 'NONE') {
+          effect = effects.tap[grade];
+          break;
+        }
+        const mirrored = isAutoplay ? this.flickMirrored : (ev.flickMotion ?? source?.flickDirection) === 'R';
+        if (isAutoplay) this.flickMirrored = !this.flickMirrored;
         effect = effects.flick[grade];
         scaleX = mirrored ? -1 : 1;
         this.flipbookPool?.spawn(FLICK_SHEETS[grade], start, x, 0, z, mirrored);
@@ -2143,7 +2153,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       }
       default:
         this.flipbookPool?.spawn(TAP_SHEETS[grade], start, x, 0, z);
-        if (ev.category !== 'EXTAP') {
+        // The EX flag also selects Chara for long heads (0xc4e521 and 0xc32cad).
+        const exHead = (ev.category === 'HOLD_HEAD' || ev.category === 'SLIDE_HEAD') && source?.isEx;
+        if (ev.category !== 'EXTAP' && !exHead) {
           effect = effects.tap[grade];
           break;
         }

@@ -317,6 +317,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
     let createTextureCalls = 0;
     let createBufferCalls = 0;
     let flipYValues: boolean[] = [];
+    const lines: number[][] = [];
     let texSubImage3DCalls = 0;
 
     const noop = () => {};
@@ -382,7 +383,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       getProgramParameter: () => true,
       getProgramInfoLog: () => '',
       deleteProgram: noop,
-      getUniformLocation: () => ({}),
+      getUniformLocation: (_program: unknown, name: string) => ({ name }),
       createVertexArray: () => ({}),
       deleteVertexArray: noop,
       bindVertexArray: noop,
@@ -432,7 +433,9 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       uniform1f: noop,
       uniform1fv: noop,
       uniform2f: noop,
-      uniform3f: noop,
+      uniform3f: (location: { name: string }, x: number, y: number, z: number) => {
+        if (location.name === 'uLineGeometry') lines.push([x, y, z]);
+      },
       uniform3fv: noop,
       uniform4fv: noop,
       uniformMatrix4fv: noop,
@@ -537,6 +540,9 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       fieldInfoMode: 'COMBO',
     });
 
+    // AVTS vertices of chu_barline_* and chu_goalline_v10 share the program only.
+    expect(lines).toContainEqual([1.45, 0.03, 0]);
+    expect(lines).toContainEqual([2.682875633239746, 0.0001, 0.011315584182739258]);
     const tel = renderer.getTelemetry();
     expect(tel.drawCalls).toBeGreaterThan(8);
     expect(tel.drawCalls).toBeLessThanOrEqual(19);

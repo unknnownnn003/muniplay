@@ -297,7 +297,7 @@ layout(location = 2) in float iMajor;
 
 uniform mat4 uViewProj;
 uniform float uHasAssets;
-uniform float uHalfDepth;
+uniform vec3 uLineGeometry; // half-depth, height, symmetric V inset
 
 out float vWorldZ;
 out float vMajor;
@@ -305,13 +305,13 @@ out vec2 vUv;
 
 void main() {
   float halfThickness = (uHasAssets > 0.5)
-    ? uHalfDepth
+    ? uLineGeometry.x
     : mix(0.35, 0.85, iMajor);
-  float y = (uHasAssets > 0.5) ? 0.03 : 0.05;
+  float y = (uHasAssets > 0.5) ? uLineGeometry.y : 0.05;
   vec3 wp = vec3(aCorner.x, y, iZ + aCorner.y * halfThickness * 2.0);
   vWorldZ = wp.z;
   vMajor = iMajor;
-  vUv = vec2((aCorner.x + 32.0) / 64.0, aCorner.y + 0.5);
+  vUv = vec2((aCorner.x + 32.0) / 64.0, 0.5 + aCorner.y * (1.0 - 2.0 * uLineGeometry.z));
   gl_Position = uViewProj * vec4(wp, 1.0);
 }
 `;

@@ -1175,12 +1175,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.drawImage(common01, 27, 78, 4, 26, 169, 168, 270, 26);
       ctx.drawImage(common01, 31, 78, 26, 26, 439, 168, 26, 26);
       this.ticketText.set(ctx, profile.ticketName, this.fonts[14]);
-      this.drawMarquee(ctx, this.ticketText, 186, 168, 272, 186, 1, 14, true, curMs);
+      this.drawMarquee(ctx, this.ticketText, 226, 168, 214, 186, 1, 14, true, curMs);
     }
 
     const rarity: ArcadeHudTrophyRarity = profile?.trophyRarity ?? 'silver';
     if (profile?.trophyImage) {
-      ctx.drawImage(profile.trophyImage, 0, 0, 608, 148, 135.2, 38.8, 425.6, 50.4);
+      // CHU_UI_Trophy_dummy crop 0. The bottom of the sheet holds two small plates.
+      ctx.drawImage(profile.trophyImage, 0, 0, 608, 72, 135.2, 38.8, 425.6, 50.4);
     } else {
       if (tex.title_rank_00) {
         ctx.drawImage(tex.title_rank_00, 0, TROPHY_RARITY_ROW_Y[rarity], 608, 72, 135.2, 38.8, 425.6, 50.4);
@@ -1257,7 +1258,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     let x = 212;
     for (let k = 0; k < len; k++) {
       if (k === len - 2) {
-        ctx.drawImage(src, ox + 312, oy + 6, 10, 20, x, 148, 10, 20);
+        // L_CHU_UI_Common_Rating_00 casts 12/13 have their dot one texel lower than 14..18.
+        ctx.drawImage(src, ox + 312, oy + (rowY >= 140 ? 6 : 5), 10, 20, x, 148, 10, 20);
         x += 10;
       }
       ctx.drawImage(src, ox + 71 + 24 * this.digitBuf[k], oy, 18, 26, x, 142, 18, 26);
@@ -1404,27 +1406,36 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.save();
     ctx.translate(0, 75);
     ctx.rotate(roll * DEG);
-    if (customBack) ctx.drawImage(customBack, -200, -430, 400, 420);
+    // L_Common_Avatar_00, Pos_Knee_back follows the same keys as Pos_Knee.
+    if (customBack) drawPart(ctx, customBack, 0, 0, 544, 588, -3, knee - 224, 272, 294, 0);
     drawPart(ctx, skin, 0, 408, 84, 104, -48, 130, 56, 20, -roll);
     drawPart(ctx, skin, 84, 408, 84, 104, 48, 130, 28, 20, -roll);
     ctx.translate(0, knee);
     drawPart(ctx, body, 2, 156, 96, 164, 0, -347, 59, 164, crest);
     drawPart(ctx, skin, 0, 0, 256, 408, -2, -179, 128, 204, 0);
     drawPart(ctx, body, 84, 100, 100, 48, -2, -265, 50, 24, 0);
-    if (customFace) {
-      ctx.drawImage(customFace, -1, -300, 112, 70);
-    } else {
-      drawPart(ctx, face, blink ? 224 : 0, 0, 224, 140, -1, -300, 112, 70, 0);
-    }
+    drawPart(ctx, face, blink ? 224 : 0, 0, 224, 140, -1, -300, 112, 70, 0);
     drawPart(ctx, body, 101, 150, 64, 64, -1, -337, 32, 32, 0);
     if (wear) drawPart(ctx, wear, 0, 0, (wear as { width?: number }).width || 516, (wear as { height?: number }).height || 436, -2.5, -139, 258, 218, 0);
+    // PAT_FaceCover (82) overlays the blinking face and clothing, below PAT_Head.
+    if (customFace) drawPart(ctx, customFace, 0, 0, 232, 208, -3, -273, 116, 104, 0);
     if (head) drawPart(ctx, head, 0, 0, (head as { width?: number }).width || 400, (head as { height?: number }).height || 300, 0.5, -362, 200, 150, 0);
-    if (customItem) ctx.drawImage(customItem, 92, -322, 160, 218);
-    drawPart(ctx, body, 2, 2, 80, 152, -105, -207, 68, 10, arm);
-    ctx.translate(99, -207);
-    ctx.rotate(arm * DEG);
-    ctx.scale(-1, 1);
-    ctx.drawImage(body, 2, 2, 80, 152, -68, -10, 80, 152);
+    // PAT_item00/01 (91/97) split the sheet between the two swinging hands.
+    for (let hand = 0; hand < 2; hand++) {
+      ctx.save();
+      ctx.translate(hand === 0 ? -105 : 99, -207);
+      ctx.rotate(arm * DEG);
+      if (hand === 1) ctx.scale(-1, 1);
+      ctx.drawImage(body, 2, 2, 80, 152, -68, -10, 80, 152);
+      if (customItem) {
+        if (hand === 1) ctx.scale(-1, 1);
+        const side = hand === 0 ? -1 : 1;
+        ctx.translate(side * 42, 119);
+        ctx.rotate(-side * 910 * TWO_PI / 65536);
+        ctx.drawImage(customItem, hand * 200, 0, 200, 544, -100, -109 - 272, 200, 544);
+      }
+      ctx.restore();
+    }
     ctx.restore();
     if (customFront) ctx.drawImage(customFront, -260, -470, 520, 440);
   }

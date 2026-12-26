@@ -4,6 +4,7 @@ import {
   type FastLateDisplayMode,
   type JudgeDisplayMode,
   type JudgeEvent,
+  type JudgeTick,
   type NoteData,
   type PlayOptions,
   type SimulationSnapshot,
@@ -359,14 +360,25 @@ function airTextAlpha(age: number): number {
   return Math.max(0, Math.min(1, age / 3, (AIR_TEXT_FRAMES - age) / 3));
 }
 
-/** Whether an Air Action judgement ends its Air Hold / Air Slide. */
-export function isLastAirAction(ev: JudgeEvent, note: NoteData | undefined): boolean {
+/** Air Hold compares the action index, Air Slide tests the segment's end flag. */
+export function isLastAirAction(ev: JudgeEvent, note: NoteData | undefined, tick?: JudgeTick): boolean {
+  if (tick?.category === 'AIR_ACTION' && tick.noteId === ev.noteId) {
+    // 0xc488ad and 0xc4664d. An AHX tail adds no checker after the last AHD.
+    if (note?.airType === 5 && note.airEndAction === false && note.airHoldNodes) {
+      for (let i = note.airHoldNodes.length - 1; i >= 0; i--) {
+        const action = note.airHoldNodes[i];
+        if (action.hasAction) return tick.resTick === action.resTick;
+      }
+    }
+    return tick.isEndTick;
+  }
+  // Compatibility for events supplied without a chart.
   if (note?.airEndMsec === undefined) return true;
   return ev.frame - ev.deltaFrame >= (note.airEndMsec * 60) / 1000 - 1;
 }
 
 /** Depth offset of a judgement text by note type, added to the Judge Position option. */
-function judgeTextZ(ev: JudgeEvent, note: NoteData | undefined): number {
+function judgeTextZ(ev: JudgeEvent, note: NoteData | undefined, tick?: JudgeTick): number {
   switch (ev.category) {
     case 'AIR':
       return note && note.airType >= 5 ? -40 : -30;
@@ -375,7 +387,7 @@ function judgeTextZ(ev: JudgeEvent, note: NoteData | undefined): number {
     case 'MINE':
       return -40;
     case 'AIR_ACTION':
-      return isLastAirAction(ev, note) ? 0 : -40;
+      return isLastAirAction(ev, note, tick) ? 0 : -40;
     default:
       return 0;
   }
@@ -510,6 +522,7 @@ export class GlyphQuadBatcher {
     options: PlayOptions,
     notes?: readonly NoteData[],
     delayFrames = 0,
+    ticks?: readonly JudgeTick[],
   ): void {
     if (curMs < this.lastIngestMs - 100) {
       this.clearPopups();
@@ -533,7 +546,7 @@ export class GlyphQuadBatcher {
       targetSlot.active = true;
       targetSlot.startMs = curMs + (delayFrames * 1000) / 60;
       targetSlot.worldX = newWorldX;
-      targetSlot.worldZ = worldZ + judgeTextZ(ev, notes?.[ev.noteId]);
+      targetSlot.worldZ = worldZ + judgeTextZ(ev, notes?.[ev.noteId], ticks?.[ev.tickId]);
       targetSlot.grade = ev.grade;
       targetSlot.timingSide = ev.timingSide;
       targetSlot.tickId = ev.tickId;

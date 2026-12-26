@@ -402,6 +402,8 @@ export interface SeEvent {
 
 export interface JudgeEvent {
   tickId: number;
+  /** Measured manual slash, or NONE for a pressed Flick that timed out. */
+  flickMotion?: 'L' | 'R' | 'NONE';
   noteId: number;
   category: JudgeTickCategory;
   grade: JudgeGrade;

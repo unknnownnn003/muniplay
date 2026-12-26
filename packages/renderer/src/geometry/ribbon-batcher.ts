@@ -41,6 +41,17 @@ export function calcAirHeightTaper(worldY: number): number {
   return 0.65 + (1.0 - worldY / 15.574) * 0.1;
 }
 
+/** Timeline 0 after Offset A (0xb4430c..0xb44371). The shift preserves whole UV periods. */
+export function noteAnimationFrame(chart: ChartData, visualMs: number): number {
+  const frame = getEffectiveDeltaFrame(chart, 0, 0, visualMs, true);
+  return Math.fround(216000 + Math.fround(frame));
+}
+
+/** JointHold 0xc2e328 and JointSlide 0xc2ed92 use the fractional part of frame / 20. */
+export function holdGlowPhase(animationFrame: number): number {
+  return Math.fround(animationFrame * Math.fround(0.05)) % 1;
+}
+
 /**
  * Exact active-held sinusoidal glow pulse: `1.5 + 0.25 * sin(2 * PI * phase)`.
  */
