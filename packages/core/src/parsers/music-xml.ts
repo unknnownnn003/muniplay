@@ -80,6 +80,7 @@ export function parseMusicXml(xml: string): MusicMetadata {
   const cueEntry = extractStringId(xml, 'cueFileName');
   const stageEntry = extractStringId(xml, 'stageName');
   const weEntry = extractStringId(xml, 'worldsEndTagName');
+  const releaseTagEntry = extractStringId(xml, 'releaseTagName');
 
   // Note: SDHD Music.xml uses `<jaketFile>` (original spelling); also accept `<jacketFile>`
   const jacketBlock = extractTagContent(xml, 'jaketFile') ?? extractTagContent(xml, 'jacketFile');
@@ -146,6 +147,8 @@ export function parseMusicXml(xml: string): MusicMetadata {
     starDifType: extractTagInt(xml, 'starDifType', 0),
     jacketFile,
     releaseDate: extractTagText(xml, 'releaseDate', ''),
+    releaseTagId: releaseTagEntry.id,
+    releaseTagName: releaseTagEntry.str,
     fumens,
   };
 }

@@ -1,6 +1,7 @@
 export * from './constants.js';
 export * from './options.js';
 export * from './types.js';
+export * from './skills.js';
 export * from './kinematics.js';
 export * from './mirror.js';
 export * from './parsers/index.js';

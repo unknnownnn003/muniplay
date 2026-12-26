@@ -1153,7 +1153,7 @@ export function finalizeParsedChart(
     } else if (n.noteType === 11) {
       pushTick(n, 'MINE', 'MNE', n.resTick, n.lane, n.width, 0, n.timelineId, false, false, CLEAR_GAUGE_WEIGHTS.MINE);
     } else if (n.noteType === 1) {
-      pushTick(n, 'HOLD_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, CLEAR_GAUGE_WEIGHTS.TAP);
+      pushTick(n, 'HOLD_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, CLEAR_GAUGE_WEIGHTS.HOLD);
       const hasAir = n.airType !== 0;
       const bodyTicks = generateProgJudgeTicks(
         bpmTable,
@@ -1164,7 +1164,6 @@ export function finalizeParsedChart(
         res,
         !hasAir,
         hasAir,
-        false,
         false,
         n.endResTick,
       );
@@ -1184,7 +1183,7 @@ export function finalizeParsedChart(
         );
       }
     } else if (n.noteType === 2 && n.slideNodes) {
-      pushTick(n, 'SLIDE_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, CLEAR_GAUGE_WEIGHTS.TAP);
+      pushTick(n, 'SLIDE_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, CLEAR_GAUGE_WEIGHTS.SLIDE);
       const nodes = n.slideNodes;
       const hasAir = n.airType !== 0;
       let segStartIdx = 0;
@@ -1203,7 +1202,6 @@ export function finalizeParsedChart(
           res,
           !suppressFinal,
           hasAir,
-          false,
           false,
           n.endResTick,
         );
@@ -1296,8 +1294,7 @@ export function finalizeParsedChart(
           res,
           false,
           !se.hasAction,
-          se.hasAction,
-          !se.hasAction,
+          true,
           se.resTick,
         );
         for (let k = 0; k < holdTicks.length; k++) {
@@ -1364,8 +1361,7 @@ export function finalizeParsedChart(
           res,
           false,
           !isRelayAction,
-          isRelayAction,
-          !isRelayAction,
+          true,
           spanEnd,
         );
         for (let k = 0; k < spanTicks.length; k++) {

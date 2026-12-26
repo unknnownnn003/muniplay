@@ -187,6 +187,7 @@ describe('Music.xml parser', () => {
   <jaketFile><path>CHU_UI_Jacket_0123.dds</path></jaketFile>
   <enableUltima>true</enableUltima>
   <releaseDate>20260101</releaseDate>
+  <releaseTagName><id>17</id><str>v2 2.50.00</str></releaseTagName>
   <cueFileName><id>123</id><str>music0123</str></cueFileName>
   <worldsEndTagName><id>-1</id><str>Invalid</str></worldsEndTagName>
   <starDifType>0</starDifType>
@@ -219,9 +220,17 @@ describe('Music.xml parser', () => {
     expect(meta.artist).toBe('Artist "A"');
     expect(meta.jacketFile).toBe('CHU_UI_Jacket_0123.dds');
     expect(meta.enableUltima).toBe(true);
+    expect(meta.releaseTagId).toBe(17);
+    expect(meta.releaseTagName).toBe('v2 2.50.00');
     expect(meta.fumens).toHaveLength(1);
     expect(meta.fumens[0].level).toBe(5.5);
     expect(meta.fumens[0].typeName).toBe('BASIC');
+  });
+
+  it('defaults releaseTagId to -1 and releaseTagName to empty string when releaseTagName is absent', () => {
+    const meta = parseMusicXml('<MusicData><dataName>music0001</dataName></MusicData>');
+    expect(meta.releaseTagId).toBe(-1);
+    expect(meta.releaseTagName).toBe('');
   });
 });
 
@@ -334,5 +343,26 @@ describe('.ugc v8 parser & format detection', () => {
     expect(detectChartFormat('@VER 8\n@TICKS 480')).toBe('ugc');
     expect(detectChartFormat('random text', 'chart.c2s')).toBe('c2s');
     expect(detectChartFormat('random text')).toBe('unknown');
+  });
+});
+
+describe('AirHold ticks before an Air Action', () => {
+  it('drops the first interior tick and keeps the last one', () => {
+    const chart = parseC2s(
+      [
+        'VERSION\t1.13.00\t1.13.00',
+        'BPM_DEF\t170.000\t170.000\t170.000\t170.000',
+        'RESOLUTION\t384',
+        'PROGJUDGE_BPM\t240.000',
+        'PROGJUDGE_AER\t0.999',
+        'BPM\t0\t0\t170.000',
+        'MET\t0\t0\t4\t4',
+        'TAP\t1\t0\t4\t8',
+        'AHD\t1\t0\t4\t8\tTAP\t384\tDEF',
+      ].join('\n'),
+    );
+    const ticks = chart.judgeTicks.filter((t) => t.category === 'AIR_HOLD_TICK').map((t) => t.resTick - 384);
+    // Combo timing in official 2.50 footage of an identical AHD.
+    expect(ticks).toEqual([96, 144, 192, 240, 288, 336]);
   });
 });

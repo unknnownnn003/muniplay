@@ -165,9 +165,17 @@ export const SCORE_RANK_THRESHOLDS: readonly ScoreRankThreshold[] = Object.freez
   { rank: 'SSS+', minScore: 1009000 },
 ]);
 
-/** 11-step SE volume curve (index 0..10). */
+/**
+ * SE volume options `0..10` (`PlayOptionGuideSound` / `PlayOptionJudgeSound*` records): the value
+ * written to the matching CRI AISAC control, not a gain.
+ */
 export const SE_VOLUME_CURVE: readonly number[] = Object.freeze([
   0.0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.7,
+]);
+
+/** `SE_VOLUME_CURVE` through the `chu.acf` volume AISAC graph: amplitude per option step. */
+export const SE_VOLUME_GAIN: readonly number[] = Object.freeze([
+  0.0, 0.4, 0.55, 0.7, 0.85, 1.0, 1.1, 1.2, 1.35, 1.45, 1.55,
 ]);
 
 export interface TapJudgeWindow {
@@ -967,7 +975,16 @@ export const AIR_COLOR_PALETTE: Readonly<Record<string, number>> = Object.freeze
 });
 
 /**
- * Non-uniform 9-type Clear Gauge weights (Hold/Slide ticks weigh 50, all others 100).
+ * Note-type Clear Gauge weights (`NotesSkillTypeTableRecord`, SDHD 2.50.00).
+ *
+ * Every judged tick is weighted by its chart note type (`chunithm::NotesSkillTypeTableRecord`
+ * id 2 = Hold and id 3 = Slide weigh 50; every other type weighs 100). In `.c2s`/`.sus` terms:
+ * - `HOLD` / `SLIDE` (50): every tick of a Hold/Slide note, including its head tick.
+ * - Every other tick (100): Tap/ExTap, Flick, Mine, Air, AirHold, AirAction, AirCrush.
+ *
+ * The static weight table in `chusanApp.exe` (`0x1c269d4`) is `[100, 50, 50, 100, 100, 100,
+ * 100, 100, 100]` for skill type indices Tap, Hold, Slide, Air, Chara, Flick, AirHold, AirAction,
+ * All; chart note types 0..13 map to skill type indices `[0,1,2,3,4,5,6,7,5,7,7,8,7,7]`.
  */
 export const CLEAR_GAUGE_WEIGHTS = Object.freeze({
   TAP: 100,
@@ -981,9 +998,14 @@ export const CLEAR_GAUGE_WEIGHTS = Object.freeze({
   AIR_ACTION: 100,
 });
 
-export const CLEAR_GAUGE_GUILTY_PENALTY = Object.freeze({
-  HOLD_SLIDE: 0.015, // -1.5%
-  STANDARD: 0.03, // -3.0%
-});
+/**
+ * Judge-grade gauge percentages from `NotesJudgeResultTableRecord` (id 1..5 / internal grade
+ * index 0..4): Guilty `0`, Attack `10`, Justice `80`, JusticeCritical `100`, JusticeHeaven `100`.
+ */
+export const GAUGE_JUDGE_WEIGHTS = Object.freeze([0, 10, 80, 100, 100]);
 
-export const CLEAR_GAUGE_THRESHOLD = 0.7; // 70% clear border
+/**
+ * Guilty extra field of `NotesJudgeResultTableRecord` (`entry[+0x14]`): `-3` hundredths of the
+ * active box increment (i.e. `-3%`, halved for the 50-weight Hold/Slide ticks).
+ */
+export const GAUGE_GUILTY_DAMAGE_PERMILLE = -3;

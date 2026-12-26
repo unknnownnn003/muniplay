@@ -5,7 +5,7 @@ import {
   JUDGE_POS_Z_OFFSETS,
   type JudgePresetName,
   JUDGE_TIMING_PRESETS,
-  SE_VOLUME_CURVE,
+  SE_VOLUME_GAIN,
   resolveSpeedValue,
 } from './constants.js';
 
@@ -59,10 +59,18 @@ export interface PlayOptions {
   showJusticeHeaven: boolean;
   /** Error append SE trigger threshold. */
   judgeAppendSe: JudgeAppendSeMode;
-  /** Guide/answer SE volume step (0..10 indexing SE_VOLUME_CURVE). */
+  /** Guide/answer SE volume step (0..10 indexing SE_VOLUME_GAIN, like the four below). */
   guideSeVolume: number;
-  /** Tap/hit SE volume step (0..10 indexing SE_VOLUME_CURVE). */
+  /** Tap SE volume step. */
   tapSeVolume: number;
+  /** ExTap accent SE volume step. */
+  exTapSeVolume: number;
+  /** Hold / Slide loop and end SE volume step. */
+  slideHoldSeVolume: number;
+  /** Air SE volume step. */
+  airSeVolume: number;
+  /** Flick SE volume step. */
+  flickSeVolume: number;
   /** Track skip trigger mode. */
   trackSkip: TrackSkipMode;
   /** Apply DCM speed multiplier curves during rendering/kinematics. */
@@ -90,7 +98,11 @@ export const DEFAULT_PLAY_OPTIONS: Readonly<PlayOptions> = Object.freeze({
   showJusticeHeaven: false,
   judgeAppendSe: 'OFF',
   guideSeVolume: 5,
-  tapSeVolume: 7,
+  tapSeVolume: 5,
+  exTapSeVolume: 5,
+  slideHoldSeVolume: 5,
+  airSeVolume: 5,
+  flickSeVolume: 5,
   trackSkip: 'OFF',
   applyDcm: true,
   applyOffsetA: true,
@@ -104,6 +116,10 @@ function clamp(v: number, min: number, max: number): number {
 
 function roundTenth(v: number): number {
   return Math.round(v * 10) / 10;
+}
+
+function seStep(v: number): number {
+  return Number.isFinite(v) ? clamp(Math.round(v), 0, SE_VOLUME_GAIN.length - 1) : 5;
 }
 
 export function normalizePlayOptions(partial?: Partial<PlayOptions>): PlayOptions {
@@ -143,8 +159,12 @@ export function normalizePlayOptions(partial?: Partial<PlayOptions>): PlayOption
     judgeDisplayMode: src.judgeDisplayMode,
     showJusticeHeaven: Boolean(src.showJusticeHeaven),
     judgeAppendSe: src.judgeAppendSe,
-    guideSeVolume: clamp(Math.round(src.guideSeVolume), 0, SE_VOLUME_CURVE.length - 1),
-    tapSeVolume: clamp(Math.round(src.tapSeVolume), 0, SE_VOLUME_CURVE.length - 1),
+    guideSeVolume: seStep(src.guideSeVolume),
+    tapSeVolume: seStep(src.tapSeVolume),
+    exTapSeVolume: seStep(src.exTapSeVolume),
+    slideHoldSeVolume: seStep(src.slideHoldSeVolume),
+    airSeVolume: seStep(src.airSeVolume),
+    flickSeVolume: seStep(src.flickSeVolume),
     trackSkip: src.trackSkip,
     applyDcm: Boolean(src.applyDcm),
     applyOffsetA: Boolean(src.applyOffsetA),
@@ -159,8 +179,8 @@ export function getResolvedOptionsMetrics(options: PlayOptions) {
     fieldWallZ: FIELD_WALL_Z_TABLE[options.fieldWallLevel] ?? FIELD_WALL_Z_TABLE[0],
     fieldColorTint: FIELD_COLOR_TINTS[options.fieldColorLevel] ?? 1.0,
     judgePosZOffset: JUDGE_POS_Z_OFFSETS[options.judgePosIndex] ?? 0,
-    guideSeGain: SE_VOLUME_CURVE[options.guideSeVolume] ?? 0.3,
-    tapSeGain: SE_VOLUME_CURVE[options.tapSeVolume] ?? 0.4,
+    guideSeGain: SE_VOLUME_GAIN[options.guideSeVolume] ?? 1,
+    tapSeGain: SE_VOLUME_GAIN[options.tapSeVolume] ?? 1,
     timingPreset: JUDGE_TIMING_PRESETS[options.judgePreset],
   };
 }

@@ -35,6 +35,52 @@ function emptyInput(frame: number): FrameInputEvent {
 }
 
 describe('SimulationEngine: Autoplay, Scoring, Gauge, & SE Cues', () => {
+  it('schedules arcade SE cues: count-in, guide per note, tails two frames early, silent body ticks', () => {
+    const chart = parseC2s(
+      makeSimpleC2s([
+        'CHR\t1\t0\t4\t4\tUP',
+        'HLD\t2\t0\t0\t4\t384',
+        'SLD\t2\t0\t8\t4\t384\t12\t4\tSLD',
+        'AHD\t3\t0\t0\t4\tHLD\t384\tDEF',
+      ]),
+    );
+    const engine = new SimulationEngine(chart, { mode: 'autoplay' });
+    const at = (bar: number) => (bar * chart.judgeTicks[0].msec) / MS_PER_FRAME; // first note: bar 1
+    const seen = new Map<string, number[]>();
+    let maxLoops = 0;
+    for (let f = 0; f <= at(4) + 30; f += 0.25) {
+      const res = engine.step(f);
+      for (const se of res.seEvents) {
+        seen.set(se.kind, [...(seen.get(se.kind) ?? []), f]);
+      }
+      const keys = res.snapshot.holdLoopKeys ?? [];
+      maxLoops = Math.max(maxLoops, Array.from(keys).filter((k) => k >= 0).length);
+    }
+
+    expect(seen.get('COUNT_IN')).toHaveLength(4);
+    expect(seen.get('EXTAP')).toHaveLength(1);
+    expect(seen.get('TAP')).toHaveLength(2);
+    // One guide tone per moment: ExTap, both heads, both ends, AirHold action
+    const guide = seen.get('GUIDE') ?? [];
+    expect(guide).toHaveLength(4);
+    for (const [i, bar] of [1, 2, 3, 4].entries()) expect(Math.abs(guide[i] - (at(bar) - 1))).toBeLessThan(0.3);
+    for (const kind of ['HOLD_END', 'SLIDE_END']) {
+      const tail = seen.get(kind) ?? [];
+      expect(tail).toHaveLength(1);
+      expect(Math.abs(tail[0] - (at(3) - 2))).toBeLessThan(0.3);
+    }
+    expect(seen.get('AIR_HOLD_IN')).toHaveLength(1);
+    expect(seen.has('AIR')).toBe(false);
+    expect(seen.get('AIR_ACTION')).toHaveLength(1);
+    // Hold and Slide that start together share one loop voice
+    expect(maxLoops).toBe(1);
+
+    // Seeking past the count-in does not replay it
+    engine.seek(at(2.5));
+    const after = engine.step(at(2.5) + 0.5);
+    expect(after.seEvents).toHaveLength(0);
+  });
+
   it('autoplays full chart to 1,010,000 AJC SSS+ with guide cues at -1.0 frame and active loop flags', () => {
     const chart = parseC2s(
       makeSimpleC2s([
@@ -91,8 +137,8 @@ describe('SimulationEngine: Autoplay, Scoring, Gauge, & SE Cues', () => {
     tracker.record(JudgeGrade.JUSTICE, 'LATE', 'TAP', 100);
     tracker.record(JudgeGrade.ATTACK, 'LATE', 'TAP', 100);
 
-    // Exact BigInt: (5000*101 + 100 + 50 + 10) * 1_000_000 / (100 * 5003)
-    const expected = Number(((5000n * 101n + 160n) * 1_000_000n) / (100n * 5003n));
+    // Exact BigInt: (5000*101 JH + 101 JC + 100 JUS + 50 ATK) * 1_000_000 / (100 * 5003)
+    const expected = Number(((5000n * 101n + 251n) * 1_000_000n) / (100n * 5003n));
     expect(tracker.getScore()).toBe(expected);
     expect(tracker.getCeilingScore()).toBe(expected);
     expect(tracker.getCeilingDeduction()).toBe(1_010_000 - expected);
@@ -101,16 +147,21 @@ describe('SimulationEngine: Autoplay, Scoring, Gauge, & SE Cues', () => {
     expect(tracker.isTrackSkipped('FC')).toBe(false);
   });
 
-  it('applies non-uniform 9-type Clear Gauge Guilty penalties (-1.5% Hold/Slide vs -3.0% Tap)', () => {
+  it('applies CHUNITHM MATE Clear Gauge Guilty penalties: 3% / 1.5% of the active box increment', () => {
+    // 50 JHV of weight 100 out of 10,000 -> 50 * 600 = 30,000 points, which sits in box 3
+    // (boxes 1..2 = 12,000 each, box 3 = 18,000 -> 30,000 is inside box 3's 24,000..42,000 range).
     const t1 = new ScoreTracker(100, 10000);
     for (let i = 0; i < 50; i++) t1.record(JudgeGrade.JUSTICE_HEAVEN, 'NONE', 'TAP', 100);
-    const before = t1.getGauge();
+    expect(t1.getGaugePoints()).toBeCloseTo(30_000, 6);
+    const before = t1.getGaugePoints();
     t1.record(JudgeGrade.GUILTY, 'LATE', 'HOLD_TICK', 50);
-    expect(before - t1.getGauge()).toBeCloseTo(0.015, 9);
+    // 1.5% of the 18,000-point active box = 270 points.
+    expect(before - t1.getGaugePoints()).toBeCloseTo(270, 6);
 
-    const beforeTap = t1.getGauge();
+    const beforeTap = t1.getGaugePoints();
     t1.record(JudgeGrade.GUILTY, 'LATE', 'TAP', 100);
-    expect(beforeTap - t1.getGauge()).toBeCloseTo(0.03, 9);
+    // 3% of the 18,000-point active box = 540 points.
+    expect(beforeTap - t1.getGaugePoints()).toBeCloseTo(540, 6);
     expect(t1.getCombo()).toBe(0);
   });
 });
@@ -404,5 +455,25 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     expect(check.valid).toBe(true);
     expect(check.actualScore).toBe(replay.expectedScore);
     expect(check.actualCounts).toEqual(replay.expectedCounts);
+  });
+});
+
+describe('Shared hold loop voice', () => {
+  it('keeps its key when the first of two simultaneous holds ends', () => {
+    const chart = parseC2s(
+      ['VERSION\t1.13.00\t1.13.00', 'BPM_DEF\t120.000\t120.000\t120.000\t120.000', 'RESOLUTION\t384',
+        'PROGJUDGE_BPM\t240.000', 'PROGJUDGE_AER\t0.999', 'BPM\t0\t0\t120.000', 'MET\t0\t0\t4\t4',
+        'HLD\t1\t0\t0\t4\t384', 'HLD\t1\t0\t8\t4\t768'].join('\n'),
+    );
+    const engine = new SimulationEngine(chart, { mode: 'autoplay' });
+    let early = -1;
+    let late = -1;
+    for (let f = 0; f <= 320; f++) {
+      const { snapshot } = engine.step(f);
+      if (f === 200) early = snapshot.holdLoopKeys[0];
+      if (f === 300) late = snapshot.holdLoopKeys[0];
+    }
+    expect(early).toBeGreaterThanOrEqual(0);
+    expect(late).toBe(early);
   });
 });

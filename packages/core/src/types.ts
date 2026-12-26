@@ -337,6 +337,8 @@ export interface MusicMetadata {
   starDifType: number;
   jacketFile: string;
   releaseDate: string;
+  releaseTagId: number;
+  releaseTagName: string;
   fumens: FumenSlot[];
 }
 
@@ -372,10 +374,14 @@ export type SeEventKind =
   | 'EXTAP'
   | 'FLICK'
   | 'AIR'
+  | 'AIR_HOLD_IN'
   | 'AIR_ACTION'
-  | 'HOLD_TICK'
-  | 'SLIDE_TICK'
+  | 'AIR_CRUSH'
+  | 'HOLD_END'
+  | 'SLIDE_END'
+  | 'MINE_OK'
   | 'MINE_HIT'
+  | 'COUNT_IN'
   | 'ERROR_APPEND';
 
 export interface SeEvent {
@@ -384,6 +390,8 @@ export interface SeEvent {
   lane: number;
   grade?: JudgeGrade;
   timingSide?: JudgeTimingSide;
+  airDirection?: AirDirection;
+  isBarDownbeat?: boolean;
 }
 
 export interface JudgeEvent {
@@ -442,8 +450,17 @@ export interface SimulationSnapshot {
   maxCombo: number;
   rank: ScoreRank;
   lamp: ClearLamp;
-  gauge: number; // 0.0 .. 1.0
+  /** Gauge normalized to the `recoveryGauge` base pool (`gaugePoints / 60000` for set 34; 1.0 = clear pool). */
+  gauge: number;
+  /** Final Clear Gauge points with skill modifiers (`gaugeState+0xc8`; set 34 max = 240,000). */
+  gaugePoints?: number;
+  /** Raw Clear Gauge points without skill modifiers (`gaugeState+0xd8`). */
+  rawGaugePoints?: number;
+  /** Completed gauge boxes (`gaugeStockNum`). */
+  gaugeStockBoxes?: number;
   cleared: boolean;
+  /** True once a Death Penalty skill (e.g. 10 Guilty) has forced the song to end. */
+  skillFailed?: boolean;
   trackSkipped: boolean;
   judgedCount: number;
   totalCount: number;
@@ -451,6 +468,8 @@ export interface SimulationSnapshot {
   holdLoopActive: boolean;
   slideLoopActive: boolean;
   airHoldLoopActive: boolean;
+  /** Index of the note that owns each sounding Hold / Slide loop voice, `-1` when free. */
+  holdLoopKeys?: Int32Array;
   finished: boolean;
 }
 

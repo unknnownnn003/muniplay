@@ -3,13 +3,21 @@ import { type SlideSample, sampleSlideLaneWidthInto } from '../kinematics.js';
 import { transformChartMirror } from '../mirror.js';
 import { type PlayOptions, normalizePlayOptions } from '../options.js';
 import {
+  type SkillDefinition,
+  type SkillRuntime,
+  buildSkillRuntime,
+  findBuiltinSkill,
+  resolveSkillDefinition,
+} from '../skills.js';
+import {
+  type AirDirection,
   type ChartData,
   type FrameInputEvent,
   type JudgeEvent,
   JudgeGrade,
   type JudgeGradeCounts,
   type JudgeTick,
-  type JudgeTickCategory,
+  type NoteData,
   type JudgeTimingSide,
   type ReplayData,
   type ReplayVerificationResult,
@@ -35,12 +43,20 @@ import {
   isRangeTouched,
   selectTapWindow,
 } from './judge.js';
-import { ScoreTracker } from './score.js';
+import { ScoreTracker, resolveDefaultGaugeConfig, type GaugeConfig } from './score.js';
 
 const MAX_SCORE = 1_010_000;
 const TICK_PENDING = 0;
 const TICK_RESOLVED = 1;
 const TICK_FLICK_TAPPED = 2;
+
+export type SkillEngineInput =
+  | SkillRuntime
+  | SkillDefinition
+  | string
+  | number
+  | null
+  | undefined;
 
 export interface SimulationEngineOptions {
   mode?: SimulationMode;
@@ -48,6 +64,48 @@ export interface SimulationEngineOptions {
   replay?: ReplayData;
   chartId?: string;
   recordReplay?: boolean;
+  /** Character skill (`Skill.xml` / `skills.json` id) or prebuilt `SkillRuntime`. */
+  skill?: SkillEngineInput;
+  /** Skill grade (1 .. maxLv), defaults to 1. */
+  skillGrade?: number;
+  /** Optional extracted `skills.json` catalog for resolving string ids. */
+  skillCatalog?: readonly SkillDefinition[] | Record<string, SkillDefinition> | null;
+  /**
+   * Clear Gauge fumen configuration (`Gauge.xml` values in hundredths of a box). Defaults to
+   * MATE gauge set 34 for the chart difficulty (`normGauge 400`, `maxGauge 1100/1200`,
+   * `recoveryGauge 400`).
+   */
+  gaugeConfig?: GaugeConfig | null;
+}
+
+function isSkillRuntime(value: SkillEngineInput): value is SkillRuntime {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Array.isArray((value as SkillRuntime).rules) &&
+    typeof (value as SkillRuntime).damageScale === 'number'
+  );
+}
+
+function isSkillDefinition(value: SkillEngineInput): value is SkillDefinition {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Array.isArray((value as SkillDefinition).substances) &&
+    typeof (value as SkillDefinition).id === 'string'
+  );
+}
+
+function resolveEngineSkill(
+  input: SkillEngineInput,
+  grade: number,
+  catalog?: readonly SkillDefinition[] | Record<string, SkillDefinition> | null,
+): SkillRuntime | null {
+  if (!input) return null;
+  if (isSkillRuntime(input)) return input;
+  if (isSkillDefinition(input)) return buildSkillRuntime(input, grade);
+  const def = resolveSkillDefinition(input, catalog) ?? findBuiltinSkill(input);
+  return buildSkillRuntime(def, grade);
 }
 
 function encodeTimingSide(side: JudgeTimingSide): number {
@@ -62,25 +120,108 @@ function decodeTimingSide(code: number): JudgeTimingSide {
   return 'NONE';
 }
 
-function categoryToHitSe(cat: JudgeTickCategory, grade: JudgeGrade): SeEventKind {
-  if (cat === 'MINE') return grade === JudgeGrade.GUILTY ? 'MINE_HIT' : 'TAP';
-  switch (cat) {
+/** Hold / Slide / AirHold interior ticks are silent in the arcade; ends are cued separately. */
+function hitSeKind(
+  tick: JudgeTick,
+  note: NoteData | undefined,
+  grade: JudgeGrade,
+): SeEventKind | null {
+  switch (tick.category) {
+    case 'MINE':
+      return grade === JudgeGrade.GUILTY ? 'MINE_HIT' : 'MINE_OK';
+    case 'TAP':
     case 'EXTAP':
-      return 'EXTAP';
+    case 'HOLD_HEAD':
+    case 'SLIDE_HEAD':
+      return tick.isEx ? 'EXTAP' : 'TAP';
     case 'FLICK':
       return 'FLICK';
     case 'AIR':
-      return 'AIR';
+      return note && isAirHoldNote(note) ? 'AIR_HOLD_IN' : 'AIR';
     case 'AIR_ACTION':
-    case 'AIR_CRUSH_TICK':
       return 'AIR_ACTION';
-    case 'HOLD_TICK':
-      return 'HOLD_TICK';
-    case 'SLIDE_TICK':
-      return 'SLIDE_TICK';
+    case 'AIR_CRUSH_TICK':
+      return 'AIR_CRUSH';
     default:
-      return 'TAP';
+      return null;
   }
+}
+
+function isAirHoldNote(n: NoteData): boolean {
+  return n.airType === 5 || n.airType === 8;
+}
+
+/** Hold / Slide end cue lead in frames; the guide tone follows one frame later. */
+const TAIL_SE_OFFSET = -2;
+/** Nominal frame of the first count-in; it sounds one frame earlier, like every guide tone. */
+const COUNT_IN_FIRST_FRAME = 2;
+/** Concurrent Hold / Slide loop voices (`SlideHold1..4` channels). */
+const MAX_HOLD_LOOP_VOICES = 4;
+
+/** Sound cues that follow the chart instead of a judged tick, sorted by frame. */
+interface SeTimeline {
+  countIn: Float64Array;
+  guide: Float64Array;
+  guideDownbeat: Uint8Array;
+  tailFrame: Float64Array;
+  tailNote: Int32Array;
+  /** Slide node index of the cue (visible relay or end), or -1 for a Hold end. */
+  tailNode: Int32Array;
+}
+
+function buildSeTimeline(chart: ChartData): SeTimeline {
+  const tails: Array<{ frame: number; note: number; node: number }> = [];
+  for (let i = 0; i < chart.notes.length; i++) {
+    const n = chart.notes[i];
+    if (n.noteType === 1) {
+      tails.push({ frame: n.endMsec / MS_PER_FRAME, note: i, node: -1 });
+    } else if (n.noteType === 2) {
+      const nodes = n.slideNodes ?? [];
+      for (let k = 1; k < nodes.length; k++) {
+        if (k === nodes.length - 1 || nodes[k].isRelay) {
+          tails.push({ frame: nodes[k].msec / MS_PER_FRAME, note: i, node: k });
+        }
+      }
+    }
+  }
+  tails.sort((a, b) => a.frame - b.frame);
+
+  const guides = tails.map((t) => ({ frame: t.frame, downbeat: false }));
+  for (const t of chart.judgeTicks) {
+    switch (t.category) {
+      case 'TAP':
+      case 'EXTAP':
+      case 'HOLD_HEAD':
+      case 'SLIDE_HEAD':
+      case 'FLICK':
+      case 'AIR':
+      case 'AIR_ACTION':
+        guides.push({ frame: t.frame, downbeat: t.tick === 0 });
+    }
+  }
+  guides.sort((a, b) => a.frame - b.frame);
+  const unique = guides.filter((g, i) => i === 0 || g.frame - guides[i - 1].frame > 0.01);
+
+  const beats = chart.meters[0]?.num ?? 4;
+  const denom = chart.meters[0]?.denom ?? 4;
+  const beatMs = 240_000 / ((chart.bpmTable[0]?.bpm || 120) * denom);
+  return {
+    // The first count cannot lead the song: the movies place it just after song start.
+    countIn: Float64Array.from({ length: beats }, (_, k) =>
+      Math.max(COUNT_IN_FIRST_FRAME, (k * beatMs) / MS_PER_FRAME),
+    ),
+    guide: Float64Array.from(unique, (g) => g.frame),
+    guideDownbeat: Uint8Array.from(unique, (g) => (g.downbeat ? 1 : 0)),
+    tailFrame: Float64Array.from(tails, (t) => t.frame),
+    tailNote: Int32Array.from(tails, (t) => t.note),
+    tailNode: Int32Array.from(tails, (t) => t.node),
+  };
+}
+
+function firstIndexFrom(frames: Float64Array, frame: number): number {
+  let i = 0;
+  while (i < frames.length && frames[i] < frame) i++;
+  return i;
 }
 
 function shouldEmitErrorAppend(
@@ -116,12 +257,15 @@ export class SimulationEngine {
   private recordReplayEnabled: boolean;
 
   private readonly scoreTracker: ScoreTracker;
+  private skillRuntime: SkillRuntime | null = null;
+  private skillGrade = 1;
+  private skillCatalog: readonly SkillDefinition[] | Record<string, SkillDefinition> | null = null;
+  private readonly gaugeConfig: GaugeConfig;
   private readonly arbiter = new LaneArbiter();
   private readonly airInput: AirInputProcessor;
 
   // Pre-allocated per-tick state arrays
   private tickState: Uint8Array;
-  private guideEmitted: Uint8Array;
   private flickTapFrame: Float64Array;
   private flickTapGrade: Uint8Array;
   private flickTapSide: Uint8Array;
@@ -138,7 +282,13 @@ export class SimulationEngine {
 
   // Active scan cursor for O(active) per-frame work
   private activeScanStart = 0;
-  private guideScanStart = 0;
+  private readonly seTimeline: SeTimeline;
+  private readonly holdLoopKeys = new Int32Array(MAX_HOLD_LOOP_VOICES).fill(-1);
+  /** Per note: index of the first Hold/Slide with the same start, so a shared voice keeps its key. */
+  private readonly loopVoiceKeys: Int32Array;
+  private countCursor = 0;
+  private guideCursor = 0;
+  private tailCursor = 0;
   private curFrame = -120;
   private lastStepFrame = -120;
   private prevTouchMask = 0;
@@ -211,6 +361,12 @@ export class SimulationEngine {
 
     const tickCount = this.chart.judgeTicks.length;
     const noteCount = this.chart.notes.length;
+    const firstWithStart = new Map<number, number>();
+    this.loopVoiceKeys = Int32Array.from(this.chart.notes, (n, i) => {
+      if (n.noteType !== 1 && n.noteType !== 2) return i;
+      if (!firstWithStart.has(n.msec)) firstWithStart.set(n.msec, i);
+      return firstWithStart.get(n.msec)!;
+    });
 
     let totalWeight = 0;
     let totalCounting = 0;
@@ -220,10 +376,20 @@ export class SimulationEngine {
         totalWeight += this.chart.judgeTicks[i].gaugeWeight;
       }
     }
-    this.scoreTracker = new ScoreTracker(totalCounting, totalWeight);
+    this.skillGrade = engineOptions?.skillGrade ?? 1;
+    this.skillCatalog = engineOptions?.skillCatalog ?? null;
+    this.skillRuntime = resolveEngineSkill(engineOptions?.skill, this.skillGrade, this.skillCatalog);
+    this.gaugeConfig =
+      engineOptions?.gaugeConfig ?? resolveDefaultGaugeConfig(chart.header.difficulty);
+    this.scoreTracker = new ScoreTracker(
+      totalCounting,
+      totalWeight,
+      this.skillRuntime,
+      this.gaugeConfig,
+    );
 
+    this.seTimeline = buildSeTimeline(this.chart);
     this.tickState = new Uint8Array(tickCount);
-    this.guideEmitted = new Uint8Array(tickCount);
     this.flickTapFrame = new Float64Array(tickCount);
     this.flickTapGrade = new Uint8Array(tickCount);
     this.flickTapSide = new Uint8Array(tickCount);
@@ -248,7 +414,11 @@ export class SimulationEngine {
       rank: 'D',
       lamp: 'NONE',
       gauge: 0,
+      gaugePoints: 0,
+      rawGaugePoints: 0,
+      gaugeStockBoxes: 0,
       cleared: false,
+      skillFailed: false,
       trackSkipped: false,
       judgedCount: 0,
       totalCount: totalCounting,
@@ -256,6 +426,7 @@ export class SimulationEngine {
       holdLoopActive: false,
       slideLoopActive: false,
       airHoldLoopActive: false,
+      holdLoopKeys: this.holdLoopKeys,
       finished: totalCounting === 0,
     };
 
@@ -278,6 +449,20 @@ export class SimulationEngine {
 
   getMode(): SimulationMode {
     return this.mode;
+  }
+
+  /**
+   * Replaces (or clears) the active character skill and grade. Resets the gauge to 0 so callers
+   * should invoke this before playback / seek rather than mid-song.
+   */
+  setSkill(skill: SkillEngineInput, grade = 1): void {
+    this.skillGrade = grade;
+    this.skillRuntime = resolveEngineSkill(skill, grade, this.skillCatalog);
+    this.scoreTracker.setSkill(this.skillRuntime);
+  }
+
+  getSkill(): SkillRuntime | null {
+    return this.skillRuntime;
   }
 
   setMode(mode: SimulationMode, replay?: ReplayData): void {
@@ -305,7 +490,6 @@ export class SimulationEngine {
 
   reset(): void {
     this.tickState.fill(TICK_PENDING);
-    this.guideEmitted.fill(0);
     this.flickTapFrame.fill(0);
     this.flickTapGrade.fill(0);
     this.flickTapSide.fill(0);
@@ -324,7 +508,9 @@ export class SimulationEngine {
     this.airInput.reset();
 
     this.activeScanStart = 0;
-    this.guideScanStart = 0;
+    this.countCursor = 0;
+    this.guideCursor = 0;
+    this.tailCursor = 0;
     this.curFrame = -120;
     this.lastStepFrame = -120;
     this.prevTouchMask = 0;
@@ -332,6 +518,7 @@ export class SimulationEngine {
     this.holdLoopActive = false;
     this.slideLoopActive = false;
     this.airHoldLoopActive = false;
+    this.holdLoopKeys.fill(-1);
     this.recordedInputs.length = 0;
     this.replayCursor = 0;
     this.lastReplayLanesMask = 0;
@@ -367,13 +554,8 @@ export class SimulationEngine {
     if (this.mode === 'autoplay') {
       const ticks = this.chart.judgeTicks;
       const autoOffset = this.preset.OFFSET.AUTOPLAY;
-      const answerOffset = this.preset.OFFSET.ANSWER;
       for (let i = 0; i < ticks.length; i++) {
         const t = ticks[i];
-        if (targetFrame >= t.frame + answerOffset) {
-          this.guideEmitted[i] = 1;
-          this.guideScanStart = i + 1;
-        }
         if (targetFrame >= t.frame + autoOffset) {
           this.tickState[i] = TICK_RESOLVED;
           if (t.countsInTotal) {
@@ -391,6 +573,7 @@ export class SimulationEngine {
       }
       this.curFrame = targetFrame;
       this.lastStepFrame = targetFrame;
+      this.seekSeTimeline(targetFrame);
       this.updateActiveLoops(targetFrame, 0xffff, true);
       this.syncSnapshot();
       return this.getSnapshot();
@@ -401,15 +584,14 @@ export class SimulationEngine {
     for (let i = 0; i < ticks.length; i++) {
       if (ticks[i].frame < targetFrame - 10) {
         this.tickState[i] = TICK_RESOLVED;
-        this.guideEmitted[i] = 1;
         this.activeScanStart = i + 1;
-        this.guideScanStart = i + 1;
       } else {
         break;
       }
     }
     this.curFrame = targetFrame;
     this.lastStepFrame = targetFrame;
+    this.seekSeTimeline(targetFrame);
     this.syncSnapshot();
     return this.getSnapshot();
   }
@@ -425,7 +607,7 @@ export class SimulationEngine {
     this.curFrame = curFrame;
     this.lastStepFrame = curFrame;
 
-    // 1. Emit Guide / Answer SE cues at `-1.0` frame (`preset.OFFSET.ANSWER`)
+    // 1. Emit count-in and Guide / Answer SE cues at `-1.0` frame (`preset.OFFSET.ANSWER`)
     this.emitGuideCues(curFrame);
 
     // 2. Dispatch by mode
@@ -481,21 +663,36 @@ export class SimulationEngine {
     return slice;
   }
 
+  private seekSeTimeline(frame: number): void {
+    const tl = this.seTimeline;
+    this.countCursor = firstIndexFrom(tl.countIn, frame);
+    this.guideCursor = firstIndexFrom(tl.guide, frame);
+    this.tailCursor = firstIndexFrom(tl.tailFrame, frame);
+  }
+
   private emitGuideCues(curFrame: number): void {
-    const ticks = this.chart.judgeTicks;
-    const answerOffset = this.preset.OFFSET.ANSWER; // -1.0
-    const n = ticks.length;
-    for (let i = this.guideScanStart; i < n; i++) {
-      const t = ticks[i];
-      if (t.frame + answerOffset > curFrame) break;
-      if (this.guideEmitted[i] === 0) {
-        this.guideEmitted[i] = 1;
-        if (t.category !== 'MINE') {
-          this.pushSeEvent('GUIDE', curFrame, t.lane);
-        }
-      }
-      if (i === this.guideScanStart) {
-        this.guideScanStart = i + 1;
+    const tl = this.seTimeline;
+    const dueFrame = curFrame - this.preset.OFFSET.ANSWER;
+    while (this.countCursor < tl.countIn.length && tl.countIn[this.countCursor] <= dueFrame) {
+      this.countCursor++;
+      this.pushSeEvent('COUNT_IN', curFrame, 0);
+    }
+    while (this.guideCursor < tl.guide.length && tl.guide[this.guideCursor] <= dueFrame) {
+      const downbeat = tl.guideDownbeat[this.guideCursor++] === 1;
+      this.pushSeEvent('GUIDE', curFrame, 0, undefined, undefined, undefined, downbeat);
+    }
+  }
+
+  private emitTailCues(curFrame: number, lanesMask: number): void {
+    const tl = this.seTimeline;
+    const dueFrame = curFrame - TAIL_SE_OFFSET;
+    while (this.tailCursor < tl.tailFrame.length && tl.tailFrame[this.tailCursor] <= dueFrame) {
+      const i = this.tailCursor++;
+      const n = this.chart.notes[tl.tailNote[i]];
+      const node = tl.tailNode[i] >= 0 ? n.slideNodes?.[tl.tailNode[i]] : undefined;
+      const lane = node?.lane ?? n.lane;
+      if (isRangeTouched(lanesMask, lane, lane + (node?.width ?? n.width))) {
+        this.pushSeEvent(n.noteType === 1 ? 'HOLD_END' : 'SLIDE_END', curFrame, lane);
       }
     }
   }
@@ -925,27 +1122,36 @@ export class SimulationEngine {
   }
 
   private updateActiveLoops(curFrame: number, lanesMask: number, inAirHoldBand: boolean): void {
+    this.emitTailCues(curFrame, lanesMask);
+
     let holdActive = false;
     let slideActive = false;
     let airHoldActive = false;
+    let voices = 0;
 
+    const keys = this.holdLoopKeys;
+    keys.fill(-1);
     const notes = this.chart.notes;
     const curMs = curFrame * MS_PER_FRAME;
     const isAuto = this.mode === 'autoplay';
 
     for (let i = 0; i < notes.length; i++) {
       const n = notes[i];
-      if (n.noteType === 1 && curMs >= n.msec && curMs <= n.endMsec) {
-        if (isAuto || isRangeTouched(lanesMask, n.lane, n.lane + n.width)) {
-          holdActive = true;
-        }
-      } else if (n.noteType === 2 && curMs >= n.msec && curMs <= n.endMsec) {
-        if (isAuto || lanesMask !== 0) {
-          slideActive = true;
+      const isHold = n.noteType === 1;
+      if ((isHold || n.noteType === 2) && curMs >= n.msec && curMs <= n.endMsec) {
+        if (isAuto || (isHold ? isRangeTouched(lanesMask, n.lane, n.lane + n.width) : lanesMask !== 0)) {
+          if (isHold) holdActive = true;
+          else slideActive = true;
+          // Notes that start together share one loop voice.
+          let known = voices === MAX_HOLD_LOOP_VOICES;
+          for (let v = 0; v < voices; v++) {
+            if (notes[keys[v]].msec === n.msec) known = true;
+          }
+          if (!known) keys[voices++] = this.loopVoiceKeys[i];
         }
       }
       if (
-        (n.airType === 5 || n.airType === 8) &&
+        isAirHoldNote(n) &&
         n.airEndMsec !== undefined &&
         curMs >= n.endMsec &&
         curMs <= n.airEndMsec
@@ -954,7 +1160,6 @@ export class SimulationEngine {
           airHoldActive = true;
         }
       }
-      if (holdActive && slideActive && airHoldActive) break;
     }
 
     this.holdLoopActive = holdActive;
@@ -1010,13 +1215,33 @@ export class SimulationEngine {
     ev.height = tick.height;
 
     // Emit Hit SE cue (skip hit SE on non-Mine GUILTY)
-    if (grade !== JudgeGrade.GUILTY || tick.category === 'MINE') {
-      this.pushSeEvent(categoryToHitSe(tick.category, grade), curFrame, tick.lane, grade, safeSide);
+    const hitKind =
+      grade !== JudgeGrade.GUILTY || tick.category === 'MINE'
+        ? hitSeKind(tick, this.chart.notes[tick.noteId], grade)
+        : null;
+    if (hitKind) {
+      this.pushSeEvent(
+        hitKind,
+        curFrame,
+        tick.lane,
+        grade,
+        safeSide,
+        tick.airDirection,
+        undefined,
+      );
     }
 
     // Emit Error Append SE if configured
     if (shouldEmitErrorAppend(this.options.judgeAppendSe, grade)) {
-      this.pushSeEvent('ERROR_APPEND', curFrame, tick.lane, grade, safeSide);
+      this.pushSeEvent(
+        'ERROR_APPEND',
+        curFrame,
+        tick.lane,
+        grade,
+        safeSide,
+        undefined,
+        undefined,
+      );
     }
   }
 
@@ -1026,11 +1251,21 @@ export class SimulationEngine {
     lane: number,
     grade?: JudgeGrade,
     timingSide?: JudgeTimingSide,
+    airDirection?: AirDirection,
+    isBarDownbeat?: boolean,
   ): void {
     const idx = this.stepSeCount++;
     let ev = this.seEventPool[idx];
     if (!ev) {
-      ev = { kind, frame, lane };
+      ev = {
+        kind,
+        frame,
+        lane,
+        grade: undefined,
+        timingSide: undefined,
+        airDirection: undefined,
+        isBarDownbeat: undefined,
+      };
       this.seEventPool.push(ev);
     }
     ev.kind = kind;
@@ -1038,6 +1273,8 @@ export class SimulationEngine {
     ev.lane = lane;
     ev.grade = grade;
     ev.timingSide = timingSide;
+    ev.airDirection = airDirection;
+    ev.isBarDownbeat = isBarDownbeat;
   }
 
   private syncSnapshot(): void {
@@ -1054,7 +1291,11 @@ export class SimulationEngine {
     s.rank = this.scoreTracker.getRank();
     s.lamp = this.scoreTracker.getLamp();
     s.gauge = this.scoreTracker.getGauge();
+    s.gaugePoints = this.scoreTracker.getGaugePoints();
+    s.rawGaugePoints = this.scoreTracker.getRawGaugePoints();
+    s.gaugeStockBoxes = this.scoreTracker.getStockBoxes();
     s.cleared = this.scoreTracker.isCleared();
+    s.skillFailed = this.scoreTracker.isSkillFailed();
     s.trackSkipped = this.trackSkipped;
     s.judgedCount = this.scoreTracker.getJudgedCount();
     s.totalCount = this.scoreTracker.getTotalCount();
@@ -1062,6 +1303,7 @@ export class SimulationEngine {
     s.slideLoopActive = this.slideLoopActive;
     s.airHoldLoopActive = this.airHoldLoopActive;
     s.finished =
+      this.scoreTracker.isSkillFailed() ||
       this.activeScanStart >= this.chart.judgeTicks.length ||
       s.judgedCount >= s.totalCount;
   }

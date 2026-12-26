@@ -109,7 +109,7 @@ function resolveSlaTimeline(
 /**
  * Generates SDHD ProgJudge ticks for Hold, Slide, AirHold, AirSlide.
  *
- * - `skipFirst`: true for AirHold/AirSlide (skips the first `start + iv` tick after AIR/AirAction).
+ * - `skipFirst`: true for AirHold/AirSlide (skips the first `start + iv` tick after AIR/AirAction, also before an AirAction).
  * - `applyAerCut`: suppresses any tick `t` where `t >= noteEndForAer - floor(f32(iv * pjAer))` (no +0.5f).
  * - `includeEnd`: emits a tick at `endRes` (unless suppressed by `applyAerCut` relative to `noteEndForAer`).
  */
@@ -122,7 +122,6 @@ export function generateProgJudgeTicks(
   resolution: number,
   includeEnd: boolean,
   applyAerCut: boolean,
-  strictEndIvCut = false,
   skipFirst = false,
   noteEndForAer = endRes,
 ): number[] {
@@ -146,11 +145,7 @@ export function generateProgJudgeTicks(
       continue;
     }
 
-    if (strictEndIvCut) {
-      const nextMs = resTickToMsec(bpmTable, nextRes, resolution);
-      const nextIv = calcInterval(getBpmAtMsec(bpmTable, nextMs), progJudgeBpm, resolution);
-      if (nextRes >= endRes - nextIv) break;
-    } else if (applyAerCut) {
+    if (applyAerCut) {
       const nextMs = resTickToMsec(bpmTable, nextRes, resolution);
       const nextIv = calcInterval(getBpmAtMsec(bpmTable, nextMs), progJudgeBpm, resolution);
       const aerMargin = Math.floor(f32(f32(nextIv) * pjAerF));
@@ -1303,7 +1298,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
         n.isEx,
         false,
         true,
-        CLEAR_GAUGE_WEIGHTS.TAP,
+        CLEAR_GAUGE_WEIGHTS.HOLD,
         undefined,
         n.exDirection,
       );
@@ -1318,7 +1313,6 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
           res,
           !hasAir,
           hasAir,
-          false,
           false,
           n.endResTick,
         );
@@ -1359,7 +1353,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
         n.isEx,
         false,
         true,
-        CLEAR_GAUGE_WEIGHTS.TAP,
+        CLEAR_GAUGE_WEIGHTS.SLIDE,
         undefined,
         n.exDirection,
       );
@@ -1383,7 +1377,6 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
             res,
             !suppressFinal,
             hasAir,
-            false,
             false,
             n.endResTick,
           );
@@ -1501,8 +1494,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
           res,
           false,
           !se.hasAction,
-          se.hasAction,
-          !se.hasAction,
+          true,
           se.resTick,
         );
         for (let k = 0; k < holdTicks.length; k++) {
@@ -1586,8 +1578,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
           res,
           false,
           !isRelayAction,
-          isRelayAction,
-          !isRelayAction,
+          true,
           spanEnd,
         );
         for (let k = 0; k < spanTicks.length; k++) {
