@@ -1,3 +1,5 @@
+import { Material } from './arcade-batch.js';
+
 /**
  * GLSL ES 3.00 shaders for WebGL2FieldRenderer supporting both 1:1 CHUNITHM MATE (SDHD 2.50.00)
  * authentic game-asset rendering and clean-room procedural fallback when assets are not loaded.
@@ -376,6 +378,34 @@ void main() {
 }
 `;
 
+const RIBBON_FRAGMENT = `
+void ribbon(int flags, float glow, float guideHalfNorm, float u, float vis) {
+  vec2 uv = clamp(vec2(u, vUv.y), 0.01, 0.99);
+
+  if (flags <= 2) {
+    // Hold / Slide body adds onto the lane; brightness 1.5 while held, 0.4 once dropped.
+    int bodyLayer = flags == 0 ? 0 : 1;
+    vec4 body = texture(uRibbonArray, vec3(uv * uTile[bodyLayer].xy, float(bodyLayer)));
+    vec3 light = min(body.rgb * glow, vec3(1.0)) * body.a;
+    if (glow > 1.05) {
+      light += vec3(1.0, 0.965, 0.369) * 0.11 * texture(uRibbonArray, vec3(uv * uTile[3].xy, 3.0)).a;
+    }
+    float cover = 0.0;
+    if (flags == 1) {
+      float uLine = (u - 0.5) / (2.0 * guideHalfNorm) + 0.5;
+      if (uLine > 0.0 && uLine < 1.0) {
+        vec4 line = textureLod(uRibbonArray, vec3(vec2(uLine, uv.y) * uTile[2].xy, 2.0), 0.0);
+        light = mix(light, line.rgb, line.a);
+        cover = line.a;
+      }
+    }
+    fragColor = vec4(light * vis, cover * vis);
+    return;
+  }
+  discard;
+}
+`;
+
 export const RIBBON_FS = `#version 300 es
 precision highp float;
 precision highp sampler2DArray;
@@ -396,6 +426,8 @@ uniform float uTime;
 
 out vec4 fragColor;
 
+${RIBBON_FRAGMENT}
+
 void main() {
   float wallVis = (uWallEnabled > 0.5)
     ? smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ)
@@ -410,31 +442,8 @@ void main() {
   float fadeFar = smoothstep(-600.0, -540.0, vWorldZ);
 
   if (uHasAssets > 0.5) {
-    vec2 uv = clamp(vec2(u, vUv.y), 0.01, 0.99);
-    float vis = wallVis * fadeFar;
-
-    if (flags <= 2) {
-      // Hold / Slide body adds onto the lane; brightness 1.5 while held, 0.4 once dropped.
-      int bodyLayer = flags == 0 ? 0 : 1;
-      vec4 body = texture(uRibbonArray, vec3(uv * uTile[bodyLayer].xy, float(bodyLayer)));
-      vec3 light = min(body.rgb * glow, vec3(1.0)) * body.a;
-      if (glow > 1.05) {
-        light += vec3(1.0, 0.965, 0.369) * 0.11 * texture(uRibbonArray, vec3(uv * uTile[3].xy, 3.0)).a;
-      }
-      float cover = 0.0;
-      if (flags == 1) {
-        float uLine = (u - 0.5) / (2.0 * guideHalfNorm) + 0.5;
-        if (uLine > 0.0 && uLine < 1.0) {
-          vec4 line = textureLod(uRibbonArray, vec3(vec2(uLine, uv.y) * uTile[2].xy, 2.0), 0.0);
-          light = mix(light, line.rgb, line.a);
-          cover = line.a;
-        }
-      }
-      fragColor = vec4(light * vis, cover * vis);
-      return;
-    }
-    // Air joints are note models once assets are loaded.
-    discard;
+    ribbon(flags, glow, guideHalfNorm, u, wallVis * fadeFar);
+    return;
   }
 
   // ---- Procedural ribbon fallback ----
@@ -597,16 +606,62 @@ void main() {
 `;
 
 /** Original note models, already expanded and ordered on the CPU (see `NoteModelBatcher`). */
-export const NOTE_MODEL_VS = `#version 300 es
+const WALL_FRAGMENT = `
+void wall(vec2 vLocalXY) {
+  float y = vLocalXY.y;
+  float bottomEdge = exp(-y * 0.95);
+  vec2 uv = vec2((vLocalXY.x + 36.0) / 72.0, clamp(1.0 - y / 54.0, 0.0, 1.0));
+  vec4 tex = texture(uWallTex, uv);
+  vec3 col = tex.rgb + uWallTrim * (bottomEdge * 0.45);
+  fragColor = vec4(col, clamp(tex.a, 0.92, 0.98));
+}
+`;
+
+const GLYPH_FRAGMENT = `
+void glyph(vec4 vColor) {
+  bool mips = all(greaterThanEqual(vUv, uMipRect.xy)) && all(lessThanEqual(vUv, uMipRect.zw));
+  vec2 dx = dFdx(vUv), dy = dFdy(vUv);
+  vec4 tex = mips ? textureGrad(uAtlas, vUv, dx, dy) : textureLod(uAtlas, vUv, 0.0);
+  if (tex.a < 0.02) discard;
+
+  float wallVis = 1.0;
+  if (uClipWall > 0.5 && uWallEnabled > 0.5) {
+    wallVis = smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ);
+  }
+  // A negative vertex alpha marks an additive sprite.
+  float a = tex.a * abs(vColor.a) * wallVis;
+  fragColor = vec4(tex.rgb * vColor.rgb * a, vColor.a < 0.0 ? 0.0 : a);
+}
+`;
+
+export const EFFECT_FRAGMENT = `
+uniform sampler2D uTexture;
+uniform vec4 uGlowRect;
+void effect(vec3 color) {
+  vec2 size = vRect.zw - vRect.xy;
+  vec2 inset = vec2(0.5) / vec2(textureSize(uTexture, 0));
+  vec2 uv = clamp(vRect.xy + fract(vUv) * size, vRect.xy + inset, vRect.zw - inset);
+  vec2 dx = dFdx(vUv) * size, dy = dFdy(vUv) * size;
+  vec4 tex = all(equal(vRect, uGlowRect)) ? textureGrad(uTexture, uv, dx, dy) : textureLod(uTexture, uv, 0.0);
+  fragColor = vec4(tex.rgb * tex.a * color, 0.0);
+}
+`;
+
+// The material is constant per primitive. Only model triangles are backface culled.
+// Keep flipbook expansion in the vertex shader, including the legacy sheet inset.
+export const ARCADE_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
 layout(location = 2) in vec4 aRect;
-layout(location = 3) in vec3 aAlphaMode; // alpha, mode, colour as 0xBBGGRR
+layout(location = 3) in vec3 aMeta;
 layout(location = 4) in vec2 aLayerUv;
-
+layout(location = 5) in float aKind;
 uniform mat4 uViewProj;
+uniform float uSheetCols;
+uniform bool uOverlay;
 
+flat out int vKind;
 out vec2 vUv;
 out vec2 vLayerUv;
 flat out vec4 vRect;
@@ -614,37 +669,72 @@ out float vAlpha;
 flat out int vMode;
 out float vWorldZ;
 out vec3 vTint;
+out vec4 vColor;
+out vec3 vMeta;
+out vec2 vAcross;
 
 void main() {
-  int tint = int(aAlphaMode.z);
-  vTint = vec3(tint & 255, (tint >> 8) & 255, tint >> 16) / 255.0;
+  vKind = int(aKind);
+  vec3 pos = aPos;
   vUv = aUv;
   vLayerUv = aLayerUv;
   vRect = aRect;
-  vAlpha = aAlphaMode.x;
-  vMode = int(aAlphaMode.y + 0.5);
+  vAlpha = aMeta.x;
+  vMode = 0;
   vWorldZ = aPos.z;
-  gl_Position = uViewProj * vec4(aPos, 1.0);
+  vTint = vec3(1.0);
+  vColor = aRect;
+  vMeta = aMeta;
+  vAcross = vec2(aUv.x * aMeta.z, aMeta.z);
+  if (vKind == ${Material.MODEL}) {
+    int tint = int(aMeta.z);
+    vTint = vec3(tint & 255, (tint >> 8) & 255, tint >> 16) / 255.0;
+    vMode = int(aMeta.y + 0.5);
+  } else if (vKind == ${Material.FLIPBOOK}) {
+    pos += vec3(aUv * aMeta.x * 0.5, 0.0);
+    vec2 cellUv = vec2(aUv.x * (0.5 - aRect.w) + 0.5, 0.5 - aUv.y * 0.5);
+    vMeta = vec3(uSheetCols == 1.0 ? cellUv : (aRect.yz + clamp(cellUv, 0.004, 0.996)) / uSheetCols, aRect.x);
+  } else if (vKind == ${Material.WALL}) {
+    vUv = aPos.xy;
+  }
+  gl_Position = uViewProj * vec4(pos, 1.0);
+  if (uOverlay && vKind != ${Material.MODEL}) gl_Position.z = -gl_Position.w;
 }
 `;
 
-export const NOTE_MODEL_FS = `#version 300 es
+export const ARCADE_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
+flat in int vKind;
 in vec2 vUv;
 in vec2 vLayerUv;
 flat in vec4 vRect;
 in float vAlpha;
-flat in int vMode; // 0 alpha, 1 additive, 2 multiply, +4 repeating texture, +8 second texture, +16 mip bias -1.5, +32 mip levels
+flat in int vMode;
 in float vWorldZ;
 in vec3 vTint;
-
+in vec4 vColor;
+in vec3 vMeta;
+in vec2 vAcross;
 uniform sampler2D uNotesAtlas;
 uniform vec4 uLayerRect;
 uniform float uWallZ;
 uniform float uWallEnabled;
 uniform float uWallFeather;
-
+uniform sampler2D uAtlas;
+uniform vec4 uMipRect;
+uniform float uClipWall;
+uniform vec3 uWallTrim;
+uniform sampler2D uWallTex;
+uniform sampler2DArray uRibbonArray;
+uniform vec3 uTile[39];
+uniform sampler2DArray uFlipbookArray;
 out vec4 fragColor;
+
+${EFFECT_FRAGMENT}
+${GLYPH_FRAGMENT}
+${WALL_FRAGMENT}
+${RIBBON_FRAGMENT}
 
 // The cells of the atlas have mip levels of their own in the game, so the level is worked out here.
 float level(vec2 uv, vec2 size) {
@@ -655,7 +745,8 @@ float level(vec2 uv, vec2 size) {
   return clamp((vMode & 16) != 0 ? lod - 1.5 : lod, 0.0, 2.0);
 }
 
-void main() {
+void model() {
+  if (!gl_FrontFacing) discard;
   float vis = smoothstep(-580.0, -500.0, vWorldZ);
   if (uWallEnabled > 0.5) vis *= smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ);
 
@@ -678,6 +769,23 @@ void main() {
   if (blend == 0) fragColor = vec4(tex.rgb * alpha, alpha);
   else if (blend == 1) fragColor = vec4(tex.rgb * alpha, 0.0);
   else fragColor = vec4(0.0, 0.0, 0.0, alpha * (1.0 - tex.g));
+}
+
+void main() {
+  if (vKind == ${Material.MODEL}) model();
+  else if (vKind == ${Material.GLYPH}) glyph(vColor);
+  else if (vKind == ${Material.WALL}) wall(vUv);
+  else if (vKind == ${Material.FLIPBOOK}) fragColor = vec4(texture(uFlipbookArray, vMeta).rgb, 0.0);
+  else if (vKind == ${Material.EFFECT}) effect(vMeta);
+  else {
+    float wallVis = (uWallEnabled > 0.5)
+      ? smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ)
+      : 1.0;
+    if (wallVis < 0.01) discard;
+    float width = max(vAcross.y, 0.001);
+    ribbon(int(vMeta.x + 0.5), vMeta.y, 2.0 / width, vAcross.x / width,
+      wallVis * smoothstep(-600.0, -540.0, vWorldZ));
+  }
 }
 `;
 
@@ -768,16 +876,15 @@ uniform sampler2D uWallTex;
 uniform float uHasAssets;
 out vec4 fragColor;
 
+${WALL_FRAGMENT}
+
 void main() {
   float y = vLocalXY.y;
   float xNorm = abs(vLocalXY.x) / 36.0;
   float bottomEdge = exp(-y * 0.95);
 
   if (uHasAssets > 0.5) {
-    vec2 uv = vec2((vLocalXY.x + 36.0) / 72.0, clamp(1.0 - y / 54.0, 0.0, 1.0));
-    vec4 tex = texture(uWallTex, uv);
-    vec3 col = tex.rgb + uWallTrim * (bottomEdge * 0.45);
-    fragColor = vec4(col, clamp(tex.a, 0.92, 0.98));
+    wall(vLocalXY);
     return;
   }
 
@@ -825,90 +932,10 @@ uniform float uClipWall;
 
 out vec4 fragColor;
 
-void main() {
-  bool mips = all(greaterThanEqual(vUv, uMipRect.xy)) && all(lessThanEqual(vUv, uMipRect.zw));
-  vec2 dx = dFdx(vUv), dy = dFdy(vUv);
-  vec4 tex = mips ? textureGrad(uAtlas, vUv, dx, dy) : textureLod(uAtlas, vUv, 0.0);
-  if (tex.a < 0.02) discard;
-
-  float wallVis = 1.0;
-  if (uClipWall > 0.5 && uWallEnabled > 0.5) {
-    wallVis = smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ);
-  }
-  // A negative vertex alpha marks an additive sprite.
-  float a = tex.a * abs(vColor.a) * wallVis;
-  fragColor = vec4(tex.rgb * vColor.rgb * a, vColor.a < 0.0 ? 0.0 : a);
-}
-`;
-
-export const FLIPBOOK_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec2 aQuad;       // [-1, 1] x [-1, 1]
-layout(location = 1) in vec4 iPosSize;    // xyz = world centre, w = world size
-layout(location = 2) in vec4 iSheetCell;  // layer, column, row, mirrored
-
-uniform mat4 uViewProj;
-uniform float uSheetCols;
-
-out vec3 vTexCoord;
+${GLYPH_FRAGMENT}
 
 void main() {
-  vec3 worldPos = iPosSize.xyz + vec3(aQuad * iPosSize.w * 0.5, 0.0);
-  vec2 cellUv = vec2(aQuad.x * (0.5 - iSheetCell.w) + 0.5, 0.5 - aQuad.y * 0.5);
-  vTexCoord = vec3(uSheetCols == 1.0 ? cellUv : (iSheetCell.yz + clamp(cellUv, 0.004, 0.996)) / uSheetCols, iSheetCell.x);
-  gl_Position = uViewProj * vec4(worldPos, 1.0);
-}
-`;
-
-export const FLIPBOOK_FS = `#version 300 es
-precision highp float;
-precision highp sampler2DArray;
-in vec3 vTexCoord;
-uniform sampler2DArray uFlipbookArray;
-out vec4 fragColor;
-
-void main() {
-  fragColor = vec4(texture(uFlipbookArray, vTexCoord).rgb, 0.0);
-}
-`;
-
-export const EFFECT_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec2 aUv;
-layout(location = 2) in vec4 aRect;
-layout(location = 3) in vec3 aColor;
-
-uniform mat4 uViewProj;
-
-out vec2 vUv;
-flat out vec4 vRect;
-out vec3 vColor;
-
-void main() {
-  vUv = aUv;
-  vRect = aRect;
-  vColor = aColor;
-  gl_Position = uViewProj * vec4(aPos, 1.0);
-}
-`;
-
-export const EFFECT_FS = `#version 300 es
-precision highp float;
-in vec2 vUv;
-flat in vec4 vRect;
-in vec3 vColor;
-uniform sampler2D uTexture;
-uniform vec4 uMipRect;
-out vec4 fragColor;
-
-void main() {
-  vec2 size = vRect.zw - vRect.xy;
-  vec2 inset = vec2(0.5) / vec2(textureSize(uTexture, 0));
-  vec2 uv = clamp(vRect.xy + fract(vUv) * size, vRect.xy + inset, vRect.zw - inset);
-  vec2 dx = dFdx(vUv) * size, dy = dFdy(vUv) * size;
-  vec4 tex = all(equal(vRect, uMipRect)) ? textureGrad(uTexture, uv, dx, dy) : textureLod(uTexture, uv, 0.0);
-  fragColor = vec4(tex.rgb * tex.a * vColor, 0.0);
+  glyph(vColor);
 }
 `;
 

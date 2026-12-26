@@ -134,7 +134,7 @@ function isStripVisible(z0: number, z1: number): boolean {
 
 /** Turns the chart into the original note models and joint ribbons for the current frame. */
 export class ArcadeNoteCollector {
-  readonly groundRibbons = new RibbonBatcher(8192);
+  groundRibbons = new RibbonBatcher(8192);
   readonly groundModels = new NoteModelBatcher(4096, 24576, 0, GROUND_LAYERS);
   readonly airModels = new NoteModelBatcher(8192, 49152, 2048);
 
@@ -179,6 +179,15 @@ export class ArcadeNoteCollector {
 
   setChart(chart: ChartData | null): void {
     this.hits = new Uint8Array(chart ? chart.notes.length : 0);
+    if (!chart) return;
+    // One quad per hold and at most two per slide segment split at the judge line.
+    let quads = 0;
+    for (let i = 0; i < chart.notes.length; i++) {
+      const note = chart.notes[i];
+      if (note.noteType === 1) quads++;
+      if (note.noteType === 2 && note.slideNodes) quads += 2 * Math.max(0, note.slideNodes.length - 1);
+    }
+    if (quads * 6 > this.groundRibbons.indices.length) this.groundRibbons = new RibbonBatcher(quads);
   }
 
   clearHits(): void {

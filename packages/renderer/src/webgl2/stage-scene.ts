@@ -1,6 +1,6 @@
 import type { AssetImageSource, StageSceneAsset, StageSceneMetadata, StageSceneSprite } from '../types.js';
 import { offsetHalfPixel } from '../math.js';
-import { createShaderProgram } from './shaders.js';
+import { createShaderProgram, EFFECT_FRAGMENT } from './shaders.js';
 import { SPRITE_BATCH, StageEmitterBatch } from './stage-emitter-batch.js';
 import { StageTonemapPass } from './stage-tonemap.js';
 import { POSE_TEXELS, SLOT_TEXELS, STAGE_DATA_WIDTH, StageGraph, StageMapCamera, type StageLightMap } from './stage-graph.js';
@@ -510,14 +510,55 @@ void main() {
 }
 `;
 
+// The first three vertices replace the destination. Optional ExTap triangles follow
+// with zero source alpha and thus add to that already filtered, rounded colour.
+const COMPOSITE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aRect;
+layout(location = 3) in vec3 aColor;
+uniform mat4 uViewProj;
+out vec2 vUv;
+flat out vec4 vRect;
+out vec3 vColor;
+flat out int vBack;
+void main() {
+  vUv = aUv;
+  vRect = aRect;
+  vColor = aColor;
+  vBack = gl_VertexID < 3 ? 0 : 1;
+  gl_Position = vBack == 0
+    ? vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0)
+    : uViewProj * vec4(aPos, 1.0);
+}
+`;
+
+export interface BackEffects {
+  vao: WebGLVertexArrayObject;
+  count: number;
+  viewProj: Float32Array;
+  texture: WebGLTexture;
+  glowRect: Float32Array;
+}
+
 const FILTER_FS = `#version 300 es
 precision highp float;
 uniform sampler2D uImage;
 uniform sampler2D uBloom;
+in vec2 vUv;
+flat in vec4 vRect;
+in vec3 vColor;
+flat in int vBack;
 uniform int uGlowing; // 0 none, 1 before the colour filter, 2 after it
 out vec4 fragColor;
 ${TONE}
+${EFFECT_FRAGMENT}
 void main() {
+  if (vBack != 0) {
+    effect(vColor);
+    return;
+  }
   vec3 c = texelFetch(uImage, ivec2(gl_FragCoord.xy), 0).rgb;
   vec3 glow = uGlowing == 0 ? vec3(0.0) : texture(uBloom, gl_FragCoord.xy / vec2(textureSize(uImage, 0))).rgb;
   if (uGlowing == 0) c = min(c, 1.0); // stages without a glow are drawn in 8 bits
@@ -763,13 +804,15 @@ export class StageSceneRenderer {
     this.colorFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.RGBA8;
     this.baseProg = this.prog = createShaderProgram(gl, STAGE_VS, STAGE_FS, 'stageScene');
     this.spriteProg = createShaderProgram(gl, SPRITE_VS, SPRITE_FS, 'stageSprite');
-    this.filterProg = createShaderProgram(gl, FILTER_VS, FILTER_FS, 'stageFilter');
+    this.filterProg = createShaderProgram(gl, COMPOSITE_VS, FILTER_FS, 'stageFilter');
     this.glowProgs = [GLOW_SOURCE_FS, GLOW_WIDE_FS, GLOW_FS].map((fs, i) =>
       createShaderProgram(gl, FILTER_VS, fs, `stageGlow${i}`),
     );
     this.baseU = this.u = uniforms(gl, this.prog, STAGE_UNIFORMS);
     this.uSprite = uniforms(gl, this.spriteProg, ['uCorners[0]', 'uImage', 'uColor[0]', 'uLayer[0]']);
-    this.uFilter = uniforms(gl, this.filterProg, ['uImage', 'uBloom', 'uGlowing', 'uTone', 'uSaturation']);
+    this.uFilter = uniforms(gl, this.filterProg, [
+      'uImage', 'uBloom', 'uGlowing', 'uTone', 'uSaturation', 'uViewProj', 'uTexture', 'uGlowRect',
+    ]);
     this.uGlowPass = this.glowProgs.map((prog) =>
       uniforms(gl, prog, ['uImage', 'uWide', 'uSize', 'uToneFirst', 'uTone', 'uSaturation', 'uRange', 'uGlow', 'uStar', 'uStarWeight[0]']),
     );
@@ -1351,8 +1394,12 @@ export class StageSceneRenderer {
     return calls;
   }
 
+  canBatchBackEffects(): boolean {
+    return !!this.scene && !!this.screenTex && !this.tonemap;
+  }
+
   /** Writes the colour-filtered stage into `target`, which stays bound; returns the draw calls. */
-  applyFilter(target: WebGLFramebuffer | null): number {
+  applyFilter(target: WebGLFramebuffer | null, back?: BackEffects): number {
     const meta = this.scene?.meta;
     if (!meta || !this.screenTex) return 0;
     const gl = this.gl;
@@ -1418,7 +1465,19 @@ export class StageSceneRenderer {
     gl.uniform1i(this.uFilter.uGlowing, bloom ? (bloom.last ? 2 : 1) : 0);
     gl.uniform4f(this.uFilter.uTone, brightness, contrast, gamma, power);
     gl.uniform1f(this.uFilter.uSaturation, saturation);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (back) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, back.texture);
+      gl.uniform1i(this.uFilter.uTexture, 2);
+      gl.uniform4fv(this.uFilter.uGlowRect, back.glowRect);
+      gl.uniformMatrix4fv(this.uFilter.uViewProj, false, back.viewProj);
+      gl.bindVertexArray(back.vao);
+      gl.drawElements(gl.TRIANGLES, back.count, gl.UNSIGNED_INT, 0);
+    } else {
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
     return bloom ? 4 : 1;
