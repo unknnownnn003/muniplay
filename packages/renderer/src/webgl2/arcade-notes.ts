@@ -237,7 +237,7 @@ export class ArcadeNoteCollector {
     return visible;
   }
 
-  /** Scroll changes stop acting on a node once its time has passed; bar lines are the exception (exe 0xC38AD0). */
+  /** Scroll changes stop acting on a node once its time has passed, for every note the parser makes and for bar lines (exe 0xDD942A). */
   private posZ(chart: ChartData, timelineId: number, msec: number, f: ArcadeFrame): number {
     const df = getEffectiveDeltaFrame(chart, timelineId, f.visualMs, msec);
     return calcPosZ(df, f.speedValue, getDcmMultiplier(chart, f.visualFrame, df, f.applyOffset, f.applyDcm));

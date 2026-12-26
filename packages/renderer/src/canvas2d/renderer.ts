@@ -512,7 +512,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       ctx.strokeStyle = 'rgba(220, 235, 255, 0.42)';
       for (let i = 0; i < chart.barLines.length; i++) {
         const bl = chart.barLines[i];
-        const df = getEffectiveDeltaFrame(chart, bl.timelineId, visualMs, bl.msec, true);
+        const df = getEffectiveDeltaFrame(chart, bl.timelineId, visualMs, bl.msec);
         const z = calcPosZ(df, speedValue, getDcmMultiplier(chart, visualFrame, df, opts.applyOffsetA, opts.applyDcm));
         if (z < SPACE.VISIBILITY_Z_MIN || z > 20) continue;
         if (wallEnabled && z < wallZ) continue;

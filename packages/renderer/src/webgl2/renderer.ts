@@ -1612,7 +1612,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       const lines = chart.barLines;
       for (let i = 0; i < lines.length && blCount < MAX_BARLINES; i++) {
         const bl = lines[i];
-        const df = getEffectiveDeltaFrame(chart, bl.timelineId, visualMs, bl.msec, true);
+        const df = getEffectiveDeltaFrame(chart, bl.timelineId, visualMs, bl.msec);
         const dcm = getDcmMultiplier(chart, visualFrame, df, opts.applyOffsetA, opts.applyDcm);
         const z = calcPosZ(df, speedValue, dcm);
         if (z < SPACE.VISIBILITY_Z_MIN || z > 30.0) continue;
@@ -2261,7 +2261,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     const dfTail =
       note.endMsec !== note.msec
-        ? getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec, true)
+        ? getEffectiveDeltaFrame(chart, note.endTimelineId, visualMs, note.endMsec)
         : dfHead;
     const zTail =
       note.endMsec !== note.msec

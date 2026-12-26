@@ -157,7 +157,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - **Non-Tiling Segment Stretch UV Laws**:
   - **JointHold** (`hold_joint`, `chu_notes_holdjoint_v10.dds`): spans `V: 1.0 -> 0.0` from head to tail (non-tiling).
   - **JointSlide** (`slide_joint`, `chu_notes_slidejoint_v10.dds`): spans `V: 0.0 -> 1.0` from head to tail (non-tiling); `SLC`/`SXC` chains accumulate continuous `V` across pre-tessellated linear segments.
-  - Nodes behind the judge line move on in real time; scroll changes only affect nodes ahead of it.
+  - Nodes behind the judge line move on in real time; scroll changes only affect nodes ahead of it. Bar lines follow the same rule, on timeline 0 (exe `0xDD92F0`).
   - **Slide**: the segment being played is split at the judge line, held or not. Lane and `V` at the split follow time, so the gradient keeps moving while scrolling is stopped [F]. A held Slide hides everything before the split.
   - **Hold**: the body starts at the judge line only while held, or once its tail has scrolled past the line; `V` there is the share of time left. Otherwise it runs on past the line.
   - Brightness is 1 until the head is judged, then 0.4 if missed; an unhit head stays bright through its late window [F].
