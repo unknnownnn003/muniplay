@@ -777,13 +777,18 @@ function bootstrapStudio(): void {
       null;
     const imageId = st.characterImageId ?? ch?.defaultImageId ?? null;
     const trophyEntry = studioCatalog.trophies.find((x) => x.id === st.titleId) ?? null;
-    const [bust, icon, nameplate, trophyImage] = await Promise.all([
+    const hudTextures = player.getAssetPack()?.hudTextures;
+    const mainArt = imageId === '000000' ? hudTextures?.chara_main
+      : imageId === '026600' ? hudTextures?.chara_mate_main : undefined;
+    const [bust, icon, nameplate, trophyImage, art] = await Promise.all([
       imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_bust.png`)) : Promise.resolve(null),
       imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_icon.png`)) : Promise.resolve(null),
       st.nameplateId
         ? loadCatalogImage(assetUrl(`catalog/nameplate/${st.nameplateId}.png`))
         : Promise.resolve(null),
       trophyEntry?.image ? loadCatalogImage(assetUrl(trophyEntry.image)) : Promise.resolve(null),
+      mainArt ?? (imageId && imageId === ch?.defaultImageId
+        ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_art.png`)) : Promise.resolve(null)),
     ]);
 
     const avatar: ArcadeHudAvatarTextures = {};
@@ -811,6 +816,7 @@ function bootstrapStudio(): void {
       frameTheme: st.hudFrameTheme,
       showCharacterWing: st.arcadeHudWingVisible,
       characterBust: bust,
+      characterArt: imageId ? art : undefined,
       characterIcon: icon,
       nameplateImage: nameplate,
       trophyImage,
@@ -1104,7 +1110,7 @@ function bootstrapStudio(): void {
     bottomDock.setPlaying(true);
     hideToast();
     const mediaMs = player.getAudioEngine().getMediaMs();
-    if (mediaMs < 120) showOpeningSequence();
+    if (mediaMs < 120 && !(mediaMs < 0 && player.getHudRenderer()?.hasSkillIntro)) showOpeningSequence();
   });
   player.on('pause', () => bottomDock.setPlaying(false));
   player.on('stop', () => {

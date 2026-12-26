@@ -356,3 +356,60 @@ describe('CHUNITHM MATE Clear Gauge math & Skill.xml modifiers (SDHD 2.50.00 dec
     expect(tap?.gaugeWeight).toBe(100);
   });
 });
+
+it('batches skill groups independently of whether a rule grants a start bonus', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t2\t0\t4\t2');
+  const engine = new SimulationEngine(chart, { mode: 'autoplay', skill: '100013' });
+  expect(engine.getSnapshot()).toMatchObject({ startSkillCount: 3, afterSkillCount: 0 });
+  const result = engine.step(300).snapshot;
+  expect(result.afterSkillCount).toBe(3);
+  expect(result.gaugePoints! - result.beforeAfterPoints!).toBe(72000);
+  expect(engine.step(400).snapshot.afterSkillCount).toBe(3);
+  expect(engine.seek(0).afterSkillCount).toBe(0);
+  const blank = new SimulationEngine(chart, { mode: 'autoplay', skill: '000000' });
+  expect(blank.step(300).snapshot).toMatchObject({ startSkillCount: 0, afterSkillCount: 0 });
+});
+
+it('reports each countdown change and suppresses automatic danger on death and OFF', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\n' +
+    Array.from({ length: 10 }, (_, i) => 'TAP\t' + (i + 1) + '\t0\t0\t2').join('\n'));
+  for (const judgeAppendSe of ['SKILL', 'OFF'] as const) {
+    const engine = new SimulationEngine(chart, { mode: 'play', skill: '104003', playOptions: { judgeAppendSe } });
+    expect(engine.getSnapshot()).toMatchObject({ skillRemaining: 10, startSkillCount: 2 });
+    for (let i = 0; i < 10; i++) {
+      const r = engine.step(chart.judgeTicks[i].frame + 30);
+      expect(r.snapshot.skillRemaining).toBe(9 - i);
+      expect(r.seEvents.some(e => e.kind === 'ERROR_APPEND')).toBe(i < 9 && judgeAppendSe === 'SKILL');
+    }
+    expect(engine.getSnapshot()).toMatchObject({ skillFailed: true, afterSkillCount: 0 });
+    expect(engine.seek(0).skillRemaining).toBe(10);
+  }
+});
+
+it('refreshes the action count on a rule trigger with no forced countdown sound', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t2\t0\t4\t2');
+  const boost = new SimulationEngine(chart, { mode: 'autoplay', skill: '104000' });
+  const combo = new SimulationEngine(chart, { mode: 'autoplay', skill: '104001' });
+  const a = boost.step(150);
+  expect(a.snapshot.skillActionCount).toBe(1);
+  expect(a.seEvents.some(e => e.kind === 'ERROR_APPEND')).toBe(false);
+  expect(combo.step(150).snapshot.skillActionCount).toBe(0);
+  expect(boost.step(151).snapshot.skillActionCount).toBe(1);
+  expect(boost.seek(0).skillActionCount).toBe(0);
+});
+
+it('attributes entry and deferred assist amounts to separate queues', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t2\t0\t4\t2');
+  const engine = new SimulationEngine(chart, { mode: 'autoplay', skill: {
+    id: '990009', name: 'Test', category: 'Test', maxLv: 1,
+    substances: [
+      { type: 0, gaugeAssist: { valueAddGauge: 123400, timing: { scene: 1 } } },
+      { type: 0, gaugeAssist: { valueAddGauge: 32100, timing: { scene: 2, comboNum: 1 } } },
+    ],
+  } });
+  expect(engine.getSnapshot()).toMatchObject({ startSkillCount: 2, gaugePoints: 1234 });
+  expect(engine.step(150).snapshot.afterSkillCount).toBe(0);
+  const s = engine.step(300).snapshot;
+  expect(s.afterSkillCount).toBe(1);
+  expect(s.gaugePoints! - s.beforeAfterPoints!).toBeCloseTo(642);
+});

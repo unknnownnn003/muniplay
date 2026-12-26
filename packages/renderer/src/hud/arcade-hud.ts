@@ -1,4 +1,7 @@
-import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, type SimulationSnapshot } from '@muniplay/core';
+import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
+import {
+  AWARD_DELAY, READY_FRAMES, gaugeDelay, resultDelay, SKILL_APPLY, SKILL_GROUP, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
+} from './flow.js';
 import type { GameAssetPack } from '../types.js';
 import { HudBitmapFont, HudTextField, createSurface } from './bitmap-font.js';
 import { sampleClipTrack, createHudClips, type HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
@@ -163,6 +166,10 @@ const SKILL_CROPS: Record<ArcadeHudSkill, readonly [sx: number, sy: number]> = {
   catastrophy: [428, 640],
 };
 
+// L_SkillData.DIS_skill CREF order. DIS_PAT_skill_limit uses the adjacent column.
+const CATEGORY_X = [4, 216, 216, 4, 428, 216, 4, 4, 216, 4, 428, 4, 428, 4, 4, 4, 428];
+const CATEGORY_Y = [4, 4, 4, 216, 216, 4, 428, 428, 4, 640, 640, 852, 852, 852, 1064, 428, 428];
+
 /** `PAT_version` corner tag X (94x94 at y=1910) in `skill_data_00.png`. */
 const SKILL_TAG_X: Record<ArcadeHudFrameTheme, number> = {
   mate: 494, // MAT
@@ -175,15 +182,22 @@ const SKILL_TAG_X: Record<ArcadeHudFrameTheme, number> = {
 /** Length of `A_perfect_action` / `A_fullcombo_action` in 60 fps frames. */
 const BANNER_FRAMES = 190;
 /** The recordings start it two to three frames after the last judgement. */
-const BANNER_DELAY_FRAMES = 2;
-const GAUGE_RESULT_WAIT = 2 * 60; // d0343b, 2000 ms after the award state
+const BANNER_DELAY_FRAMES = AWARD_DELAY;
 const CLEAR_FLASH_START = [0, 4, 7, 10, 13];
 
 /**
  * Song start sequence, in frames before chart time 0. Measured on four official recordings:
  * `A_in` starts 3.75 s and `A_out` 2.12 s ahead of the song in all of them.
  */
-export const INTRO_FRAMES = 225;
+export const INTRO_FRAMES = READY_FRAMES;
+// CHU_UI_Playing_01.A_start_skill_out: root 190->255, card and bust 100->255.
+const CARD_FILTER = Array.from({ length: 16 }, (_, i) => `brightness(${(190 + 65 * i / 15) / 255})`);
+const BUST_FILTER = Array.from({ length: 16 }, (_, i) =>
+  `brightness(${(190 + 65 * i / 15) * (100 + 155 * i / 15) / 65025})`);
+const ART_FILTER = Array.from({ length: 11 }, (_, i) => `brightness(${i / 10})`);
+/** d0341d normal solo timer, followed by A_TrackSkip_out / A_skill_window_death_out. */
+export const INTERRUPT_OUT_FRAME = 3 * 60;
+export const INTERRUPT_END_FRAME = INTERRUPT_OUT_FRAME + 20;
 const INTRO_OUT_FRAMES = 127;
 
 const DEG = Math.PI / 180;
@@ -472,9 +486,70 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private displayedClear = false;
 
   private bannerStartFrame = -1;
+  private skill: SkillRuntime | null = null;
+  private readonly skillName = new HudTextField({ size: 18, color: '#fffbe6' });
+  private readonly skillLines = Array.from({ length: 4 }, () => new HudTextField({ size: 14, color: '#2c4056' }));
+  private lineCount = 0;
+  private skillAge = -1;
+  private artSurface: ReturnType<typeof createSurface> = null;
+  private artContext: Canvas2DContext | null = null;
+  private lastArt: CanvasImageSource | null = null;
+
+  get hasSkillIntro(): boolean {
+    const s = this.skill;
+    return !!(s && (s.rules.length || s.guards.length || s.keeps.length || s.deathPenalties.length)
+      && this.clips?.skillFront && this.clips.skillBack && this.clips.startIn);
+  }
+
+  setSkill(skill: SkillRuntime | null): void {
+    this.skill = skill;
+    if (!this.ctx) return;
+    this.skillName.set(this.ctx, skill?.name ?? '', this.fonts[18]);
+    const lines = skill?.description?.split('$n');
+    this.lineCount = lines ? Math.min(lines.length, this.skillLines.length) : 0;
+    for (let i = 0; i < this.lineCount; i++) this.skillLines[i].set(this.ctx, lines![i], this.fonts[14]);
+  }
 
   private clips: Partial<Record<HudClipName, HudClip>> | null = null;
-  private readonly clipParams: HudClipParams = { difficulty: 0, track: 1, norm: 0 };
+  private readonly forcedText = new HudTextField({ size: 24, color: '#000000' });
+  private readonly clipParams: HudClipParams = {
+    difficulty: 0, track: 1, norm: 0,
+    paintRole: (ctx, role) => {
+      if (role === 'forcedText') {
+        this.forcedText.draw(ctx, -this.forcedText.width / 2, -12);
+        return;
+      }
+      const state = this.avatarState;
+      if (!state) return;
+      const tex = this.assetPack?.hudTextures;
+      if (role === 'character' && tex) {
+        const art = state.profile?.characterArt === undefined
+          ? tex.chara_mate_main ?? tex.chara_main : state.profile.characterArt;
+        if (!art) return;
+        const mask = tex.chara_mask;
+        const work = this.artContext;
+        if (work && mask && this.lastArt !== art) {
+          work.globalCompositeOperation = 'copy';
+          work.drawImage(art, 0, 0, 1080, 1080);
+          work.globalCompositeOperation = 'destination-in';
+          work.drawImage(mask, 0, 1, 1080, 2, 0, 0, 1080, 1080);
+          this.lastArt = art;
+        }
+        if (this.skillAge < 10) ctx.filter = ART_FILTER[Math.floor(this.skillAge)];
+        ctx.drawImage(this.lastArt === art && this.artSurface ? this.artSurface : art, -540, -540, 1080, 1080);
+      } else if (role === 'skillIcon' && tex?.skill_data_00) {
+        this.drawSkillIcon(ctx, tex.skill_data_00, state);
+      } else if (role === 'skillName') {
+        this.skillName.draw(ctx, 0, 9, Math.min(0.9, 336 / this.skillName.width));
+      } else if (role === 'skillDetail') {
+        for (let i = 0; i < this.lineCount; i++) {
+          const line = this.skillLines[i];
+          const scale = Math.min(1, 360 / line.width);
+          line.draw(ctx, -line.width * scale / 2, (i - this.lineCount / 2) * 16 + 14, scale);
+        }
+      }
+    },
+  };
   /** Figure drawn by the clips' avatar cast; bound once so that drawing stays allocation-free. */
   private avatarState: ArcadeHudFrameState | null = null;
   private readonly paintClipAvatar = (ctx: Canvas2DContext): void => {
@@ -548,7 +623,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   get introLeadMs(): number {
-    return this.visible && this.clips?.startIn ? (INTRO_FRAMES * 1000) / 60 : 0;
+    const lead = INTRO_FRAMES + (this.hasSkillIntro ? SKILL_GROUP : 0);
+    return this.visible && this.clips?.startIn ? (lead * 1000) / 60 : 0;
   }
 
   resize(viewportWidthCss: number, viewportHeightCss: number, dpr = 1): void {
@@ -577,10 +653,21 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.setTransform(this.scaleX, 0, 0, this.scaleY, 0, 0);
 
     // Update banner pop-in timer
-    if (!state.snapshot.finished || state.curFrame < this.bannerStartFrame) {
+    if (state.snapshot.finished && state.snapshot.finishFrame !== undefined) {
+      this.bannerStartFrame = state.snapshot.finishFrame;
+    } else if (!state.snapshot.finished || state.curFrame < this.bannerStartFrame) {
       this.bannerStartFrame = -1;
     } else if (this.bannerStartFrame < 0) {
       this.bannerStartFrame = state.curFrame;
+    }
+
+    this.skillAge = -1;
+    if (!state.practice && !state.snapshot.skillFailed && this.clips?.skillFront && this.clips.skillBack) {
+      if (state.snapshot.finished && state.snapshot.afterSkillCount) {
+        this.skillAge = this.gaugeResultFrame(state) - SKILL_WAIT;
+      } else if (state.snapshot.startSkillCount && state.curFrame < -INTRO_FRAMES) {
+        this.skillAge = state.curFrame - SKILL_IN_FRAME;
+      }
     }
 
     const pack = this.assetPack;
@@ -604,6 +691,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   dispose(): void {
     this.reset();
     this.assetPack = null;
+    this.artContext = this.artSurface = this.avatarState = null;
     this.ctx = null;
     this.jacketGrad = null;
     this.preparePack();
@@ -628,6 +716,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     );
     this.ratingStrip = null;
     this.ratingStripTint = null;
+    this.setSkill(this.skill);
+    if (this.ctx && this.assetPack?.hudTextures.chara_mask && !this.artSurface) {
+      this.artSurface = createSurface(1080, 1080);
+      this.artContext = this.artSurface?.getContext('2d') as Canvas2DContext | null;
+    }
+    this.lastArt = null;
+    if (this.ctx && this.assetPack?.hudLayout?.clips) this.forcedText.set(this.ctx, 'ゲームを強制終了します', this.fonts[24]);
     this.clips = createHudClips(this.assetPack?.hudLayout?.clips, this.assetPack?.hudTextures.clips);
   }
 
@@ -690,7 +785,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.renderTopCenterPanel(ctx, state, playing00, tex);
     this.renderTopRightSongCard(ctx, state, playing00);
     if (profile?.showCharacterWing !== false) {
-      this.renderCharacterCard(ctx, profile, tex);
+      this.renderCharacterCard(ctx, profile, tex, state);
       // The end sequence moves the avatar to its own spot
       if (!this.clips || this.bannerFrame(state) < 0) {
         const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
@@ -717,12 +812,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     if (!finished || this.bannerStartFrame < 0) return -1;
     const age = state.curFrame - this.bannerStartFrame;
     if (skillFailed || trackSkipped) return age;
-    let wait = GAUGE_RESULT_WAIT;
-    if (lamp === 'AJC' || lamp === 'AJ' || lamp === 'FC') {
-      const clip = lamp === 'FC' ? this.clips?.fullCombo : this.clips?.allJustice;
-      wait += BANNER_DELAY_FRAMES + (clip?.length ?? (lamp === 'FC' ? 205 : 207));
-    }
-    return age - wait;
+    const clip = lamp === 'FC' ? this.clips?.fullCombo : this.clips?.allJustice;
+    return age - gaugeDelay(state.snapshot, clip?.length);
   }
 
   private drawClearFlash(ctx: Canvas2DContext, sheet: CanvasImageSource, frame: number): void {
@@ -744,6 +835,24 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   /** `ARE YOU READY?` / `START!!` ahead of the song and the lamp banner after its last note. */
   private renderSequences(ctx: Canvas2DContext, state: ArcadeHudFrameState): void {
+    if (state.snapshot.skillFailed) {
+      const age = state.curFrame - this.bannerStartFrame;
+      if (age >= 0 && age < INTERRUPT_END_FRAME && !state.practice) {
+        const out = age >= INTERRUPT_OUT_FRAME;
+        const clip = state.snapshot.trackSkipped
+          ? (out ? this.clips?.skipOut : this.clips?.skipIn)
+          : (out ? this.clips?.deathOut : this.clips?.deathIn);
+        clip?.draw(ctx, out ? age - INTERRUPT_OUT_FRAME : Math.min(age, clip.length), this.clipParams);
+      }
+      return;
+    }
+    if (this.skillAge >= 0 && this.skillAge < SKILL_WINDOW) {
+      this.avatarState = state;
+      this.clips?.skillBack?.draw(ctx, this.skillAge, this.clipParams);
+      this.clips?.skillRings?.draw(ctx, this.skillAge, this.clipParams);
+      this.clips?.skillFront?.draw(ctx, this.skillAge, this.clipParams);
+      return;
+    }
     const banner = this.bannerFrame(state);
     const intro = state.curFrame + INTRO_FRAMES;
     if (banner < 0 && !(intro >= 0 && state.curFrame < 0)) return;
@@ -866,8 +975,15 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     // Gauge bar, drawn before the theme frame so that it shows through its cut-out. The fill
     // texture is anchored to the leading edge.
     const spec = snapshot.gaugeSpec ?? resolveGaugeSpec(song.difficultyId, song.level);
-    const gauge = resolveSnapshotGaugeState(snapshot, spec, this.gaugeScratch);
-    const points = snapshot.gaugePoints;
+    // The score tracker already knows the outcome. Reveal the grouped points at d02a8c / d03687.
+    const before = snapshot.beforeAfterPoints;
+    const holding = !!snapshot.afterSkillCount && before !== undefined &&
+      this.gaugeResultFrame(state) < SKILL_WAIT + SKILL_APPLY;
+    const entering = state.curFrame < SKILL_IN_FRAME + SKILL_APPLY && !!snapshot.startSkillCount;
+    const points = entering ? 0 : holding ? before : snapshot.gaugePoints;
+    const gauge = entering || holding
+      ? computeGaugeVisualStateFromPoints(points!, false, spec, this.gaugeScratch)
+      : resolveSnapshotGaugeState(snapshot, spec, this.gaugeScratch);
     if (points !== undefined && Number.isFinite(points)) {
       if (snapshot.skillFailed) this.gaugeFrame = -Infinity;
       this.updateGauge(state.curFrame, gauge, spec, points);
@@ -903,6 +1019,22 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.drawScoreDigits(ctx, playing00, snapshot.maxCombo, 905, false);
     this.drawScoreDigits(ctx, playing00, snapshot.score, 1150, true);
 
+    // Exclusively own the result casts (35..69) once their animation starts. This also
+    // covers the blue FAILED illumination and the CrossEff flipbooks absent in older packs.
+    if (snapshot.finished && this.clips && !state.practice) {
+      const game = this.gaugeResultFrame(state);
+      const result = state.curFrame - (snapshot.skillFailed
+        ? this.bannerStartFrame + INTERRUPT_OUT_FRAME
+        : state.resultAt ?? (this.bannerStartFrame + resultDelay(snapshot)));
+      const success = !snapshot.skillFailed && (result >= 0 ? snapshot.cleared : gauge.isCleared);
+      const clip = result >= 0
+        ? (success ? this.clips.resultSuccess : this.clips.resultFailed)
+        : (success ? this.clips.gameSuccess : this.clips.gameFailed);
+      if (clip && (game >= 0 || result >= 0)) {
+        clip.draw(ctx, Math.min(clip.length, result >= 0 ? result : game), this.clipParams);
+        return;
+      }
+    }
     if (gauge.isCleared || (age < 15 && !snapshot.finished)) {
       // A_success_disp / A_success_hide. The second letter starts at x = -3.
       const spread = gauge.isCleared ? Math.min(1, age / 7) : 1;
@@ -1133,10 +1265,16 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx: Canvas2DContext,
     profile: ArcadeHudPlayerProfile | undefined,
     tex: Record<string, CanvasImageSource>,
+    state: ArcadeHudFrameState,
   ): void {
     const playing01 = tex.playing_01;
     if (!playing01) return;
 
+    const restore = this.skillAge < 0 ? 15 : Math.max(0, Math.floor(this.skillAge - SKILL_WINDOW));
+    if (restore < 15) {
+      ctx.save();
+      ctx.filter = CARD_FILTER[restore];
+    }
     // 9-slice frame (38 px corners, 42 px at the bottom) at (0, 220, 476, 303)
     for (let r = 0; r < 3; r++) {
       const sy = r === 0 ? 0 : r === 1 ? 38 : 114;
@@ -1147,19 +1285,51 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.drawImage(playing01, 298, sy, 78, sh, 38, dy, 400, dh);
       ctx.drawImage(playing01, 376, sy, 38, sh, 438, dy, 38, dh);
     }
+    if (restore < 15) {
+      ctx.filter = BUST_FILTER[restore];
+      ctx.globalAlpha = (150 + 105 * restore / 15) / 255;
+    }
     if (tex.chara_base) ctx.drawImage(tex.chara_base, 0, 0, 378, 225, 24, 239, 428.04, 254.2);
     const bust = profile?.characterBust ?? tex.chara_mate_bust ?? tex.chara_bust;
     if (bust) ctx.drawImage(bust, 4, 22, 504, 300, 24, 238, 428.4, 255);
+    if (restore < 15) {
+      ctx.globalAlpha = 1;
+      ctx.filter = CARD_FILTER[restore];
+    }
     ctx.drawImage(playing01, 0, 0, 258, 32, 13, 229, 258, 32);
 
     ctx.drawImage(playing01, 260, 0, 154, 154, 449, 220, 154, 154);
     if (tex.skill_data_00) {
-      const skill = profile?.skill ?? 'none';
-      const crop = SKILL_CROPS[skill];
-      ctx.drawImage(tex.skill_data_00, crop[0], crop[1], 208, 208, 469.84, 235.84, 112.32, 112.32);
-      if (skill !== 'none') {
-        const tagX = SKILL_TAG_X[profile?.frameTheme ?? 'mate'];
-        ctx.drawImage(tex.skill_data_00, tagX, 1910, 94, 94, 531.4, 235.84, 50.76, 50.76);
+      ctx.save();
+      ctx.translate(526, 292);
+      ctx.scale(0.54, 0.54);
+      this.drawSkillIcon(ctx, tex.skill_data_00, state);
+      ctx.restore();
+    }
+    if (restore < 15) ctx.restore();
+  }
+
+  private drawSkillIcon(ctx: Canvas2DContext, sheet: CanvasImageSource, state: ArcadeHudFrameState): void {
+    const skill = this.skill;
+    const family = skill?.hudSkill ?? state.profile?.skill ?? 'none';
+    const category = skill?.categoryId ?? -1;
+    const crop = SKILL_CROPS[family];
+    const remaining = state.snapshot.skillRemaining;
+    let sx = CATEGORY_X[category] ?? crop[0];
+    const sy = CATEGORY_Y[category] ?? crop[1];
+    if (remaining !== undefined && sx !== 216) sx += 212;
+    ctx.drawImage(sheet, sx, sy, 208, 208, -104, -104, 208, 208);
+    if (family !== 'none' || category > 0) {
+      const version = skill?.skillVersion;
+      const tagX = version !== undefined && version >= 0 && version < 7
+        ? 4 + version * 98 : SKILL_TAG_X[state.profile?.frameTheme ?? 'mate'];
+      ctx.drawImage(sheet, tagX, 1910, 94, 94, 10, -104, 94, 94);
+    }
+    // d0b530 caps the live DIS_NUM_limit value at 999. Its CNUM centre is (0,70).
+    if (remaining !== undefined) {
+      const len = this.fillIntDigits(Math.min(remaining, 999), 1, 3);
+      for (let i = 0; i < len; i++) {
+        ctx.drawImage(sheet, 4 + this.digitBuf[i] * 26, 2014, 22, 30, 22 * i - len * 11, 55, 22, 30);
       }
     }
   }

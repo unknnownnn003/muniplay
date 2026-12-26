@@ -675,6 +675,7 @@ describe('SynthSeBank & AudioEngine', () => {
             status: 200,
             json: async () => ({
               cues: {
+                trackskip: 'audio/se/se_trackskip.audio.json',
                 skillin: 'audio/se/se_skill_in.audio.json',
                 skillafter: 'audio/se/se_skill_after.audio.json',
                 resultsuccess: 'audio/se/se_result_success.audio.json',
@@ -703,7 +704,7 @@ describe('SynthSeBank & AudioEngine', () => {
       try {
         expect(await engine.loadSePackManifest('/game-assets/missing.json')).toBe(false);
         expect(await engine.loadSePackManifest('/game-assets/audio/se-manifest.json')).toBe(true);
-        for (const slot of ['skillIn', 'skillAfter', 'resultSuccess', 'skillActionDanger'] as const) {
+        for (const slot of ['trackSkip', 'skillIn', 'skillAfter', 'resultSuccess', 'skillActionDanger'] as const) {
           expect(engine.getSeBank().getCueEntry(slot)?.buffer != null).toBe(true);
         }
         const holdEntry = engine.getSeBank().getCueEntry('holdLoop');

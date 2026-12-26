@@ -498,6 +498,8 @@ export interface HudTextureMeta {
 
 /** One cast of a baked Surfride animation; children compose with their parent's transform. */
 export interface HudClipNode {
+  /** Camera-projected axes of an inclined effect plane. */
+  basis?: readonly number[];
   /** Parent index, always lower than the node's own, or -1. */
   p: number;
   x: number;

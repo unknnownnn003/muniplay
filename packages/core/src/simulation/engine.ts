@@ -415,6 +415,9 @@ export class SimulationEngine {
   };
   private readonly judgeEventPool: JudgeEvent[] = [];
   private readonly seEventPool: SeEvent[] = [];
+  // V8 discards the backing store on length = 0. Publish a separate empty view on
+  // silent frames so the next judgement can reuse the existing event array.
+  private readonly emptyEvents: readonly never[] = Object.freeze([]);
   private readonly judgeEvents: JudgeEvent[] = [];
   private readonly seEvents: SeEvent[] = [];
   private stepJudgeCount = 0;
@@ -517,6 +520,12 @@ export class SimulationEngine {
       gaugeStockBoxes: 0,
       cleared: false,
       skillFailed: false,
+      finishFrame: undefined,
+      startSkillCount: 0,
+      afterSkillCount: 0,
+      beforeAfterPoints: 0,
+      skillRemaining: undefined,
+      skillActionCount: 0,
       trackSkipped: false,
       judgedCount: 0,
       totalCount: totalCounting,
@@ -576,6 +585,8 @@ export class SimulationEngine {
     this.skillGrade = grade;
     this.skillRuntime = resolveEngineSkill(skill, grade, this.skillCatalog);
     this.scoreTracker.setSkill(this.skillRuntime);
+    this.trackSkipped = false;
+    this.snapshotScratch.finishFrame = undefined;
   }
 
   getSkill(): SkillRuntime | null {
@@ -645,6 +656,7 @@ export class SimulationEngine {
     this.lastStepFrame = -120;
     this.prevTouchMask = 0;
     this.trackSkipped = false;
+    this.snapshotScratch.finishFrame = undefined;
     this.holdLoopActive = false;
     this.slideLoopActive = false;
     this.airHoldLoopActive = false;
@@ -669,8 +681,8 @@ export class SimulationEngine {
     this.lastReplayAirHeight = undefined;
     this.stepJudgeCount = 0;
     this.stepSeCount = 0;
-    this.judgeEvents.length = 0;
-    this.seEvents.length = 0;
+    this.stepResultScratch.judgeEvents = this.emptyEvents;
+    this.stepResultScratch.seEvents = this.emptyEvents;
     this.syncSnapshot();
   }
 
@@ -761,6 +773,14 @@ export class SimulationEngine {
 
     this.curFrame = curFrame;
 
+    if (this.scoreTracker.isSkillFailed()) {
+      this.stepResultScratch.judgeEvents = this.emptyEvents;
+      this.stepResultScratch.seEvents = this.emptyEvents;
+      this.snapshotScratch.curFrame = curFrame;
+      this.snapshotScratch.curMs = curFrame * MS_PER_FRAME;
+      return this.stepResultScratch;
+    }
+
     // 1. Emit count-in and Guide / Answer SE cues at `-1.0` frame (`preset.OFFSET.ANSWER`)
     if (!this.scoreTracker.isSkillFailed()) this.emitGuideCues(curFrame);
 
@@ -793,8 +813,10 @@ export class SimulationEngine {
     }
 
     this.syncSnapshot();
-    this.judgeEvents.length = this.stepJudgeCount;
-    this.seEvents.length = this.stepSeCount;
+    if (this.stepJudgeCount) this.judgeEvents.length = this.stepJudgeCount;
+    if (this.stepSeCount) this.seEvents.length = this.stepSeCount;
+    this.stepResultScratch.judgeEvents = this.stepJudgeCount ? this.judgeEvents : this.emptyEvents;
+    this.stepResultScratch.seEvents = this.stepSeCount ? this.seEvents : this.emptyEvents;
     return this.stepResultScratch;
   }
 
@@ -1292,9 +1314,13 @@ export class SimulationEngine {
     const safeSide: JudgeTimingSide =
       grade === JudgeGrade.JUSTICE_HEAVEN ? 'NONE' : timingSide;
 
+    const remaining = this.scoreTracker.getSkillRemaining();
     if (tick.countsInTotal) {
       this.scoreTracker.record(grade, safeSide, tick.category, tick.gaugeWeight);
-      if (this.scoreTracker.checkArcadeSkip(this.options.trackSkip, this.options.trackSkipBestScore)) {
+      // Death is evaluated first. Advisory FC/AJ/AJC/BORDER flags cannot turn it into a skip.
+      if (this.scoreTracker.isSkillFailed()) {
+        this.trackSkipped = false;
+      } else if (this.scoreTracker.checkArcadeSkip(this.options.trackSkip, this.options.trackSkipBestScore)) {
         this.trackSkipped = true;
       }
     }
@@ -1335,7 +1361,8 @@ export class SimulationEngine {
     }
 
     // Emit Error Append SE if configured
-    if (shouldEmitErrorAppend(this.options.judgeAppendSe, grade)) {
+    if ((this.options.judgeAppendSe === 'SKILL' && remaining !== this.scoreTracker.getSkillRemaining()) ||
+        shouldEmitErrorAppend(this.options.judgeAppendSe, grade)) {
       this.pushSeEvent(
         'ERROR_APPEND',
         curFrame,
@@ -1389,6 +1416,15 @@ export class SimulationEngine {
     s.cleared = this.scoreTracker.isCleared();
     s.skillFailed = this.scoreTracker.isSkillFailed();
     s.trackSkipped = this.trackSkipped;
+    const skill = this.skillRuntime;
+    s.startSkillCount = skill ? skill.rules.length + skill.keeps.length + skill.guards.length + skill.deathPenalties.length : 0;
+    const afterCount = this.scoreTracker.getAfterSkillCount();
+    if (afterCount !== s.afterSkillCount) {
+      s.afterSkillCount = afterCount;
+      s.beforeAfterPoints = afterCount ? this.scoreTracker.getBeforeAfterPoints() : 0;
+    }
+    s.skillRemaining = this.scoreTracker.getSkillRemaining();
+    s.skillActionCount = this.scoreTracker.getSkillActionCount();
     s.judgedCount = this.scoreTracker.getJudgedCount();
     s.totalCount = this.scoreTracker.getTotalCount();
     s.holdLoopActive = this.holdLoopActive;
@@ -1398,6 +1434,7 @@ export class SimulationEngine {
       this.scoreTracker.isSkillFailed() ||
       this.activeScanStart >= this.chart.judgeTicks.length ||
       s.judgedCount >= s.totalCount;
+    if (s.finished && s.totalCount && s.finishFrame === undefined) s.finishFrame = this.curFrame;
   }
 
   /** Returns a safe cloned snapshot of the current simulation state. */

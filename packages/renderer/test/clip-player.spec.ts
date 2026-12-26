@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
+import { buildSkillRuntime, BUILTIN_SKILLS, DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
 import { ArcadeHudRenderer, INTRO_FRAMES } from '../src/hud/arcade-hud.js';
 import { createHudClips, sampleClipTrack } from '../src/hud/clip-player.js';
 import type { ArcadeHudFrameState } from '../src/hud/types.js';
@@ -125,4 +125,91 @@ describe('Surfride clip player', () => {
     expect(hud.introLeadMs).toBe(0);
     hud.dispose();
   });
+});
+
+it.each([true, false])('plays mutually exclusive interruptions including their out clips (skip=%s)', skip => {
+  const { ctx, draws } = createMockContext();
+  const clips = sheet([]);
+  for (const key of ['skip', 'death']) {
+    const x = key === 'skip' ? 10 : 20;
+    clips.clips[key + 'In'] = { length: key === 'skip' ? 180 : 110, nodes: [leaf({ x })] };
+    clips.clips[key + 'Out'] = { length: 20, nodes: [leaf({ x: x + 1 })] };
+  }
+  const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+    assetPack: { hudTextures: { playing_00: {}, clips: IMAGE }, hudLayout: { clips } } as unknown as GameAssetPack,
+  });
+  const sample = (age: number) => {
+    draws.length = 0;
+    hud.render({
+      snapshot: { finishFrame: 120, finished: true, skillFailed: true, trackSkipped: skip, lamp: 'FC', counts: {} },
+      curFrame: 120 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 }, options: DEFAULT_PLAY_OPTIONS,
+    } as unknown as ArcadeHudFrameState);
+    return draws.filter(d => d.img === IMAGE).map(d => d.matrix[4]);
+  };
+  expect(sample(179)).toEqual([skip ? 10 : 20]);
+  expect(sample(180)).toEqual([skip ? 11 : 21]);
+  expect(sample(199)).toEqual([skip ? 11 : 21]);
+  expect(sample(200)).toEqual([]);
+});
+
+it('projects skill planes, binds selected art, restores the tile and keeps the empty pack silent', () => {
+  const { ctx, draws } = createMockContext();
+  const clips = sheet([]);
+  clips.clips.skillBack = { length: 200, nodes: [leaf({ x: 4 })] };
+  clips.clips.skillRings = { length: 190, nodes: [leaf({ x: 5, basis: [1, 0.4, 0, 0.5] })] };
+  clips.clips.skillFront = { length: 200, nodes: [
+    leaf({ role: 'character', s: undefined }), leaf({ role: 'skillIcon', s: undefined }),
+  ] };
+  const icon = { id: 'icon' }, art = { id: 'selected-art' };
+  const pack = { hudTextures: { playing_00: {}, playing_01: {}, clips: IMAGE, skill_data_00: icon }, hudLayout: { clips } };
+  const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+    assetPack: pack as unknown as GameAssetPack,
+  });
+  hud.setSkill(buildSkillRuntime(BUILTIN_SKILLS['104003'], 1));
+  expect(hud.introLeadMs).toBeCloseTo(485 * 1000 / 60);
+  const sample = (age: number) => {
+    draws.length = 0;
+    hud.render({
+      snapshot: { finished: false, startSkillCount: 2, skillRemaining: 10, counts: {} },
+      curFrame: -455 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
+      profile: { characterArt: art }, options: DEFAULT_PLAY_OPTIONS,
+    } as unknown as ArcadeHudFrameState);
+    return draws.filter(d => d.img === art).length;
+  };
+  expect(sample(-1)).toBe(0);
+  expect(sample(52)).toBe(1);
+  expect(draws.find(d => d.img === IMAGE && d.matrix[4] === 5)?.matrix.slice(0, 4)).toEqual([1, 0.4, 0, 0.5]);
+  expect(draws.filter(d => d.img === icon && d.args[1] === 2014).map(d => d.args[0])).toEqual([30, 4, 30, 4]);
+  expect(sample(200)).toBe(0);
+  expect(sample(215)).toBe(0);
+  delete (clips.clips as Record<string, unknown>).skillFront;
+  hud.setAssetPack(pack as unknown as GameAssetPack);
+  expect(hud.introLeadMs).toBeCloseTo(225 * 1000 / 60);
+  expect(sample(52)).toBe(0);
+});
+
+it('replaces the hand-drawn flash with each result clip at the correct boundary', () => {
+  const { ctx, draws } = createMockContext();
+  const clips = sheet([]);
+  const names = ['gameSuccess', 'gameFailed', 'resultSuccess', 'resultFailed'];
+  names.forEach((key, i) => { clips.clips[key] = { length: 65, nodes: [leaf({ x: i })] }; });
+  const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+    assetPack: { hudTextures: { playing_00: {}, clips: IMAGE }, hudLayout: { clips } } as unknown as GameAssetPack,
+  });
+  const sample = (age: number, cleared: boolean, skillFailed = false) => {
+    draws.length = 0;
+    hud.render({
+      snapshot: { finishFrame: 100, finished: true, skillFailed, cleared, gauge: cleared ? 1 : 0, counts: {} },
+      curFrame: 100 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
+      options: DEFAULT_PLAY_OPTIONS, resultAt: 330,
+    } as unknown as ArcadeHudFrameState);
+    return draws.filter(d => d.img === IMAGE).map(d => d.matrix[4]);
+  };
+  expect(sample(119, true)).toEqual([]);
+  expect(sample(120, true)).toEqual([0]);
+  expect(sample(120, false)).toEqual([1]);
+  expect(sample(230, true)).toEqual([2]);
+  expect(sample(230, false)).toEqual([3]);
+  expect(sample(179, false, true)).toEqual([1]);
+  expect(sample(180, false, true)).toEqual([3]);
 });

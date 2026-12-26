@@ -94,6 +94,7 @@ const MANIFEST_KEY_TO_SLOT: Readonly<Record<string, SeCueSlot>> = Object.freeze(
   skillstartdanger: 'skillStartDanger',
   skillstartdefence: 'skillStartDefence',
   skillstartsupport: 'skillStartSupport',
+  trackskip: 'trackSkip',
   skillin: 'skillIn',
   skillafter: 'skillAfter',
   resultsuccess: 'resultSuccess',

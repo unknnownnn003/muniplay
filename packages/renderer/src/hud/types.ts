@@ -1,4 +1,4 @@
-import type { PlayOptions, SimulationSnapshot } from '@muniplay/core';
+import type { PlayOptions, SimulationSnapshot, SkillRuntime } from '@muniplay/core';
 import type { GameAssetPack } from '../types.js';
 
 export type ArcadeHudTrophyRarity = 'normal' | 'silver' | 'gold' | 'platinum' | 'rainbow';
@@ -59,6 +59,8 @@ export interface ArcadeHudPlayerProfile {
   showCharacterWing?: boolean;
   /** Selected character bust (512x512 asset) overriding the default pack texture. */
   characterBust?: CanvasImageSource | null;
+  /** Full-body ddsFile0. Null suppresses an unrelated pack default. */
+  characterArt?: CanvasImageSource | null;
   /** Selected character icon (128x128 asset). */
   characterIcon?: CanvasImageSource | null;
   /** Selected nameplate image (576x228) overriding the default `nameplate` texture. */
@@ -70,6 +72,9 @@ export interface ArcadeHudPlayerProfile {
 }
 
 export interface ArcadeHudFrameState {
+  practice?: boolean;
+  /** Absolute frame of the player result transition. Infinity suppresses the result clip. */
+  resultAt?: number;
   curFrame: number;
   curMs: number;
   options: PlayOptions;
@@ -79,6 +84,7 @@ export interface ArcadeHudFrameState {
 }
 
 export interface IArcadeHudRenderer {
+  setSkill?(skill: SkillRuntime | null): void;
   setAssetPack(pack: GameAssetPack | null): void;
   setVisible(visible: boolean): void;
   isVisible(): boolean;
@@ -86,6 +92,7 @@ export interface IArcadeHudRenderer {
   render(state: ArcadeHudFrameState): void;
   /** Lead-in the song start sequence needs before chart time 0; 0 or omitted without one. */
   readonly introLeadMs?: number;
+  readonly hasSkillIntro?: boolean;
   reset(): void;
   dispose(): void;
 }

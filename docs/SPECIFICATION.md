@@ -101,6 +101,13 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
 
 ---
 
+### Solo skill and interruption state
+
+- Every supported substance of type 0 through 3 contributes a start entry (0xdb64e0–0xdb6780). Only eligible scene 1 assists contribute start points. Scene 2 accumulates per rule (0xbb642f, 0xbb4eff). End entries require eligible scene 2 or 3 and a nonzero amount (0xdb74ef–0xdb76ac). The HUD requests one window per group, waits 500 ms before the request, sums the entries after the 800 ms timer, and waits 500 ms after character completion (0xd028cc–0xd02afa, 0xd034ec–0xd036d5).
+- Countdown skills use Skill.xml counterType 2 and useNum. Eligible penalties decrement the counter (0xbb5c64, 0xbb7d86). The live icon refreshes on counter or activation changes (0xd07c91–0xd07cf5). The default SKILL append mode requests the danger sound on a counter change (0xd0b577–0xd0b61f). OFF remains available.
+- A solo failure stops both music slots at PlayFinish (0xdd29fd). The skip path selects SoundCue0 record 0x1d2 and layer 4. The death path selects skill sound 3 and layer 12 (0xd06834–0xd06913). The ordinary timer is 3000 ms (0xd0341d). HUD state 5 requests the active exit clip and the gauge result (0xe11554, 0xd02500–0xd02685).
+- SDK timing assumptions at 60 Hz place the 200-frame character clip between the two waits before READY or after the gauge decision. The engine exposes the final gauge immediately for replay consumers. The HUD defers the displayed bonus until the group timer expires. The player uses the later of the music tail and the completed group for its result phase. It requests success there for a cleared song (record selection at 0xceb880). Solo interruption instead advances on a paused-music presentation clock for 180 + 20 frames. Practice loops keep their own clock.
+
 ## 5. Complete Play Options Reference
 
 - **Speed**: `1.00..15.00` (step `0.25`) -> `display * 0.8`; `16..19` -> `14.0, 16.0, 18.0, 20.0`; `SONIC` -> `60.0`.
@@ -295,7 +302,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
   - The bundled voice manifest lists 64 packs with lines 0001, 0002 and 0036. Their files have MP3 payloads.
   - Per-song BGM is optional at `charts/<musicId>/bgm.audio.json`.
 - Fetch `*.audio.json` and `scene.mesh.json` as binary data. Inspect the header before renaming audio. The extension does not identify the codec.
-- The Studio opening uses a skill or transition sound. The selected system voice supplies the achievement lines. Its preview is separate.
+- Studio uses the native skill window when available. The fallback opening uses a skill or transition sound. The selected system voice supplies the achievement lines. Its preview is separate.
 
 ### 6.8 Sound Effects
 

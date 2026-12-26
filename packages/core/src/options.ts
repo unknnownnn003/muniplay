@@ -12,7 +12,7 @@ import {
 
 export type SpeedOption = number | 'SONIC';
 
-export type JudgeAppendSeMode = 'OFF' | 'MISS' | 'ATTACK' | 'JUSTICE' | 'ALL';
+export type JudgeAppendSeMode = 'SKILL' | 'OFF' | 'MISS' | 'ATTACK' | 'JUSTICE' | 'ALL';
 
 export type TrackSkipMode =
   | 'OFF'
@@ -126,7 +126,7 @@ export const DEFAULT_PLAY_OPTIONS: Readonly<PlayOptions> = Object.freeze({
   fastLateMode: 'ALL',
   judgeDisplayMode: 'ALL',
   showJusticeHeaven: false,
-  judgeAppendSe: 'OFF',
+  judgeAppendSe: 'SKILL',
   guideSeVolume: 5,
   tapSeVolume: 5,
   exTapSeVolume: 5,

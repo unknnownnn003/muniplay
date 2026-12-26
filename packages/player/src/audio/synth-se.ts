@@ -35,6 +35,7 @@ export type SeCueSlot =
   | 'skillStartDanger'
   | 'skillStartDefence'
   | 'skillStartSupport'
+  | 'trackSkip'
   | 'skillIn'
   | 'skillAfter'
   | 'resultSuccess'
@@ -107,7 +108,6 @@ export const CUE_SLOT_FALLBACK: Readonly<Partial<Record<SeCueSlot, SeCueSlot>>> 
   slideHit: 'tap',
   holdAttack: 'holdHit',
   slideAttack: 'slideHit',
-  skillActionDanger: 'error', // compatibility with packs predating the separate skill cue
   damageHit: 'error',
   tapJustice: 'tap',
   tapAttack: 'tap',

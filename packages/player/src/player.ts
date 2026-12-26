@@ -23,7 +23,10 @@ import {
   normalizePlayOptions,
   resolveMapGaugeConfig,
 } from '@muniplay/core';
-import { ArcadeHudRenderer } from '@muniplay/renderer';
+import {
+  ArcadeHudRenderer, INTERRUPT_END_FRAME, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
+  gaugeDelay, resultDelay,
+} from '@muniplay/renderer';
 import {
   AudioEngine,
   type AudioSourceInput,
@@ -312,6 +315,14 @@ export class MuniPlayer {
   private playGeneration = 0;
   private lastSteppedFrame = -120;
   private wasFinished = false;
+  // Negative outside a solo interruption. The music clock remains paused through the out clip.
+  private interruptMs = -1;
+  private startCuePending = false;
+  private afterCuePending = false;
+  private resultAt = Infinity;
+  private resultPlayed = false;
+
+  private interruptSnapshot: SimulationSnapshot | null = null;
   private contextLost = false;
   private destroyed = false;
 
@@ -551,10 +562,13 @@ export class MuniPlayer {
         skill: this.skillInput,
         skillGrade: this.skillGrade,
       });
+      this.hudRenderer?.setSkill?.(this.sim.getSkill());
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
       this.lastSteppedFrame = -120;
       this.wasFinished = false;
+      this.interruptMs = -1;
+      this.resetSequence();
       this.playGeneration++;
 
       // Auto-populate HUD song info defaults from the loaded ChartData.header
@@ -586,16 +600,17 @@ export class MuniPlayer {
 
     const gen = ++this.playGeneration;
     if (this.state === 'ended') {
+      this.interruptMs = -1;
       this.sim.reset();
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
       this.lastSteppedFrame = -120;
       this.wasFinished = false;
       this.hudRenderer?.reset();
-      await this.audio.play(-this.introLeadMs());
+      await this.startSong();
     } else if (this.state === 'ready' && this.audio.getMediaMs() === 0) {
-      await this.audio.play(-this.introLeadMs());
-    } else {
+      await this.startSong();
+    } else if (this.interruptMs < 0) {
       await this.audio.play();
     }
 
@@ -604,6 +619,20 @@ export class MuniPlayer {
     this.state = 'playing';
     this.startLoop();
     this.emit('play', { curMs: this.audio.getMediaMs() });
+  }
+
+  private resetSequence(): void {
+    this.startCuePending = this.afterCuePending = this.resultPlayed = false;
+    this.resultAt = Infinity;
+    this.interruptSnapshot = null;
+  }
+
+  private startSong(): Promise<void> {
+    this.resetSequence();
+    const lead = this.introLeadMs();
+    this.startCuePending = lead > 0 && !!this.hudRenderer?.hasSkillIntro;
+    this.lastSteppedFrame = -lead / MS_PER_FRAME;
+    return this.audio.play(-lead);
   }
 
   private introLeadMs(): number {
@@ -629,6 +658,7 @@ export class MuniPlayer {
     if (this.destroyed) return;
     this.playGeneration++;
     this.stopLoop();
+    this.resetSequence();
     this.audio.stop();
     this.inputHub.releaseAll();
     if (this.sim) {
@@ -641,6 +671,7 @@ export class MuniPlayer {
     this.recentJudges.length = 0;
     this.lastSteppedFrame = -120;
     this.wasFinished = false;
+    this.interruptMs = -1;
     this.hudRenderer?.reset();
     this.renderCurrentFrame(0);
     if (this.sim) {
@@ -653,12 +684,23 @@ export class MuniPlayer {
     this.assertNotDestroyed();
     const targetMs = Number.isFinite(ms) ? ms : 0;
     this.inputHub.drainEvents();
+    const resume = this.interruptMs >= 0 && this.state === 'playing';
+    this.interruptMs = -1;
+    this.hudRenderer?.reset();
+    this.resetSequence();
     this.audio.seek(targetMs);
+    if (resume) void this.audio.play(targetMs);
     if (this.sim) {
       const targetFrame = targetMs / MS_PER_FRAME;
       this.sim.seek(targetFrame);
       this.lastSteppedFrame = targetFrame;
-      this.wasFinished = this.sim.getSnapshot().finished;
+      const snapshot = this.sim.getSnapshot();
+      this.wasFinished = snapshot.finished;
+      this.startCuePending = !!this.hudRenderer?.hasSkillIntro && targetFrame < SKILL_IN_FRAME;
+      if (snapshot.finished && !snapshot.skillFailed && !this.audio.getLoopRange()) {
+        this.prepareResult(snapshot, targetFrame);
+        this.resultPlayed = targetFrame >= this.resultAt;
+      }
       this.recentJudges.length = 0;
       if (this.state === 'ended') {
         this.state = 'paused';
@@ -678,10 +720,16 @@ export class MuniPlayer {
    */
   setSkill(skill: SkillEngineInput, grade = 1): void {
     this.assertNotDestroyed();
+    const level = Math.max(1, Math.floor(Number.isFinite(grade) ? grade : 1));
+    if (this.skillInput === (skill ?? null) && this.skillGrade === level) return;
     this.skillInput = skill ?? null;
-    this.skillGrade = Math.max(1, Math.floor(Number.isFinite(grade) ? grade : 1));
+    this.skillGrade = level;
     if (this.sim) {
+      if (this.interruptMs >= 0) this.seek(this.audio.getMediaMs());
+      this.resetSequence();
+      this.wasFinished = false;
       this.sim.setSkill(this.skillInput, this.skillGrade);
+      this.hudRenderer?.setSkill?.(this.sim.getSkill());
       if (this.state !== 'playing') this.renderCurrentFrame(this.audio.getMediaMs());
     }
   }
@@ -692,6 +740,8 @@ export class MuniPlayer {
 
   setMode(mode: SimulationMode, replay?: ReplayData): void {
     this.assertNotDestroyed();
+    if (this.interruptMs >= 0) this.seek(this.audio.getMediaMs());
+    this.resetSequence();
     this.mode = mode;
     if (this.sim) {
       this.sim.setMode(mode, replay);
@@ -749,6 +799,8 @@ export class MuniPlayer {
   setLoopRange(startMs: number | null, endMs: number | null): void {
     this.assertNotDestroyed();
     this.audio.setLoopRange(startMs, endMs);
+    if (this.audio.getLoopRange()) this.resetSequence();
+    if (this.interruptMs >= 0 && this.audio.getLoopRange()) this.seek(this.audio.getMediaMs());
     if (this.audio.getLoopRange() && (this.state === 'playing' || this.state === 'paused')) {
       this.emit('practice', undefined);
     }
@@ -1129,6 +1181,7 @@ export class MuniPlayer {
 
     this.listeners.clear();
     this.sim = null;
+    this.interruptSnapshot = null;
     this.baseChart = null;
   }
 
@@ -1160,6 +1213,15 @@ export class MuniPlayer {
       this.smoothedFps = this.smoothedFps * 0.9 + instFps * 0.1;
     }
 
+    if (this.interruptMs >= 0 && this.interruptSnapshot && this.sim) {
+      this.interruptMs += Math.max(0, dt);
+      this.inputHub.drainEvents();
+      const snap = this.interruptSnapshot;
+      this.renderCurrentFrame(snap.curMs, snap);
+      if (this.interruptMs / MS_PER_FRAME >= INTERRUPT_END_FRAME) this.endPlayback();
+      else this.startLoopAfterFrame();
+      return;
+    }
     const curMs = this.audio.update(nowPerfMs);
     const curFrame = curMs / MS_PER_FRAME;
 
@@ -1190,6 +1252,12 @@ export class MuniPlayer {
       }
 
       this.audio.updateLoopVoices(snap, this.playOptions);
+      if (this.startCuePending && curFrame >= SKILL_IN_FRAME) {
+        this.startCuePending = false;
+        if (snap.startSkillCount && curFrame < SKILL_IN_FRAME + SKILL_WINDOW && !snap.skillFailed) {
+          this.audio.playCue('skillIn', this.playOptions);
+        }
+      }
       // FC / AJ system voice, 3 frames after the final judgement
       if (!prevFinished && snap.finished) {
         this.wasFinished = true;
@@ -1200,21 +1268,34 @@ export class MuniPlayer {
         }
       }
 
+      if (snap.skillFailed && !this.audio.getLoopRange()) {
+        this.audio.pause(); // dd29fd stops both music slots, leaving the penalty one-shot alone
+        if (snap.trackSkipped) this.audio.playCue('trackSkip', this.playOptions);
+        this.interruptSnapshot = snap;
+        this.interruptMs = 0;
+        this.inputHub.releaseAll();
+      }
+
+      if (snap.finished && !snap.skillFailed && !this.audio.getLoopRange()) {
+        if (this.resultAt === Infinity) this.prepareResult(snap, curFrame);
+        const skillAge = curFrame - (snap.finishFrame ?? curFrame) - gaugeDelay(snap) - SKILL_WAIT;
+        if (this.afterCuePending && skillAge >= 0) {
+          this.afterCuePending = false;
+          if (skillAge < SKILL_WINDOW) this.audio.playCue('skillAfter', this.playOptions);
+        }
+        if (!this.resultPlayed && curFrame >= this.resultAt) {
+          this.resultPlayed = true;
+          // The SDK enters its result phase here (ceb880), separately from the award voice.
+          if (snap.cleared) this.audio.playCue('resultSuccess', this.playOptions);
+        }
+      }
       // Prune expired recent judge popups
       this.pruneRecentJudges(curFrame);
       this.renderCurrentFrame(curMs, snap);
 
-      const chartEndMs = Math.max(
-        this.sim.getChart().finalMsec + END_SEQUENCE_MS,
-        this.audio.getDurationMs(),
-      );
-      // PlayFinish stops PlayMusic0/1 on skill failure (0xdd29fd). Leave practice loops alone.
-      if (snap.finished && !this.audio.getLoopRange() && (snap.skillFailed || curMs >= chartEndMs)) {
+      if (!snap.skillFailed && !this.audio.getLoopRange() && this.resultPlayed && curFrame >= this.resultAt + (snap.cleared ? 65 : 20)) {
         this.audio.pause();
-        this.state = 'ended';
-        const final = this.sim.getSnapshot();
-        this.emit('snapshot', final);
-        this.emit('ended', { snapshot: final });
+        this.endPlayback();
         return;
       }
 
@@ -1227,10 +1308,32 @@ export class MuniPlayer {
       this.renderCurrentFrame(curMs);
     }
 
+    this.startLoopAfterFrame();
+  };
+
+  private startLoopAfterFrame(): void {
     if (this.state === 'playing' && !this.destroyed) {
       this.rafId = requestAnimationFrame(this.tickFrame);
     }
-  };
+  }
+
+  private prepareResult(snapshot: SimulationSnapshot, frame: number): void {
+    const finish = snapshot.finishFrame ?? frame;
+    this.afterCuePending = !!snapshot.afterSkillCount && frame < finish + gaugeDelay(snapshot) + SKILL_WAIT;
+    // Keep the SDK's existing music tail as a lower bound. A short file cannot truncate a group.
+    this.resultAt = Math.max(
+      (this.sim!.getChart().finalMsec + END_SEQUENCE_MS) / MS_PER_FRAME,
+      this.audio.getDurationMs() / MS_PER_FRAME,
+      finish + resultDelay(snapshot),
+    );
+  }
+
+  private endPlayback(): void {
+    this.state = 'ended';
+    const final = this.sim!.getSnapshot();
+    this.emit('snapshot', final);
+    this.emit('ended', { snapshot: final });
+  }
 
   private handleStepResult(
     judgeEvents: readonly JudgeEvent[],
@@ -1291,12 +1394,19 @@ export class MuniPlayer {
     f.stagePalette = this.stagePalette;
     f.fieldInfoMode = this.fieldInfoMode;
     f.noteThickness = this.noteThickness;
+    if (f.snapshot.skillFailed && f.snapshot.finishFrame !== undefined && !this.audio.getLoopRange()) {
+      f.curFrame = f.snapshot.finishFrame;
+      f.curMs = f.curFrame * MS_PER_FRAME;
+    }
     this.renderer.render(f);
 
     if (this.hudRenderer && this.arcadeHudVisible) {
       const hf = this.hudFrameScratch;
-      hf.curFrame = f.curFrame;
-      hf.curMs = f.curMs;
+      hf.practice = !!this.audio.getLoopRange();
+      hf.resultAt = this.state === 'playing' || this.resultAt < Infinity ? this.resultAt : undefined;
+      hf.curFrame = this.interruptMs < 0 ? curMs / MS_PER_FRAME
+        : (f.snapshot.finishFrame ?? f.curFrame) + this.interruptMs / MS_PER_FRAME;
+      hf.curMs = hf.curFrame * MS_PER_FRAME;
       hf.options = f.options;
       hf.snapshot = f.snapshot;
       hf.song = this.hudSongInfo;

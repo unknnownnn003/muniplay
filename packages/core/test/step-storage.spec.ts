@@ -19,3 +19,18 @@ it('reuses event buffers and snapshots mutable replay inputs even at identical t
   expect(e.exportReplay().inputs).toHaveLength(0);
   expect(replay.inputs).toHaveLength(2);
 });
+
+it('retains event storage across silent frames including the terminal tail', () => {
+  const e = new SimulationEngine(parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t2\t0\t4\t2'),
+    { mode: 'autoplay' });
+  const active = e.step(120);
+  const judges = active.judgeEvents;
+  const sounds = active.seEvents;
+  const gap = e.step(150);
+  expect(gap.judgeEvents).toHaveLength(0);
+  expect(gap.seEvents).toHaveLength(0);
+  const next = e.step(240);
+  expect(next.judgeEvents).toBe(judges);
+  expect(next.seEvents).toBe(sounds);
+  expect(e.step(250).judgeEvents).toHaveLength(0);
+});

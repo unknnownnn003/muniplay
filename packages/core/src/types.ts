@@ -464,6 +464,17 @@ export interface SimulationSnapshot {
   cleared: boolean;
   /** True once a Death Penalty skill (e.g. 10 Guilty) has forced the song to end. */
   skillFailed?: boolean;
+  /** First terminal judgement in chart frames. A skip sets both failure bits (bb9741). */
+  finishFrame?: number;
+  /** db6410 / db73b0 queue sizes, one cut-in per nonempty group. */
+  startSkillCount?: number;
+  afterSkillCount?: number;
+  /** Gauge before the deferred (scene 2/3) group, valid when afterSkillCount > 0. */
+  beforeAfterPoints?: number;
+  /** DIS_NUM_limit. Undefined for a skill with no countdown. */
+  skillRemaining?: number;
+  /** SkillPlaying +0xe0. The HUD also refreshes on rule activation without a countdown change. */
+  skillActionCount?: number;
   trackSkipped: boolean;
   judgedCount: number;
   totalCount: number;

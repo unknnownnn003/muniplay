@@ -544,8 +544,14 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
       tick!(now + 200);
       expect(player.getSnapshot()).toMatchObject({ skillFailed: true, judgedCount: 10 });
       expect(pause).toHaveBeenCalledTimes(practice ? 0 : 1);
+      expect(ended).not.toHaveBeenCalled();
+      const frozen = player.getSnapshot().curFrame;
+      tick!(now + 3200);
+      expect(player.getState()).toBe('playing');
+      tick!(now + 3550);
       expect(ended).toHaveBeenCalledTimes(practice ? 0 : 1);
       expect(player.getState()).toBe(practice ? 'playing' : 'ended');
+      if (!practice) expect(player.getSnapshot().curFrame).toBe(frozen);
       expect(cue.mock.calls.some(([slot]) => slot === 'resultAllJustice' || slot === 'resultFullCombo')).toBe(false);
     } finally {
       player.destroy();
@@ -637,5 +643,100 @@ it('keeps a field-info choice made before connection and follows later attribute
     expect(el.player!.getFieldInfoMode()).toBe('COMBO');
   } finally {
     el.remove();
+  }
+});
+
+it('holds the chart through the skip, resumes the shutter silently and cancels on seek', async () => {
+  let tick: FrameRequestCallback;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { tick = cb; return 1; });
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  const player = createMuniPlayer(document.createElement('div'), {
+    mode: 'play', enableKeyboard: false, enableCanvasPointer: false,
+  });
+  try {
+    player.setPlayOptions({ trackSkip: 'S' });
+    await player.load(SAMPLE_C2S);
+    const audio = player.getAudioEngine();
+    const play = vi.spyOn(audio, 'play');
+    const cue = vi.spyOn(audio, 'playCue');
+    const ended = vi.fn();
+    player.on('ended', ended);
+    await player.play();
+    const now = performance.now();
+    audio.getClock().startWallClock(2300, now);
+    tick!(now + 20);
+    expect(player.getSnapshot()).toMatchObject({ trackSkipped: true, skillFailed: true, judgedCount: 1 });
+    tick!(now + 1020);
+    player.pause();
+    await player.play();
+    expect(play).toHaveBeenCalledTimes(1);
+    tick!(performance.now() + 2100);
+    expect(ended).not.toHaveBeenCalled();
+    player.seek(0);
+    expect(player.getSnapshot()).toMatchObject({ trackSkipped: false, skillFailed: false });
+    expect(play).toHaveBeenCalledTimes(2);
+    player.stop();
+    await player.play();
+    const t = performance.now();
+    audio.getClock().startWallClock(2300, t);
+    tick!(t);
+    tick!(t + 3333);
+    expect(ended).not.toHaveBeenCalled();
+    tick!(t + 3334);
+    expect(ended).toHaveBeenCalledOnce();
+    expect(ended.mock.calls[0][0].snapshot.lamp).toBe('NONE');
+    expect(cue.mock.calls.filter(([name]) => name === 'trackSkip')).toHaveLength(2);
+    expect(cue.mock.calls.some(([name]) => name === 'resultSuccess' || name === 'skillPenalty')).toBe(false);
+  } finally {
+    player.destroy();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('starts skill groups once per phase and plays success on the result transition', async () => {
+  let tick: FrameRequestCallback;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { tick = cb; return 1; });
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  const hudRenderer = {
+    setVisible() {}, setAssetPack() {}, isVisible: () => true, reset() {}, dispose() {}, render() {}, resize() {},
+    introLeadMs: 485 * 1000 / 60, hasSkillIntro: true,
+  };
+  const player = createMuniPlayer(document.createElement('div'), {
+    mode: 'autoplay', hudRenderer, arcadeHudVisible: true, enableKeyboard: false, enableCanvasPointer: false,
+  });
+  try {
+    player.setSkill('100013');
+    await player.load(SAMPLE_C2S);
+    const audio = player.getAudioEngine();
+    const cue = vi.spyOn(audio, 'playCue');
+    const count = (name: string) => cue.mock.calls.filter(([slot]) => slot === name).length;
+    await player.play();
+    const t = performance.now();
+    audio.getClock().startWallClock(-hudRenderer.introLeadMs, t);
+    tick!(t + 499);
+    expect(count('skillIn')).toBe(0);
+    tick!(t + 501);
+    tick!(t + 600);
+    expect(count('skillIn')).toBe(1);
+    const finish = t + hudRenderer.introLeadMs + 4500;
+    tick!(finish);
+    expect(player.getSnapshot()).toMatchObject({ finished: true, cleared: true, afterSkillCount: 3 });
+    const at = (age: number) => tick!(finish + age * 1000 / 60);
+    at(358.9);
+    expect(count('skillAfter')).toBe(0);
+    at(359.1);
+    at(360);
+    expect(count('skillAfter')).toBe(1);
+    at(588.9);
+    expect(count('resultSuccess')).toBe(0);
+    at(589.1);
+    at(650);
+    expect(count('resultSuccess')).toBe(1);
+    expect(player.getState()).toBe('playing');
+    at(654.1);
+    expect(player.getState()).toBe('ended');
+  } finally {
+    player.destroy();
+    vi.unstubAllGlobals();
   }
 });

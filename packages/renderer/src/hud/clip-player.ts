@@ -26,6 +26,7 @@ export interface HudClipParams {
   difficulty: number;
   track: number;
   norm: number;
+  paintRole?: (ctx: Canvas2DContext, role: string) => void;
 }
 
 /** Draws the avatar with its origin at the current transform. */
@@ -84,7 +85,13 @@ export class HudClip {
       const base = new Float64Array(Track.Count);
       base.set([n.x, n.y, n.r ?? 0, n.sx, n.sy, n.a ?? 1, n.d ?? 1, n.w ?? 0, n.c ?? 0, 0]);
       return {
-        data: n,
+        // Keep a single shape across text, groups, 3D planes and sprites. Reading pivots
+        // from heterogeneous JSON objects boxes doubles on the hot draw path in V8.
+        data: {
+          p: n.p, x: n.x, y: n.y, sx: n.sx, sy: n.sy, basis: n.basis, ns: n.ns ?? 0,
+          w: n.w ?? 0, h: n.h ?? 0, px: n.px ?? 0, py: n.py ?? 0, s: n.s,
+          role: n.role, add: n.add ?? 0, flip: n.flip ?? 0, mask: n.mask, maskSprite: n.maskSprite,
+        },
         base,
         tracks: TRACK_NAMES.map((name) => {
           const keys = n.k?.[name];
@@ -123,10 +130,11 @@ export class HudClip {
       const angle = (data.ns ? turn : values[Track.Rotation]) * DEG;
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
-      const a = cos * values[Track.ScaleX];
-      const b = sin * values[Track.ScaleX];
-      const c = -sin * values[Track.ScaleY];
-      const d = cos * values[Track.ScaleY];
+      const axis = data.basis;
+      const a = (axis ? axis[0] * cos + axis[2] * sin : cos) * values[Track.ScaleX];
+      const b = (axis ? axis[1] * cos + axis[3] * sin : sin) * values[Track.ScaleX];
+      const c = (axis ? axis[2] * cos - axis[0] * sin : -sin) * values[Track.ScaleY];
+      const d = (axis ? axis[3] * cos - axis[1] * sin : cos) * values[Track.ScaleY];
       const x = values[Track.X];
       const y = values[Track.Y];
       if (p < 0) {
@@ -150,14 +158,17 @@ export class HudClip {
       }
 
       const isAvatar = data.role === 'avatar';
-      if (!data.s && !(isAvatar && paintAvatar)) continue;
+      const dynamic = !data.s && !isAvatar && data.role;
+      if (isAvatar ? !paintAvatar : !data.s && !(dynamic && params.paintRole)) continue;
       ctx.save();
       ctx.transform(world[o], world[o + 1], world[o + 2], world[o + 3], world[o + 4], world[o + 5]);
       ctx.globalAlpha = alpha;
       if (isAvatar) {
         paintAvatar!(ctx);
+      } else if (dynamic) {
+        params.paintRole!(ctx, dynamic);
       } else {
-        this.drawImage(ctx, data, params, values[Track.Width], values[Track.Crop], values[Track.Mask]);
+        this.drawImage(ctx, data, params);
         for (let g = 0; g < glows.length; g++) {
           const k = sampleClipTrack(glows[g].keys, frame);
           if (k <= 0) continue;
@@ -175,10 +186,10 @@ export class HudClip {
     ctx: Canvas2DContext,
     data: HudClipNode,
     params: HudClipParams,
-    width: number,
-    crop: number,
-    maskBlend: number,
   ): void {
+    const width = this.values[Track.Width];
+    const crop = this.values[Track.Crop];
+    const maskBlend = this.values[Track.Mask];
     const sprites = data.s!;
     let index = Math.round(crop);
     if (data.role === 'difficulty') index = params.difficulty;
@@ -221,7 +232,10 @@ export class HudClip {
   }
 }
 
-export type HudClipName = 'startIn' | 'startOut' | 'allJustice' | 'fullCombo';
+export type HudClipName = 'startIn' | 'startOut' | 'allJustice' | 'fullCombo'
+  | 'skipIn' | 'skipOut' | 'deathIn' | 'deathOut'
+  | 'skillBack' | 'skillRings' | 'skillFront'
+  | 'gameSuccess' | 'gameFailed' | 'resultSuccess' | 'resultFailed';
 
 /** Compiles the clips of a pack, or returns `null` when the pack predates them. */
 export function createHudClips(

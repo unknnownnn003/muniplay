@@ -204,6 +204,7 @@ export interface I18nDictionary {
   readonly optSkillSeLabel: string;
   readonly optGainSuffix: string;
   readonly optAppendSeLabel: string;
+  readonly appendSeSkill: string;
   readonly appendSeOff: string;
   readonly appendSeMiss: string;
   readonly appendSeAttack: string;
@@ -516,6 +517,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optSkillSeLabel: '技能发动与追加判定音量',
   optGainSuffix: '增益',
   optAppendSeLabel: '判定附加音效',
+  appendSeSkill: '技能计数变化',
   appendSeOff: '关闭 (OFF)',
   appendSeMiss: '仅 MISS',
   appendSeAttack: 'ATTACK 及以下',
@@ -828,6 +830,7 @@ export const EN_DICT: I18nDictionary = {
   optSkillSeLabel: 'Skill and extra judgement SE',
   optGainSuffix: 'gain',
   optAppendSeLabel: 'Judge Append SE',
+  appendSeSkill: 'Skill counter',
   appendSeOff: 'OFF',
   appendSeMiss: 'MISS Only',
   appendSeAttack: 'ATTACK & Below',

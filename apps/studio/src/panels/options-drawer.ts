@@ -151,6 +151,7 @@ function getJudgeAppendSeOptions(
   locale: StudioLocale,
 ): ReadonlyArray<{ value: JudgeAppendSeMode; label: string }> {
   return [
+    { value: 'SKILL', label: t(locale, 'appendSeSkill') },
     { value: 'OFF', label: t(locale, 'appendSeOff') },
     { value: 'MISS', label: t(locale, 'appendSeMiss') },
     { value: 'ATTACK', label: t(locale, 'appendSeAttack') },

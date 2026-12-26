@@ -194,6 +194,17 @@ export class ScoreTracker {
   private skill: SkillRuntime | null = null;
   private skillFailed = false;
   private finishedBonusApplied = false;
+  private deferred = new Float64Array(0);
+  private afterCount = 0;
+  private beforeAfterPoints = 0;
+  private remaining: number | undefined;
+  private actions = 0;
+
+  getSkillActionCount(): number { return this.actions; }
+
+  getAfterSkillCount(): number { return this.skillFailed ? 0 : this.afterCount; }
+  getBeforeAfterPoints(): number { return this.beforeAfterPoints; }
+  getSkillRemaining(): number | undefined { return this.remaining; }
 
   private gaugeConfig: ResolvedGaugeConfig = DEFAULT_GAUGE_CONFIG;
   /** Base pool (`recoveryGauge` threshold, 60,000 for set 34). */
@@ -248,6 +259,7 @@ export class ScoreTracker {
   private allocateRuleState(): void {
     const n = this.skill ? this.skill.rules.length : 0;
     if (this.comboLast.length !== n) {
+      this.deferred = new Float64Array(n);
       this.comboLast = new Int32Array(n);
       this.jhComboLast = new Int32Array(n);
       this.missLast = new Int32Array(n);
@@ -293,6 +305,11 @@ export class ScoreTracker {
     this.rawZeroFlag = false;
     this.skillFailed = false;
     this.finishedBonusApplied = false;
+    this.actions = this.afterCount = this.beforeAfterPoints = 0;
+    this.deferred.fill(0);
+    const skill = this.skill;
+    this.remaining = skill?.useLimit && skill.counterType === 2
+      ? Math.min(999, Math.max(0, skill.useNum)) : undefined;
     this.comboLast.fill(0);
     this.jhComboLast.fill(0);
     this.missLast.fill(0);
@@ -303,6 +320,15 @@ export class ScoreTracker {
     this.mis = 0;
     this.fast = 0;
     this.late = 0;
+    // db663d: only scene 1 contributes points on entry, even though all types 0..3 enqueue.
+    if (skill) {
+      let bonus = 0;
+      for (let i = 0; i < skill.rules.length; i++) {
+        const rule = skill.rules[i];
+        if (rule.scene === 1 && this.evaluatePreconditions(rule)) bonus += rule.valueAdd;
+      }
+      this.gaugePoints = this.maxSkillGaugePoints = Math.max(0, Math.min(this.maxGaugePoints, bonus));
+    }
   }
 
   private recomputeCachedScores(): void {
@@ -569,11 +595,16 @@ export class ScoreTracker {
       for (let i = 0; i < rules.length; i++) {
         const rule = rules[i];
         if (rule.endOfSong) continue;
-        if (rule.scene !== 0) continue;
+        if (rule.scene !== 0 && rule.scene !== 2) continue;
         if (!this.evaluatePreconditions(rule)) continue;
         if (!this.isRuleTriggered(rule, i, grade)) continue;
+        this.actions++; // bb5348
         let ruleVal = rule.valueAdd;
         if (rule.hasRate) ruleVal += rule.rate * baseDelta - baseDelta;
+        if (rule.scene === 2) {
+          this.deferred[i] += ruleVal; // bb642f -> bb4eff
+          continue;
+        }
         sum += ruleVal;
         if (rule.notesGaugeNoAdd) noAdd = true;
       }
@@ -587,6 +618,7 @@ export class ScoreTracker {
           const g = guards[i];
           if (g.precondition && !this.evaluateOnePrecondition(g.precondition)) continue;
           if (g.notesTypes.length > 0 && !g.notesTypes.includes(8)) continue;
+          this.actions++; // bb5486
           const guarded = g.damageRate * baseDelta;
           if (guarded > dmg) dmg = guarded;
         }
@@ -600,13 +632,19 @@ export class ScoreTracker {
         const keep = keeps[i];
         if (keep.gaugeNum <= 0) continue;
         const thr = gaugeThresholdPoints(keep.gaugeNum);
-        if (this.maxSkillGaugePoints >= thr && out < thr) out = thr;
+        if (this.maxSkillGaugePoints >= thr && out < thr) {
+          this.actions++; // bb5571
+          out = thr;
+        }
       }
 
       // deathPenalty (`+0x144`): forces the final gauge to 0 and ends the song.
       const penalties = skill.deathPenalties;
       for (let i = 0; i < penalties.length; i++) {
-        if (this.deathPenaltyTriggered(penalties[i], out)) {
+        const penalty = penalties[i];
+        // bb5c64 -> bb7d10 decrements the use limit on grades at or below the threshold.
+        if (this.remaining && penalty.resultId >= grade && penalty.resultId <= 4) this.remaining--;
+        if (this.deathPenaltyTriggered(penalty, out)) {
           out = 0;
           this.skillFailed = true;
           break;
@@ -634,15 +672,20 @@ export class ScoreTracker {
   private applyEndOfSongBonuses(): void {
     if (this.finishedBonusApplied) return;
     this.finishedBonusApplied = true;
+    this.beforeAfterPoints = this.gaugePoints;
     const skill = this.skill;
     if (!skill || this.skillFailed) return;
     const rules = skill.rules;
     let bonus = 0;
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i];
-      if (!rule.endOfSong || rule.valueAdd === 0) continue;
+      if (rule.scene !== 2 && !rule.endOfSong) continue;
       if (!this.evaluatePreconditions(rule)) continue;
-      bonus += rule.valueAdd;
+      // db755a..db76ac: enqueue nonzero hundredths only. A single animation sums all entries.
+      const value = rule.scene === 2 ? Math.trunc(this.deferred[i] * 100) : rule.valueAddRaw;
+      if (!value) continue;
+      this.afterCount++;
+      bonus += value / 100;
     }
     if (bonus !== 0) {
       let out = this.gaugePoints + bonus;
@@ -744,7 +787,7 @@ export class ScoreTracker {
   }
 
   getLamp(): ClearLamp {
-    if (this.totalCount === 0) return 'NONE';
+    if (this.skillFailed || this.totalCount === 0) return 'NONE';
     if (this.mis === 0 && this.atk === 0 && this.jus === 0 && this.jcr === 0 && this.judgedCount === this.totalCount) {
       return 'AJC';
     }
