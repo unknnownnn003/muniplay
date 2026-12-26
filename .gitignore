@@ -27,3 +27,6 @@ Thumbs.db
 *.dll
 *.vhd
 apps/studio/public/game-assets/
+
+# Local reference gameplay videos
+/examples/
