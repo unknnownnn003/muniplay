@@ -170,7 +170,7 @@ export class StageEmitterBatch {
     this.cells[at * 4 + 3] = this.graph.data[cell + 1];
   }
 
-  draw(count: number, screen: boolean, viewProj: Float32Array): void {
+  draw(count: number, screen: boolean, viewProj: Float32Array, noDepthTest = false): void {
     const gl = this.gl;
     gl.useProgram(this.prog);
     gl.uniformMatrix4fv(this.uViewProj, false, viewProj);
@@ -178,7 +178,7 @@ export class StageEmitterBatch {
     gl.uniform4fv(this.uCell, this.cells, 0, count * 4);
     gl.uniform2iv(this.uRange, this.ranges, 0, count * 2);
     gl.disable(gl.CULL_FACE);
-    if (screen) gl.disable(gl.DEPTH_TEST);
+    if (screen || noDepthTest) gl.disable(gl.DEPTH_TEST);
     else gl.enable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.bindVertexArray(this.vao);

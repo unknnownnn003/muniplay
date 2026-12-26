@@ -1215,6 +1215,7 @@ export class StageSceneRenderer {
       if (sprite.emitter ? !this.emitters!.visible(i) : !this.visiblePicture(sprite, graph)) continue;
       if (first && (count === SPRITE_BATCH || this.images[first.image] !== this.images[sprite.image] ||
           first.blend !== sprite.blend || !!first.emitter !== !!sprite.emitter ||
+          !!first.emitter?.noDepthTest !== !!sprite.emitter?.noDepthTest ||
           (first.emitter?.kind === 209) !== (sprite.emitter?.kind === 209))) {
         this.flushSprites(first, count);
         calls++;
@@ -1244,7 +1245,7 @@ export class StageSceneRenderer {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.images[first.image]);
     this.setBlend(first.blend);
     if (first.emitter) {
-      this.emitters!.draw(count, first.emitter.kind === 209, this.viewProj);
+      this.emitters!.draw(count, first.emitter.kind === 209, this.viewProj, first.emitter.noDepthTest);
       return;
     }
     gl.useProgram(this.spriteProg);

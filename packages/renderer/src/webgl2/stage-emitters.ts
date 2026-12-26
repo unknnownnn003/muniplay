@@ -1,5 +1,5 @@
 type V = number[];
-type Base = { blend: number; baseColor: V };
+type Base = { blend: number; baseColor: V; noDepthTest?: boolean };
 type Vertex = { xyz: V; color: V };
 type Trail = { mode: number; history: number; segments: number; span: number; alpha: V } & (
   | { kind: 102; ends: Vertex[] }
@@ -10,7 +10,11 @@ type Mesh =
   | { kind: 106; shape: number; dimensions: V; alpha: V; uvMode: number; reverseLayer: boolean };
 type Range3 = { a: V; b: V; mode: number };
 type Key = Range3 & { duration: number; period: number; phase: number; fade?: boolean };
-type Particles = ({ kind: 205; screen: false } | { kind: 209; screen: true }) & {
+type Particles = (
+  | { kind: 205; screen: false }
+  | { kind: 209; screen: true }
+  | { kind: 6001008; screen: false; rate: number; fadeFar?: number }
+) & {
   distribution: number;
   extent: V;
   spacing: number;
@@ -103,6 +107,9 @@ function segments(s: Trail) {
 }
 function budget(s: StageEmitterSpec) {
   switch (s.kind) {
+    case 6001008:
+      // Bound the buffer by the live interval, even for a 100000-entry pool.
+      return 6 * Math.min(s.capacity, Math.ceil(s.lifetime * s.rate));
     case 205:
     case 209:
       return s.capacity * 6 * (s.doublePool ? 2 : 1);
@@ -133,6 +140,7 @@ export class StageEmitter {
   private pathPeriod = 0;
   private readonly times = new Float64Array(cycle + 1);
   private readonly data: Float64Array;
+  private basicScale = 1;
   private readonly history: Float64Array;
   private readonly depth: Float64Array;
   private readonly order: Uint32Array;
@@ -393,6 +401,26 @@ export class StageEmitter {
   }
   private particles(s: Particles, state: StageEmitterFrame, frame: number) {
     if (!s.enabled) return 0;
+    if (s.kind === 6001008) {
+      // SglBasicParticle 0x12df30a..0x12df388, uploaded at 0x6de0a2.
+      // ParticleSystem.h:436 scales both axes before rotation, including billboards.
+      const m = this.world;
+      this.basicScale = norm(m[0] + m[1] + m[2], m[4] + m[5] + m[6], m[8] + m[9] + m[10]) / Math.sqrt(3);
+      // SglBasicParticle: 0x12df3bd adds warmup. 0x6c8c74..0x6c8cc6 counts
+      // births between max(0, now - lifetime) and now, at batch / interval.
+      const now = frame + s.warmup;
+      const end = Math.floor(now * s.rate);
+      const start = Math.floor(Math.max(0, now - s.lifetime) * s.rate);
+      const count = Math.min(this.depth.length, end - start);
+      for (let i = 0; i < count; i++) {
+        const event = end - i;
+        const tick = event / s.rate;
+        state.worldAt(Math.max(0, Math.floor(tick) - s.warmup), this.birth);
+        const id = this.seed ^ Math.imul(event, 0x85ebca6b);
+        this.particle(s, state, i, id, Math.max(0, Math.floor(now - tick)), 1);
+      }
+      return count * 6;
+    }
     if (s.distribution === 6) return this.moving(s, state, frame);
     const now = frame + s.warmup,
       period = this.times[cycle] - this.times[0],
@@ -470,8 +498,10 @@ export class StageEmitter {
       }
     }
     const drift = s.drift[0];
+    // ParticleSystem.h:156. A constant force is sampled per particle.
+    const driftSeed = s.kind === 6001008 ? id : this.seed;
     for (let k = 0; k < 3; k++) {
-      const d = drift ? mix(drift.a[k], drift.b[k], rand(this.seed, 24 + k)) : 0;
+      const d = drift ? mix(drift.a[k], drift.b[k], rand(driftSeed, 24 + k)) : 0;
       q[k] = age * d;
       q[k + 3] = d;
     }
@@ -563,21 +593,56 @@ export class StageEmitter {
     }
     const w = pick(s.width, id, 11),
       h = s.height[0] < 0 ? w : pick(s.height, id, 12);
-    const hw = 0.5 * w * curve(s.sizes, age, s.loopSize, 0, id) * (s.scaleSize ? norm(m[0], m[4], m[8]) : 1);
-    const hh = 0.5 * h * curve(s.sizes, age, s.loopSize, 1, id) * (s.scaleSize ? norm(m[1], m[5], m[9]) : 1);
+    const basic = s.kind === 6001008;
+    const sx = basic ? this.basicScale : s.scaleSize ? norm(m[0], m[4], m[8]) : 1;
+    const sy = basic ? this.basicScale : s.scaleSize ? norm(m[1], m[5], m[9]) : 1;
+    const hw = 0.5 * w * curve(s.sizes, age, s.loopSize, 0, id) * sx;
+    const hh = 0.5 * h * curve(s.sizes, age, s.loopSize, 1, id) * sy;
     let color = 0;
-    for (let k = 0; k < 4; k++) color |= Math.trunc(curve(s.colors, age, s.loopColor, k, id)) << (8 * k);
-    const atlas = s.atlas,
-      cols = atlas.cols,
-      rows = atlas.rows || cols,
-      last = atlas.last < 0 ? cols * rows - 1 : Math.min(cols * rows - 1, atlas.last);
-    const step = atlas.step < 0 ? s.lifetime / (last || 1) : atlas.step;
-    const delta = step > 0 ? Math.floor(age / step) : 0;
-    let cell =
-      atlas.mode === 10
-        ? Math.floor(rand(id, 60 + delta) * (last + 1))
-        : delta + (atlas.mode === 1 ? Math.floor(rand(id, 60) * (last + 1)) : 0);
-    cell = atlas.loop ? cell % (last + 1) : Math.min(last, cell);
+    if (s.kind === 6001008) {
+      // ParticleSystem.h:35-54,457-463. All five keys use the same random
+      // vector. A nonzero first duration interpolates from transparent white.
+      let left = age;
+      let key = 0;
+      while (left > 0 && key < s.colors.length && left >= s.colors[key].duration) {
+        left -= s.colors[key++].duration;
+      }
+      for (let k = 0; k < 4; k++) {
+        let value = key ? target(s.colors[key - 1], age, k, id) : k === 3 ? 0 : 255;
+        if (left > 0 && key < s.colors.length) {
+          value = mix(value, target(s.colors[key], age, k, id), left / s.colors[key].duration);
+        }
+        if (k === 3 && s.fadeFar) {
+          // ParticleSystem.h:501, smoothstep(far, far / 2, distance).
+          const distance = norm(q[0] - state.cameraEye[0], q[1] - state.cameraEye[1], q[2] - state.cameraEye[2]);
+          const t = Math.min(1, Math.max(0, 2 - 2 * distance / s.fadeFar));
+          value *= t * t * (3 - 2 * t);
+        }
+        color |= Math.trunc(value) << (8 * k);
+      }
+    } else {
+      for (let k = 0; k < 4; k++) color |= Math.trunc(curve(s.colors, age, s.loopColor, k, id)) << (8 * k);
+    }
+    const atlas = s.atlas, cols = atlas.cols, rows = atlas.rows || cols;
+    let cell: number;
+    if (basic) {
+      // 0x12de487..0x12de4c4, 0x6dd285 and ParticleSystem.h:212-240.
+      // This field is a count for BasicParticle. Zero selects the whole sheet.
+      const count = atlas.last > 0 ? atlas.last : cols * rows;
+      const step = Math.max(0.0001, atlas.step < 0 ? s.lifetime / count : atlas.step);
+      const start = atlas.mode > 0 ? count * rand(id, 60) : 0;
+      const index = Math.floor(start + age / step);
+      cell = atlas.loop ? index % count : Math.min(index, count);
+    } else {
+      const last = atlas.last < 0 ? cols * rows - 1 : Math.min(cols * rows - 1, atlas.last);
+      const step = atlas.step < 0 ? s.lifetime / (last || 1) : atlas.step;
+      const delta = step > 0 ? Math.floor(age / step) : 0;
+      cell =
+        atlas.mode === 10
+          ? Math.floor(rand(id, 60 + delta) * (last + 1))
+          : delta + (atlas.mode === 1 ? Math.floor(rand(id, 60) * (last + 1)) : 0);
+      cell = atlas.loop ? cell % (last + 1) : Math.min(last, cell);
+    }
     const sin = Math.sin(angle),
       cos = Math.cos(angle);
     for (let k = 0; k < 3; k++) {
@@ -602,7 +667,7 @@ export class StageEmitter {
       );
     }
     let pos = index;
-    if (s.sortDepth && s.billboard) {
+    if (s.sortDepth && s.billboard && !(s.kind === 6001008 && this.spec.blend === 4)) {
       const depth =
         q[0] * (right[1] * up[2] - right[2] * up[1]) +
         q[1] * (right[2] * up[0] - right[0] * up[2]) +

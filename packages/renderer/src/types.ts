@@ -284,7 +284,7 @@ export interface StageSceneBucket {
 /** Tracks run in one state of their node (`s`), or all the time when `s` is -1. */
 export interface StageTransformOp {
   s: number;
-  k: number; // 0 constant, 1 linear, 2 swing, 3 eased goals, 4 curves
+  k: number; // 0 constant, 1 linear, 2 swing, 3 eased goals, 4 curves, 5 fixed 3x4 matrix (row-major)
   p: number; // 0 translation, 1 rotation in degrees, 2 scale
   /** Constant [xyz]; linear [velocity, acceleration]; swing [end a, end b]; goals [xyz, frames, ease, power]*. */
   v: number[];

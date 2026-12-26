@@ -422,6 +422,10 @@ export class StageGraph {
   private applyOp(op: StageTransformOp, t: number): void {
     const v = this.vec;
     const p = op.v;
+    if (op.k === 5) {
+      this.op.set(p);
+      return;
+    }
     if (op.k === 4) {
       const ch = op.channels!;
       identity(this.op);
