@@ -390,6 +390,19 @@ export async function loadStageBackdropImage(
   const stageEntry = pack.stages[canonicalId];
   if (!stageEntry || (!stageEntry.backdrop && !stageEntry.scene)) return null;
 
+  // A scene-only stage never populates the backdrop cache.
+  const cachedScene = pack.stageScenes?.[canonicalId];
+  const deck = stageEntry.field?.deck;
+  const particles = stageEntry.particles?.image;
+  if (
+    !stageEntry.backdrop && cachedScene &&
+    (!deck || pack.stageImages[deck]) &&
+    (!particles || pack.stageImages[particles])
+  ) {
+    if (stageId !== canonicalId) pack.stageScenes[stageId] = cachedScene;
+    return null;
+  }
+
   let inFlightMap = stageInFlightCache.get(pack);
   if (!inFlightMap) {
     inFlightMap = new Map();
