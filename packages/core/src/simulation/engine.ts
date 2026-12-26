@@ -41,6 +41,7 @@ import {
   getExpandedFlickBounds,
   getExpandedSlideBounds,
   isRangeTouched,
+  selectAirWindow,
   selectTapWindow,
 } from './judge.js';
 import { ScoreTracker, resolveDefaultGaugeConfig, type GaugeConfig } from './score.js';
@@ -128,7 +129,7 @@ function hitSeKind(
 ): SeEventKind | null {
   switch (tick.category) {
     case 'MINE':
-      return grade === JudgeGrade.GUILTY ? 'MINE_HIT' : 'MINE_OK';
+      return grade === JudgeGrade.GUILTY ? 'MINE_HIT' : null; // avoided ones are silent
     case 'TAP':
     case 'EXTAP':
     case 'HOLD_HEAD':
@@ -273,10 +274,10 @@ export class SimulationEngine {
   private flickCentroidCount: Uint8Array;
 
   // Pre-allocated per-note keep state arrays
+  /** Frames since the body was last held; infinite until it is held for the first time. */
   private noteKeepMissFrames: Float32Array;
   private noteAirArmed: Uint8Array;
   private noteAirMissFrames: Float32Array;
-  private noteKeepStepStamp: Uint32Array;
   private noteAirStepStamp: Uint32Array;
   private keepStepCounter = 0;
 
@@ -396,12 +397,12 @@ export class SimulationEngine {
     this.flickCentroids = new Float32Array(tickCount * 3);
     this.flickCentroidCount = new Uint8Array(tickCount);
 
-    this.noteKeepMissFrames = new Float32Array(noteCount);
+    this.noteKeepMissFrames = new Float32Array(noteCount).fill(Infinity);
     this.noteAirArmed = new Uint8Array(noteCount);
     this.noteAirMissFrames = new Float32Array(noteCount);
-    this.noteKeepStepStamp = new Uint32Array(noteCount);
     this.noteAirStepStamp = new Uint32Array(noteCount);
 
+    const { normGauge, maxGauge } = this.scoreTracker.getGaugeConfig();
     this.snapshotScratch = {
       mode: this.mode,
       curFrame: this.curFrame,
@@ -415,6 +416,7 @@ export class SimulationEngine {
       lamp: 'NONE',
       gauge: 0,
       gaugePoints: 0,
+      gaugeSpec: Object.freeze({ norm: normGauge / 100, max: maxGauge / 100 }),
       rawGaugePoints: 0,
       gaugeStockBoxes: 0,
       cleared: false,
@@ -496,10 +498,9 @@ export class SimulationEngine {
     this.flickCentroids.fill(Number.NaN);
     this.flickCentroidCount.fill(0);
 
-    this.noteKeepMissFrames.fill(0);
+    this.noteKeepMissFrames.fill(Infinity);
     this.noteAirArmed.fill(0);
     this.noteAirMissFrames.fill(0);
-    this.noteKeepStepStamp.fill(0);
     this.noteAirStepStamp.fill(0);
     this.keepStepCounter = 0;
 
@@ -683,7 +684,8 @@ export class SimulationEngine {
     }
   }
 
-  private emitTailCues(curFrame: number, lanesMask: number): void {
+  /** Hold / Slide end cues follow the keep grade at the cue; a released note stays silent. */
+  private emitTailCues(curFrame: number, autoplay: boolean): void {
     const tl = this.seTimeline;
     const dueFrame = curFrame - TAIL_SE_OFFSET;
     while (this.tailCursor < tl.tailFrame.length && tl.tailFrame[this.tailCursor] <= dueFrame) {
@@ -691,8 +693,11 @@ export class SimulationEngine {
       const n = this.chart.notes[tl.tailNote[i]];
       const node = tl.tailNode[i] >= 0 ? n.slideNodes?.[tl.tailNode[i]] : undefined;
       const lane = node?.lane ?? n.lane;
-      if (isRangeTouched(lanesMask, lane, lane + (node?.width ?? n.width))) {
-        this.pushSeEvent(n.noteType === 1 ? 'HOLD_END' : 'SLIDE_END', curFrame, lane);
+      const grade = autoplay
+        ? JudgeGrade.JUSTICE_HEAVEN
+        : evaluateGroundKeepGrade(this.noteKeepMissFrames[tl.tailNote[i]], this.preset);
+      if (grade !== JudgeGrade.GUILTY) {
+        this.pushSeEvent(n.noteType === 1 ? 'HOLD_END' : 'SLIDE_END', curFrame, lane, grade);
       }
     }
   }
@@ -709,6 +714,9 @@ export class SimulationEngine {
         continue;
       }
       if (curFrame >= t.frame + autoOffset) {
+        if (t.category === 'FLICK') {
+          this.pushSeEvent('TAP', curFrame, t.lane, JudgeGrade.JUSTICE_HEAVEN, 'NONE');
+        }
         this.resolveTick(i, t, JudgeGrade.JUSTICE_HEAVEN, 'NONE', 0, curFrame);
         if (i === this.activeScanStart) this.activeScanStart = i + 1;
       } else {
@@ -842,6 +850,13 @@ export class SimulationEngine {
             this.flickCentroids[candIdx * 3] = c0;
             this.flickCentroidCount[candIdx] = Number.isNaN(c0) ? 0 : 1;
             this.arbiter.recordHit(t.lane, t.width, judgeFrame, t.frame);
+            this.pushSeEvent(
+              'TAP',
+              curFrame,
+              t.lane,
+              this.evalScratch.grade,
+              this.evalScratch.timingSide,
+            );
           }
         } else {
           const win = selectTapWindow(preset, difficulty, t.isEx);
@@ -873,12 +888,28 @@ export class SimulationEngine {
     // Track continuous keep miss frames for active notes (at most once per noteId per step!)
     this.keepStepCounter = (this.keepStepCounter + 1) >>> 0;
     if (this.keepStepCounter === 0) {
-      this.noteKeepStepStamp.fill(0);
       this.noteAirStepStamp.fill(0);
       this.keepStepCounter = 1;
     }
     const stepStamp = this.keepStepCounter;
     const judgeMs = judgeFrame * MS_PER_FRAME;
+
+    // Held state runs to the end of the body, past its last tick: the end cue depends on it.
+    for (let i = 0; i < notes.length; i++) {
+      const note = notes[i];
+      if (note.noteType !== 1 && note.noteType !== 2) continue;
+      if (judgeFrame < note.msec / MS_PER_FRAME + keepOffset || judgeFrame > note.endMsec / MS_PER_FRAME + 1.0) continue;
+      let curLane = note.lane;
+      let curWidth = note.width;
+      if (note.noteType === 2 && note.slideNodes && note.slideNodes.length > 0) {
+        sampleSlideLaneWidthInto(note.slideNodes, judgeMs, this.slideSampleScratch);
+        curLane = this.slideSampleScratch.lane;
+        curWidth = this.slideSampleScratch.width;
+      }
+      const bounds = getExpandedSlideBounds(preset, curLane, curWidth, this.slideBoundsScratch);
+      if (isRangeTouched(lanesMask, bounds.left, bounds.right)) this.noteKeepMissFrames[i] = 0;
+      else this.noteKeepMissFrames[i] += dtFrame;
+    }
 
     for (let i = this.activeScanStart; i < scanEnd; i++) {
       if (this.tickState[i] === TICK_RESOLVED) continue;
@@ -886,33 +917,7 @@ export class SimulationEngine {
       const note = notes[t.noteId];
       if (!note) continue;
 
-      if (t.category === 'HOLD_TICK' || t.category === 'SLIDE_TICK') {
-        if (this.noteKeepStepStamp[t.noteId] === stepStamp) continue;
-        const startFrame = note.msec / MS_PER_FRAME;
-        const endFrame = note.endMsec / MS_PER_FRAME;
-        if (judgeFrame >= startFrame + keepOffset && judgeFrame <= endFrame + 1.0) {
-          this.noteKeepStepStamp[t.noteId] = stepStamp;
-          let curLane = note.lane;
-          let curWidth = note.width;
-          if (note.noteType === 2 && note.slideNodes && note.slideNodes.length > 0) {
-            sampleSlideLaneWidthInto(note.slideNodes, judgeMs, this.slideSampleScratch);
-            curLane = this.slideSampleScratch.lane;
-            curWidth = this.slideSampleScratch.width;
-          }
-          const bounds = getExpandedSlideBounds(
-            preset,
-            curLane,
-            curWidth,
-            this.slideBoundsScratch,
-          );
-          const touched = isRangeTouched(lanesMask, bounds.left, bounds.right);
-          if (touched) {
-            this.noteKeepMissFrames[t.noteId] = 0;
-          } else {
-            this.noteKeepMissFrames[t.noteId] += dtFrame;
-          }
-        }
-      } else if (t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') {
+      if (t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') {
         if (this.noteAirStepStamp[t.noteId] === stepStamp) continue;
         const startFrame = note.endMsec / MS_PER_FRAME;
         const endFrame = (note.airEndMsec ?? note.endMsec) / MS_PER_FRAME;
@@ -992,8 +997,8 @@ export class SimulationEngine {
               : decodeTimingSide(this.flickTapSide[i]);
           this.resolveTick(i, t, finalGrade, finalSide, slashDelta, curFrame);
         } else if (delta > preset.FLICK.SLASH.LATE_MIS) {
-          // Unslashed tapped flick -> ATTACK (1), NOT Guilty!
-          this.resolveTick(i, t, JudgeGrade.ATTACK, 'LATE', delta, curFrame);
+          // Unslashed tapped flick -> ATTACK (1), NOT Guilty! Only the slash itself has a cue.
+          this.resolveTick(i, t, JudgeGrade.ATTACK, 'LATE', delta, curFrame, true);
         }
         continue;
       }
@@ -1026,7 +1031,9 @@ export class SimulationEngine {
             this.slideBoundsScratch,
           );
           const touchedNow = isRangeTouched(lanesMask, bounds.left, bounds.right);
-          const miss = touchedNow ? 0 : this.noteKeepMissFrames[t.noteId];
+          // Mid-move the tick's own span can be touched where the interpolated body is not.
+          if (touchedNow) this.noteKeepMissFrames[t.noteId] = 0;
+          const miss = this.noteKeepMissFrames[t.noteId];
           const grade = evaluateGroundKeepGrade(miss, preset);
           this.resolveTick(i, t, grade, 'NONE', 0, curFrame);
         }
@@ -1049,7 +1056,7 @@ export class SimulationEngine {
       if (t.category === 'AIR') {
         const isDown =
           t.airDirection === 'ADW' || t.airDirection === 'ADL' || t.airDirection === 'ADR';
-        const airWin = isDown ? preset.AIR.TAPDOWN : preset.AIR.TAPUP;
+        const airWin = selectAirWindow(preset, this.chart.notes[t.noteId]?.noteType, isDown);
         if (delta >= airWin.FAST_MIS && delta <= airWin.LATE_MIS) {
           const dir = isDown ? 'DOWN' : 'UP';
           if (this.airInput.hasTriggeredMotion(dir, airWin)) {
@@ -1122,7 +1129,7 @@ export class SimulationEngine {
   }
 
   private updateActiveLoops(curFrame: number, lanesMask: number, inAirHoldBand: boolean): void {
-    this.emitTailCues(curFrame, lanesMask);
+    this.emitTailCues(curFrame, this.mode === 'autoplay');
 
     let holdActive = false;
     let slideActive = false;
@@ -1174,6 +1181,7 @@ export class SimulationEngine {
     timingSide: JudgeTimingSide,
     deltaFrame: number,
     curFrame: number,
+    silent = false,
   ): void {
     this.tickState[tickIdx] = TICK_RESOLVED;
 
@@ -1216,7 +1224,7 @@ export class SimulationEngine {
 
     // Emit Hit SE cue (skip hit SE on non-Mine GUILTY)
     const hitKind =
-      grade !== JudgeGrade.GUILTY || tick.category === 'MINE'
+      !silent && (grade !== JudgeGrade.GUILTY || tick.category === 'MINE')
         ? hitSeKind(tick, this.chart.notes[tick.noteId], grade)
         : null;
     if (hitKind) {

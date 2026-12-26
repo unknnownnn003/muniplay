@@ -365,4 +365,17 @@ describe('AirHold ticks before an Air Action', () => {
     // Combo timing in official 2.50 footage of an identical AHD.
     expect(ticks).toEqual([96, 144, 192, 240, 288, 336]);
   });
+
+  it('takes the difficulty of an official file from its name, because its DIFFICULT header is always 00', () => {
+    const text = 'VERSION\t1.15.00\t1.15.00\nDIFFICULT\t00\nBPM\t0\t0\t120\nTAP\t1\t0\t0\t4';
+    const difficulty = (filename?: string): number =>
+      detectAndParseChart(text, { format: 'c2s', filename }).header.difficulty;
+    expect(difficulty('3030_03.c2s')).toBe(3);
+    expect(difficulty('https://host/charts/3030/3030_04.c2s?v=1')).toBe(4);
+    expect(difficulty('custom.c2s')).toBe(0);
+    expect(difficulty('custom2026_03.c2s')).toBe(0);
+    const named = text.replace('DIFFICULT\t00', 'DIFFICULT\t02');
+    expect(detectAndParseChart(named, { format: 'c2s', filename: '3030_03.c2s' }).header.difficulty).toBe(2);
+    expect(difficulty()).toBe(0);
+  });
 });

@@ -3,7 +3,7 @@ import type {
   JudgeTimingPreset,
   TapJudgeWindow,
 } from '../constants.js';
-import { JudgeGrade, type JudgeTimingSide } from '../types.js';
+import { JudgeGrade, type JudgeTimingSide, type SdhdNoteType } from '../types.js';
 
 export interface GradeEvaluation {
   grade: JudgeGrade;
@@ -65,6 +65,18 @@ export function evaluateTapWindow(
   out.grade = JudgeGrade.GUILTY;
   out.timingSide = side;
   return true;
+}
+
+/** Picks the Air window by the note the AIR is attached to: Hold / Slide, Flick, or Tap / ExTap. */
+export function selectAirWindow(
+  preset: JudgeTimingPreset,
+  parentType: SdhdNoteType | undefined,
+  isDown: boolean,
+): AirMotionJudgeWindow {
+  const air = preset.AIR;
+  if (parentType === 1 || parentType === 2) return isDown ? air.KEEPDOWN : air.KEEPUP;
+  if (parentType === 4) return isDown ? air.FLICKDOWN : air.FLICKUP;
+  return isDown ? air.TAPDOWN : air.TAPUP;
 }
 
 /**

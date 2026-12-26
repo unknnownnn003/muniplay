@@ -48,9 +48,14 @@ export type ResolvedGaugeConfig = Readonly<Required<GaugeConfig>>;
  * `maxGauge 1100` for BASIC/ADVANCED/EXPERT and `1200` from MASTER.
  */
 export function resolveDefaultGaugeConfig(difficulty = 3): ResolvedGaugeConfig {
+  return resolveMapGaugeConfig(34, difficulty);
+}
+
+/** MapDataAreaInfo.gaugeName.id selects a Gauge.xml. Its fumen row depends on difficulty. */
+export function resolveMapGaugeConfig(id: 31 | 32 | 34, difficulty: number): ResolvedGaugeConfig {
   return {
-    normGauge: 400,
-    maxGauge: difficulty >= 3 ? 1200 : 1100,
+    normGauge: id === 31 ? 200 : id === 32 ? 300 : 400,
+    maxGauge: (id === 34 ? 1100 : 900) + (difficulty >= 3 ? 100 : 0),
     recoveryGauge: 400,
   };
 }

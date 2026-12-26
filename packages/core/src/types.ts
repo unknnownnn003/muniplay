@@ -379,7 +379,6 @@ export type SeEventKind =
   | 'AIR_CRUSH'
   | 'HOLD_END'
   | 'SLIDE_END'
-  | 'MINE_OK'
   | 'MINE_HIT'
   | 'COUNT_IN'
   | 'ERROR_APPEND';
@@ -454,6 +453,8 @@ export interface SimulationSnapshot {
   gauge: number;
   /** Final Clear Gauge points with skill modifiers (`gaugeState+0xc8`; set 34 max = 240,000). */
   gaugePoints?: number;
+  /** Clear quota and capacity in stock boxes, as configured for this run. */
+  gaugeSpec?: Readonly<{ norm: number; max: number }>;
   /** Raw Clear Gauge points without skill modifiers (`gaugeState+0xd8`). */
   rawGaugePoints?: number;
   /** Completed gauge boxes (`gaugeStockNum`). */

@@ -227,12 +227,16 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     const f2 = chart.judgeTicks[1].frame;
 
     const eng = new SimulationEngine(chart, { mode: 'play' });
+    const hitCues = (r: { seEvents: readonly { kind: string }[] }) =>
+      r.seEvents.map((s) => s.kind).filter((k) => k !== 'GUIDE' && k !== 'COUNT_IN');
 
     // Flick 1: tap lane 0 at f1, then release off left edge at f1+1 -> snaps centroid to -0.5!
-    eng.step(f1, { frame: f1, touch: { lanesMask: 1 << 0, pressMask: 1 << 0 }, air: {} });
+    const tapRes = eng.step(f1, { frame: f1, touch: { lanesMask: 1 << 0, pressMask: 1 << 0 }, air: {} });
+    expect(hitCues(tapRes)).toEqual(['TAP']);
     const slashRes = eng.step(f1 + 1, { frame: f1 + 1, touch: { lanesMask: 0, pressMask: 0 }, air: {} });
     expect(slashRes.judgeEvents).toHaveLength(1);
     expect(slashRes.judgeEvents[0].grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(hitCues(slashRes)).toEqual(['FLICK']);
 
     // Flick 2: tap lane 6 at f2 and hold still without moving until after SLASH LATE_MIS (+10)
     eng.step(f2, { frame: f2, touch: { lanesMask: 1 << 6, pressMask: 1 << 6 }, air: {} });
@@ -240,8 +244,58 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     for (let f = f2 + 1; f <= f2 + 12; f++) {
       const r = eng.step(f, { frame: f, touch: { lanesMask: 1 << 6, pressMask: 0 }, air: {} });
       if (r.judgeEvents.length > 0) flick2Grade = r.judgeEvents[0].grade;
+      expect(hitCues(r)).toEqual([]); // no slash, no flick cue
     }
     expect(flick2Grade).toBe(JudgeGrade.ATTACK);
+  });
+
+  it('grades the Hold end cue by how long the lane has been released', () => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t4\t4\t384']));
+    const start = chart.notes[0].msec / MS_PER_FRAME;
+    const end = chart.notes[0].endMsec / MS_PER_FRAME;
+    const endCue = (releasedFrames: number) => {
+      const eng = new SimulationEngine(chart, { mode: 'play' });
+      const cues: Array<JudgeGrade | undefined> = [];
+      for (let f = start; f <= end + 4; f += 0.5) {
+        const lanesMask = f < end - 2 - releasedFrames ? 1 << 4 : 0;
+        const pressMask = f === start ? 1 << 4 : 0;
+        const r = eng.step(f, { frame: f, touch: { lanesMask, pressMask }, air: {} });
+        for (const s of r.seEvents) if (s.kind === 'HOLD_END') cues.push(s.grade);
+      }
+      return cues;
+    };
+    expect(endCue(0)).toEqual([JudgeGrade.JUSTICE_HEAVEN]);
+    expect(endCue(7.5)).toEqual([JudgeGrade.ATTACK]);
+    expect(endCue(30)).toEqual([]);
+  });
+
+  it('misses every tick of a Hold that was never held, however short it is', () => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t4\t4\t24']));
+    const eng = new SimulationEngine(chart, { mode: 'play' });
+    const grades: JudgeGrade[] = [];
+    for (let f = 0; f < chart.notes[0].endMsec / MS_PER_FRAME + 20; f++) {
+      for (const e of eng.step(f).judgeEvents) grades.push(e.grade);
+    }
+    expect(grades.length).toBeGreaterThan(1);
+    expect(new Set(grades)).toEqual(new Set([JudgeGrade.GUILTY]));
+  });
+
+  it('awards nothing without input after seeking into a running Hold', () => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t4\t4\t768']));
+    const ticks = chart.judgeTicks.filter((t) => t.category === 'HOLD_TICK');
+    const middle = ticks[Math.floor(ticks.length / 2)].frame - 2;
+    const eng = new SimulationEngine(chart, { mode: 'play' });
+    const run = (lanesMask: number) => {
+      eng.seek(middle);
+      const grades = new Set<JudgeGrade>();
+      for (let f = middle; f < middle + 40; f++) {
+        const res = eng.step(f, { frame: f, touch: { lanesMask, pressMask: 0 }, air: {} });
+        for (const e of res.judgeEvents) if (e.category === 'HOLD_TICK') grades.add(e.grade);
+      }
+      return [...grades];
+    };
+    expect(run(0)).toEqual([JudgeGrade.GUILTY]);
+    expect(run(0b1111 << 4)).toEqual([JudgeGrade.JUSTICE_HEAVEN]);
   });
 
   it('resolves Mines early as JHV at OUT (+1.0) when untouched and GUILTY when touched', () => {
@@ -254,6 +308,7 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     const r1 = eng.step(f1 + 1.05, emptyInput(f1 + 1.05));
     expect(r1.judgeEvents).toHaveLength(1);
     expect(r1.judgeEvents[0].grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(r1.seEvents.every((e) => e.kind === 'COUNT_IN' || e.kind === 'GUIDE')).toBe(true); // silent
 
     // Mine 2: touched at f2 -> immediate GUILTY + MINE_HIT SE!
     const r2 = eng.step(f2, { frame: f2, touch: { lanesMask: 1 << 8, pressMask: 0 }, air: {} });
@@ -475,5 +530,58 @@ describe('Shared hold loop voice', () => {
     }
     expect(early).toBeGreaterThanOrEqual(0);
     expect(late).toBe(early);
+  });
+
+  it('misses an AIR by the window of the note it is attached to', () => {
+    const missFrame = (parent: string, tag: string): number => {
+      const chart = parseC2s(['BPM\t0\t0\t120', parent, `${tag}\t1\t0\t0\t4\t${parent.slice(0, 3)}\tDEF`].join('\n'));
+      const engine = new SimulationEngine(chart, { mode: 'play' });
+      for (let frame = 110; frame < 170; frame++) {
+        for (const ev of engine.step(frame + 0.5).judgeEvents) if (ev.category === 'AIR') return frame - 120;
+      }
+      return -1;
+    };
+    expect(missFrame('TAP\t1\t0\t0\t4', 'AIR')).toBe(19);
+    expect(missFrame('TAP\t1\t0\t0\t4', 'ADL')).toBe(16);
+    expect(missFrame('FLK\t1\t0\t0\t4\tL', 'AIR')).toBe(22);
+    expect(missFrame('FLK\t1\t0\t0\t4\tL', 'ADL')).toBe(19);
+  });
+});
+
+describe('Ground keep state', () => {
+  const HOLD_WITH_AIR = (ticks: number) =>
+    `BPM\t0\t0\t120\nHLD\t1\t0\t4\t4\t${ticks}\nAIR\t1\t${ticks}\t4\t4\tHLD\tDEF`;
+  const play = (text: string, touched: (frame: number) => number) => {
+    const chart = parseC2s(text);
+    const engine = new SimulationEngine(chart, { mode: 'play' });
+    const cues: string[] = [];
+    const judged: { category: string; grade: number }[] = [];
+    for (let f = 0; f <= chart.finalMsec / MS_PER_FRAME + 30; f += 0.5) {
+      const mask = touched(f);
+      const res = engine.step(f, { frame: f, touch: { lanesMask: mask, pressMask: 0 }, air: {} });
+      for (const e of res.seEvents) cues.push(e.kind);
+      for (const e of res.judgeEvents) judged.push({ category: e.category, grade: e.grade });
+    }
+    return { cues, judged };
+  };
+
+  it('plays the end cue of a held body that carries an AIR, however short', () => {
+    expect(play(HOLD_WITH_AIR(24), () => 0xf0).cues).toContain('HOLD_END');
+    expect(play(HOLD_WITH_AIR(96), () => 0xf0).cues).toContain('HOLD_END');
+  });
+
+  it('stays silent at the end when the body was let go before it', () => {
+    // 96 ticks at 120 BPM last 30 frames from frame 120 on.
+    expect(play(HOLD_WITH_AIR(96), (f) => (f < 134 ? 0xf0 : 0)).cues).not.toContain('HOLD_END');
+  });
+
+  it('counts a touch on the tick span itself as holding', () => {
+    const { judged } = play(
+      'BPM\t0\t0\t120\nSLD\t1\t0\t0\t4\t4\t12\t4\tSLD\nSLD\t1\t4\t12\t4\t4\t12\t4\tSLD',
+      (f) => (f === 121 ? 0x8000 : 0),
+    );
+    const ticks = judged.filter((e) => e.category === 'SLIDE_TICK').map((e) => e.grade);
+    expect(ticks.length).toBeGreaterThan(1);
+    expect(ticks).not.toContain(JudgeGrade.GUILTY);
   });
 });

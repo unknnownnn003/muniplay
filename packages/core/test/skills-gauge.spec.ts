@@ -15,6 +15,7 @@ import {
   matchesJudgeResultRange,
   parseC2s,
   resolveDefaultGaugeConfig,
+  resolveMapGaugeConfig,
 } from '@muniplay/core';
 
 function makeSimpleC2s(bodyLines: string[], difficulty = 3, bpm = 120): string {
@@ -292,6 +293,16 @@ describe('CHUNITHM MATE Clear Gauge math & Skill.xml modifiers (SDHD 2.50.00 dec
     expect(t.getGaugePoints()).toBeCloseTo(6000.0001, 4);
   });
 
+  it('exposes the selected map area quota to the HUD', () => {
+    const chart = makeTapChart(32);
+    expect(resolveMapGaugeConfig(32, 2)).toEqual({ normGauge: 300, maxGauge: 900, recoveryGauge: 400 });
+    for (const [id, norm, max] of [[31, 2, 10], [32, 3, 10], [34, 4, 12]] as const) {
+      const gaugeConfig = resolveMapGaugeConfig(id, chart.header.difficulty);
+      const sim = new SimulationEngine(chart, { mode: 'autoplay', gaugeConfig });
+      expect(sim.getSnapshot().gaugeSpec).toEqual({ norm, max });
+    }
+  });
+
   it('feeds the skill into SimulationEngine snapshots (autoplay AJC with Gauge Boost)', () => {
     const chart = makeTapChart(32);
     const plain = new SimulationEngine(chart, { mode: 'autoplay' });
@@ -309,6 +320,7 @@ describe('CHUNITHM MATE Clear Gauge math & Skill.xml modifiers (SDHD 2.50.00 dec
     const boostedSnap = boosted.getSnapshot();
     expect(plainSnap.gaugePoints).toBeCloseTo(60_000, 3);
     expect(plainSnap.gaugeStockBoxes).toBe(4);
+    expect(plainSnap.gaugeSpec).toEqual({ norm: 4, max: 12 });
     expect(plainSnap.cleared).toBe(true);
     expect(boostedSnap.gaugePoints).toBeCloseTo(105_000, 2);
     expect(boostedSnap.rawGaugePoints).toBeCloseTo(60_000, 2);
