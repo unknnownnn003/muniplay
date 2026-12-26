@@ -4,6 +4,7 @@
     { "path": "./packages/core" },
     { "path": "./packages/renderer" },
     { "path": "./packages/player" },
+    { "path": "./packages/agent" },
     { "path": "./apps/studio" }
   ]
 }
