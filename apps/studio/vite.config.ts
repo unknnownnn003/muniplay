@@ -46,7 +46,15 @@ function localSongs(dir: string | undefined): Plugin {
 }
 
 export default defineConfig(({ mode }) => ({
-  plugins: [localSongs(loadEnv(mode, __dirname, 'MUNIPLAY_').MUNIPLAY_SONGS_DIR)],
+  ...(mode === 'engine' ? { publicDir: false as const, envDir: false as const } : {}),
+  plugins: mode === 'engine'
+    ? [{
+        name: 'offline-engine',
+        transformIndexHtml(html: string) {
+          return html.replace(/<link\b[^>]*href="https:\/\/fonts\.(?:googleapis|gstatic)\.com[^"]*"[^>]*>/gi, '');
+        },
+      }]
+    : [localSongs(loadEnv(mode, __dirname, 'MUNIPLAY_').MUNIPLAY_SONGS_DIR)],
   resolve: {
     alias: [
       { find: /^@muniplay\/core\/(.*)$/, replacement: resolve(__dirname, '../../packages/core/src/$1') },
@@ -67,6 +75,6 @@ export default defineConfig(({ mode }) => ({
   },
   build: {
     target: 'es2022',
-    outDir: 'dist',
+    outDir: mode === 'engine' ? 'dist-engine' : 'dist',
   },
 }));
