@@ -596,11 +596,6 @@ export class StageParticles {
     });
   }
 
-  /** Follows a moving stage camera (column-major view-projection matrix). */
-  setCamera(viewProjection: Float32Array): void {
-    this.viewProjection.set(viewProjection);
-  }
-
   /** Packs the particles alive at a time into `dst` and returns their count. */
   pack(timeSec: number, dst: Float32Array): number {
     const m = this.viewProjection;

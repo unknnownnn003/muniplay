@@ -1123,7 +1123,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (deck) this.upload2DImage(this.texDeck, deck, field?.deckMipmaps ?? true);
 
     const particles = entry?.particles;
-    const strip = particles && pack.stageImages[particles.image];
+    // A live scene draws these emitters itself; the strip only animates a still backdrop.
+    const strip = particles && !pack.stageScenes?.[stageId] && pack.stageImages[particles.image];
     this.stageParticles = strip ? new StageParticles(particles) : null;
     if (strip) this.upload2DImage(this.texStageParticles, strip, false);
   }
@@ -1537,7 +1538,6 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     // =========================================================================
     gl.enable(gl.BLEND);
     if (pack) {
-      if (liveStageCalls > 0) this.stageParticles?.setCamera(this.stageSceneRenderer.viewProj);
       const particleCount = this.stageParticles?.pack(timeSec, this.stageParticleData) ?? 0;
       if (particleCount > 0) {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
