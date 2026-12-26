@@ -68,7 +68,8 @@ class Source implements StageEmitterFrame {
     const i = frame % HISTORY;
     const o = i * 12;
     if (this.frames[i] !== frame) {
-      this.graph.worldAt(this.chain, frame, this.matrices, o);
+      const stage = this.graph.stageFrame(this.sprite.node, frame);
+      this.graph.worldAt(this.chain, stage, this.matrices, o);
       this.frames[i] = frame;
     }
     for (let k = 0; k < 12; k++) out[k] = this.matrices[o + k];
@@ -142,7 +143,7 @@ export class StageEmitterBatch {
       const source = this.sources[s];
       const o = (this.graph.slotBase + source.sprite.slot * SLOT_TEXELS) * 4;
       for (let c = 0; c < 4; c++) source.color[c] = Math.min(1, Math.max(0, this.graph.data[o + c]));
-      source.frame = frame;
+      source.frame = this.graph.localFrame(source.sprite.node, frame);
       source.count = source.color[3] > 0 ? source.emitter.write(source, this.f32, this.u32, words) : 0;
       source.offset = words;
       words += source.count * EMITTER_VERTEX_WORDS;

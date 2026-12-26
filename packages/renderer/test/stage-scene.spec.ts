@@ -93,6 +93,19 @@ describe('stage material and filter tracks', () => {
     expect(Array.from(graph.filter)).toEqual([2, 0, 1, 1, 1, 0, 1, 0]);
   });
 
+  it('draws one inclusive RGBA endpoint per random colour key, preserving it through holds and seeks', () => {
+    const graph = new StageGraph(tinyMeta([{ ...node, colors: [{
+      s: -1, mask: 15, loop: true,
+      keys: [0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 10, 0],
+      roll: [[255, 255, 255, 255], []],
+    }] }]));
+    const sample = (t: number) => [...graph.color(0, t)].map(c => Math.round(c * 255));
+    expect(sample(0)).toEqual([43, 174, 172, 255]);
+    expect(sample(8)).toEqual(sample(0));
+    expect(sample(11)).toEqual([70, 19, 23, 255]);
+    expect(sample(2)).toEqual([43, 174, 172, 255]);
+  });
+
   it('steps between full images and can seek back through a random pattern', () => {
     const pattern = { first: 0, last: 0, roll: true, mode: 2, start: -1, loop: true };
     const graph = new StageGraph(tinyMeta([node], {
@@ -136,6 +149,22 @@ describe('light groups', () => {
 });
 
 describe('StageSceneRenderer: live 3D stage draw path', () => {
+  it('overlaps the opening skill window with the minimum setup wait', () => {
+    const { gl } = createMockGl();
+    const renderer = new StageSceneRenderer(gl);
+    renderer.resize(64, 36, 0);
+    renderer.setScene(tinyScene());
+    renderer.draw(0, 16 / 9);
+    const base = renderer['frame'];
+    renderer.draw(0, 16 / 9, undefined, true);
+    expect(renderer['frame'] - base).toBe(30 + 200 + 30 - 20);
+    renderer.draw(-485 / 0.06, 16 / 9, undefined, true);
+    expect(renderer['frame']).toBeCloseTo(base + 240 - 485);
+    renderer.draw(0, 16 / 9);
+    expect(renderer['frame']).toBe(base);
+    renderer.dispose();
+  });
+
   it('maps the scene camera planes to the ends of the WebGL clip volume', () => {
     const { gl } = createMockGl();
     const viewProj = new Float32Array(16);
@@ -150,6 +179,30 @@ describe('StageSceneRenderer: live 3D stage draw path', () => {
     expect(depth(5 - 2)).toBeCloseTo(-1, 5);
     expect(depth(5 - 400)).toBeCloseTo(1, 5);
     expect(viewProj[5]).toBeCloseTo(1 / Math.tan(10922 * Math.PI / 65536), 6);
+    renderer.dispose();
+  });
+
+  it('inherits the background camera on cold start, partial updates and scene changes', () => {
+    const { gl } = createMockGl();
+    const renderer = new StageSceneRenderer(gl);
+    renderer.resize(64, 36, 0);
+    const draw = (camera: StageSceneMetadata['camera']) => {
+      renderer.setScene(tinyScene({ camera }));
+      renderer.draw(0, 16 / 9);
+    };
+    const none = { eye: 1, target: 2, fov: 45, inherit: true };
+    draw(none);
+    expect(renderer.view[14]).toBe(-30);
+    expect(renderer.viewProj[5]).toBeCloseTo(1 / Math.tan(Math.PI / 8), 5);
+    expect(renderer['proj'][14]).toBeCloseTo(-60000 / 29999, 5);
+    draw({ eye: 1, target: 2, fov: 30, far: 800 });
+    expect(renderer['proj'][14]).toBeCloseTo(-1600 / 799, 5);
+    draw({ eye: 1, target: 2, fov: 60, near: 0.25, far: 200 });
+    draw({ eye: 1, target: 2, fov: 30, near: -1, far: 800 });
+    expect(renderer['proj'][14]).toBeCloseTo(-400 / 799.75, 5);
+    const last = [...renderer.viewProj];
+    draw(none);
+    expect([...renderer.viewProj]).toEqual(last);
     renderer.dispose();
   });
 
@@ -450,4 +503,83 @@ it('uploads procedural notes without temporary Float32Array views', () => {
     views.mockRestore();
     r.dispose();
   }
+});
+
+describe('AFNC node clocks and lifetime', () => {
+  const color = [1, 1, 1, 1];
+
+  it('integrates fast updates across the rate switch, including the last accelerated tick', () => {
+    const graph = new StageGraph(tinyMeta([
+      { parent: -1, color, rate: [50, 41], states: [0, 0, 39, 1], ops: [
+        { s: 1, k: 1, p: 0, v: [1, 0, 0, 0, 0, 0] },
+      ] },
+      { parent: -1, color, rate: [2, null] },
+    ]));
+    expect(graph.localFrame(1, 5)).toBe(10);
+    expect(graph.localFrame(0, 42)).toBe(2051);
+    expect(graph.stageFrame(0, 2051)).toBe(42);
+    expect(graph.stageFrame(1, 10)).toBe(5);
+    graph.evaluate(42);
+    expect(graph.world[3]).toBe(101);
+    graph.evaluate(40);
+    expect(graph.world[3]).toBe(50);
+  });
+
+  it('starts each generation at zero with the remaining accelerated updates', () => {
+    const graph = new StageGraph(tinyMeta([{ parent: -1, color, birth: 9, rate: [100, 11] }]));
+    expect(graph.color(0, 8)[3]).toBeLessThan(0);
+    expect(graph.color(0, 9)[3]).toBe(1);
+    expect(graph.localFrame(0, 9)).toBe(0);
+    expect(graph.localFrame(0, 12)).toBe(201);
+    expect(graph.stageFrame(0, 201)).toBe(12);
+    expect(graph.stageFrame(0, 0)).toBe(9);
+  });
+
+  it('removes stopped pictures on the command frame and restores them on seek', () => {
+    const graph = new StageGraph(tinyMeta([{ parent: -1, color, stop: 831 }]));
+    graph.evaluate(831);
+    expect(graph.data[graph.slotBase * 4 + 3]).toBeLessThan(0);
+    graph.evaluate(830);
+    expect(graph.data[graph.slotBase * 4 + 3]).toBe(1);
+  });
+
+  it('clears the basis after placement and only the selected translation axis', () => {
+    const graph = new StageGraph(tinyMeta([
+      { parent: -1, color, ops: [{ s: -1, k: 0, p: 2, v: [2, 3, 4] }] },
+      { parent: 0, color, reset: 1, ops: [{ s: -1, k: 0, p: 0, v: [1, 2, 3] }] },
+      { parent: 1, color, reset: 4 },
+    ]));
+    graph.evaluate(1);
+    expect([...graph.world.slice(12, 24)]).toEqual([1, 0, 0, 2, 0, 1, 0, 6, 0, 0, 1, 12]);
+    expect(graph.world[31]).toBe(0);
+    expect(graph.world[35]).toBe(12);
+  });
+
+  it('continues all same-update commands beyond the baked prefix, holding the prior colour', () => {
+    const meta = tinyMeta([{ parent: -1, color, states: [0, 0], colors: [0, 1].map(s => ({
+      s, mask: 1, hold: true, keys: [1, 1, 1, 1, 2, 0, s, 1, 1, 1, 4, 0],
+    })) }], { timers: { through: 36000, lo: 0, hi: 0, machines: {
+      0: { node: -1, start: 36000, state: 0, valid: [0, 1], fallback: -1,
+        actions: [[0, 1, 1, 1, [0]], [0, 1, 1, 1, [1]]] },
+      1: { node: 0, start: 0, state: 0, valid: [0, 1], fallback: -1, actions: [[1, 10, 0, 0, [1]]] },
+    } } });
+    const graph = new StageGraph(meta);
+    expect(graph.color(0, 36005)[0]).toBe(0.5);
+    expect(graph.color(0, 36012)[0]).toBe(1);
+    expect(graph.color(0, 36001)[0]).toBe(0);
+    expect(graph.color(0, 36016)[0]).toBe(0.5);
+    expect(meta.nodes[0].states).toEqual([0, 0]);
+  });
+
+  it('replays recurring contacts after node traversal and waits for the next tick', () => {
+    const graph = new StageGraph(tinyMeta([{ parent: -1, color, states: [0, 0], colors: [
+      { s: 1, mask: 1, keys: [0, 0, 0, 0, 0, 0] },
+    ] }], { timers: { through: 36000, lo: 0, hi: 0, machines: {
+      0: { node: 0, start: 0, state: 0, valid: [0, 1], fallback: -1, actions: [[1, 1, 0, 0, [0]]] },
+    }, contacts: [[36001, 10, 0, 0, 1, 1, [0]]] } }));
+    expect(graph.color(0, 36001)[0]).toBe(1);
+    expect(graph.color(0, 36002)[0]).toBe(0);
+    expect(graph.color(0, 36004)[0]).toBe(1);
+    expect(graph.color(0, 36012)[0]).toBe(0);
+  });
 });

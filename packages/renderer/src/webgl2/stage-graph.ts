@@ -1,4 +1,4 @@
-import type { StageSceneMetadata, StageTrackPlay, StageTransformOp } from '../types.js';
+import type { StageSceneMetadata, StageColorTrack, StageTrackPlay, StageTransformOp } from '../types.js';
 
 /**
  * Texels of one pose (rows of a 3x4 matrix) and of one slot: colour; texture offsets; highlight; rim, overlay, scale;
@@ -146,6 +146,130 @@ class PatternRandom {
   }
 }
 
+// One isolated colour stream per track. The machine shares its RNG with
+// other effects. Replay from the saved seed when seeking backwards.
+class ColorRolls {
+  private readonly random = new PatternRandom();
+  private readonly lo: number;
+  private readonly hi: number;
+  private cycle = -1;
+  readonly keys: number[];
+  readonly last = new Float64Array(4);
+
+  constructor(private readonly track: StageColorTrack, seed: PatternRandom, private readonly initial: number[]) {
+    this.keys = track.keys.slice();
+    this.lo = this.random.lo = seed.lo;
+    this.hi = this.random.hi = seed.hi;
+    this.sample(0);
+    seed.lo = this.random.lo;
+    seed.hi = this.random.hi;
+  }
+
+  sample(cycle: number): number[] {
+    if (cycle < this.cycle) {
+      this.cycle = -1;
+      this.random.lo = this.lo;
+      this.random.hi = this.hi;
+    }
+    while (this.cycle < cycle) {
+      this.cycle++;
+      const { keys, roll } = this.track;
+      for (let c = 0; c < 4; c++) {
+        this.last[c] = this.cycle ? this.keys[keys.length - 6 + c] : this.initial[c];
+      }
+      for (let j = 0; j < roll!.length; j++) {
+        const end = roll![j];
+        if (!end) continue;
+        for (let i = 0; i < 4; i++) {
+          const c = i < 3 ? 2 - i : 3; // 0x148ed3c: B, G, R, A
+          const k = 6 * j + c;
+          if (!end.length) {
+            this.keys[k] = j ? this.keys[k - 6] : this.last[c];
+            continue;
+          }
+          const a = Math.round(keys[k] * 255), b = end[c];
+          this.keys[k] = (a === b ? a : Math.min(a, b) + this.random.next(Math.abs(a - b) + 1)) / 255;
+        }
+      }
+    }
+    return this.keys;
+  }
+}
+
+type Timers = NonNullable<StageSceneMetadata['timers']>;
+
+// Keep the pack immutable. Append events once, in frame and AFNC traversal
+// order, so seeking back and drawing the same pack twice remain deterministic.
+class TimerTail {
+  readonly histories: (number[] | undefined)[] = [];
+  private readonly random = new PatternRandom();
+  private readonly ids: number[];
+  private readonly machines: Timers['machines'] = {};
+  private readonly contacts: NonNullable<Timers['contacts']> = [];
+  private through: number;
+
+  constructor(meta: StageSceneMetadata, timers: Timers) {
+    this.through = timers.through;
+    this.random.lo = timers.lo;
+    this.random.hi = timers.hi;
+    this.ids = Object.keys(timers.machines).map(Number);
+    for (const id of this.ids) {
+      const m = this.machines[id] = { ...timers.machines[id] };
+      if (m.node >= 0) this.histories[m.node] = meta.nodes[m.node].states?.slice();
+    }
+    for (const c of timers.contacts ?? []) this.contacts.push([...c]);
+  }
+
+  private dispatch(frame: number, source: number, low: number, high: number, targets: number[]): void {
+    const state = low < 0 || low === high ? high : low + this.random.next(high - low + 1);
+    for (const id of targets) {
+      const m = this.machines[id];
+      if (!m) continue;
+      const next = m.valid.includes(state) ? state : m.fallback;
+      if (next < 0 || !m.valid.includes(next)) continue;
+      m.start = frame + Number(id <= source);
+      m.state = next;
+      const h = this.histories[m.node];
+      if (!h) continue;
+      if (h[h.length - 2] === m.start) h.length -= 2;
+      h.push(m.start, next);
+    }
+  }
+
+  advance(t: number): void {
+    if (!Number.isFinite(t)) return;
+    const end = Math.floor(t);
+    while (this.through < end) {
+      let frame = Infinity;
+      for (const id of this.ids) {
+        const m = this.machines[id];
+        for (const [state, delay] of m.actions) {
+          const due = m.start + delay;
+          if (state === m.state && due > this.through && due < frame) frame = due;
+        }
+      }
+      for (const c of this.contacts) frame = Math.min(frame, c[0]);
+      if (frame > end) {
+        this.through = end;
+        return;
+      }
+      for (const id of this.ids) {
+        const { state, start, actions } = this.machines[id];
+        for (const [s, delay, low, high, targets] of actions) {
+          if (s === state && start + delay === frame) this.dispatch(frame, id, low, high, targets);
+        }
+      }
+      for (const c of this.contacts) {
+        if (c[0] !== frame) continue;
+        c[0] += c[1];
+        const m = this.machines[c[2]];
+        if (m.state === c[3] && m.start <= frame) this.dispatch(frame, Infinity, c[4], c[5], c[6]);
+      }
+      this.through = frame;
+    }
+  }
+}
+
 type UvTrack = NonNullable<StageSceneMetadata['slots'][number]['uv']>[number];
 
 class TexturePattern {
@@ -219,8 +343,13 @@ export class StageGraph {
   private readonly vec = new Float64Array(3);
   private readonly rgba = new Float64Array(4);
   private readonly trs = new Float64Array(10);
+  private readonly rolls = new Map<StageColorTrack, ColorRolls>();
+  private entry = 0;
+  private tail?: TimerTail;
+  private previous = -1;
   private state = -1;
   private stateTime = 0;
+  private elapsed = 0;
 
   constructor(meta: StageSceneMetadata) {
     this.meta = meta;
@@ -232,6 +361,13 @@ export class StageGraph {
       if (!slot.patternTextures || !slot.uv) continue;
       for (const track of slot.uv) {
         if (track.pattern) this.patterns.set(track, new TexturePattern(track, slot.patternTextures.length, random));
+      }
+    }
+    const colorSeed = new PatternRandom();
+    colorSeed.lo = colorSeed.hi = 0;
+    for (const node of meta.nodes) {
+      if (node.colors) for (const track of node.colors) {
+        if (track.roll) this.rolls.set(track, new ColorRolls(track, colorSeed, node.color));
       }
     }
     this.world = new Float64Array(meta.nodes.length * 12);
@@ -286,7 +422,7 @@ export class StageGraph {
       for (let k = 0; k < node.ops.length; k++) {
         const op = node.ops[k];
         if (op.s >= 0 && op.s !== this.state) continue;
-        this.applyOp(op, op.s < 0 ? t : this.stateTime);
+        this.applyOp(op, op.s < 0 ? this.elapsed : this.stateTime);
         multiply(local, 0, local, 0, this.op, 0);
       }
     }
@@ -324,6 +460,16 @@ export class StageGraph {
     else w.set(local, o);
     if (!node.locator && node.follow !== undefined && !node.turns) {
       for (let k = 3; k < 12; k += 4) w[o + k] += w[node.follow * 12 + k];
+    }
+    const reset = node.reset;
+    if (reset) {
+      if (reset & 1) {
+        w[o] = w[o + 5] = w[o + 10] = 1;
+        w[o + 1] = w[o + 2] = w[o + 4] = w[o + 6] = w[o + 8] = w[o + 9] = 0;
+      }
+      if (reset & 2) w[o + 3] = 0;
+      if (reset & 4) w[o + 7] = 0;
+      if (reset & 8) w[o + 11] = 0;
     }
     // Children can themselves carry an animated model. Evaluate parent
     // joints in tree order, also when sampling a particle's birth frame.
@@ -431,7 +577,7 @@ export class StageGraph {
         for (let k = 0; k < slot.uv.length; k++) {
           const track = slot.uv[k];
           if (track.s >= 0 && track.s !== this.state) continue;
-          const now = track.s < 0 ? t : this.stateTime;
+          const now = track.s < 0 ? this.elapsed : this.stateTime;
           const v = track.v;
           if (track.k === 0) {
             // Columns, rows, frames per cell, first and last cell.
@@ -473,7 +619,7 @@ export class StageGraph {
       if (slot.clip) {
         const play = this.activePlay(slot.clip.plays);
         if (play) {
-          const at = stageClipFrame(play, slot.clip.length, play.s < 0 ? t : this.stateTime);
+          const at = stageClipFrame(play, slot.clip.length, play.s < 0 ? this.elapsed : this.stateTime);
           const [first, second] = slot.clip.layers;
           if (first) {
             if (first[0]) u0 += sampleStageCurve(first[0], at);
@@ -511,10 +657,33 @@ export class StageGraph {
     return c;
   }
 
+  localFrame(index: number, frame: number): number {
+    const { rate, birth = 0 } = this.meta.nodes[index];
+    const age = Math.max(0, frame - birth);
+    if (!rate) return age;
+    const fast = rate[1] === null ? age : Math.min(age, Math.max(0, rate[1] - birth));
+    return age + (rate[0] - 1) * fast;
+  }
+
+  /** Convert a particle's birth time back to the frame used by the whole transform chain. */
+  stageFrame(index: number, local: number): number {
+    const { rate, birth = 0 } = this.meta.nodes[index];
+    if (!rate) return birth + local;
+    const fast = rate[1] === null ? Infinity : Math.max(0, rate[1] - birth);
+    return birth + (local <= fast * rate[0] ? local / rate[0] : local - fast * (rate[0] - 1));
+  }
+
   private enter(node: number, t: number): void {
-    const states = this.meta.nodes[node].states;
+    const timers = this.meta.timers;
+    if (timers && t > timers.through) {
+      this.tail ??= new TimerTail(this.meta, timers);
+      this.tail.advance(t);
+    }
+    const states = this.tail?.histories[node] ?? this.meta.nodes[node].states;
+    this.previous = -1;
+    this.entry = 0;
     this.state = -1;
-    this.stateTime = t;
+    this.stateTime = this.elapsed = this.localFrame(node, t);
     if (!states) return;
     let lo = 0;
     let hi = states.length / 2;
@@ -523,8 +692,10 @@ export class StageGraph {
       if (states[mid * 2] <= t) lo = mid;
       else hi = mid;
     }
+    this.entry = lo;
+    if (lo > 0) this.previous = states[lo * 2 - 1];
     this.state = states[lo * 2 + 1];
-    this.stateTime = t - states[lo * 2];
+    this.stateTime = this.elapsed - this.localFrame(node, states[lo * 2]);
   }
 
   private activePlay(plays: readonly StageTrackPlay[]): StageTrackPlay | null {
@@ -537,13 +708,27 @@ export class StageGraph {
     const out = this.rgba;
     for (let c = 0; c < 4; c++) out[c] = node.color[c];
     this.enter(index, t);
+    if ((node.birth !== undefined && t < node.birth) || (node.stop !== undefined && t >= node.stop)) {
+      out[3] = -1; // skip emitters and pictures, clip model vertices including depth passes
+      return;
+    }
     if (!node.colors) return;
     for (let i = 0; i < node.colors.length; i++) {
       const track = node.colors[i];
       if (track.s >= 0 && track.s !== this.state) continue;
-      const keys = track.keys;
+      let keys = track.keys;
       const last = keys.length - 6;
-      let now = track.s < 0 ? t : this.stateTime;
+      let now = track.s < 0 ? this.elapsed : this.stateTime;
+      if (track.hold) {
+        for (const prior of node.colors) {
+          if (prior.s !== this.previous) continue;
+          for (let c = 0; c < 4; c++) if ((track.mask >> c) & 1) out[c] = prior.keys[6 + c];
+        }
+        const fade = keys[10];
+        const mix = now < keys[4] ? 0 : fade > 0 ? Math.min(1, (now - keys[4]) / fade) : 1;
+        for (let c = 0; c < 4; c++) if ((track.mask >> c) & 1) out[c] += (keys[6 + c] - out[c]) * mix;
+        continue;
+      }
       if (track.pulseFrom) {
         // MomMaterial uses a 16-bit angle and truncates each interpolated byte.
         const wave = pulseWave(now, keys[5]);
@@ -558,6 +743,19 @@ export class StageGraph {
       let total = 0;
       for (let k = 4; k < keys.length; k += 6) total += keys[k];
       const wrapped = track.loop === true && total > 0 && now >= total;
+      const rolls = track.roll && this.rolls.get(track);
+      if (rolls) {
+        let cycle = wrapped ? Math.floor(now / total) : 0;
+        if (track.s >= 0 && this.entry) {
+          const states = this.tail?.histories[index] ?? node.states!;
+          for (let j = 0; j < 2 * this.entry; j += 2) {
+            if (states[j + 1] !== track.s) continue;
+            const span = states[j + 2] - states[j];
+            cycle += track.loop && total > 0 ? Math.ceil(span / total) : 1;
+          }
+        }
+        keys = rolls.sample(cycle);
+      }
       if (wrapped) now %= total;
       let key = 0;
       while (key < last && now >= keys[key + 4]) {
@@ -568,7 +766,7 @@ export class StageGraph {
       const share = frames > 0 && now < frames ? now / frames : 1;
       for (let c = 0; c < 4; c++) {
         if (!((track.mask >> c) & 1)) continue;
-        const from = key > 0 ? keys[key - 6 + c] : wrapped ? keys[last + c] : track.init ? track.init[c] : node.color[c];
+        const from = key > 0 ? keys[key - 6 + c] : wrapped ? (rolls ? rolls.last[c] : keys[last + c]) : track.init ? track.init[c] : node.color[c];
         const period = keys[key + 5];
         const target = period > 0 ? keys[key + c] * (0.5 + 0.5 * Math.cos((TAU * t) / period)) : keys[key + c];
         out[c] = from + (target - from) * share;
@@ -647,7 +845,7 @@ export class StageGraph {
     const start = this.rigStart[index];
     this.enter(rig.node, t);
     const play = this.activePlay(rig.plays);
-    const at = play ? stageClipFrame(play, rig.length, play.s < 0 ? t : this.stateTime) : 0;
+    const at = play ? stageClipFrame(play, rig.length, play.s < 0 ? this.elapsed : this.stateTime) : 0;
     const trs = this.trs;
     const m = this.op;
     for (let j = 0; j < rig.joints.length; j++) {

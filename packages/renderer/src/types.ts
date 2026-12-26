@@ -303,6 +303,10 @@ export interface StageColorTrack {
   keys: number[];
   /** Second endpoint of a single mode-5 key. Omitted in older packs. */
   pulseFrom?: number[];
+  /** Mode 6 holds the previous state's destination before the fade. */
+  hold?: boolean;
+  /** Second RGBA byte endpoint per random key, [] holds the previous value, null is fixed. */
+  roll?: (number[] | null)[];
   loop?: boolean;
   init?: number[];
 }
@@ -318,6 +322,14 @@ export interface StageSceneNode {
   turns?: boolean;
   /** [frame, state] pairs in time order. */
   states?: number[];
+  /** Track 750 multiplier and first frame back at normal speed, or null for a constant rate. */
+  rate?: [number, number | null];
+  /** First update on which this instance has been removed. */
+  stop?: number;
+  /** First update of a delayed or repeated generation in stage frames. */
+  birth?: number;
+  /** Track 105 clears basis (bit 0) and selected translation axes (bits 1..3). */
+  reset?: number;
   ops?: StageTransformOp[];
   color: number[];
   colors?: StageColorTrack[];
@@ -427,12 +439,24 @@ export interface StageSceneMetadata {
   }>;
   /** Parents come before their children. */
   nodes: StageSceneNode[];
+  /** Optional continuation of AFNC timers, indexed in the original traversal order. */
+  timers?: {
+    through: number;
+    lo: number;
+    hi: number;
+    machines: Record<number, {
+      node: number; start: number; state: number; valid: number[]; fallback: number;
+      actions: [state: number, delay: number, low: number, high: number, targets: number[]][];
+    }>;
+    contacts?: [next: number, period: number, index: number, state: number, low: number, high: number, targets: number[]][];
+  };
   poses: StageScenePose[];
   rigs: StageSceneRig[];
   slots: StageSceneSlot[];
   sprites: StageSceneSprite[];
   buckets: StageSceneBucket[];
-  camera: { eye: number; target: number; fov: number; near?: number; far?: number };
+  /** With no camera node the scene keeps the last background view, including its clip planes. */
+  camera: { eye: number; target: number; fov: number; near?: number; far?: number; inherit?: boolean };
   ambient: number | null;
   /** Parallel lights; `speculars` holds the highlight colour of each. */
   lights: number[];

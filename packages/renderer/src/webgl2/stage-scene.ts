@@ -1,4 +1,5 @@
 import type { AssetImageSource, StageSceneAsset, StageSceneMetadata, StageSceneSprite } from '../types.js';
+import { SKILL_GROUP } from '../hud/flow.js';
 import { offsetHalfPixel } from '../math.js';
 import { createShaderProgram, EFFECT_FRAGMENT } from './shaders.js';
 import { SPRITE_BATCH, StageEmitterBatch } from './stage-emitter-batch.js';
@@ -9,8 +10,6 @@ const SMALL_SIZE = 256;
 const LARGE_SIZE = 1024;
 const SAMPLING_LAYERS = 128 + 24; // 7-bit small index, at most 24 large layers
 const VERTEX_STRIDE = 52;
-const NEAR = 0.5;
-const FAR = 40000;
 const NO_POINTS: NonNullable<StageSceneMetadata['points']> = [];
 
 /**
@@ -96,7 +95,8 @@ void main() {
   if ((flags & 6) == 4) offset.zw = maps.xy;
   vNormalUv = aUv.xy + maps.zw;
   vUv = aUv + offset;
-  vColor = color * fetchData(slot);
+  vec4 tint = fetchData(slot);
+  vColor = color * tint;
   vNormal = normal;
   vWorld = world;
   vSpecular = fetchData(slot + 2);
@@ -119,6 +119,7 @@ void main() {
 #ifndef CASTER
   if (surface.y > 0.5) gl_Position.z = -gl_Position.w;
 #endif
+  if (tint.a < 0.0) gl_Position = vec4(2.0, 0.0, 0.0, 1.0);
 }
 `;
 
@@ -789,7 +790,13 @@ export class StageSceneRenderer {
   private readonly pointSpec = new Float32Array(2 * 3);
   private readonly fogColor = new Float32Array(3);
   private readonly fogParams = new Float32Array(4);
-  private readonly camPos = new Float32Array(3);
+  // BgScene owns one BasicCamera (0xae5437, 0x70245a). Property
+  // defaults at 0x654627..0x654ab9 survive until a camera writes them.
+  private readonly camPos = new Float32Array([0, 0, 30]);
+  private readonly camTarget = new Float64Array(3);
+  private camFov = 45;
+  private camNear = 1;
+  private camFar = 30000;
   private readonly picture = new Float32Array(16);
   private readonly layers = new Int32Array(SPRITE_BATCH);
   private readonly corners = new Float32Array(16 * SPRITE_BATCH);
@@ -1020,11 +1027,21 @@ export class StageSceneRenderer {
   private computeCamera(meta: StageSceneMetadata, world: Float64Array, aspect: number): void {
     const e = meta.camera.eye * 12;
     const t = meta.camera.target * 12;
-    const ex = world[e + 3], ey = world[e + 7], ez = world[e + 11];
-    this.camPos[0] = ex;
-    this.camPos[1] = ey;
-    this.camPos[2] = ez;
-    let fx = world[t + 3] - ex, fy = world[t + 7] - ey, fz = world[t + 11] - ez;
+    const camera = meta.camera;
+    if (!camera.inherit) {
+      this.camFov = camera.fov;
+      // 0x1475e39: negative planes leave the current value alone.
+      if (camera.near !== undefined && camera.near >= 0) this.camNear = camera.near;
+      if (camera.far !== undefined && camera.far >= 0) this.camFar = camera.far;
+      for (let i = 0; i < 3; i++) {
+        this.camPos[i] = world[e + 3 + i * 4];
+        this.camTarget[i] = world[t + 3 + i * 4];
+      }
+    }
+    const ex = camera.inherit ? this.camPos[0] : world[e + 3];
+    const ey = camera.inherit ? this.camPos[1] : world[e + 7];
+    const ez = camera.inherit ? this.camPos[2] : world[e + 11];
+    let fx = this.camTarget[0] - ex, fy = this.camTarget[1] - ey, fz = this.camTarget[2] - ez;
     const fl = Math.hypot(fx, fy, fz) || 1;
     fx /= fl; fy /= fl; fz /= fl;
     // right = forward x (0, 1, 0)
@@ -1043,13 +1060,13 @@ export class StageSceneRenderer {
 
     // 0x1475e13..33 truncates the camera FOV to a 16-bit turn.
     // 0x128b00a..29 converts that angle back to degrees for SGL.
-    const angle = Math.trunc(Math.fround(Math.fround(meta.camera.fov) * Math.fround(65536 / 360)));
+    const angle = Math.trunc(Math.fround(Math.fround(this.camFov) * Math.fround(65536 / 360)));
     const f = 1 / Math.tan((angle * Math.PI) / 65536);
     const p = this.proj;
     p.fill(0);
     p[0] = f / aspect;
     p[5] = f;
-    const { near = NEAR, far = FAR } = meta.camera;
+    const near = this.camNear, far = this.camFar;
     p[10] = (far + near) / (near - far);
     p[11] = -1;
     p[14] = (2 * far * near) / (near - far);
@@ -1272,13 +1289,17 @@ export class StageSceneRenderer {
    * Draws the unfiltered stage into its own framebuffer, which stays bound, and returns the number of
    * draw calls (0 without a scene). Follow with `applyFilter` once everything of the stage is drawn.
    */
-  draw(curMs: number, aspect: number, pixels?: Pixels): number {
+  draw(curMs: number, aspect: number, pixels?: Pixels, openingSkill = false): number {
     const scene = this.scene;
     const graph = this.graph;
     if (!scene || !graph || this.uploaded !== scene) return 0;
     const meta = scene.meta;
     const gl = this.gl;
-    const frame = curMs * 0.06 + STAGE_LEAD_FRAMES;
+    // GameSetup starts the HUD and its 333 ms minimum wait together
+    // (0xdd135e, 0xdd13eb, 0xdd3b45). Count only the extra wait in
+    // the SDK's 60 Hz intro model. The estimated base lead includes setup.
+    const extra = openingSkill ? Math.max(0, SKILL_GROUP - Math.ceil(333 * 0.06)) : 0;
+    const frame = curMs * 0.06 + STAGE_LEAD_FRAMES + extra;
     this.frame = frame;
     graph.evaluate(frame);
     this.computeCamera(meta, graph.world, aspect);

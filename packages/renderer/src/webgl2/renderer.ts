@@ -1516,7 +1516,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
-    const liveStageCalls = pack ? this.stageSceneRenderer.draw(state.curMs, this.viewport.aspect, this.viewport) : 0;
+    const liveStageCalls = pack
+      ? this.stageSceneRenderer.draw(state.curMs, this.viewport.aspect, this.viewport, !!state.snapshot.startSkillCount)
+      : 0;
     if (liveStageCalls > 0) {
       drawCalls += liveStageCalls;
     } else {
