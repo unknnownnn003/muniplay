@@ -324,13 +324,23 @@ export class ScoreTracker {
     this.late = 0;
     // db663d: only scene 1 contributes points on entry, even though all types 0..3 enqueue.
     if (skill) {
-      let bonus = 0;
+      let hundredths = 0;
       for (let i = 0; i < skill.rules.length; i++) {
         const rule = skill.rules[i];
-        if (rule.scene === 1 && this.evaluatePreconditions(rule)) bonus += rule.valueAdd;
+        if (rule.scene === 1 && this.evaluatePreconditions(rule)) hundredths += rule.valueAddRaw;
       }
-      this.gaugePoints = this.maxSkillGaugePoints = Math.max(0, Math.min(this.maxGaugePoints, bonus));
+      if (hundredths) this.applySkillGroup(hundredths);
     }
+  }
+
+  // d02a64 / d03665 sum signed hundredths. 7f1660 converts once, then
+  // bb8390 applies the same zero crossing and cap as ordinary judgements.
+  private applySkillGroup(hundredths: number): void {
+    let out = this.gaugePoints + (hundredths | 0) * 0.01;
+    if (this.gaugePoints === 0 && out > 0) out += GAUGE_ZERO_EPSILON;
+    this.gaugePoints = Math.max(0, Math.min(this.maxGaugePoints, out));
+    this.skillZeroFlag = this.gaugePoints === 0;
+    if (this.gaugePoints > this.maxSkillGaugePoints) this.maxSkillGaugePoints = this.gaugePoints;
   }
 
   private recomputeCachedScores(): void {
@@ -477,10 +487,10 @@ export class ScoreTracker {
     return false;
   }
 
-  private deathPenaltyTriggered(dp: SkillDeathPenaltyRule, outGauge: number): boolean {
-    if (dp.count > 0 && dp.resultId >= 0 && dp.resultId <= 4) {
-      if (this.countAtMost(dp.resultId) >= dp.count) return true;
-    }
+  private deathPenaltyTriggered(dp: SkillDeathPenaltyRule, eligible: boolean, outGauge: number): boolean {
+    if (eligible && this.countAtMost(dp.resultId) >= dp.count) return true;
+    // bb5c92..bb5cb5 also tests exhaustion independently of the grade gate.
+    if (dp.enableSkillCounterZero && this.remaining === 0) return true;
     if (dp.enableGaugeNum) {
       const thr = gaugeThresholdPoints(dp.gaugeNum);
       // Wrapper box count is floor(gaugeNum/100); 0 boxes compares against <= 0.
@@ -645,12 +655,14 @@ export class ScoreTracker {
       const penalties = skill.deathPenalties;
       for (let i = 0; i < penalties.length; i++) {
         const penalty = penalties[i];
-        // bb5c64 -> bb7d10 decrements the use limit on grades at or below the threshold.
-        if (this.remaining && penalty.resultId >= grade && penalty.resultId <= 4) this.remaining--;
-        if (this.deathPenaltyTriggered(penalty, out)) {
+        const eligible = grade <= penalty.resultId && penalty.resultId <= 4;
+        if (eligible && this.remaining) this.remaining--; // bb5c64..bb5c87
+        const failed = this.deathPenaltyTriggered(penalty, eligible, out);
+        if (eligible || failed) this.actions++; // bb5c6f, bb55eb
+        if (failed) {
           out = 0;
           this.skillFailed = true;
-          break;
+          // bb55f4 continues through the remaining penalty records on this judgement.
         }
       }
     }
@@ -679,24 +691,23 @@ export class ScoreTracker {
     const skill = this.skill;
     if (!skill || this.skillFailed) return;
     const rules = skill.rules;
-    let bonus = 0;
+    let hundredths = 0;
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i];
       if (rule.scene !== 2 && !rule.endOfSong) continue;
       if (!this.evaluatePreconditions(rule)) continue;
-      // db755a..db76ac: enqueue nonzero hundredths only. A single animation sums all entries.
-      const value = rule.scene === 2 ? Math.trunc(this.deferred[i] * 100) : rule.valueAddRaw;
+      // db755a..db762c: an award adds the flat value to the accumulated hundredths.
+      // Scene 3 always includes it once. Award 2 needs a multiplayer chain (bbaf70).
+      const award = rule.award;
+      const earned = this.totalCount > 0 && this.mis === 0 &&
+        (award === 1 || (this.atk === 0 && (award === 3 || (award === 4 && this.jus === 0))));
+      let value = Math.trunc(this.deferred[i] * 100);
+      if (rule.endOfSong || earned) value += Math.trunc(rule.valueAddRaw);
       if (!value) continue;
       this.afterCount++;
-      bonus += value / 100;
+      hundredths += value;
     }
-    if (bonus !== 0) {
-      let out = this.gaugePoints + bonus;
-      if (out < 0) out = 0;
-      else if (out > this.maxGaugePoints) out = this.maxGaugePoints;
-      this.gaugePoints = out;
-      if (out > this.maxSkillGaugePoints) this.maxSkillGaugePoints = out;
-    }
+    if (this.afterCount) this.applySkillGroup(hundredths);
   }
 
   /** Applies end-of-song bonuses when the chart ends (no-op when already applied). */

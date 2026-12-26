@@ -50,7 +50,9 @@ This document records the primary-source mechanics implemented in `@muniplay/cor
 
 ## 3. `.c2s` Forward Chaining & `ProgJudge` Tick Rules
 
-Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timestamp parity; `7,064/7,065` exact footer judge parity + 1 proven pre-export editor footer artifact on `2477_01.c2s` where runtime `T_JUDGE_ALL = 1201`):
+Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timestamp parity; `7,064/7,065` exact footer judge parity, with one discrepancy on `2477_01.c2s`):
+
+The runtime reads the footer into +0x174 (0x11fbb05–0x11fbb24), then clears and recomputes the statistics (0x11fbbc4, 0x11f5d1d–0x11f5d4c). In `2477_01.c2s` all 308 slide records survive. The forward scan (0x11fcd59–0x11fcdbc, 0x11fd681) appends 236 continuations, leaving 72 slide heads. Each head increments +0x210 exactly once (0x11f6019). Runtime TAP is 182 + 158 + 40 + 72 = 452 and ALL is 1201. The footer reports 76 slides, TAP 456 and ALL 1205. The original editor boundaries are unknown.
 
 1. **Forward-Scan Chaining**: Slide, Air-Hold, Air-Slide, and Air-Crush segment continuations and 1-to-1 `AIR` parent attachments scan `notes[0..N-1]` **forwards** (first matching note wins).
 2. **Parent Compatibility**: `HXD` shares `noteType = 1` with `HLD` (accepting `HLD`-parented Air notes); `MNE` (`noteType = 11`) is a valid ground parent for `AIR`/`AHD`/`ASD`.
@@ -103,10 +105,10 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
 
 ### Solo skill and interruption state
 
-- Every supported substance of type 0 through 3 contributes a start entry (0xdb64e0–0xdb6780). Only eligible scene 1 assists contribute start points. Scene 2 accumulates per rule (0xbb642f, 0xbb4eff). End entries require eligible scene 2 or 3 and a nonzero amount (0xdb74ef–0xdb76ac). The HUD requests one window per group, waits 500 ms before the request, sums the entries after the 800 ms timer, and waits 500 ms after character completion (0xd028cc–0xd02afa, 0xd034ec–0xd036d5).
-- Countdown skills use Skill.xml counterType 2 and useNum. Eligible penalties decrement the counter (0xbb5c64, 0xbb7d86). The live icon refreshes on counter or activation changes (0xd07c91–0xd07cf5). The default SKILL append mode requests the danger sound on a counter change (0xd0b577–0xd0b61f). OFF remains available.
+- Every supported substance of type 0 through 3 contributes a start entry (0xdb64e0–0xdb6780). Only eligible scene 1 assists contribute start points. Scene 2 accumulates per rule (0xbb642f, 0xbb4eff). End entries require eligible scene 2 or 3 and a nonzero amount (0xdb74ef–0xdb76ac). Scene 2 can also add a flat award to the accumulated amount for FC (1), AJ (3) or all grades at least Justice Critical (4). Scene 3 adds its flat value once regardless of the award check (0xdb7562–0xdb762c). Both groups sum integer hundredths, convert once and apply a single 0.0001 epsilon when recovering from zero (0xd02a64, 0xd03665, 0x7f1660, 0xbb8390, 0xbb9548). The HUD requests one window per group, waits 500 ms before the request, sums the entries after the 800 ms timer, and waits 500 ms after character completion (0xd028cc–0xd02afa, 0xd034ec–0xd036d5).
+- Countdown skills use Skill.xml counterType 2 and useNum. A qualifying grade checks the inclusive count limit and consumes one use. With enableSkillCounterZero the depleted counter independently triggers death (0xbb5c64–0xbb5cb5, 0xbb7d86). Each activated penalty increments the action count, including nonfatal decrements. The loop finishes the current judgement before the skip check (0xbb55eb–0xbb55fb, 0xbb566c). The live icon refreshes on counter or activation changes (0xd07c91–0xd07cf5). The default SKILL append mode requests the danger sound on a counter change (0xd0b577–0xd0b61f). OFF remains available.
 - A solo failure stops both music slots at PlayFinish (0xdd29fd). The skip path selects SoundCue0 record 0x1d2 and layer 4. The death path selects skill sound 3 and layer 12 (0xd06834–0xd06913). The ordinary timer is 3000 ms (0xd0341d). HUD state 5 requests the active exit clip and the gauge result (0xe11554, 0xd02500–0xd02685).
-- SDK timing assumptions at 60 Hz place the 200-frame character clip between the two waits before READY or after the gauge decision. The engine exposes the final gauge immediately for replay consumers. The HUD defers the displayed bonus until the group timer expires. The player uses the later of the music tail and the completed group for its result phase. It requests success there for a cleared song (record selection at 0xceb880). Solo interruption instead advances on a paused-music presentation clock for 180 + 20 frames. Practice loops keep their own clock.
+- SDK timing assumptions at 60 Hz place the 200-frame character clip between the two waits before READY or after the gauge decision. The engine exposes the final gauge immediately for replay consumers. The HUD defers the displayed bonus until the group timer expires. The player uses the later of the music tail and the completed group for its result phase. The solo result selects SoundCue0 0x67 on clear and 0xa1 on failure (0xceb880–0xceb8ae). Solo interruption instead advances on a paused-music presentation clock for 180 + 20 frames. Practice loops keep their own clock.
 
 ## 5. Complete Play Options Reference
 
@@ -279,7 +281,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - `chu_count_combo.afb`, nodes 201–205, track 1003, has keys at 0, 6 and 12. At frame 6 the parent translates by -2 along Z and scales X/Z by 1.10/1.15. Its child has Z offset -11.5, so the digit centre moves from -136.5 to -140.225. Node 100 selects digit count, capped at five (0xd6a74a).
 - In ordinary single-player modes 2–10 the regular COMBO and a Mini readout coexist (0xd670db–0xd67130). SCORE uses score, SCORE MINUS uses the ceiling, and BORDER shows ceiling minus target, hidden below zero (0xdda8ee–0xddaa00 and 0xd659d7–0xd65b89). The Mini labels and digits come from `chu_count_score_s.afb` and `chu_count_border_s.afb`.
 - `L_Playing_gauge/A_gauge_up` uses 0–1000 as progress. When points rise within a box the display advances by 20 plus 1% of the remaining difference per ordinary update, capped at the target (0xd07559). A loss within a box takes effect immediately. On stock gain/loss the main bar is held full using the success-in/hide clip lengths (last keys 25/15). `A_success_disp` and `A_success_hide` switch the base texture on keys 11 and 8.
-- After the award animation state the normal end path waits 2000 ms, then chooses `A_game_success` or `A_game_failed` on the gauge (0xd03393–0xd0348d). The forced-end branch at 0xd033d1 requests failure separately. The ordinary FAILED cast fades in by key 15 and reaches y=70 at key 10. The shutter in `L_playing_TrackSkip` is separate from both the grade banner and skill death.
+- After the award animation state the normal end path waits 2000 ms, then chooses `A_game_success` or `A_game_failed` on the gauge (0xd03393–0xd0348d). The decision precedes the grouped bonus (0xd03687). The result transition checks the updated gauge again for `A_result_success` or `A_result_failed` (0xd02525–0xd02563). The forced-end branch at 0xd033d1 requests failure separately. The ordinary FAILED cast fades in by key 15 and reaches y=70 at key 10. The shutter in `L_playing_TrackSkip` is separate from both the grade banner and skill death.
 
 **Measured (four official recordings, 30 fps, so about 2 frames of uncertainty)**
 - `A_in` starts 225 frames (3.75 s) and `A_out` 127 frames (2.12 s) before chart time 0. The field stays at chart time 0 until the song starts.
@@ -305,7 +307,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
   - The bundled voice manifest lists 64 packs with lines 0001, 0002 and 0036. Their files have MP3 payloads.
   - Per-song BGM is optional at `charts/<musicId>/bgm.audio.json`.
 - Fetch `*.audio.json` and `scene.mesh.json` as binary data. Inspect the header before renaming audio. The extension does not identify the codec.
-- Studio uses the native skill window when available. The fallback opening uses a skill or transition sound. The selected system voice supplies the achievement lines. Its preview is separate.
+- During negative chart time the native READY and optional skill animations own the opening. The fallback opening uses a skill or transition sound. The selected system voice supplies the achievement lines. Its preview is separate.
 
 ### 6.8 Sound Effects
 

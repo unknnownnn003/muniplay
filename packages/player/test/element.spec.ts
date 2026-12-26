@@ -680,12 +680,17 @@ it('holds the chart through the skip, resumes the shutter silently and cancels o
     const t = performance.now();
     audio.getClock().startWallClock(2300, t);
     tick!(t);
+    tick!(t + 2999);
+    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(1);
+    tick!(t + 3001);
+    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(2);
     tick!(t + 3333);
     expect(ended).not.toHaveBeenCalled();
     tick!(t + 3334);
     expect(ended).toHaveBeenCalledOnce();
     expect(ended.mock.calls[0][0].snapshot.lamp).toBe('NONE');
     expect(cue.mock.calls.filter(([name]) => name === 'trackSkip')).toHaveLength(2);
+    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(2);
     expect(cue.mock.calls.some(([name]) => name === 'resultSuccess' || name === 'skillPenalty')).toBe(false);
   } finally {
     player.destroy();
@@ -735,6 +740,32 @@ it('starts skill groups once per phase and plays success on the result transitio
     expect(player.getState()).toBe('playing');
     at(654.1);
     expect(player.getState()).toBe('ended');
+  } finally {
+    player.destroy();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('requests the failure cue once on an ordinary uncleared result', async () => {
+  let tick: FrameRequestCallback;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { tick = cb; return 1; });
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  const player = createMuniPlayer(document.createElement('div'), {
+    mode: 'play', enableKeyboard: false, enableCanvasPointer: false,
+  });
+  try {
+    await player.load(SAMPLE_C2S);
+    const audio = player.getAudioEngine();
+    const cue = vi.spyOn(audio, 'playCue');
+    await player.play();
+    const t = performance.now();
+    audio.getClock().startWallClock(4500, t);
+    tick!(t);
+    expect(player.getSnapshot()).toMatchObject({ finished: true, cleared: false, skillFailed: false });
+    expect(cue.mock.calls.some(([slot]) => slot === 'resultFailed')).toBe(false);
+    tick!(t + 6000);
+    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(1);
+    expect(cue.mock.calls.some(([slot]) => slot === 'resultSuccess')).toBe(false);
   } finally {
     player.destroy();
     vi.unstubAllGlobals();

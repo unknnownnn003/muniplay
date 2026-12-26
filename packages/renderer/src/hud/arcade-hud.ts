@@ -1,4 +1,4 @@
-import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
+import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, gaugeThresholdPoints, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
 import {
   AWARD_DELAY, READY_FRAMES, gaugeDelay, resultDelay, SKILL_APPLY, SKILL_GROUP, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
 } from './flow.js';
@@ -179,8 +179,6 @@ const SKILL_TAG_X: Record<ArcadeHudFrameTheme, number> = {
   new: 102, // NEW
 };
 
-/** Length of `A_perfect_action` / `A_fullcombo_action` in 60 fps frames. */
-const BANNER_FRAMES = 190;
 /** The recordings start it two to three frames after the last judgement. */
 const BANNER_DELAY_FRAMES = AWARD_DELAY;
 const CLEAR_FLASH_START = [0, 4, 7, 10, 13];
@@ -801,17 +799,19 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   /** Frame of the running ALL JUSTICE / FULL COMBO animation, or -1. */
   private bannerFrame(state: ArcadeHudFrameState): number {
     const { finished, lamp } = state.snapshot;
-    if (!finished || state.snapshot.skillFailed || state.snapshot.trackSkipped || (lamp !== 'AJC' && lamp !== 'AJ' && lamp !== 'FC')) return -1;
+    if (!finished || state.snapshot.skillFailed || (lamp !== 'AJC' && lamp !== 'AJ' && lamp !== 'FC')) return -1;
     const frame = state.curFrame - this.bannerStartFrame - BANNER_DELAY_FRAMES;
-    return frame >= 0 && frame < BANNER_FRAMES ? frame : -1;
+    const clip = lamp === 'FC' ? this.clips?.fullCombo : this.clips?.allJustice;
+    // Only the vector fallback ends at the main group fade (key 190).
+    return frame >= 0 && frame < (clip?.length ?? 190) ? frame : -1;
   }
 
   /** End-state clock, separate from the during-play quota crossing. */
   private gaugeResultFrame(state: ArcadeHudFrameState): number {
-    const { finished, lamp, skillFailed, trackSkipped } = state.snapshot;
+    const { finished, lamp, skillFailed } = state.snapshot;
     if (!finished || this.bannerStartFrame < 0) return -1;
     const age = state.curFrame - this.bannerStartFrame;
-    if (skillFailed || trackSkipped) return age;
+    if (skillFailed) return age;
     const clip = lamp === 'FC' ? this.clips?.fullCombo : this.clips?.allJustice;
     return age - gaugeDelay(state.snapshot, clip?.length);
   }
@@ -1026,7 +1026,12 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       const result = state.curFrame - (snapshot.skillFailed
         ? this.bannerStartFrame + INTERRUPT_OUT_FRAME
         : state.resultAt ?? (this.bannerStartFrame + resultDelay(snapshot)));
-      const success = !snapshot.skillFailed && (result >= 0 ? snapshot.cleared : gauge.isCleared);
+      // d03463 selects the game clip once, before d03687 credits the bonus.
+      // d0252a makes a separate result decision using the updated gauge.
+      const preBonus = result < 0 && snapshot.afterSkillCount && before !== undefined;
+      const success = !snapshot.skillFailed && (preBonus
+        ? Math.trunc(before * 100) >= Math.trunc(gaugeThresholdPoints(spec.norm * 100) * 100)
+        : snapshot.cleared);
       const clip = result >= 0
         ? (success ? this.clips.resultSuccess : this.clips.resultFailed)
         : (success ? this.clips.gameSuccess : this.clips.gameFailed);

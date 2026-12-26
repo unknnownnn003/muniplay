@@ -213,3 +213,58 @@ it('replaces the hand-drawn flash with each result clip at the correct boundary'
   expect(sample(179, false, true)).toEqual([1]);
   expect(sample(180, false, true)).toEqual([3]);
 });
+
+it.each([['FC', 205], ['AJ', 207], ['AJC', 207]] as const)(
+  'waits for the %s clip through its last active frame', (lamp, length) => {
+    const { ctx, draws } = createMockContext();
+    const clips = sheet([]);
+    clips.clips.fullCombo = { length: 205, nodes: [leaf({ x: 1 })] };
+    clips.clips.allJustice = { length: 207, nodes: [leaf({ x: 2 })] };
+    clips.clips.gameSuccess = { length: 70, nodes: [leaf({ x: 3 })] };
+    const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+      assetPack: { hudTextures: { playing_00: {}, clips: IMAGE }, hudLayout: { clips } } as unknown as GameAssetPack,
+    });
+    const sample = (age: number) => {
+      draws.length = 0;
+      hud.render({
+        snapshot: { finishFrame: 100, finished: true, lamp, cleared: true, counts: {} },
+        curFrame: 102 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
+        options: DEFAULT_PLAY_OPTIONS,
+      } as unknown as ArcadeHudFrameState);
+      return draws.filter(d => d.img === IMAGE).map(d => d.matrix[4]);
+    };
+    expect(sample(length - 1)).toEqual([lamp === 'FC' ? 1 : 2]);
+    expect(sample(length)).toEqual([]);
+    expect(sample(length + 119)).toEqual([]);
+    expect(sample(length + 120)).toEqual([3]);
+  },
+);
+
+it('keeps the pre-bonus game decision until result entry, including after a seek', () => {
+  const { ctx, draws } = createMockContext();
+  const clips = sheet([]);
+  ['gameSuccess', 'gameFailed', 'resultSuccess', 'resultFailed'].forEach((key, i) => {
+    clips.clips[key] = { length: 20, nodes: [leaf({ x: i })] };
+  });
+  const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+    assetPack: { hudTextures: { playing_00: {}, clips: IMAGE }, hudLayout: { clips } } as unknown as GameAssetPack,
+  });
+  function sample(age: number, cleared: boolean) {
+    draws.length = 0;
+    hud.render({
+      snapshot: {
+        finishFrame: 100, finished: true, counts: {}, afterSkillCount: 1, cleared,
+        gaugeSpec: { norm: 4, max: 10 }, beforeAfterPoints: cleared ? 59999 : 60000,
+        gaugePoints: cleared ? 60000 : 59999,
+      },
+      curFrame: 100 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
+      options: DEFAULT_PLAY_OPTIONS,
+    } as unknown as ArcadeHudFrameState);
+    return draws.filter(d => d.img === IMAGE).map(d => d.matrix[4]);
+  }
+  expect(sample(379, true)).toEqual([1]);
+  expect(sample(380, true)).toEqual([2]);
+  expect(sample(120, false)).toEqual([0]);
+  expect(sample(379, false)).toEqual([0]);
+  expect(sample(380, false)).toEqual([3]);
+});

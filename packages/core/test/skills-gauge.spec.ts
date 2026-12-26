@@ -407,7 +407,7 @@ it('attributes entry and deferred assist amounts to separate queues', () => {
       { type: 0, gaugeAssist: { valueAddGauge: 32100, timing: { scene: 2, comboNum: 1 } } },
     ],
   } });
-  expect(engine.getSnapshot()).toMatchObject({ startSkillCount: 2, gaugePoints: 1234 });
+  expect(engine.getSnapshot()).toMatchObject({ startSkillCount: 2, gaugePoints: 1234.0001 });
   expect(engine.step(150).snapshot.afterSkillCount).toBe(0);
   const s = engine.step(300).snapshot;
   expect(s.afterSkillCount).toBe(1);

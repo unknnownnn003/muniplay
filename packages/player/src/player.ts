@@ -163,7 +163,7 @@ export interface MuniPlayerEventMap {
 
 type EventHandler<T> = (payload: T) => void;
 
-/** The ALL JUSTICE / FULL COMBO animation lasts 190 frames after the last note. */
+/** SDK music tail. The award and skill timers impose their own lower bound. */
 const END_SEQUENCE_MS = 3300;
 const MAX_RECENT_JUDGES = 24;
 const RECENT_JUDGE_TTL_FRAMES = 32;
@@ -1238,6 +1238,10 @@ export class MuniPlayer {
     if (this.interruptMs >= 0 && this.interruptSnapshot && this.sim) {
       this.interruptMs += Math.max(0, dt);
       this.inputHub.drainEvents();
+      if (!this.resultPlayed && this.interruptMs / MS_PER_FRAME >= resultDelay(this.interruptSnapshot)) {
+        this.resultPlayed = true;
+        this.audio.playCue('resultFailed', this.playOptions);
+      }
       const snap = this.interruptSnapshot;
       this.renderCurrentFrame(snap.curMs, snap);
       if (this.interruptMs / MS_PER_FRAME >= INTERRUPT_END_FRAME) this.endPlayback();
@@ -1293,6 +1297,7 @@ export class MuniPlayer {
       if (snap.skillFailed && !this.audio.getLoopRange()) {
         this.audio.pause(); // dd29fd stops both music slots, leaving the penalty one-shot alone
         if (snap.trackSkipped) this.audio.playCue('trackSkip', this.playOptions);
+        this.resultPlayed = false;
         this.interruptSnapshot = snap;
         this.interruptMs = 0;
         this.inputHub.releaseAll();
@@ -1308,7 +1313,7 @@ export class MuniPlayer {
         if (!this.resultPlayed && curFrame >= this.resultAt) {
           this.resultPlayed = true;
           // The SDK enters its result phase here (ceb880), separately from the award voice.
-          if (snap.cleared) this.audio.playCue('resultSuccess', this.playOptions);
+          this.audio.playCue(snap.cleared ? 'resultSuccess' : 'resultFailed', this.playOptions);
         }
       }
       // Prune expired recent judge popups

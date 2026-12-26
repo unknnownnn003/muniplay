@@ -1110,7 +1110,14 @@ function bootstrapStudio(): void {
     bottomDock.setPlaying(true);
     hideToast();
     const mediaMs = player.getAudioEngine().getMediaMs();
-    if (mediaMs < 120 && !(mediaMs < 0 && player.getHudRenderer()?.hasSkillIntro)) showOpeningSequence();
+    // Negative media time already belongs to the native READY or skill sequence.
+    if (mediaMs < 0) {
+      if (openingTimer !== null) window.clearTimeout(openingTimer);
+      openingTimer = null;
+      openingOverlay.dataset.visible = 'false';
+    } else if (mediaMs < 120) {
+      showOpeningSequence();
+    }
   });
   player.on('pause', () => bottomDock.setPlaying(false));
   player.on('stop', () => {

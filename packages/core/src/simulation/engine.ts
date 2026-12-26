@@ -1455,11 +1455,9 @@ export class SimulationEngine {
     s.trackSkipped = this.trackSkipped;
     const skill = this.scoreTracker.getSkill();
     s.startSkillCount = skill ? skill.rules.length + skill.keeps.length + skill.guards.length + skill.deathPenalties.length : 0;
-    const afterCount = this.scoreTracker.getAfterSkillCount();
-    if (afterCount !== s.afterSkillCount) {
-      s.afterSkillCount = afterCount;
-      s.beforeAfterPoints = afterCount ? this.scoreTracker.getBeforeAfterPoints() : 0;
-    }
+    s.afterSkillCount = this.scoreTracker.getAfterSkillCount();
+    // A replay or reset can reach a different pre-bonus gauge with the same entry count.
+    s.beforeAfterPoints = s.afterSkillCount ? this.scoreTracker.getBeforeAfterPoints() : 0;
     s.skillRemaining = this.scoreTracker.getSkillRemaining();
     s.skillActionCount = this.scoreTracker.getSkillActionCount();
     s.judgedCount = this.scoreTracker.getJudgedCount();

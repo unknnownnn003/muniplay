@@ -180,6 +180,8 @@ export interface SkillGaugeRule {
   readonly useNumChgValue: number;
   /** `timing.scene` (`0` per judgement, `3` end of song). */
   readonly scene: number;
+  /** Optional scene 2 award. Older replays omit this field. */
+  readonly award?: number;
   readonly endOfSong: boolean;
   /** Legacy aliases kept for callers written against the earlier runtime shape. */
   readonly threshold: SkillJudgementThreshold;
@@ -472,6 +474,7 @@ export function buildSkillRuntime(
         useNumNoAccess: Boolean(ga.useNumNoAccess),
         useNumChgValue: ga.useNumChgValue ?? 1,
         scene,
+        award: timing.award ?? 0,
         endOfSong: isEnd,
         threshold:
           hasRate || isEnd
