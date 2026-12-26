@@ -396,6 +396,8 @@ export interface SeEvent {
   timingSide?: JudgeTimingSide;
   airDirection?: AirDirection;
   isBarDownbeat?: boolean;
+  /** A compound Hold/Slide action already supplies the body instead of cue 57. */
+  compoundHead?: boolean;
 }
 
 export interface JudgeEvent {
@@ -495,6 +497,8 @@ export interface SimulationSnapshot {
   holdLoopLevels?: Float32Array;
   /** Active AirHold/AirSlide loop owners. */
   airHoldLoopKeys?: Int32Array;
+  /** Parallel to airHoldLoopKeys. Silent owners continue advancing through a gap. */
+  airHoldLoopLevels?: Float32Array;
   finished: boolean;
 }
 

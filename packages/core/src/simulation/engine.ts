@@ -267,6 +267,28 @@ interface SeTimeline {
   tailNode: Int32Array;
 }
 
+function countInFrames(chart: ChartData): Float64Array {
+  if (chart.header.format !== 'c2s') {
+    const beats = chart.meters[0]?.num ?? 4;
+    const denom = chart.meters[0]?.denom ?? 4;
+    const beatMs = 240_000 / ((chart.bpmTable[0]?.bpm || 120) * denom);
+    return Float64Array.from({ length: beats }, (_, k) => Math.max(COUNT_IN_FIRST_FRAME, frameAt(k * beatMs)));
+  }
+
+  // 0x11ef69e / 0x11ef7e3 advance by resolution / 4 irrespective of MET.
+  // 0x11f0940 takes beats before CLK_DEF, then adds all explicit CLK entries.
+  const { resolution, clkDef } = chart.header;
+  const step = Math.max(1, Math.trunc(resolution / 4));
+  const limit = Math.min(clkDef, (Math.floor(chart.finalRes / resolution) + 2) * resolution);
+  const frames = chart.clicks.map(frameAt);
+  for (let tick = 0; tick < limit; tick += step) {
+    frames.push(frameAt(resTickToMsec(chart.bpmTable, tick, resolution)));
+  }
+  frames.sort((a, b) => a - b);
+  // Retain the observed startup delay for the first count.
+  return Float64Array.from(frames, f => Math.max(COUNT_IN_FIRST_FRAME, f));
+}
+
 function buildSeTimeline(chart: ChartData): SeTimeline {
   const tails: Array<{ frame: number; note: number; node: number }> = [];
   for (let i = 0; i < chart.notes.length; i++) {
@@ -301,14 +323,8 @@ function buildSeTimeline(chart: ChartData): SeTimeline {
   guides.sort((a, b) => a.frame - b.frame);
   const unique = guides.filter((g, i) => i === 0 || g.frame - guides[i - 1].frame > 0.01);
 
-  const beats = chart.meters[0]?.num ?? 4;
-  const denom = chart.meters[0]?.denom ?? 4;
-  const beatMs = 240_000 / ((chart.bpmTable[0]?.bpm || 120) * denom);
   return {
-    // The first count cannot lead the song: the movies place it just after song start.
-    countIn: Float64Array.from({ length: beats }, (_, k) =>
-      Math.max(COUNT_IN_FIRST_FRAME, frameAt(k * beatMs)),
-    ),
+    countIn: countInFrames(chart),
     guide: Float64Array.from(unique, (g) => g.frame),
     guideDownbeat: Uint8Array.from(unique, (g) => (g.downbeat ? 1 : 0)),
     tailFrame: Float64Array.from(tails, (t) => t.frame),
@@ -409,6 +425,8 @@ export class SimulationEngine {
   private readonly airHoldLoopKeys = new Int32Array(4).fill(-1);
   private readonly groundLoopStarted: Uint8Array;
   private readonly airLoopStarted: Uint8Array;
+  private readonly airLoopEndTick: Int32Array;
+  private readonly airHoldLoopLevels = new Float32Array(this.airHoldLoopKeys.length);
   /** Per note: index of the first Hold/Slide with the same start, so a shared voice keeps its key. */
   private readonly loopVoiceKeys: Int32Array;
   private countCursor = 0;
@@ -486,6 +504,11 @@ export class SimulationEngine {
     this.bodyEnd = new Float64Array(noteCount);
     this.activeBodies = new Uint32Array(noteCount);
     this.airLoopStarted = new Uint8Array(noteCount);
+    this.airLoopEndTick = new Int32Array(noteCount).fill(-1);
+    for (const t of this.chart.judgeTicks) {
+      if ((t.category === 'AIR_ACTION' || t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') &&
+          t.resTick === this.chart.notes[t.noteId].airEndResTick) this.airLoopEndTick[t.noteId] = t.id;
+    }
     this.groundLoopStarted = new Uint8Array(noteCount);
     const firstWithStart = new Map<number, number>();
     this.loopVoiceKeys = Int32Array.from(this.chart.notes, (n, i) => {
@@ -570,6 +593,7 @@ export class SimulationEngine {
       holdLoopSlides: this.holdLoopSlides,
       holdLoopLevels: this.holdLoopLevels,
       airHoldLoopKeys: this.airHoldLoopKeys,
+      airHoldLoopLevels: this.airHoldLoopLevels,
       holdLoopKeys: this.holdLoopKeys,
       finished: totalCounting === 0,
     };
@@ -587,7 +611,7 @@ export class SimulationEngine {
     for (let i = 0; i < maxSe; i++) {
       this.seEventPool.push({
         kind: 'TAP', frame: 0, lane: 0, grade: undefined, timingSide: undefined,
-        airDirection: undefined, isBarDownbeat: undefined,
+        airDirection: undefined, isBarDownbeat: undefined, compoundHead: undefined,
       });
     }
     this.stepResultScratch = {
@@ -696,6 +720,10 @@ export class SimulationEngine {
         const end = Math.max(note.endMsec, air ? note.airEndMsec! : note.endMsec);
         this.bodyEnd[i] = Math.fround(frameAt(end) + b) + 1 -
           Math.min(0, this.preset.AIRHOLD.OFFSET);
+        // The final Action may still be waiting for a late motion (0xc46718).
+        if (this.chart.judgeTicks[this.airLoopEndTick[i]]?.category === 'AIR_ACTION') {
+          this.bodyEnd[i] += this.preset.AIR.OFFSET + this.preset.AIR.ACTION.OFFSET + this.preset.AIR.ACTION.LATE_MIS;
+        }
         this.bodyOrder.push(i);
       }
       const nodes = note.slideNodes;
@@ -786,6 +814,7 @@ export class SimulationEngine {
     this.airLoopStarted.fill(0);
     this.groundLoopStarted.fill(0);
     this.airHoldLoopKeys.fill(-1);
+    this.airHoldLoopLevels.fill(0);
     this.holdLoopSlides.fill(0);
     this.holdLoopLevels.fill(0);
     this.holdLoopKeys.fill(-1);
@@ -942,10 +971,12 @@ export class SimulationEngine {
     const tl = this.seTimeline;
     const play = getPlayFrame(curFrame, this.options);
     const answer = this.preset.OFFSET.ANSWER;
+    const firstCount = this.countCursor;
     while (this.countCursor < tl.countIn.length && Math.fround(tl.countIn[this.countCursor] + answer) <= play) {
       this.countCursor++;
-      this.pushSeEvent('COUNT_IN', curFrame, 0);
     }
+    // Type 0 occupies one bit even when multiple counts are due (0xb4111a).
+    if (this.countCursor > firstCount) this.pushSeEvent('COUNT_IN', curFrame, 0);
     while (this.guideCursor < tl.guide.length && Math.fround(tl.guide[this.guideCursor] + answer) <= play) {
       const downbeat = tl.guideDownbeat[this.guideCursor++] === 1;
       this.pushSeEvent('GUIDE', curFrame, 0, undefined, undefined, undefined, downbeat);
@@ -1393,6 +1424,7 @@ export class SimulationEngine {
     this.holdLoopLevels.fill(0);
     this.holdLoopSlides.fill(0);
     this.airHoldLoopKeys.fill(-1);
+    this.airHoldLoopLevels.fill(0);
     if (this.scoreTracker.isSkillFailed()) {
       this.holdLoopActive = this.slideLoopActive = this.airHoldLoopActive = false;
       return;
@@ -1430,12 +1462,18 @@ export class SimulationEngine {
       if (
         isAirHoldNote(n) &&
         n.airEndMsec !== undefined &&
-        this.airLoopStarted[i] &&
-        play <= Math.fround(frameAt(n.airEndMsec) + offset)
+        this.airLoopStarted[i]
       ) {
-        if (isAuto || (this.noteAirArmed[n.id] === 1 && inAirHoldBand)) {
-          airHoldActive = true;
-          if (airVoices < this.airHoldLoopKeys.length) this.airHoldLoopKeys[airVoices++] = i;
+        const end = Math.fround(frameAt(n.airEndMsec) + offset);
+        if (play <= end && (isAuto || (this.noteAirArmed[i] === 1 && inAirHoldBand))) airHoldActive = true;
+        const last = this.airLoopEndTick[i];
+        if (last >= 0 ? this.tickState[last] === TICK_RESOLVED : play > end) continue;
+        // 0xc46476 / 0xc4a4cb set volume from the current gap. Keep the source
+        // advancing even at zero until the final keep or Action resolves.
+        if (airVoices < this.airHoldLoopKeys.length) {
+          const good = isAuto || (this.airKeep.seen[i] !== 0 && this.airKeep.gap[i] <= this.preset.AIRHOLD.KEEP_JHV);
+          this.airHoldLoopKeys[airVoices] = i;
+          this.airHoldLoopLevels[airVoices++] = good ? 1 : 0;
         }
       }
     }
@@ -1505,6 +1543,7 @@ export class SimulationEngine {
         safeSide,
         tick.airDirection,
         undefined,
+        (tick.category === 'HOLD_HEAD' || tick.category === 'SLIDE_HEAD') && this.groundLoopStarted[tick.noteId] === 1,
       );
     }
 
@@ -1531,6 +1570,7 @@ export class SimulationEngine {
     timingSide?: JudgeTimingSide,
     airDirection?: AirDirection,
     isBarDownbeat?: boolean,
+    compoundHead?: boolean,
   ): void {
     const idx = this.stepSeCount++;
     const ev = this.seEventPool[idx];
@@ -1542,6 +1582,7 @@ export class SimulationEngine {
     ev.timingSide = timingSide;
     ev.airDirection = airDirection;
     ev.isBarDownbeat = isBarDownbeat;
+    ev.compoundHead = compoundHead;
   }
 
   private syncSnapshot(): void {
@@ -1593,6 +1634,7 @@ export class SimulationEngine {
       holdLoopSlides: this.holdLoopSlides.slice(),
       holdLoopLevels: this.holdLoopLevels.slice(),
       airHoldLoopKeys: this.airHoldLoopKeys.slice(),
+      airHoldLoopLevels: this.airHoldLoopLevels.slice(),
     };
   }
 

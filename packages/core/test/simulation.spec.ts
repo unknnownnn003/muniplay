@@ -21,6 +21,7 @@ function makeSimpleC2s(bodyLines: string[], difficulty = 3, bpm = 120): string {
     `DIFFICULT\t0${difficulty}`,
     `BPM_DEF\t${bpm}\t${bpm}\t${bpm}\t${bpm}`,
     'MET_DEF\t4\t4',
+    'CLK_DEF\t384',
     'RESOLUTION\t384',
     'PROGJUDGE_BPM\t240.000',
     'PROGJUDGE_AER\t0.999',

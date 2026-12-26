@@ -77,6 +77,7 @@ const MANIFEST_KEY_TO_SLOT: Readonly<Record<string, SeCueSlot>> = Object.freeze(
   tapjustice: 'tapJustice',
   justice: 'tapJustice',
   tapattack: 'tapAttack',
+  taploopaction: 'tapLoopAction',
   attack: 'tapAttack',
   extap: 'extap',
   flick: 'flick',
@@ -301,6 +302,7 @@ export interface LoopVoiceState {
   readonly holdLoopSlides?: ArrayLike<number>;
   readonly holdLoopLevels?: ArrayLike<number>;
   readonly airHoldLoopKeys?: ArrayLike<number>;
+  readonly airHoldLoopLevels?: ArrayLike<number>;
 }
 
 const HOLD_KEY_FALLBACK: ArrayLike<number> = [0];
@@ -310,7 +312,9 @@ const NO_KEYS: ArrayLike<number> = [];
  * WebAudio BGM + CRI-model SE playback engine with PLL clock fusion, varispeed & pitch-preserved
  * practice modes, seamless A-B looping, monophonic cues, and procedural SE synthesis.
  */
-const RESULT_VOICE_SLOTS = ['resultFullCombo', 'resultAllJustice'] as const;
+// chu.acf ReactTable[2], Voice (3) -> SE (2). Music (0) has a separate path.
+const VOICE_DUCK_SEC = 0.05;
+const VOICE_DUCK_GAIN = 0.9;
 
 export class AudioEngine {
   private readonly clock: PllAudioClock;
@@ -318,6 +322,8 @@ export class AudioEngine {
   private ctx: AudioContext | null = null;
   private bgmGainNode: GainNode | null = null;
   private seGainNode: GainNode | null = null;
+  private duckNode: GainNode | null = null;
+  private systemVoice: SeVoice | null = null;
 
   private bgmBuffer: AudioBuffer | null = null;
   private bgmSourceUrl: string | null = null;
@@ -335,6 +341,9 @@ export class AudioEngine {
   // Independent ground and AirHold loop owners.
   private readonly holdVoices: SeVoice[] = [];
   private readonly airHoldVoices: SeVoice[] = [];
+  // Independent SequenceTable Type 6 cursors for 47, 48 and 85.
+  private readonly loopLastUs = new Float64Array(3).fill(-Infinity);
+  private readonly loopTrack = new Uint8Array(3);
 
   // Retriggers share a voice across aliases and limited ACF categories.
   private readonly cueVoices = new Map<SeCueSlot, SeVoice>();
@@ -794,6 +803,9 @@ export class AudioEngine {
       if (slot === 'extap') {
         this.queueSlot(tapSlot(events[i]));
       }
+      // CueIds 50/59/60 also start cue 57. Long heads instead start 47/48.
+      if ((events[i].kind === 'TAP' || events[i].kind === 'EXTAP') && !events[i].compoundHead &&
+          this.seBank.getCueEntry('tapLoopAction')) this.queueSlot('tapLoopAction');
     }
     // Keep one start per group. The last requested slot wins ties within the batch.
     for (let i = 0; i < slots.length; i++) this.playCue(slots[i], options);
@@ -857,14 +869,7 @@ export class AudioEngine {
         }
       }
       if (!buffer) return false;
-      const now = ctx.currentTime;
-      const src = ctx.createBufferSource();
-      src.buffer = buffer;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(clamp(volume, 0, 1.5), now);
-      src.connect(g).connect(this.seGainNode ?? ctx.destination);
-      src.start(now);
-      return true;
+      return this.startSystemVoice({ buffer }, clamp(volume, 0, 1.5), 0);
     } catch {
       return false;
     }
@@ -884,7 +889,8 @@ export class AudioEngine {
       state,
     );
     this.syncLoopVoices(this.airHoldVoices,
-      state.airHoldLoopActive ? state.airHoldLoopKeys ?? HOLD_KEY_FALLBACK : NO_KEYS, options);
+      state.airHoldLoopKeys ?? (state.airHoldLoopActive ? HOLD_KEY_FALLBACK : NO_KEYS),
+      options, undefined, state.airHoldLoopLevels);
   }
 
   private syncLoopVoices(
@@ -892,6 +898,7 @@ export class AudioEngine {
     keys: ArrayLike<number>,
     options: PlayOptions,
     ground?: LoopVoiceState,
+    levels = ground?.holdLoopLevels,
   ): void {
     for (let v = voices.length - 1; v >= 0; v--) {
       let i = 0;
@@ -907,10 +914,11 @@ export class AudioEngine {
       const slot = !ground ? 'airHoldLoop' : slide ? 'slideLoop' : 'holdLoop';
       const entry = this.seBank.getCueEntry(slot);
       if (!entry) continue;
-      const level = this.resolveCueLevel(slot, entry, options) * (ground?.holdLoopLevels?.[i] ?? 1);
+      const baseLevel = this.resolveCueLevel(slot, entry, options);
+      const level = baseLevel * (levels?.[i] ?? 1);
       let v = 0;
       while (v < voices.length && voices[v].key !== key) v++;
-      if (level <= 0) {
+      if (baseLevel <= 0) {
         if (v < voices.length) {
           this.releaseVoice(voices[v]);
           voices.splice(v, 1);
@@ -918,13 +926,25 @@ export class AudioEngine {
         continue;
       }
       if (v === voices.length) {
-        const voice = this.startVoice(entry, level, true, key, 0);
+        const delay = this.loopDelay(ground ? (slide ? 1 : 0) : 2);
+        const voice = this.startVoice(entry, level, true, key, delay);
         if (voice) voices.push(voice);
       } else if (voices[v].level !== level) {
         voices[v].level = level;
         voices[v].gain.gain.setValueAtTime(level, this.ctx!.currentTime);
       }
     }
+  }
+
+  private loopDelay(index: number): number {
+    // Seq command 94, 0x13799c3..0x1379a2a. The timeout measures starts,
+    // including a silent AirHold owner, independently of chart playback speed.
+    const nowUs = Math.round(this.ctx!.currentTime * 1_000_000);
+    const track = nowUs - this.loopLastUs[index] > 30_000 ? 0 : (this.loopTrack[index] + 1) % 4;
+    this.loopLastUs[index] = nowUs;
+    this.loopTrack[index] = track;
+    // Synth command 71 on tracks 1..3, 0x1359455 -> 0x1343ea9.
+    return track === 0 ? 0 : (10 * track + 2 * Math.random() - 1) / 1000;
   }
 
   dispose(): void {
@@ -951,6 +971,7 @@ export class AudioEngine {
     }
     this.bgmGainNode = null;
     this.seGainNode = null;
+    this.duckNode = null;
   }
 
   // ---------------------------------------------------------------------------
@@ -974,6 +995,8 @@ export class AudioEngine {
     const seGain = ctx.createGain();
     seGain.gain.value = this.masterSeVolume * MIX_HEADROOM;
     seGain.connect(ctx.destination);
+    this.duckNode = ctx.createGain();
+    this.duckNode.connect(seGain);
 
     this.ctx = ctx;
     this.bgmGainNode = bgmGain;
@@ -1130,6 +1153,10 @@ export class AudioEngine {
     delaySec: number,
   ): void {
     if (!this.seBank.isReady() || level <= 0.0005) return;
+    if (slot === 'resultFullCombo' || slot === 'resultAllJustice') {
+      this.startSystemVoice(entry, level, delaySec);
+      return;
+    }
     const group = voiceGroup(slot);
     const previous = this.cueVoices.get(group);
     const voice = this.startVoice(entry, level, false, -1, delaySec);
@@ -1138,12 +1165,50 @@ export class AudioEngine {
     this.cueVoices.set(group, voice);
   }
 
-  private stopResultVoices(): void {
-    for (const slot of RESULT_VOICE_SLOTS) {
-      const voice = this.cueVoices.get(slot);
-      if (voice) this.releaseVoice(voice);
-      this.cueVoices.delete(slot);
+  private holdDuck(now: number): void {
+    const gain = this.duckNode?.gain;
+    if (!gain) return;
+    if (gain.cancelAndHoldAtTime) gain.cancelAndHoldAtTime(now);
+    else {
+      const current = gain.value;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(current, now);
     }
+  }
+
+  private startSystemVoice(entry: SeCueBufferEntry, level: number, delaySec: number): boolean {
+    // Voice_System admits one cue, including the Studio preview.
+    const voice = this.startVoice(entry, level, false, -1, delaySec, true);
+    if (!voice) return false;
+    if (this.systemVoice) this.releaseVoice(this.systemVoice);
+    this.systemVoice = voice;
+    const gain = this.duckNode?.gain;
+    if (gain) {
+      const now = this.ctx!.currentTime;
+      const start = now + delaySec;
+      const end = start + entry.buffer.duration;
+      this.holdDuck(now);
+      if (delaySec > 0) {
+        gain.linearRampToValueAtTime(1, Math.min(start, now + VOICE_DUCK_SEC));
+        gain.setValueAtTime(1, start);
+      }
+      gain.linearRampToValueAtTime(VOICE_DUCK_GAIN, Math.min(start + VOICE_DUCK_SEC, end));
+      gain.setValueAtTime(VOICE_DUCK_GAIN, end);
+      gain.linearRampToValueAtTime(1, end + VOICE_DUCK_SEC);
+    }
+    voice.source.onended = () => {
+      if (this.systemVoice === voice) this.systemVoice = null;
+    };
+    return true;
+  }
+
+  private stopResultVoices(): void {
+    if (!this.systemVoice || !this.ctx) return;
+    this.releaseVoice(this.systemVoice);
+    this.systemVoice = null;
+    const now = this.ctx.currentTime;
+    this.holdDuck(now);
+    this.duckNode?.gain.linearRampToValueAtTime(1, now + VOICE_DUCK_SEC);
   }
 
   private startVoice(
@@ -1152,6 +1217,7 @@ export class AudioEngine {
     loop: boolean,
     key: number,
     delaySec: number,
+    systemVoice = false,
   ): SeVoice | null {
     const ctx = this.ctx;
     if (!ctx || ctx.state !== 'running') return null;
@@ -1166,8 +1232,10 @@ export class AudioEngine {
       }
     }
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(level, now);
-    source.connect(gain).connect(this.seGainNode ?? ctx.destination);
+    // A pending loop may change gain or be released before its delayed onset.
+    gain.gain.setValueAtTime(level, loop ? ctx.currentTime : now);
+    const bus = systemVoice ? this.seGainNode : this.duckNode ?? this.seGainNode;
+    source.connect(gain).connect(bus ?? ctx.destination);
     source.start(now);
     return { key, source, gain, level, releaseSec: entry.releaseSec ?? DEFAULT_RELEASE_SEC };
   }

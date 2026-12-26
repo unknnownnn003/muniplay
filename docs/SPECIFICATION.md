@@ -356,6 +356,11 @@ Method: the original song is aligned to official movies 005001-005004 and subtra
 **Implementation approximations**
 
 The count-in builder uses the first meter and tempo. The arcade iterates a chart time list. The mix uses shared 0.6 headroom, measured trims, approximate filters and procedural fallbacks. The application does not emulate the full CRI mixer or result screen.
+- A successful TAP or short head also starts cue 57 (ActionTracks 0-5 of 50/59/60), the hold body's waveform for 550 ms under the hold volume. Long heads start 47/48 instead.
+- AIR HOLD / AIR SLIDE loops keep running until the last keep or action resolves; their volume is 1 while the current gap is within the first keep limit (12 frames) and 0 beyond it (`0xc46476`, `0xc4a4cb`, `0xc46718`).
+- System voices are limited to one and lower the sound effects to 90% over 50 ms (chu.acf ReactTable 2). The song is not lowered.
+- Count sounds: quarter notes of 96 ticks before `CLK_DEF`, merged with the explicit `CLK` entries; no `CLK_DEF` means none (`0x11ef69e`, `0x11f0940`, `0x11fc15e`).
+- Loops of one kind started within 30 ms take the next of four tracks, delayed by 0, 10, 20 or 30 ms (+-1 ms) (`0x13799c3`, `0x1359455`).
 
 ### 6.9 Reference Footage
 - The official movies `movie005001..005004` show BASIC autoplay at speed 1.00 of music 2494, 2823, 2821 and 2901. The game picture is the top-left 90% of each frame. They are the reference for the statements marked as footage or measured above.

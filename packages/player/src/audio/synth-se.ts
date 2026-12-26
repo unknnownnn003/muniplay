@@ -28,6 +28,7 @@ export type SeCueSlot =
   | 'damageHit'
   | 'tapJustice'
   | 'tapAttack'
+  | 'tapLoopAction'
   | 'resultFullCombo'
   | 'resultAllJustice'
   // Opening / skill / result UI cues (extracted from chu.acb; fall back silently when absent)
@@ -284,6 +285,32 @@ function isStructuredSeCueSource(val: SeCueSourceEntry): val is StructuredSeCueS
   );
 }
 
+// The SDHD pack bakes cue 47 using WaveformTable[46]. Cue 57 has the same
+// filter and sends. Exchange the baked AISAC 1 for AISAC 10 before playback.
+function tapLoopAction(ctx: BaseAudioContext, hold: AudioBuffer, gain: number): SeCueBufferEntry {
+  const rate = hold.sampleRate;
+  const frames = Math.min(hold.length, Math.ceil(0.55 * rate));
+  const buffer = ctx.createBuffer(hold.numberOfChannels, frames, rate);
+  const times = [0, 33, 57, 83, 101];
+  const levels = [0.13, 0.14, 0.28, 0.51, 1];
+  for (let ch = 0; ch < hold.numberOfChannels; ch++) {
+    const input = hold.getChannelData(ch);
+    const output = buffer.getChannelData(ch);
+    let k = 1;
+    for (let i = 0; i < frames; i++) {
+      const ms = i * 1000 / rate;
+      while (k < times.length && ms >= times[k]) k++;
+      const baked = k === times.length ? 1 : levels[k - 1] +
+        (levels[k] - levels[k - 1]) * (ms - times[k - 1]) / (times[k] - times[k - 1]);
+      // Graph 11 curve 1, then ActionTrack stop at 50 ms and EG 40 curve 2.
+      const attack = 0.05 + 0.95 * Math.min(ms / 100, 1) ** 2;
+      const release = Math.min(1, (550 - ms) / 500) ** 2;
+      output[i] = input[i] * attack * release / baked;
+    }
+  }
+  return { buffer, gain: gain * (30 / 90), releaseSec: 0.5 };
+}
+
 async function decodeSePack(
   pack: CustomSePackSource,
   ctx?: BaseAudioContext | null,
@@ -321,6 +348,10 @@ async function decodeSePack(
           urlBuffers.set(raw, pending);
         }
         buffer = await pending;
+      }
+      if (slot === 'holdLoop' && !pack.tapLoopAction && ctx && cue.gain !== undefined &&
+          typeof raw === 'string' && /(?:^|\/)se_touch_hold_loop\.audio\.json(?:[?#]|$)/.test(raw)) {
+        loaded.set('tapLoopAction', tapLoopAction(ctx, buffer, cue.gain));
       }
       loaded.set(slot, {
         buffer,
@@ -366,6 +397,7 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
       return resolveSeVolumeGain(options.guideSeVolume);
     case 'extap':
       return resolveSeVolumeGain(options.exTapSeVolume);
+    case 'tapLoopAction':
     case 'holdLoop':
     case 'slideLoop':
     case 'holdHit':
@@ -539,6 +571,7 @@ export class SynthSeBank {
     ctx?: BaseAudioContext | null,
   ): Promise<void> {
     const loaded = await decodeSePack(pack, ctx);
+    if (loaded.has('holdLoop')) this.customOverrides.delete('tapLoopAction');
     for (const [slot, entry] of loaded) this.customOverrides.set(slot, entry);
     if (loaded.size > 0) this.ready = true;
   }

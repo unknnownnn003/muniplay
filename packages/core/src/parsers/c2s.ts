@@ -294,7 +294,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     bpmDef: [120, 120, 120, 120],
     metDef: [4, 4],
     resolution: CHART_RESOLUTION,
-    clkDef: CHART_RESOLUTION,
+    clkDef: 0, // 0x11f7a81, no implicit count without CLK_DEF
     progJudgeBpm: 240.0,
     progJudgeAer: 0.999,
     tutorial: false,
@@ -342,7 +342,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
         header.resolution = CHART_RESOLUTION;
         break;
       case 'CLK_DEF':
-        header.clkDef = parseInt(p[1] ?? '384', 10) || CHART_RESOLUTION;
+        header.clkDef = parseInt(p[1] ?? '0', 10) || 0;
         break;
       case 'PROGJUDGE_BPM':
         header.progJudgeBpm = parseFloat(p[1] ?? '240') || 240.0;
