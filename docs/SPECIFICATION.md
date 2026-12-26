@@ -38,7 +38,7 @@ This document records the primary-source mechanics implemented in `@muniplay/cor
 - **Purely Time-Based Scroll (`calcPosZ`)**:
   - **BPM changes never alter visual scroll speed**; BPM only maps `(bar, tick) -> msec` and determines `PROGJUDGE_BPM` tick density.
   - Both `SFL` (timeline `0`) and `SLP` (timeline `patternId`, assigned per note head/tail via `SLA` full lane containment with highest `patternId` precedence) define piecewise-constant speed multipliers integrated over `[curMs, noteMs]`.
-  - `DCM` applies an instantaneous Z-distance multiplier at `(curFrame + deltaFrame) * (1000/60) + 1.0 ms` strictly when `applyOffset && applyDcm && deltaFrame > 0 && rate !== 0`.
+  - `DCM` applies an instantaneous Z-distance multiplier at `(curFrame + deltaFrame) * (1000/60) + 1.0 ms` strictly when `applyOffset && applyDcm && deltaFrame > 0 && rate !== 0`. The first active nonzero entry wins (`0x11f9975..0x11f99ad`).
   - World Z position:
     $$Z = -65.0 - (\Delta\text{Frame} + \text{drawOffsetFrames}) \times 1.5 \times \text{speedVal} \times \text{dcmMult}$$
 - **Piecewise-Linear Ribbon Geometry**:
@@ -58,7 +58,7 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
 4. **Category & Suppression Rules**:
    - Hold and Slide heads count in `T_JUDGE_TAP`.
    - Visible Slide joints (`SLD`/`SXD`) emit a mandatory joint tick and reset `ProgJudge` phase; invisible joints (`SLC`/`SXC`) continue phase seamlessly.
-   - Air-Hold (`AHD`/`AHX`) and Air-Slide (`ASD`/`ASC`) suppress the **first** interior `ProgJudge` tick after start and after every Air-Action relay node, including spans that end in an Air Action (footage: music 2823 combo 206 to 213). Corpus tick counts cannot tell this apart from dropping the last tick.
+   - Air-Hold (`AHD`/`AHX`) and Air-Slide (`ASD`/`ASC`) suppress the **first** interior `ProgJudge` tick after start and after every Air-Action relay node, including spans that end in an Air Action (`0x11f3044..0x11f30b5`, `0x11f361b..0x11f371e`). The disabled entry still resets the keep peak to the current gap before the score gate (`0xc46548..0xc46568`).
    - `PROGJUDGE_AER` (`0.999`) disables keep ticks where `tick96 + floor(f32(interval * PROGJUDGE_AER)) >= endTick96` on Air-attached ground Holds/Slides and non-action-ending `AHX`/`ASC` tails.
    - `TUTORIAL > 0` disables ground keep ticks on Air-attached notes and keep ticks strictly inside timeline-0 `SFL = 0` stops.
 
@@ -66,17 +66,13 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
 
 ## 4. Judgement Windows, State Machines, Scoring & Clear Gauge
 
-- **Judgement Tiers**:
-  - `JusticeHeaven (4)`: Inner window (Tap `[-1.0, +1.0)` frames); awards `101%` weight and **unconditionally suppresses `FAST/LATE` display** even when Critical Fast/Late display is enabled.
-  - `JusticeCritical (3)`: Outer Critical window (Tap `[-2.0, +2.0)` frames); awards `101%` weight and emits `FAST`/`LATE`.
-  - `Justice (2)`: Tap `[-4.0, +4.0)` frames (`100%` weight).
-  - `Attack (1)`: Tap `[-5.0, +5.0)` HARD / `[-6.0, +6.0)` EASY (`50%` weight; **increments Combo**).
-  - `Guilty (0)`: Miss (`0%` weight; **resets Combo to `0`**).
-- **ExTap (`CHR`, `HXD`, `SXD`/`SXC`)**: Promotes the entire active hit window (`±5.0f` HARD / `±6.0f` EASY, or clamped to `FAST_MIS..LATE_MIS` in `Lv1..Lv3` strict INI presets) to `JusticeHeaven` while maintaining `MINIMALIZE = 0` per-lane overlap cuts (`FIX = ±2.0f`).
-- **Hold / Slide (`JudgeKeepChecker`)**: Independent head tap check + release-gap tracking (`KEEP_JHV/JCR = 3.0f, JUS = 6.0f, ATK = 9.0f`, `AIRHOLD = 12/24/36f` with anti-camping `armed` latch). Narrow Slides expand hitbox width (`1 -> 1.9`, `2 -> 2.9`, `3 -> 3.9`, `4..16 -> w`). A body that was never held grades every tick `Guilty`; the release gap only counts after the first hold.
-- **EASY / HARD**: BASIC and ADVANCED use EASY, the rest HARD. The `DIFFICULT` header of official `.c2s` files is always `00`, so the difficulty comes from the file name slot (`<musicId>_<slot>.c2s`).
-- **AIR window**: `KEEPUP/KEEPDOWN` on Hold / Slide, `FLICKUP/FLICKDOWN` on Flick, `TAPUP/TAPDOWN` on Tap / ExTap. The three sets are in the exe; the choice by parent is inferred from their names and agrees with the miss timing of Tap and Flick AIRs in footage.
-- **Flick**: 2-stage `FLICK.TAP` + `FLICK.SLASH` centroid displacement (`WIDTH_MOVE = 0.5 .. 1.5` lanes) with outer-edge snap (`-0.5` / `16.5` on lanes `0`/`15`); unslashed taps degrade to `Attack (1)`.
+- **Timing tables.** The examples below use the current core normal preset. Special charts overlay INI fields. The executable opens `JudgeTiming.ini` and has separate fallback values (`0x4dbba0`, `0xc54b46`, `0xc54c75`). The normal installation file has not been verified. In particular the fallback Tap JHV is ±0.5, while the core uses ±1.
+- **Tap.** Compare the binary32 elapsed frame with shifted half-open windows (`0xc3c510`). Check Heaven, Critical, Justice and Attack in order. Normal HARD uses ±1, ±2, ±4 and ±5, with ±6 for EASY Attack. Difficulty slots 0 and 1 select EASY. Heaven suppresses the side. Attack continues combo, Guilty resets both combo and the Heaven streak. Each caps at 99,999.
+- **ExTap and overlaps.** CHR and EX heads use EXT. The outer eligibility interval still applies. CUT uses half the target separation on shared lanes, bounded by FIX. MINIMALIZE propagates the tightest cut across the note. The priority pass takes the lowest eligible truncated target frame on each lane before resolving any heads (`0x11f0cd0`, `0xb44510`).
+- **Keep.** Track the peak gap since the preceding checkpoint, including gaps followed by re-entry. Carry the still-open gap forward. Require at least one held sample. Grade by inclusive thresholds, normally 3/3/6/9 on ground and 12/12/24/36 in air. Ground ticks compare the play frame directly to the shifted target. Air ticks subtract AIRHOLD.OFFSET first. Hold uses its lane span. Slide tests lane-centre crossing times with the AREA margins (`0xb3e884`, `0xc321c0`). The core models the union of the two sensor rows.
+- **AIR.** The parent selects KEEP for Hold/Slide, FLICK for Flick and TAP for Tap/ExTap/Mine (`0xc3d080`). A direction selects its table. Motion qualifies by absolute, upward or downward travel reaching the corresponding threshold, with single deltas over 50 discarded at both rates. Before the centre an eligible event is saved for later comparison (`0xc3be50`). Air Hold and Slide latch after an out-of-band sample or ACTION motion, and require an in-band sample for keep. AirCrush uses LADDER timing and ACTION motion.
+- **Flick.** The initial press uses the original span. The slash uses the expanded span, retaining centroid minima and maxima until timeout. Either direction qualifies. A release after edge contact on an edge note can supply -0.5 or 16.5. The grade table at `0x1c1ee08` maps JUS + JUS to JUS and either stage at JHV with the other at least JUS to JHV. An unslashed press becomes Attack.
+- **Mine.** Accumulate contact duration clipped to IN..OUT using the current sample. Starting at the centre, award Heaven when even full remaining contact cannot reach NG. Reaching NG gives Guilty (`0xc4321c..0xc43305`).
 - **Exact Integer Score (`1,010,000` max)**:
   - `score = floor((101 * (JHV + JCR) + 100 * JUS + 50 * ATK) * 10000 / T_JUDGE_ALL)` (`NotesJudgeResultTableRecord` score weights `[0, 50, 100, 101, 101]`).
   - `deduction = ceil((1 * JUS + 51 * ATK + 101 * MIS) * 10000 / T_JUDGE_ALL)`
@@ -85,9 +81,9 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
   - **Box table**: `ScoreGaugeNumTableRecord` has **20** rows: boxes 1..2 = `12,000`, 3..8 = `18,000`, 9..10 = `24,000`, 11..20 = `30,000` (cumulative `12,000 .. 480,000` on the table); `Gauge.xml` `maxGauge` caps the boxes actually reachable (set 34 MATE: 11 boxes = `210,000`, 12 boxes = `240,000` from MASTER; sets 31/32: 9 boxes, 10 from MASTER).
   - **Fumen thresholds** (`0x45427d`): a `Gauge.xml` value in hundredths of a box (`400` = 4.00 boxes) maps to `sum_{i < floor(v/100)} boxInc(i) + boxInc(floor(v/100)) * (v % 100) / 100` points. `normGauge` is the **clear threshold** (set 34 `400 -> 60,000`; set 32 `300 -> 42,000`; set 31 `200 -> 24,000`), `maxGauge` the upper clamp, and `recoveryGauge` (`400` in all sets) the **base pool** for note gains (`60,000`).
   - **Note weights** (`NotesSkillTypeTableRecord` static table `0x1c269d4` = `[100, 50, 50, 100, 100, 100, 100, 100, 100]` for Tap/Hold/Slide/Air/Chara/Flick/AirHold/AirAction/All; chart note types 0..13 map to skill-type indices `[0,1,2,3,4,5,6,7,5,7,7,8,7,7]`): **every judged tick of a Hold or Slide note, including its head tick, weighs `50`; every other tick weighs `100`**. `weightedTotal = Σ counts[i] * weight[i] / 100`.
-  - **Gain per non-Guilty judgement** (`0xbb8850` + `0xbb9530`): `baseDelta = recoveryPool * gaugeWeight / totalGaugeWeight * judgeGaugeWeight / 100`, with `judgeGaugeWeight = [0, 10, 80, 100, 100]` for Guilty/Attack/Justice/JusticeCritical/JusticeHeaven (`0.1 / 0.8 / 1.0 / 1.0`). An all-JusticeCritical chart therefore adds exactly `recoveryPool` (`60,000`).
-  - **Guilty damage** (`0xbb8920`, `NotesJudgeResultTableRecord` Guilty extra field `-3`): `baseDelta = -boxInc(activeBox) * 3 / 100 * gaugeWeight / 100`, where `activeBox` is taken from the **final** (skill-modified) gauge before the judgement; Hold/Slide ticks take `1.5 %`. `boxInc(p)` uses the irregular box table (`-360` in box 1, `-540` from box 4).
-  - **Two gauge accumulators**: raw gauge (`+0xd8`, no skills) and final gauge (`+0xc8`, with skills, displayed / result gauge); `+0xd0` tracks the maximum final gauge reached. Both clamp to `[0, maxThreshold]`. Whenever a gauge was `<= 0` after clamping and a later update makes it `> 0`, `0.0001` is added as a float-crossing epsilon (`+0x414` / `+0x415` flags).
+  - **Gain per non-Guilty judgement** (`0xbb8850` + `0xbb9530`): `baseDelta = recoveryPool * gaugeWeight / totalGaugeWeight * judgeGaugeWeight / 100`, with `judgeGaugeWeight = [0, 10, 80, 100, 100]` for Guilty/Attack/Justice/JusticeCritical/JusticeHeaven (`0.1 / 0.8 / 1.0 / 1.0`). The nominal all-Critical gain is `recoveryPool` before floating-point rounding and zero-crossing adjustments.
+  - **Guilty damage** (`0xbb8920`, `NotesJudgeResultTableRecord` Guilty extra field `-3`): `baseDelta = -boxInc(activeBox) * 3 / 100 * gaugeWeight / 100`, where the final and raw gauges each select their own pre-hit box (`0xbb88d0`, `0xbb849f`). Hold/Slide ticks take `1.5 %`. Full damage is 360 in boxes 1 and 2 and 540 in boxes 3 through 8.
+  - **Two gauge accumulators**: raw gauge (`+0xd8`, no skills) and final gauge (`+0xc8`, with skills, displayed / result gauge); `+0xd0` tracks the maximum final gauge reached. Both clamp to `[0, maxThreshold]`. Whenever a gauge was `<= 0` after clamping and a later update makes it `> 0`, `0.0001` is added as a float-crossing epsilon (`+0x414` / `+0x415` flags). The raw update clamps both values before the final update, arming the final crossing flag on the first judgement (`0xbb84eb`).
   - **Result fields**: `gaugeClear` (`0xbb9200`) = `trunc(finalGauge * 100) >= trunc(clearThreshold * 100)`; `gaugeStockNum` (`0x40672b`) = complete boxes with `cumulative[k] <= floor(finalGauge)`; `recover` (`0xbb9060`) = `trunc(finalGauge) - trunc(rawGauge)` when a skill is equipped (0 otherwise).
 - **Character Skills (`Skill.xml`, extracted to `skills.json`)**:
   - **Substance dispatch** (`0xbb7660` jump table): `type 0` gaugeAssist, `type 1` gaugeKeep, `type 2` damageGuard, `type 3` deathPenalty, `type 5` changeJudgeResult (`type 4` ignored).
@@ -100,7 +96,7 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
   - **`notesTypes`** (`0x401e60`): a non-empty list containing `All` (id 8) always matches and opens the `notesPos` + judge-result filter path, which triggers the rule by itself when they match; an **empty list never matches**, so the rule relies only on its milestones (Combo Extend 100-combo bonus). A failed judge-result filter preserves any milestone trigger already raised (道化師の狂気 fires on every JC/JH via its `All` + `JusticeCritical` filter and additionally at 100-combo milestones).
   - **Rule contribution** (`0xbb51e0`): a triggered rate rule adds `(rate - 1) * baseDelta + valueAdd`; otherwise a triggered value rule adds `valueAdd`. The base delta is added once for non-Guilty judgements (`>= 0`) unless a triggered rule sets `notesGaugeNoAdd`. `useNumNoAccess` rules bypass the use-count scaling (`0xbb6f50` / `0xbb7d10`); all limited-use MATE rules set it.
   - **damageGuard** (`0xbb58d0`): scales negative (Guilty) deltas on the final gauge by the graded `damageRate / 100` (`100` = identity) and only reduces damage magnitude. **gaugeKeep** (`+0x138`): raises the output gauge to the `gaugeNum` box threshold once `maxFinalGauge >= threshold > output` (inert for MATE's `gaugeNum 0`).
-  - **deathPenalty** (`0xbb5b90`): counts judgements with `grade <= notesJudgeResultID` (Guilty id 0 = misses only; Justice id 2 = Guilty + Attack + Justice), or triggers on `enableGaugeNum` (output gauge below threshold / `<= 0`), `enableLostScoreNum`, etc. On trigger the final gauge is forced to `0` and the song ends immediately (subsequent judgements are not processed; `gaugeState+0x2a8 = 1`). Examples: オーバージャッジ 10 Guilty, 嘆きのしるし 300 Justice-or-worse, 天地創造 10 Justice-or-worse.
+  - **deathPenalty** (`0xbb5b90`): counts judgements with `grade <= notesJudgeResultID` (Guilty id 0 = misses only; Justice id 2 = Guilty + Attack + Justice), or triggers on `enableGaugeNum` (output gauge below threshold / `<= 0`), `enableLostScoreNum` (deduction at least the threshold), or an unreachable possible max combo after a miss. On trigger the final gauge is forced to `0` and the song ends immediately (subsequent judgements are not processed; `gaugeState+0x2a8 = 1`). Examples: オーバージャッジ 10 Guilty, 嘆きのしるし 300 Justice-or-worse, 天地創造 10 Justice-or-worse.
   - All 12 playable MATE skills (plus the empty skill) have built-in mirrors in `@muniplay/core` (`BUILTIN_SKILLS`, including `growthExLv`) and are overridden by the extracted catalog when present.
 
 ---
@@ -109,12 +105,13 @@ Verified across all **7,065** official `.c2s` charts (`7,065/7,065` exact timest
 
 - **Speed**: `1.00..15.00` (step `0.25`) -> `display * 0.8`; `16..19` -> `14.0, 16.0, 18.0, 20.0`; `SONIC` -> `60.0`.
 - **Mirror**: `lane' = 16 - lane - width` across notes, segments, and `SLA` zones; `AUR <-> AUL`, `ADR <-> ADL`; `ExTap` `RC <-> LC`, `RS <-> LS`.
-- **Track Skip**: `OFF`, `S`..`SSS+`, `AJ`, `FC`, `BEST` (triggers immediately when `1,010,000 - deduction < targetScore`).
-- **Offset A (`PlayTimingOffset`)**: `-2.0..+2.0` frames (step `0.1f = 1.667 ms`); `curFrame = musicFrame - OffsetA` (shifts visuals and judgement together).
+- **Track Skip.** `PlayOptionTrackSkipTableRecord.bin` includes `OFF`, `S`..`SSS+` and `BEST`. After mode checks, `0xbb5690..0xbb5726` tests `deduction >= 1,010,000 - targetScore + 1`. A skip clears final gauge and stops scoring. Supply `trackSkipBestScore` for the current chart. BORDER, AJ, AJC and FC are core extensions.
+- **Offset A (`PlayTimingOffset`)**: `-2.0..+2.0` frames (step `0.1f = 1.667 ms`); `curFrame = musicFrame - OffsetA` in the executable. Both renderers and the core convert media frames using this play clock (0xb4430c). Disabling `applyOffsetA` bypasses A throughout. Events retain their original media timestamps.
 - **Offset B (`JudgeTimingOffset`)**: `-2.0..+2.0` frames (step `0.1f`); adds `+OffsetB` to judgement window bounds & center without moving visuals.
 - **Judge Preset**: `Normal`, `Lv1`, `Lv2`, `Lv3`, `Air`, `Lv2Air` (from official `iniFile000000..000004` tables).
 - **Field Wall / Field Color / Guide Line / Note Thickness**: 17 world-Z shutter steps (`-460.0..-55.2`), 6 linear deck brightness tints (`100%..0%`), `OFF/2/4/8/16` lane dividers, `0.50x..1.50x` Z-depth scaling (inferred runtime mesh scaling from `PlayOptionNotesThicknessTableRecord`).
-- **Judge Pos & Judge Detail**: World-Z popup shift (`0, -40, -80, -100`), independent `JCR / JUS / ATK` × `Judge / All / FastLate / OFF` display matrix, and all 11 Layer 14 `FieldInfo` modes.
+- **Judge Pos & Judge Detail** use world-Z offsets 0, -40, -80 and -100. The three grade options independently select judgement, both, timing only or off (0xc406a4–0xc40816). The SDK's global filters express a subset.
+- **Field Info** IDs 0–10 in `PlayOptionFieldInfoTableRecord.bin` are OFF, COMBO, SCORE, SCORE MINUS, six rank borders and BORDER BEST. FAST_LATE is an SDK extension. The last native mode needs a personal best.
 
 ---
 
@@ -167,7 +164,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 
 ### 6.3 60fps `.uvc` Animation Curves
 - Extracted from all 8 `data/uvc/*.uvc` files into `uvc-curves.json` (60fps Hermite `f32`/`u16` and dense per-frame `lutF32`/`lutU16` tracks):
-  - `chu_mark_number_countup_v10`: 11-frame one-shot combo count-up bounce (`translateY` peaking at `-4.0`, `scaleXY` peaking at `1.10`, `scaleZ` peaking at `1.15`).
+  - `chu_mark_number_countup_v10` is an 11-frame UVC. The field counter's own animation is in `chu_count_combo.afb` (section 6.6).
   - `ntt_dmg` models colour their sparks blue to violet through vertex colours; no other note model has coloured vertices.
   - `ntt_dmg`: 50-frame looping 8-step `sparkUOffset` (`0.0 .. 0.874969`, 3 frames per step) driving Damage note electric spark scrolling.
   - Remaining 6 curves: `chu_mark_number_v10`, `ntt_ahact`, `ntt_ahsdw`, `ntt_airlad`, `ntt_airup`, `ntt_extap_nml`.
@@ -184,14 +181,14 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
   - Air Action, not last: Tap_bomb at y 15.574 + AirAction text. Last: AirBounce_BombFin at y 15.574 + AirAction text. Each non-miss also plays airhold_section_XX at y 15.724 and AirBounce_KeyBeam (id 400, 25 f) at y -15.574.
   - Flick: Flick_bomb + Flick_reaction + Tap_text; FlickRight is mirrored in x; autoplay alternates, left first.
   - Air Crush: airlad_bombfin + plain Tap_text.
-  - Mine, avoided: Tap_bomb + Tap_reaction [F], no sound. The ordinary judgement path also requests Tap_text (MineNote 0xc433ab → 0xc43a60 → 0xc40e50 → 0xc404b0, NotesEffectTable row 17). Grade 4 uses the critical display option at 0xc406a4–0xc406d5. Option 2 or 3 changes the text grade to 5 with no timing side. No Mine-specific text suppression was found. A touched Mine plays the lightning of the Mine model (inferred, not in the recordings).
-- Width buckets are 1, 2, 3, 4, 6, 8, 16. Air bomb x scale = width / bucket. Section x scale for widths 1..16 = 1, 1, 1, 1, .8333, 1, .875, 1, .5625, .625, .6875, .75, .8125, .875, .9375, 1. Other effects are not scaled.
+  - Mine, avoided: Tap_bomb + Tap_reaction [F]. See §6.8 for the sound request and recording discrepancy. The ordinary judgement path also requests Tap_text (MineNote 0xc433ab → 0xc43a60 → 0xc40e50 → 0xc404b0, NotesEffectTable row 17). Grade 4 uses the critical display option at 0xc406a4–0xc406d5. Option 2 or 3 changes the text grade to 5 with no timing side. No Mine-specific text suppression was found. A touched Mine plays the lightning of the Mine model (inferred, not in the recordings).
+- Width buckets are 1, 2, 3, 4, 6, 8, 16. Air bomb x scale = width / bucket. Section x scale for widths 1..16 = 1, 1, 1, 1, float32(5/6), 1, .875, 1, .5625, .625, .6875, .75, .8125, .875, .9375, 1. Other effects are not scaled.
 - Judgement texts: every judgement including each tick starts its own; at most 24, oldest replaced. Position = note centre x, z = -65 + JudgePos + type offset (Air/AirDown -30; Air Hold start, Air Hold tick, Air Slide tick, middle Air Action, Mine -40; all others 0). The note's own height does not move the text.
 - Ground text, 25 f: alpha 0 -> 129/255 (3 f) -> 1 (17 f) -> 0 (5 f). Air text, 30 f: alpha 0 -> 1 (3 f), hold 24 f, -> 0 (3 f); height 7 -> 13 over 8 f, rest, then 13 -> 19 over 10 f from frame 24 [F].
 - Air text layout (text scale / text offset / offset with FAST or LATE; badge 12 x 9, scale / offset): JUSTICE CRITICAL 0.8 / 0 / -0.4; JUSTICE 0.8 / +0.5 / 0; ATTACK 1 / +0.445 / -0.1; MISS 1 / +0.35; FAST or LATE alone 1.25 / +0.437. Badge 0.9 / +2.2, for MISS 0.7 / +1.7 [F]; badge z -0.1.
 - chu_ef_textset: v .266-.432 is LATE and .432-.598 FAST for JUSTICE and ATTACK; v .598-.799 is LATE and .799-1 FAST for JUSTICE CRITICAL.
 - Air sensor lights: Airhold_Float quad 130 x 5.366 flat at (0, 15.56, -65), colour (127,255,93); Airhold_Keep quad 64 x 5.366 flat at y 15.574, colour (255,210,108) x (53,189,255), 30 f fade; five 1820 x 65 beams in 1920 x 1080 pixels at x 50, y 804/754/704/654/604, coloured red (255,0,0), pink (255,72,125), pale green (214,255,210), blue (0,136,255), blue (0,0,255), 5 f fade. Autoplay lights only the red beam.
-- Effect manager limits: Bomb, Reaction and Text 24 each; ExTap background 4 with interval 5.0.
+- The effect list at 0x190f078 has 12-byte entries. Bomb, Reaction and Text have 24 slots each. Continue has 32, AirRing, SonicBoom and CharaNote have 16 each, CharaBG and MineBG have 4 each with interval 5.0, and Mine has 48. The normal full-list path removes the oldest entry at 0xb33270. Ground and Air text share list 2. The Heaven variant requires a text resource other than ID 26 at 0xb34053.
 
 **Inferred (fitted or assumed)**
 - Ease kind 5 is t^p: y = 18 * (t/25)^0.15 for ground text; y = 7 + 6 * (t/8)^0.4, then + 6 * ((t-24)/10)^0.4 from frame 24, for Air text. Fits the ground text to about 4 px; the formula itself was not found in the exe.
@@ -263,11 +260,14 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - Without an asset pack the HUD and field use procedural fallbacks.
 
 **Verified (game data)**
-- The song start and end animations are Surfride layouts in `surfboard/play/musicInfo/CHU_UI_Playing_00_v10.srd` (VTBF chunks, 60 fps): `L_Playing_start` (`A_in`, then `A_out`) and `L_Playing_clear` (`A_perfect_action` = ALL JUSTICE, `A_fullcombo_action` = FULL COMBO, 190 frames each).
+- The song start and end animations are Surfride layouts in `surfboard/play/musicInfo/CHU_UI_Playing_00_v10.srd` (VTBF chunks, 60 fps): `L_Playing_start` (`A_in`, then `A_out`) and `L_Playing_clear` (`A_perfect_action` = ALL JUSTICE, `A_fullcombo_action` = FULL COMBO, both hide their main group at key 190, with last keys 207 and 205 respectively).
 - Keys are `frame, value, interpolation, in, out` (0 hold, 1 linear, 2 cubic Hermite with per-frame tangents). Tracks: 0/1 position, 5 rotation (65536 = 360 degrees), 6/7 scale, 9 colour, 10 display, 11 width, 13-16 vertex colours, 17 crop, 19 illumination, 20 second-texture window blend, 21 alpha. Colours are ARGB.
 - The HUD frame is an equippable item, `frame00000001`..`5` = NEW, SUN, LUMINOUS, VERSE, MATE.
 - The field checks the current combo (+0x304) against 5 for both regular and Mini counters (0xdda85d, 0xd65d34). Field Info 0 disables both. Mini requires mode 1, while the regular counter accepts any nonzero mode (0xd65d10–0xd65dcb). The separate CHAIN comparison is 20 (0xd6713a). HUD MAX COMBO (+0x308) counts from 1.
-- `chu_mark_number_countup_v10.uvc`: the combo digits peak at offset -4.0, scale XY 1.10, scale Z 1.15.
+- `chu_count_combo.afb`, nodes 201–205, track 1003, has keys at 0, 6 and 12. At frame 6 the parent translates by -2 along Z and scales X/Z by 1.10/1.15. Its child has Z offset -11.5, so the digit centre moves from -136.5 to -140.225. Node 100 selects digit count, capped at five (0xd6a74a).
+- In ordinary single-player modes 2–10 the regular COMBO and a Mini readout coexist (0xd670db–0xd67130). SCORE uses score, SCORE MINUS uses the ceiling, and BORDER shows ceiling minus target, hidden below zero (0xdda8ee–0xddaa00 and 0xd659d7–0xd65b89). The Mini labels and digits come from `chu_count_score_s.afb` and `chu_count_border_s.afb`.
+- `L_Playing_gauge/A_gauge_up` uses 0–1000 as progress. When points rise within a box the display advances by 20 plus 1% of the remaining difference per ordinary update, capped at the target (0xd07559). A loss within a box takes effect immediately. On stock gain/loss the main bar is held full using the success-in/hide clip lengths (last keys 25/15). `A_success_disp` and `A_success_hide` switch the base texture on keys 11 and 8.
+- After the award animation state the normal end path waits 2000 ms, then chooses `A_game_success` or `A_game_failed` on the gauge (0xd03393–0xd0348d). The forced-end branch at 0xd033d1 requests failure separately. The ordinary FAILED cast fades in by key 15 and reaches y=70 at key 10. The shutter in `L_playing_TrackSkip` is separate from both the grade banner and skill death.
 
 **Measured (four official recordings, 30 fps, so about 2 frames of uncertainty)**
 - `A_in` starts 225 frames (3.75 s) and `A_out` 127 frames (2.12 s) before chart time 0. The field stays at chart time 0 until the song starts.
@@ -280,7 +280,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 **Inferred**
 - Illumination is added to the first texture before the second texture multiplies it. Including it lowers the ring colour error in all three frames checked.
 - Image property 76 = 4 turns the first texture upside down. This rests only on ring colours in one recording: it fits the large ring but not the small one.
-- The bounce curve between its end points is a smoothstep fitted to the uvc peak and the footage.
+- Sampling the counter curves with the AFNC Hermite evaluator yields smoothstep on each six-frame interval.
 - FULL COMBO uses the same start delay as ALL JUSTICE; no recording shows it.
 
 ### 6.7 Asset Pack Catalog & Original Audio
@@ -289,11 +289,11 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 - `skills.json` holds all **26** `Skill.xml` definitions and `gauges.json` the 3 `Gauge.xml` sets.
 - The section 4 Clear Gauge / Skill algorithm was verified against the `ScoreGaugeNumTableRecord` / `NotesJudgeResultTableRecord` / `NotesSkillTypeTableRecord` tables, `Gauge.xml` thresholds, all **6,000** `infoTxtFile` grade lines of the 12 MATE skills against the `growthExLv` formula, and 17 `chusanApp.exe` routine/table byte anchors (`0xbb3460` growth, `0xbb0750` threshold wrapper, `0xbb9530` slot gain, `0xbb8850` base gain, `0xbb8920` Guilty damage, `0xbb5d20` gaugeAssist evaluator, `0xbb51e0` SkillPlaying update, `0xbb58d0` damageGuard, `0xbb5b90` deathPenalty, `0xbb7660` setup, `0xbb9200` isClear, `0xbb0a40` stock boxes, `0x1c269d4` note-type weight table).
 - `audio` holds decoded original audio:
-  - 33 gameplay/UI cues from `data/sound/chu.acb|awb` (`se_touch_*`, `se_air_*`, `se_skill_*`, `se_result_*`, `bgm_entry_11_MATE`, `bgm_result_10_VERSE`) → `audio/se/*.audio.json` (MP3 payload) + `audio/se-manifest.json` (auto-loaded by `SynthSeBank`).
-  - 64 system voices from `cueFile0100xx` → `audio/voice/*.audio.json` (MP3 payload) + `audio/voice-manifest.json`.
-  - Song BGM: `charts/<musicId>/bgm.audio.json` (MP3 payload), optional per song.
-- Decoded audio and binary stage meshes use a `.json` final extension (`*.audio.json`, `scene.mesh.json`); the payload is raw MP3 / mesh bytes fetched as `ArrayBuffer` (never parsed as JSON). IDM's default auto-capture list includes `.mp3`, `.wav`, `.ogg` and `.bin`, but not `.json`, so browser download managers stay quiet while loading the Studio. Rename `*.audio.json` to `.mp3` to play externally.
-- Studio's opening sequence (shown when playback starts from the top) plays the selected skill-start cue and system voice and displays the jacket, difficulty, stage, character art and skill description.
+  - Gameplay, result, and skill slots in `audio/se-manifest.json` reference rendered FLAC samples or decoder fallbacks. Tap timbres A–J have three grade samples each. The SE map does not export entry or result BGM.
+  - The bundled voice manifest lists 64 packs with lines 0001, 0002 and 0036. Their files have MP3 payloads.
+  - Per-song BGM is optional at `charts/<musicId>/bgm.audio.json`.
+- Fetch `*.audio.json` and `scene.mesh.json` as binary data. Inspect the header before renaming audio. The extension does not identify the codec.
+- The Studio opening uses a skill or transition sound. The selected system voice supplies the achievement lines. Its preview is separate.
 
 ### 6.8 Sound Effects
 
@@ -314,28 +314,25 @@ Method: the original song is aligned to official movies 005001-005004 and subtra
 | Count-in on the beats of bar 0 | `se_count` | first about +1.5, others -1 |
 | All Justice | `vo_system_003` (system voice line 0002) | about +2.5 after the final tick |
 
-- An avoided mine is silent, and visible Slide relay joints play a guide tone (recordings of 2999 and 3078 without any input). There guide tones start 11 ms after the note on average, spread over one frame.
-- Interior Hold/Slide/AirHold ticks are silent. There is no lane panning and no chord level normalisation.
+- Recordings of 2999 and 3078 without input were reported to contain no audible mine sound and to include guide tones at visible Slide relays. MuniPlay follows the executable and requests a grade-4 Tap for an avoided mine. The recording does not establish the gain of that request. The measured guide delay averaged 11 ms after the note with one frame of spread.
+- Interior keep ticks have no regular hit cue. The measured headphone mix shows no lane panning or chord level normalization.
 - Amplitude relative to the song at option step 5: guide .82, tap A .59, laser .48, Hold/Slide end .67, air up .58, AirHold in .48, AirHold beat .39, hold loop .30, AirHold loop .47, count .41, All Justice voice .60 (peak-based gains of the rendered cues; they include a common factor 0.9, and a further 0.82 for taps, fitted to the movies).
 
 **Verified in game data**
 
-- Cue per note type and grade: static tables in the executable (`0x1914dd0` type x grade -> row, `0x1c1e948` row -> `SoundCue0TableRecord`), called by the `projView` note classes:
-  - Tap, ExTap, Flick touch, Hold/Slide head: `se_touch_tap_jcritical` / `_critical` (JUSTICE) / `_attack`; these cues only trigger their `_action` cue.
-  - Flick: the tap cue at the touch, then `se_touch_flick_jcritical` / `_justice` (same wave and level) / `_attack` when the slash completes. Autoplay plays both together. A touch without a slash has no flick cue.
-  - Hold/Slide end, and Slide nodes that show a joint: `se_touch_{hold,slide}_jcritical` / `_critical` (same wave) / `_attack` by the keep grade at the cue; silent once the keep grade is a miss.
-  - Air: `se_air_cut_up` for upward directions, `se_air_cut_down` for downward ones, no grade variants. AirHold action `se_air_hold_beat`, Air Crush `se_air_cut_break`, mine hit `se_touch_nontap_miss`.
-- One-shot cues have a cue limit of 1 (a retrigger releases the old voice); loop cues have a limit of 4.
-- Volume options (Guide, Tap, ExTap, Slide/Hold, Air, Flick) have steps 0-10, default 5. AISAC values `[0,.1,.15,.2,.25,.3,.35,.4,.5,.6,.7]` map to amplitude `[0,.4,.55,.7,.85,1,1.1,1.2,1.35,1.45,1.55]` (linear interpolation between ACF graph points is assumed).
-- Tap timbres A-J: Default, Clap, Pop, Woodblock, Bell, Kick, Slap, Taiko, maimai, Ongeki.
-- System voice lines: 0001 Full Combo, 0002 All Justice, 0036 "CHUNITHM".
+- In SDHD 2.50 the dispatch at `0xc3f970` indexes a type table at `0x1914dd0`, channels at `0x1c1e8a0` and cue records at `0x1c1e948`. Resolve the record through `SoundCue0TableRecord` before looking up the ACB CueId.
+- Tap and ExTap use `se_touch_tap_{jcritical,critical,attack,miss}`. The three successful Tap parents issue actions for a timbre cue and CueId 57. The renderer approximates these with one timbre sample. Ex accents use a separate effect lookup.
+- Hold and Slide heads with over six frames remaining start a compound action for their loop and any successful Tap. A missed head can request both a low loop and the miss sound. The loop switches between 1 and 0.1 using the current gap (0xc3d9b4, 0xc3854a). The tick still uses the peak gap (§4). Grade zero suppresses regular tail sounds. Slide joints use the Slide tail family.
+- Flick has a Tap on contact and a slash cue on completion. The automatic path issues both together. Air direction selects up/down, AirHold starts with hold-in on success, actions use hold-beat and Air Ladder uses cut-break. Air Ladder also registers guide events.
+- Mine failure uses `se_touch_nontap_miss` (CueId 303). The grade-zero Tap miss (CueId 61) applies to ordinary missed ground heads. For success `0xc4382f` dispatches type 0, grade 4. Additional judgement sound modes Miss, Attack and Justice use `se_skill_action_danger` through SkillVolume, independent of TapVolume. The arcade default follows skill rules. MuniPlay's OFF and ALL are application modes.
+- Guide bit flags at `0xb41000` merge due entries per type. The ACF defines shared limits of one for the two higher Tap action grades, for successful Hold/Slide critical tails and for Hold/Slide attack tails in separate categories. Loop cues have per-cue limits of four. Exact voice stealing among simultaneous requests remains unverified.
+- Guide, Tap, ExTap, Slide/Hold, Air, Flick and Skill Action use steps 0–10 with default 5. The input curve is `[0,.1,.15,.2,.25,.3,.35,.4,.5,.6,.7]`. At inputs .3 and .4 the Tap graph has .996 and 1.199. The others have 1 and 1.2. Intermediate steps assume linear interpolation.
+- `JudgeTiming.ini` specifies answer −1, autoplay −0.5 and keep SE −2 frames. Answer follows the play clock (0xb410c3). Tail sounds compare play minus SEOFFSET against end plus B (0xc38091, 0xc382aa). Automatic Tap uses B plus AUTOPLAY (0xc3f11d). AIR waits for its centre (0xc3ef94).
+- System voice records 3 and 4 select lines 0001 and 0002 for Full Combo and All Justice. PlayFinish dispatches them after the achievement animation starts (`0xd06beb`, `0xd06c09`). The player approximates state transitions with a 50 ms delay.
 
-**Inferred, not heard in the movies**
+**Implementation approximations**
 
-- Error append `se_touch_tap_miss`; Full Combo `vo_system_002`.
-- Count-in length uses the first meter's numerator. Biquad filter type numbering is inferred.
-
-**MuniPlay choices**: BGM and SE share a 0.6 headroom factor and equal default volumes, which keeps the arcade balance without clipping. Without an asset pack the procedural synth plays the same events at approximate levels.
+The count-in builder uses the first meter and tempo. The arcade iterates a chart time list. The mix uses shared 0.6 headroom, measured trims, approximate filters and procedural fallbacks. The application does not emulate the full CRI mixer or result screen.
 
 ### 6.9 Reference Footage
 - The official movies `movie005001..005004` show BASIC autoplay at speed 1.00 of music 2494, 2823, 2821 and 2901. The game picture is the top-left 90% of each frame. They are the reference for the statements marked as footage or measured above.
