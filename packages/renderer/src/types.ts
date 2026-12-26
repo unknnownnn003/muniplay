@@ -352,7 +352,12 @@ export interface StageSceneSlot {
   node: number;
   /** Light group, 0 when absent; see `masks`. */
   group?: number;
-  uv?: { s: number; k: number; layer?: number; v: number[] }[];
+  uv?: {
+    s: number; k: number; layer?: number; v: number[];
+    pattern?: { first: number; last: number; roll: boolean; mode: number; start: number; loop: boolean };
+  }[];
+  /** Material 300 choices in texture-list order, for picture or quad track 401. */
+  patternTextures?: number[];
   /** Layers 2 and 3 of `uv` scroll the highlight and normal map on their own. */
   mapScroll?: boolean;
   clip?: {
@@ -439,6 +444,8 @@ export interface StageSceneMetadata {
   masks?: { ambient?: number; lights: number[]; rims: number[]; points: number[]; fog?: number };
   /** Saturation, brightness, contrast, gamma, power. */
   filter: number[];
+  /** Repeated groups of duration, five colour controls and monochrome RGB. */
+  filterTrack?: { keys: number[]; loop: boolean };
   /** Glow; `last`: it follows the colour filter. Star angle in degrees, length in quarter-size texels. */
   bloom: {
     range: number;

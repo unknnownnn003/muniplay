@@ -129,6 +129,71 @@ export function lightBits(meta: StageSceneMetadata, group: number): number {
   return (bits & 0x1cf) === 0 ? bits | 1024 : bits;
 }
 
+// Isolated replay of 0x126a570, starting at the image's 0x1cdcd10.
+// Other users of the game's shared generator can change the actual phase.
+class PatternRandom {
+  lo = 0x97b89f75;
+  hi = 0xaac4e68b;
+
+  next(count: number): number {
+    const a = this.lo ^ (0xac897965 << (this.lo & 3));
+    const b = this.hi;
+    const leftLo = a ^ (a << 1), leftHi = b ^ (b << 1) ^ (a >>> 31);
+    const rightLo = a ^ (a >>> 1) ^ (b << 31), rightHi = b ^ (b >>> 1);
+    this.lo = a ^ (leftLo << 2) ^ (rightHi << 30) ^ (rightLo >>> 2);
+    this.hi = b ^ (rightHi >>> 2) ^ (leftLo >>> 30) ^ (leftHi << 2);
+    return (this.lo & 0x7fffffff) % count;
+  }
+}
+
+type UvTrack = NonNullable<StageSceneMetadata['slots'][number]['uv']>[number];
+
+class TexturePattern {
+  private readonly rng = new PatternRandom();
+  private readonly initial: number;
+  private readonly last: number;
+  private readonly start: number;
+  private readonly lo: number;
+  private readonly hi: number;
+  private step = 0;
+  index: number;
+
+  constructor(track: UvTrack, count: number, random: PatternRandom) {
+    const p = track.pattern!, v = track.v;
+    this.initial = this.index = p.roll ? random.next(count) : p.first;
+    this.last = p.last || this.initial;
+    this.start = p.start >= 0 ? Math.min(v[4], p.start)
+      : v[3] === v[4] ? v[3] : v[3] + random.next(v[4] - v[3] + 1);
+    this.lo = this.rng.lo = random.lo;
+    this.hi = this.rng.hi = random.hi;
+  }
+
+  cell(track: UvTrack, steps: number): number {
+    const p = track.pattern!, v = track.v;
+    const cells = v[4] - v[3] + 1;
+    // Random texture mode in the assets has one cell. A repeated roll
+    // advances only the cell (0x1308dbb), so repeats are possible.
+    if (p.mode === 2) {
+      if (steps < this.step) {
+        this.step = 0;
+        this.index = this.initial;
+        this.rng.lo = this.lo;
+        this.rng.hi = this.hi;
+      }
+      while (this.step < steps) {
+        if (this.last > p.first) this.index = p.first + this.rng.next(this.last - p.first + 1);
+        this.step++;
+      }
+      return this.start;
+    }
+    const length = (this.last - p.first + 1) * cells;
+    const at = (this.initial - p.first) * cells + this.start - v[3] + steps;
+    const pos = p.loop ? at % length : Math.min(at, length - 1);
+    this.index = p.first + Math.floor(pos / cells);
+    return v[3] + pos % cells;
+  }
+}
+
 /**
  * Evaluates a stage's exported scene graph (node transforms with their state timers, joint clips,
  * colours and texture offsets) for one frame into preallocated buffers.
@@ -140,6 +205,9 @@ export class StageGraph {
   readonly data: Float32Array;
   readonly dataRows: number;
   readonly slotBase: number;
+  readonly filter = new Float32Array(8);
+  readonly images: Int32Array;
+  private readonly patterns = new Map<UvTrack, TexturePattern>();
 
   private readonly meta: StageSceneMetadata;
   private readonly rigStart: number[] = [];
@@ -155,6 +223,16 @@ export class StageGraph {
 
   constructor(meta: StageSceneMetadata) {
     this.meta = meta;
+    this.filter.fill(1);
+    this.filter.set(meta.filter);
+    this.images = new Int32Array(meta.slots.length).fill(-1);
+    const random = new PatternRandom();
+    for (const slot of meta.slots) {
+      if (!slot.patternTextures || !slot.uv) continue;
+      for (const track of slot.uv) {
+        if (track.pattern) this.patterns.set(track, new TexturePattern(track, slot.patternTextures.length, random));
+      }
+    }
     this.world = new Float64Array(meta.nodes.length * 12);
     this.past = new Float64Array(this.world.length);
     let joints = 0;
@@ -239,9 +317,37 @@ export class StageGraph {
     for (let k = 0; k < 12; k++) out[offset + k] = past[o + k];
   }
 
+  // 0x14554a0: each duration belongs to the destination. Registration
+  // leaves the last key as the initial value, also on the first cycle.
+  private evaluateFilter(t: number): void {
+    const track = this.meta.filterTrack;
+    if (!track) return;
+    const keys = track.keys;
+    if (track.loop) {
+      let period = 0;
+      for (let i = 0; i < keys.length; i += 9) period += keys[i];
+      if (period > 0) t %= period;
+    }
+    let prev = keys.length - 9;
+    for (let i = 0; i < keys.length; i += 9) {
+      if (t < keys[i]) {
+        const f = t / keys[i];
+        for (let k = 1; k <= 8; k++) {
+          const a = keys[prev + k];
+          this.filter[k - 1] = a + f * (keys[i + k] - a);
+        }
+        return;
+      }
+      t -= keys[i];
+      prev = i;
+    }
+    for (let k = 1; k <= 8; k++) this.filter[k - 1] = keys[prev + k];
+  }
+
   evaluate(frame: number): void {
     const { nodes, rigs, poses, slots } = this.meta;
     const t = Math.max(0, frame);
+    this.evaluateFilter(t);
     for (let i = 0; i < nodes.length; i++) this.place(i, t, this.world);
 
     for (let r = 0; r < rigs.length; r++) this.evaluateRig(r, t);
@@ -278,6 +384,10 @@ export class StageGraph {
       let u0 = 0, v0 = 0, u1 = 0, v1 = 0;
       let us = 0, vs = 0, un = 0, vn = 0;
       const split = slot.mapScroll === true;
+      if (slot.patternTextures) {
+        this.images[s] = -1;
+        data[o + 27] = 0;
+      }
       if (slot.uv) {
         for (let k = 0; k < slot.uv.length; k++) {
           const track = slot.uv[k];
@@ -286,7 +396,15 @@ export class StageGraph {
           const v = track.v;
           if (track.k === 0) {
             // Columns, rows, frames per cell, first and last cell.
-            const cell = v[3] + (Math.floor(now / v[2]) % (v[4] - v[3] + 1));
+            const steps = Math.floor(now / v[2]);
+            const pattern = track.pattern && this.patterns.get(track);
+            const cell = pattern ? pattern.cell(track, steps) : v[3] + (steps % (v[4] - v[3] + 1));
+            if (pattern) {
+              const image = slot.patternTextures![pattern.index];
+              this.images[s] = image;
+              // Negative wind flag encodes the selected quad layer plus one.
+              data[o + 27] = -1 - image;
+            }
             u0 = u1 = (cell % v[0]) / v[0];
             v0 = v1 = Math.floor(cell / v[0]) / v[1];
           } else if (track.k === 1) {

@@ -91,7 +91,7 @@ void main() {
   vec3 normal = vec3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));
   vec4 offset = fetchData(slot + 1);
   int flags = int(aFlags);
-  vFlags = ivec3(flags, int(aLayers.x), int(aLayers.y));
+  vFlags = ivec3(flags, edge.w < 0.0 ? int(-edge.w) - 1 : int(aLayers.x), int(aLayers.y));
   vec4 maps = fetchData(slot + 7);
   if ((flags & 6) == 4) offset.zw = maps.xy;
   vNormalUv = aUv.xy + maps.zw;
@@ -419,11 +419,11 @@ void main() {
 
 const TONE = `
 uniform vec4 uTone; // brightness, contrast, gamma, power
-uniform float uSaturation;
+uniform vec4 uMono; // monochrome tint, saturation
 vec3 tone(vec3 c) {
   c = pow(max(pow(max(c, 0.0) + 1.0, vec3(uTone.w)) - 1.0, 0.0), vec3(uTone.z)) + uTone.x - 0.5;
   c = max(c * uTone.y + 0.5, 0.0);
-  return mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, uSaturation);
+  return mix(uMono.rgb * dot(c, vec3(0.299, 0.587, 0.114)), c, uMono.a);
 }
 `;
 
@@ -811,10 +811,10 @@ export class StageSceneRenderer {
     this.baseU = this.u = uniforms(gl, this.prog, STAGE_UNIFORMS);
     this.uSprite = uniforms(gl, this.spriteProg, ['uCorners[0]', 'uImage', 'uColor[0]', 'uLayer[0]']);
     this.uFilter = uniforms(gl, this.filterProg, [
-      'uImage', 'uBloom', 'uGlowing', 'uTone', 'uSaturation', 'uViewProj', 'uTexture', 'uGlowRect',
+      'uImage', 'uBloom', 'uGlowing', 'uTone', 'uMono', 'uViewProj', 'uTexture', 'uGlowRect',
     ]);
     this.uGlowPass = this.glowProgs.map((prog) =>
-      uniforms(gl, prog, ['uImage', 'uWide', 'uSize', 'uToneFirst', 'uTone', 'uSaturation', 'uRange', 'uGlow', 'uStar', 'uStarWeight[0]']),
+      uniforms(gl, prog, ['uImage', 'uWide', 'uSize', 'uToneFirst', 'uTone', 'uMono', 'uRange', 'uGlow', 'uStar', 'uStarWeight[0]']),
     );
 
     this.emptyVao = gl.createVertexArray()!;
@@ -1209,20 +1209,26 @@ export class StageSceneRenderer {
   private drawSprites(meta: StageSceneMetadata, graph: StageGraph, bucket: number): number {
     let calls = 0, count = 0;
     let first: StageSceneSprite | null = null;
+    let firstImage = 0;
     for (let i = 0; i < meta.sprites.length; i++) {
       const sprite = meta.sprites[i];
       if (sprite.bucket !== bucket) continue;
       if (sprite.emitter ? !this.emitters!.visible(i) : !this.visiblePicture(sprite, graph)) continue;
-      if (first && (count === SPRITE_BATCH || this.images[first.image] !== this.images[sprite.image] ||
+      const selected = graph.images[sprite.slot];
+      const image = selected < 0 ? sprite.image : selected;
+      if (first && (count === SPRITE_BATCH || this.images[firstImage] !== this.images[image] ||
           first.blend !== sprite.blend || !!first.emitter !== !!sprite.emitter ||
           !!first.emitter?.noDepthTest !== !!sprite.emitter?.noDepthTest ||
           (first.emitter?.kind === 209) !== (sprite.emitter?.kind === 209))) {
-        this.flushSprites(first, count);
+        this.flushSprites(first, count, firstImage);
         calls++;
         count = 0;
       }
-      if (count === 0) first = sprite;
-      const layer = this.imageLayers[sprite.image];
+      if (count === 0) {
+        first = sprite;
+        firstImage = image;
+      }
+      const layer = this.imageLayers[image];
       if (sprite.emitter) this.emitters!.append(i, count, layer);
       else {
         this.corners.set(this.picture, count * 16);
@@ -1233,16 +1239,16 @@ export class StageSceneRenderer {
       count++;
     }
     if (first) {
-      this.flushSprites(first, count);
+      this.flushSprites(first, count, firstImage);
       calls++;
     }
     return calls;
   }
 
-  private flushSprites(first: StageSceneSprite, count: number): void {
+  private flushSprites(first: StageSceneSprite, count: number, image: number): void {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.images[first.image]);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.images[image]);
     this.setBlend(first.blend);
     if (first.emitter) {
       this.emitters!.draw(count, first.emitter.kind === 209, this.viewProj, first.emitter.noDepthTest);
@@ -1421,7 +1427,7 @@ export class StageSceneRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(this.emptyVao);
     const bloom = meta.bloom;
-    const [saturation, brightness, contrast, gamma, power] = meta.filter;
+    const tone = this.graph!.filter;
     if (bloom) {
       gl.disable(gl.SCISSOR_TEST);
       for (let i = 0; i < 3; i++) {
@@ -1433,8 +1439,8 @@ export class StageSceneRenderer {
         if (i === 0) {
           gl.uniform2f(u.uSize, this.glowSize[0], this.glowSize[1]);
           gl.uniform1i(u.uToneFirst, bloom.last ? 1 : 0);
-          gl.uniform4f(u.uTone, brightness, contrast, gamma, power);
-          gl.uniform1f(u.uSaturation, saturation);
+          gl.uniform4fv(u.uTone, tone, 1, 4);
+          gl.uniform4f(u.uMono, tone[5], tone[6], tone[7], tone[0]);
         } else if (i === 1) {
           gl.bindTexture(gl.TEXTURE_2D, this.glowTex[0]);
           gl.uniform1f(u.uRange, bloom.range);
@@ -1464,8 +1470,8 @@ export class StageSceneRenderer {
     gl.uniform1i(this.uFilter.uImage, 0);
     gl.uniform1i(this.uFilter.uBloom, 1);
     gl.uniform1i(this.uFilter.uGlowing, bloom ? (bloom.last ? 2 : 1) : 0);
-    gl.uniform4f(this.uFilter.uTone, brightness, contrast, gamma, power);
-    gl.uniform1f(this.uFilter.uSaturation, saturation);
+    gl.uniform4fv(this.uFilter.uTone, tone, 1, 4);
+    gl.uniform4f(this.uFilter.uMono, tone[5], tone[6], tone[7], tone[0]);
     if (back) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);

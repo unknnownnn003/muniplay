@@ -66,6 +66,56 @@ function tinyScene(over: Partial<StageSceneMetadata> = {}): StageSceneAsset {
   return { meta, bin: new ArrayBuffer(3 * 52 + 12), textures: { small: [{} as never], large: [], images: [{} as never] } };
 }
 
+describe('stage material and filter tracks', () => {
+  const node = { parent: -1, color: [1, 1, 1, 1] };
+
+  it('interpolates towards each key from the previous one, including the loop seam', () => {
+    const graph = new StageGraph(tinyMeta([node], {
+      filterTrack: { loop: true, keys: [30, 0, -0.3, 1, 1, 1, 1, 0, 0, 60, 2, -0.1, 1, 1, 1, 0, 1, 1] },
+    }));
+    graph.evaluate(30);
+    expect(graph.filter[0]).toBe(0);
+    graph.evaluate(60);
+    expect(graph.filter[0]).toBe(1);
+    expect(graph.filter[1]).toBeCloseTo(-0.2);
+    expect(Array.from(graph.filter.subarray(5))).toEqual([0.5, 0.5, 0.5]);
+    graph.evaluate(90);
+    expect(graph.filter[0]).toBe(2);
+    graph.evaluate(105);
+    expect(graph.filter[0]).toBe(1);
+  });
+
+  it('uses the last instantaneous key and keeps the monochrome tint', () => {
+    const graph = new StageGraph(tinyMeta([node], {
+      filterTrack: { loop: false, keys: [0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 2, 0, 1, 1, 1, 0, 1, 0] },
+    }));
+    graph.evaluate(0);
+    expect(Array.from(graph.filter)).toEqual([2, 0, 1, 1, 1, 0, 1, 0]);
+  });
+
+  it('steps between full images and can seek back through a random pattern', () => {
+    const pattern = { first: 0, last: 0, roll: true, mode: 2, start: -1, loop: true };
+    const graph = new StageGraph(tinyMeta([node], {
+      slots: [{ node: 0, patternTextures: [2, 3, 4, 5], uv: [{ s: -1, k: 0, v: [1, 1, 1, 0, 0], pattern }] }],
+    }));
+    for (const [frame, image] of [[0, 5], [0.75, 5], [1, 2], [2, 3], [3, 5], [1, 2]]) {
+      graph.evaluate(frame);
+      expect(graph.images[0]).toBe(image);
+    }
+  });
+
+  it('wraps the ordered texture list after all cells in each texture', () => {
+    const pattern = { first: 0, last: 2, roll: false, mode: 0, start: 0, loop: true };
+    const graph = new StageGraph(tinyMeta([node], {
+      slots: [{ node: 0, patternTextures: [4, 5, 6], uv: [{ s: -1, k: 0, v: [1, 1, 4, 0, 0], pattern }] }],
+    }));
+    for (const [frame, image] of [[3, 4], [4, 5], [8, 6], [12, 4]]) {
+      graph.evaluate(frame);
+      expect(graph.images[0]).toBe(image);
+    }
+  });
+});
+
 describe('light groups', () => {
   const node: StageSceneNode = { parent: -1, color: [1, 1, 1, 1] };
   const fog = { node: 0, params: [500, 1000, 0.2, 0.8], mode: 1 };
