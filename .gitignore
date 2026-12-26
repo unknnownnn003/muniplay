@@ -2,6 +2,7 @@
 node_modules/
 dist/
 dist-bundle/
+__pycache__/
 *.tsbuildinfo
 
 # Test & benchmark artifacts
@@ -21,7 +22,8 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Raw disk images & native executables
+# Raw disk images, native executables & local extracted game assets
 *.exe
 *.dll
 *.vhd
+apps/studio/public/game-assets/
