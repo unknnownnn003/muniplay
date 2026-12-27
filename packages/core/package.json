@@ -1,6 +1,6 @@
 {
   "name": "@muniplay/core",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "MIT",
   "description": "Zero-dependency headless CHUNITHM chart parsers (.c2s/.sus/.ugc), kinematics, judgement, scoring, and simulation core",
   "type": "module",
