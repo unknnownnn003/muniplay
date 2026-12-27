@@ -8,11 +8,10 @@ import {
 import type { OfficialChartMeta } from '@muniplay/renderer';
 import { DEMO_CATALOG, type DemoEntry } from '../demos/index.js';
 import { type StudioLocale, t } from '../i18n/index.js';
-import {
-  DEFAULT_GAME_ASSETS_BASE_URL,
-  formatChartLevel,
-  resolveGameAssetUrl,
-} from '../official-charts.js';
+import { formatChartLevel } from '../official-charts.js';
+import { isSongPackFile, type SongPackControls } from '../song-pack/controls.js';
+import { LibraryJackets, searchLibrary } from '../song-pack/gallery.js';
+import { isPackSong, libraryChartId } from '../song-pack/indexer.js';
 import type { ActiveChartMetadata, StudioState } from '../store.js';
 import {
   createButton,
@@ -43,6 +42,7 @@ export interface LoaderPanelCallbacks {
     audioFile?: File | null,
   ) => Promise<void>;
   onLoadLocalAudio: (audioFile: File) => Promise<void>;
+  onImportSongPacks: (files: File[]) => Promise<void>;
 }
 
 const CHART_EXT_RE = /\.(c2s|sus|ugc)$/i;
@@ -150,7 +150,9 @@ export class LoaderPanel {
   private readonly officialSearchEl: HTMLInputElement;
   private readonly officialPagerEl: HTMLDivElement;
   private officialQuery = '';
-  private officialVisibleLimit = 48;
+  private officialPage = 0;
+  private readonly packView: ReturnType<SongPackControls['createView']>;
+  private readonly jackets: LibraryJackets;
   private readonly officialBgmInput: HTMLInputElement;
 
   private readonly demosSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
@@ -182,6 +184,7 @@ export class LoaderPanel {
   constructor(
     initialState: StudioState,
     private readonly callbacks: LoaderPanelCallbacks,
+    songPacks: SongPackControls,
   ) {
     this.locale = initialState.locale;
     this.activeChartMeta = initialState.activeChart;
@@ -199,6 +202,9 @@ export class LoaderPanel {
       t(this.locale, 'chartsSecOfficialTag'),
     );
     this.officialSecHead = officialSec;
+    this.packView = songPacks.createView(this.locale, true);
+    this.jackets = new LibraryJackets(songPacks.library);
+    officialSec.section.appendChild(this.packView.element);
 
     this.officialSearchEl = document.createElement('input');
     this.officialSearchEl.type = 'search';
@@ -206,10 +212,11 @@ export class LoaderPanel {
     this.officialSearchEl.dataset.testid = 'official-search';
     this.officialSearchEl.placeholder = t(this.locale, 'loadSearchPlaceholder');
     this.officialSearchEl.style.width = '100%';
+    this.officialSearchEl.setAttribute('aria-label', this.officialSearchEl.placeholder);
     this.officialSearchEl.style.marginBottom = '8px';
     this.officialSearchEl.addEventListener('input', () => {
       this.officialQuery = this.officialSearchEl.value.trim().toLowerCase();
-      this.officialVisibleLimit = 48;
+      this.officialPage = 0;
       this.renderOfficialGallery();
     });
 
@@ -217,6 +224,8 @@ export class LoaderPanel {
     this.officialPagerEl.style.display = 'flex';
     this.officialPagerEl.style.justifyContent = 'center';
     this.officialPagerEl.style.marginTop = '8px';
+    this.officialPagerEl.style.alignItems = 'center';
+    this.officialPagerEl.style.gap = '8px';
 
     this.officialListEl = document.createElement('div');
     this.officialListEl.className = 'official-gallery';
@@ -361,7 +370,7 @@ export class LoaderPanel {
     this.fileInput = document.createElement('input');
     this.fileInput.type = 'file';
     this.fileInput.multiple = true;
-    this.fileInput.accept = '.c2s,.sus,.ugc,.xml,.mp3,.ogg,.wav,.flac,.m4a,.opus,.aac';
+    this.fileInput.accept = '.zip,.c2s,.sus,.ugc,.xml,.mp3,.ogg,.wav,.flac,.m4a,.opus,.aac';
     this.fileInput.style.display = 'none';
     this.fileInput.addEventListener('change', () => {
       if (this.fileInput.files && this.fileInput.files.length > 0) {
@@ -471,19 +480,25 @@ export class LoaderPanel {
   setOfficialCatalog(catalog: OfficialChartMeta[]): void {
     this.officialCatalog = catalog;
     this.officialCatalogLoaded = true;
-    const totalDiffs = catalog.reduce((acc, s) => acc + s.difficulties.length, 0);
-    if (this.officialSecHead.tagEl && catalog.length > 0) {
-      this.officialSecHead.tagEl.textContent =
-        this.locale === 'zh-CN'
-          ? `${catalog.length} 曲 · ${totalDiffs} 谱`
-          : `${catalog.length} SONGS · ${totalDiffs} CHARTS`;
-    }
+    this.updateLibraryCount();
     this.renderOfficialGallery();
+  }
+
+  private updateLibraryCount(): void {
+    const tag = this.officialSecHead.tagEl;
+    if (!tag) return;
+    const count = this.officialCatalog.length;
+    const charts = this.officialCatalog.reduce((acc, song) => acc + song.difficulties.length, 0);
+    tag.textContent = count === 0
+      ? t(this.locale, 'chartsSecOfficialTag')
+      : this.locale === 'zh-CN' ? `${count} 曲 · ${charts} 谱` : `${count} SONGS · ${charts} CHARTS`;
   }
 
   private renderOfficialGallery(): void {
     const loc = this.locale;
-    this.officialListEl.innerHTML = '';
+    this.jackets.clear();
+    this.officialListEl.replaceChildren();
+    this.officialPagerEl.replaceChildren();
 
     if (!this.officialCatalogLoaded) {
       const loading = document.createElement('div');
@@ -496,40 +511,34 @@ export class LoaderPanel {
     if (this.officialCatalog.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'ctrl-desc';
-      empty.textContent = t(loc, 'chartsOfficialUnavailable');
+      empty.textContent = t(loc, 'packsEmpty');
       this.officialListEl.appendChild(empty);
       return;
     }
 
-    const q = this.officialQuery;
-    const filtered = q
-      ? this.officialCatalog.filter(
-          (song) =>
-            song.musicId.toLowerCase().includes(q) ||
-            song.title.toLowerCase().includes(q) ||
-            song.artist.toLowerCase().includes(q) ||
-            (song.genre ?? '').toLowerCase().includes(q),
-        )
-      : this.officialCatalog;
-    const visible = filtered.slice(0, this.officialVisibleLimit);
+    const filtered = searchLibrary(this.officialCatalog, this.officialQuery);
+    const pageSize = 48;
+    const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    this.officialPage = Math.min(this.officialPage, pages - 1);
+    const start = this.officialPage * pageSize;
+    const visible = filtered.slice(start, start + pageSize);
 
     if (filtered.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'ctrl-desc';
       empty.textContent = t(loc, 'loadNoResults');
       this.officialListEl.appendChild(empty);
-      this.officialPagerEl.innerHTML = '';
       return;
     }
 
     for (const song of visible) {
-      const isSongActive =
-        Boolean(this.activeChartMeta.isOfficial) && this.activeChartMeta.musicId === song.musicId;
+      const fromPack = isPackSong(song);
+      const isSongActive = this.activeChartMeta.musicId === song.musicId;
       const attachedBgm = this.attachedOfficialBgm.get(song.musicId) ?? null;
       const topDiff = song.difficulties[song.difficulties.length - 1];
       const activeDiff =
         isSongActive
-          ? song.difficulties.find((d) => d.id === this.activeChartMeta.officialDiffId) ?? topDiff
+          ? song.difficulties.find((_, i) => libraryChartId(song, i) === this.activeChartMeta.id) ?? topDiff
           : topDiff;
 
       const card = document.createElement('div');
@@ -540,11 +549,7 @@ export class LoaderPanel {
       const header = document.createElement('div');
       header.className = 'official-card-head';
 
-      const jacket = document.createElement('img');
-      jacket.className = 'official-jacket';
-      jacket.alt = song.title;
-      jacket.loading = 'lazy';
-      jacket.src = resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, song.jacket);
+      const jacket = this.jackets.create(song, 'official-jacket');
 
       const info = document.createElement('div');
       info.className = 'official-info';
@@ -563,7 +568,9 @@ export class LoaderPanel {
 
       const stageBadge = document.createElement('span');
       stageBadge.className = 'tag-chip official-stage-chip';
-      stageBadge.textContent = song.stageName || `Stage ${song.stageId}`;
+      stageBadge.textContent = fromPack
+        ? t(loc, 'packsSource', { name: song.packName })
+        : song.stageName || `Stage ${song.stageId}`;
 
       const bpmChip = document.createElement('span');
       bpmChip.className = 'tag-chip';
@@ -572,6 +579,12 @@ export class LoaderPanel {
 
       badges.appendChild(stageBadge);
       badges.appendChild(bpmChip);
+      if (fromPack && !song.audioEntry && !attachedBgm) {
+        const guide = document.createElement('span');
+        guide.className = 'tag-chip';
+        guide.textContent = t(loc, 'chartsOfficialGuideAudio');
+        badges.appendChild(guide);
+      }
 
       info.appendChild(title);
       info.appendChild(artist);
@@ -588,11 +601,12 @@ export class LoaderPanel {
       creator.className = 'official-creator mono';
       creator.textContent = activeDiff?.creator
         ? `${t(loc, 'chartsOfficialDesignerPrefix')}: ${activeDiff.creator}`
-        : `ID ${song.musicId}`;
+        : fromPack ? '' : `ID ${song.musicId}`;
       creator.title = creator.textContent;
 
+      const hasBgm = Boolean(attachedBgm || song.bgmFile || (fromPack && song.audioEntry));
       const bgmBtn = createButton({
-        label: attachedBgm || song.bgmFile
+        label: hasBgm
           ? t(loc, 'chartsOfficialBgmReady')
           : t(loc, 'chartsOfficialAttachBgm'),
         variant: 'ghost',
@@ -603,9 +617,10 @@ export class LoaderPanel {
           this.officialBgmInput.click();
         },
       });
-      if (attachedBgm || song.bgmFile) {
+      if (fromPack) bgmBtn.style.minHeight = '40px';
+      if (hasBgm) {
         bgmBtn.dataset.active = 'true';
-        bgmBtn.title = attachedBgm ? attachedBgm.name : (song.bgmFile ?? '');
+        bgmBtn.title = attachedBgm ? attachedBgm.name : (song.bgmFile ?? (fromPack ? song.audioEntry?.path ?? '' : ''));
       } else {
         bgmBtn.title = t(loc, 'chartsOfficialGuideAudio');
       }
@@ -622,10 +637,17 @@ export class LoaderPanel {
         pill.className = 'diff-pill-btn tabular';
         pill.dataset.diff = String(diff.id);
         pill.dataset.testid = `load-official-${song.musicId}-${diff.id}`;
-        const pillActive = isSongActive && this.activeChartMeta.officialDiffId === diff.id;
+        const pillActive = isSongActive && libraryChartId(song, idx) === this.activeChartMeta.id;
+        if (fromPack) {
+          pill.dataset.testid = 'load-pack-chart';
+          pill.style.minHeight = '40px';
+          pill.style.minWidth = '40px';
+        }
         pill.dataset.active = String(pillActive);
         pill.textContent = `${getDifficultyCode(diff.id)} ${formatChartLevel(song, diff)}`;
-        pill.title = `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes · ${diff.creator || ''}`;
+        pill.title = fromPack
+          ? `${diff.type} · ${diff.file}`
+          : `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes · ${diff.creator || ''}`;
         pill.addEventListener('click', () => {
           void this.callbacks.onLoadOfficialChart(
             song,
@@ -642,33 +664,37 @@ export class LoaderPanel {
       this.officialListEl.appendChild(card);
     }
 
-    this.officialPagerEl.innerHTML = '';
-    if (filtered.length > visible.length) {
-      const more = createButton({
-        label: t(loc, 'loadShowMore', { count: filtered.length - visible.length }),
-        testId: 'official-show-more',
-        onClick: () => {
-          this.officialVisibleLimit += 96;
-          this.renderOfficialGallery();
-        },
-      });
-      this.officialPagerEl.appendChild(more);
+    if (pages > 1) {
+      const pageButton = (step: number) => {
+        const button = createButton({
+          label: t(loc, step > 0 ? 'libraryNext' : 'libraryPrevious'),
+          testId: step > 0 ? 'official-show-more' : 'official-show-previous',
+          onClick: () => {
+            this.officialPage += step;
+            this.renderOfficialGallery();
+            this.officialPagerEl.querySelector<HTMLButtonElement>(
+              step > 0 ? '[data-testid="official-show-more"]:enabled' : '[data-testid="official-show-previous"]:enabled',
+            )?.focus();
+          },
+        });
+        button.style.minHeight = '40px';
+        button.disabled = this.officialPage + step < 0 || this.officialPage + step >= pages;
+        return button;
+      };
+      const pageLabel = document.createElement('span');
+      pageLabel.className = 'ctrl-desc';
+      pageLabel.textContent = t(loc, 'libraryPage', { page: this.officialPage + 1, pages });
+      this.officialPagerEl.append(pageButton(-1), pageLabel, pageButton(1));
     }
   }
 
   private applyLocale(): void {
     const loc = this.locale;
     this.officialSecHead.titleEl.textContent = t(loc, 'chartsSecOfficialTitle');
-    if (this.officialSearchEl) this.officialSearchEl.placeholder = t(loc, 'loadSearchPlaceholder');
-    if (this.officialSecHead.tagEl) {
-      const totalDiffs = this.officialCatalog.reduce((acc, s) => acc + s.difficulties.length, 0);
-      this.officialSecHead.tagEl.textContent =
-        this.officialCatalog.length > 0
-          ? loc === 'zh-CN'
-            ? `${this.officialCatalog.length} 曲 · ${totalDiffs} 谱`
-            : `${this.officialCatalog.length} SONGS · ${totalDiffs} CHARTS`
-          : t(loc, 'chartsSecOfficialTag');
-    }
+    this.packView.setLocale(loc);
+    this.officialSearchEl.placeholder = t(loc, 'loadSearchPlaceholder');
+    this.officialSearchEl.setAttribute('aria-label', this.officialSearchEl.placeholder);
+    this.updateLibraryCount();
     this.demosSecHead.titleEl.textContent = t(loc, 'chartsSecDemosTitle');
     if (this.demosSecHead.tagEl) this.demosSecHead.tagEl.textContent = t(loc, 'chartsSecDemosTag');
     for (const btn of this.demoLoadButtons) {
@@ -695,6 +721,11 @@ export class LoaderPanel {
 
   async handleFiles(files: File[]): Promise<void> {
     if (files.length === 0) return;
+    const packs = files.filter(isSongPackFile);
+    if (packs.length) {
+      await this.callbacks.onImportSongPacks(packs);
+      files = files.filter((file) => !isSongPackFile(file));
+    }
 
     let xmlMeta: MusicMetadata | undefined;
     const chartFiles = new Map<string, { name: string; text: string }>();

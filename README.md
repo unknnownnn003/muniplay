@@ -34,7 +34,7 @@ The source assets come from a commercial game. Generate the release pack locally
 
 ## Shareable builds without game assets
 
-These contain only this repository's code, its procedural graphics and the built-in demo songs. Players can open their own chart and audio files in them.
+These contain only this repository's code, its procedural graphics and the built-in demo songs. Players can import their own songs from a ZIP, see [`docs/SONG_PACK.md`](./docs/SONG_PACK.md).
 
 ```sh
 npm --workspace @muniplay/studio run build:engine

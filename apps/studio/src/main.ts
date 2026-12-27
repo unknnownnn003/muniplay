@@ -69,6 +69,8 @@ import { BottomDock } from './panels/bottom-dock.js';
 import { ControllerPanel } from './panels/controller-panel.js';
 import { HeaderBar } from './panels/header-bar.js';
 import { LoaderPanel, extractDroppedFiles } from './panels/loader-panel.js';
+import { SongPackControls } from './song-pack/controls.js';
+import { isPackSong, libraryChartId } from './song-pack/indexer.js';
 import { OptionsPanel } from './panels/options-drawer.js';
 import {
   applyPlayerAssetPack,
@@ -238,6 +240,8 @@ function bootstrapStudio(): void {
 
   let assetPack: GameAssetPack | null = null;
   let officialCatalog: OfficialChartMeta[] = [];
+  const songPacks = new SongPackControls();
+  let packJacketUrl: string | null = null;
   let appliedStageId: string | null = null;
   let studioCatalog: StudioCatalog = EMPTY_CATALOG;
   let profileApplyGen = 0;
@@ -452,6 +456,7 @@ function bootstrapStudio(): void {
     attachedBgm?: File | null,
   ): Promise<ChartData> {
     try {
+      const pack = isPackSong(song) ? song : null;
       const bgmFile = attachedBgm ?? loaderPanel.getAttachedOfficialBgm(song.musicId);
       const res = await loadOfficialChart(song, difficultyIndex, {
         player,
@@ -459,15 +464,21 @@ function bootstrapStudio(): void {
         stageIdOverride: store.getState().stageIdOverride,
         attachedBgmFile: bgmFile,
         baseUrl: DEFAULT_GAME_ASSETS_BASE_URL,
+        source: pack ? songPacks.library.source(pack) : undefined,
       });
       appliedStageId = res.stageId;
       const diff = res.difficulty;
-      best.select(res.chart, `official.${song.musicId}.${diff.id}`);
+      const chartId = libraryChartId(song, song.difficulties.indexOf(diff));
+      best.select(res.chart, pack ? chartId : `official.${song.musicId}.${diff.id}`);
+      const bpm = pack ? res.chart.bpmTable[0]?.bpm ?? res.chart.header.bpmDef[0] : diff.bpmDef;
       const levelDisplay = formatChartLevel(song, diff);
+      if (packJacketUrl) URL.revokeObjectURL(packJacketUrl);
+      packJacketUrl = pack ? res.jacketUrl : null;
+      const locale = store.getState().locale;
       store.setActiveChart({
-        id: `${song.musicId}_${diff.id}`,
+        id: chartId,
         title: song.title,
-        subtitle: song.stageName || `Stage ${song.stageId}`,
+        subtitle: pack ? pack.packName : song.stageName || `Stage ${song.stageId}`,
         artist: song.artist,
         designer: diff.creator,
         difficulty: diff.id,
@@ -475,34 +486,30 @@ function bootstrapStudio(): void {
         level: diff.constant,
         levelDecimal: diff.levelDecimal,
         levelDisplay,
-        bpmDisplay: diff.bpmDef > 0 ? String(Math.round(diff.bpmDef)) : '—',
-        format: 'c2s',
+        bpmDisplay: bpm > 0 ? String(Math.round(bpm)) : '—',
+        format: res.chart.header.format,
         isDemo: false,
-        isOfficial: true,
+        isOfficial: !pack,
         musicId: song.musicId,
         officialDiffId: diff.id,
-        stageId: song.stageId,
-        stageName: song.stageName,
+        stageId: pack ? DEFAULT_STAGE_ID : song.stageId,
+        stageName: pack ? '' : song.stageName,
         jacketUrl: res.jacketUrl,
       });
       bottomDock.setChart(res.chart, player.getAudioEngine().getDurationMs());
       loaderPanel.updateChartTelemetry(res.chart);
       headerBar.updateSnapshot(player.getSnapshot());
       analyticsPanel.update(player.getSnapshot());
-      showToast(
-        t(store.getState().locale, 'toastLoadedOfficial', {
-          title: song.title,
-          diff: getDifficultyCode(diff.id),
-          lv: levelDisplay,
-        }),
-      );
+      const loaded = t(locale, pack ? 'packsLoaded' : 'toastLoadedOfficial', {
+        title: song.title, diff: getDifficultyCode(diff.id), lv: levelDisplay,
+      });
+      showToast(pack && res.usedGuideAudio ? `${loaded} ${t(locale, 'packsGuide')}` : loaded);
       return res.chart;
     } catch (err) {
-      showToast(
-        t(store.getState().locale, 'toastOfficialLoadError', {
-          msg: (err as Error).message,
-        }),
-      );
+      const locale = store.getState().locale;
+      showToast(isPackSong(song)
+        ? t(locale, 'packsLoadError')
+        : t(locale, 'toastOfficialLoadError', { msg: (err as Error).message }));
       throw err;
     }
   }
@@ -518,9 +525,9 @@ function bootstrapStudio(): void {
       store.setLocale(next);
     },
     onSelectOfficialChart: (song, diffIdx) => {
-      void loadOfficialSong(song, diffIdx, undefined, true);
+      void loadOfficialSong(song, diffIdx, undefined, true).catch(() => undefined);
     },
-  });
+  }, songPacks);
 
   const bottomDock = new BottomDock(initialState, {
     onTogglePlay: () => {
@@ -669,11 +676,11 @@ function bootstrapStudio(): void {
 
   const loaderPanel = new LoaderPanel(initialState, {
     onLoadOfficialChart: async (song, diffIdx, attachedBgm) => {
-      await loadOfficialSong(song, diffIdx, attachedBgm, true);
+      await loadOfficialSong(song, diffIdx, attachedBgm, true).catch(() => undefined);
     },
     onAttachOfficialBgm: async (song, audioFile) => {
       const active = store.getState().activeChart;
-      if (active.isOfficial && active.musicId === song.musicId) {
+      if (active.musicId === song.musicId) {
         await player.getAudioEngine().loadBgm(audioFile);
         bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
       }
@@ -745,7 +752,18 @@ function bootstrapStudio(): void {
       bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
       showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
     },
-  });
+    onImportSongPacks: async (files) => {
+      store.setDrawerTab('charts');
+      await songPacks.importFiles(files);
+    },
+  }, songPacks);
+
+  function publishSongLibrary() {
+    const songs = [...songPacks.songs, ...officialCatalog];
+    loaderPanel.setOfficialCatalog(songs);
+    headerBar.setOfficialCatalog(songs);
+  }
+  songPacks.onCatalogChange(publishSongLibrary);
 
   const analyticsPanel = new AnalyticsPanel(initialState.locale, {
     getChart: () => player.getChart(),
@@ -1172,6 +1190,10 @@ function bootstrapStudio(): void {
       void applyProfileFromState();
     }
 
+    if (packJacketUrl && next.activeChart.jacketUrl !== packJacketUrl) {
+      URL.revokeObjectURL(packJacketUrl);
+      packJacketUrl = null;
+    }
     headerBar.syncState(next);
     bottomDock.syncState(next);
     optionsPanel.syncState(next);
@@ -1483,7 +1505,7 @@ function bootstrapStudio(): void {
   // All WebGL2 textures are uploaded BEFORE frame 0 telemetry baselines are recorded (resourceAllocDelta === 0).
   const readyPromise = (async () => {
     const renderer = player.getRenderer();
-    const pack = await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL, {
+    const pack = location.protocol === 'file:' ? null : await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL, {
       preloadHudClips: store.getState().arcadeHudVisible,
       streamWebGL: renderer.backend === 'webgl2',
       loadStageScenes: renderer.supportsQuality?.('medium') !== false || renderer.supportsQuality?.('high') !== false,
@@ -1512,8 +1534,7 @@ function bootstrapStudio(): void {
       ? await loadStudioCatalog(DEFAULT_GAME_ASSETS_BASE_URL, catalog, pack.manifest)
       : EMPTY_CATALOG;
     optionsPanel.setCatalog(studioCatalog);
-    loaderPanel.setOfficialCatalog(catalog);
-    headerBar.setOfficialCatalog(catalog);
+    publishSongLibrary();
 
     if (pack?.manifest.seManifest) {
       try {
@@ -1525,14 +1546,17 @@ function bootstrapStudio(): void {
     if (pack) await applySystemVoice(false);
     await applyProfileFromState();
 
-    if (catalog.length > 0) {
+    if (songLoadToken === 0 && catalog.length > 0) {
       try {
         await loadOfficialSong(catalog[0], catalog[0].difficulties.length - 1);
       } catch {
         await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
       }
-    } else {
+    } else if (songLoadToken === 0) {
       await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
+    } else {
+      await songLoad;
+      if (!player.getChart()) await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
     }
 
     // Synchronous baseline render ensures all GPU textures & VAOs are uploaded before readyPromise resolves

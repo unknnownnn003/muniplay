@@ -45,6 +45,28 @@ export interface I18nDictionary {
   readonly officialQuickTitle: string;
   readonly officialQuickHeader: string;
   readonly officialQuickEmpty: string;
+  readonly packsImport: string;
+  readonly packsEmpty: string;
+  readonly packsSource: string;
+  readonly packsStorageUnavailable: string;
+  readonly packsReading: string;
+  readonly packsChecking: string;
+  readonly packsSaving: string;
+  readonly packsInvalid: string;
+  readonly packsDeleteFailed: string;
+  readonly packsDone: string;
+  readonly packsNotSaved: string;
+  readonly packsManage: string;
+  readonly packsSummary: string;
+  readonly packsSessionOnly: string;
+  readonly packsDelete: string;
+  readonly packsDeleteName: string;
+  readonly packsGuide: string;
+  readonly packsLoaded: string;
+  readonly packsLoadError: string;
+  readonly libraryNext: string;
+  readonly libraryPrevious: string;
+  readonly libraryPage: string;
   readonly officialQuickOpenDrawer: string;
 
   // Bottom Dock & Transport
@@ -240,7 +262,6 @@ export interface I18nDictionary {
   readonly chartsSecOfficialTitle: string;
   readonly chartsSecOfficialTag: string;
   readonly chartsOfficialLoading: string;
-  readonly chartsOfficialUnavailable: string;
   readonly chartsOfficialAttachBgm: string;
   readonly chartsOfficialBgmReady: string;
   readonly chartsOfficialGuideAudio: string;
@@ -355,8 +376,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   exitTheater: '退出影院',
   touchPause: '暂停',
   rotatePrompt: '请横屏',
-  dropOverlayTitle: '拖入 CHUNITHM 谱面、Music.xml 或音频文件',
-  dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+  dropOverlayTitle: '拖入 ZIP 曲包、CHUNITHM 谱面或音频文件',
+  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
 
   // Header Bar
   headerGaugeLabel: '血条',
@@ -376,9 +397,31 @@ export const ZH_CN_DICT: I18nDictionary = {
   theaterTitle: '切换沉浸式影院模式 (F)',
   localeSwitchTitle: '切换界面语言 (中文 / English)',
   officialQuickBtn: '官方谱面',
-  officialQuickTitle: '快速切换 8 首 CHUNITHM MATE 官方示例谱面',
-  officialQuickHeader: 'CHUNITHM MATE 官方示例谱面 (8 曲 / 35 谱)',
+  officialQuickTitle: '快速选曲与导入曲包',
+  officialQuickHeader: '快速选曲',
   officialQuickEmpty: '未检测到本地街机资源包 (/game-assets/)',
+  packsImport: '导入曲包 (.zip)',
+  packsEmpty: '选择或拖入 ZIP 曲包，即可把歌曲加入曲库。',
+  packsSource: '曲包 · {name}',
+  packsStorageUnavailable: '此处无法使用持久存储，导入的曲包仅在本次会话可用。',
+  packsReading: '正在读取 {name}…',
+  packsChecking: '正在校验 {name}（{done}/{total} 首）…',
+  packsSaving: '正在保存 {name}…',
+  packsInvalid: '无法读取 {name}。请检查 ZIP 和 songs.json（如有）。',
+  packsDeleteFailed: '无法删除曲包 {name}。',
+  packsDone: '已导入 {count} 首，跳过 {skipped} 首。',
+  packsNotSaved: '存储空间不足或无法保存，曲包仅在本次会话可用。',
+  packsManage: '管理曲包（{count}）',
+  packsSummary: '{name} · {count} 首',
+  packsSessionOnly: '仅本次会话',
+  packsDelete: '删除',
+  packsDeleteName: '删除曲包 {name}',
+  packsGuide: '音频缺失或无法播放，已使用节拍引导音。',
+  packsLoaded: '已加载谱面：{title} [{diff} {lv}]',
+  packsLoadError: '无法加载曲包谱面。',
+  libraryNext: '下一页',
+  libraryPrevious: '上一页',
+  libraryPage: '第 {page} / {pages} 页',
   officialQuickOpenDrawer: '打开完整选曲抽屉',
 
   // Bottom Dock & Transport
@@ -495,7 +538,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optProfileDefault: '默认',
   openingTrackStart: 'TRACK START',
   openingSkipHint: '点击 / 按任意键跳过开场演出',
-  loadSearchPlaceholder: '搜索曲名 / 曲师 / ID…',
+  loadSearchPlaceholder: '搜索曲名 / 曲师 / 曲包 / ID…',
   loadShowMore: '加载更多 ({count})',
   loadNoResults: '没有匹配的曲目',
   optFieldWallLabel: '挡板高度 (Field Wall)',
@@ -571,10 +614,9 @@ export const ZH_CN_DICT: I18nDictionary = {
   sliderResetTitle: '双击滑块或数值恢复默认值',
 
   // Charts Drawer (Loader Panel)
-  chartsSecOfficialTitle: '官方示例谱面',
-  chartsSecOfficialTag: '8 曲 · 35 谱',
+  chartsSecOfficialTitle: '曲库',
+  chartsSecOfficialTag: '选曲',
   chartsOfficialLoading: '正在加载 CHUNITHM MATE 官方示例谱面目录...',
-  chartsOfficialUnavailable: '内置演示曲可直接游玩。运行资源提取脚本可启用官方谱面。',
   chartsOfficialAttachBgm: '挂载原曲音频',
   chartsOfficialBgmReady: '已挂载原曲',
   chartsOfficialGuideAudio: '合成节拍引导音',
@@ -584,7 +626,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   chartsLoadDemoBtn: '加载谱面',
   chartsSecLocalTitle: '本地谱面与音频加载',
   chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
-  chartsDropzoneDesc: '拖入 .c2s、.sus、.ugc、Music.xml 或音频（.mp3/.ogg/.wav/.flac/.m4a），支持整目录拖入。',
+  chartsDropzoneDesc: '拖入 .zip 曲包、.c2s、.sus、.ugc、Music.xml 或音频（.mp3/.ogg/.wav/.flac/.m4a），支持整目录拖入。',
   chartsSelectFilesBtn: '选择文件',
   chartsSelectFolderBtn: '选择曲目文件夹',
   chartsSecFumenTitle: 'Music.xml 多难度列表',
@@ -689,8 +731,8 @@ export const EN_DICT: I18nDictionary = {
   exitTheater: 'Exit Theater',
   touchPause: 'Pause',
   rotatePrompt: 'Please rotate to landscape',
-  dropOverlayTitle: 'Drop CHUNITHM Chart, Music.xml, or Audio',
-  dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+  dropOverlayTitle: 'Drop a ZIP Song Pack, CHUNITHM Chart, or Audio',
+  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
 
   // Header Bar
   headerGaugeLabel: 'GAUGE',
@@ -710,9 +752,31 @@ export const EN_DICT: I18nDictionary = {
   theaterTitle: 'Toggle distraction-free Theater mode (F)',
   localeSwitchTitle: 'Switch UI language (中文 / English)',
   officialQuickBtn: 'Official',
-  officialQuickTitle: 'Quick-select from 8 CHUNITHM MATE Official Showcase Charts',
-  officialQuickHeader: 'CHUNITHM MATE Official Showcase (8 Songs / 35 Charts)',
+  officialQuickTitle: 'Quick song selection and pack import',
+  officialQuickHeader: 'Quick Song Selection',
   officialQuickEmpty: 'No local game-asset pack found (/game-assets/)',
+  packsImport: 'Import song pack (.zip)',
+  packsEmpty: 'Choose or drop a ZIP song pack to add its songs to your library.',
+  packsSource: 'Pack · {name}',
+  packsStorageUnavailable: 'Persistent storage is unavailable. Imported packs are available for this session.',
+  packsReading: 'Reading {name}…',
+  packsChecking: 'Checking {name} ({done}/{total} songs)…',
+  packsSaving: 'Saving {name}…',
+  packsInvalid: 'Could not read {name}. Check the ZIP and songs.json, if included.',
+  packsDeleteFailed: 'Could not delete {name}.',
+  packsDone: 'Imported {count} songs, skipped {skipped}.',
+  packsNotSaved: 'Storage is full or unavailable. This pack is available for this session.',
+  packsManage: 'Manage song packs ({count})',
+  packsSummary: '{name} · {count} songs',
+  packsSessionOnly: 'This session',
+  packsDelete: 'Delete',
+  packsDeleteName: 'Delete song pack {name}',
+  packsGuide: 'Using guide audio. The song audio is missing or could not play.',
+  packsLoaded: 'Loaded chart: {title} [{diff} {lv}]',
+  packsLoadError: 'Could not load the song pack chart.',
+  libraryNext: 'Next page',
+  libraryPrevious: 'Previous page',
+  libraryPage: 'Page {page} of {pages}',
   officialQuickOpenDrawer: 'Open Full Charts Drawer',
 
   // Bottom Dock & Transport
@@ -829,7 +893,7 @@ export const EN_DICT: I18nDictionary = {
   optProfileDefault: 'Default',
   openingTrackStart: 'TRACK START',
   openingSkipHint: 'Click or press any key to skip the opening',
-  loadSearchPlaceholder: 'Search title / artist / ID…',
+  loadSearchPlaceholder: 'Search title / artist / pack / ID…',
   loadShowMore: 'Show more ({count})',
   loadNoResults: 'No matching songs',
   optFieldWallLabel: 'Field Wall (Lane Cover)',
@@ -905,10 +969,9 @@ export const EN_DICT: I18nDictionary = {
   sliderResetTitle: 'Double-click to reset to default',
 
   // Charts Drawer (Loader Panel)
-  chartsSecOfficialTitle: 'Official Showcase Charts',
-  chartsSecOfficialTag: '8 SONGS · 35 CHARTS',
+  chartsSecOfficialTitle: 'Song Library',
+  chartsSecOfficialTag: 'CHARTS',
   chartsOfficialLoading: 'Loading CHUNITHM MATE official showcase catalog...',
-  chartsOfficialUnavailable: 'Built-in demos are available below. Run the asset extractor to enable official charts.',
   chartsOfficialAttachBgm: 'Attach BGM',
   chartsOfficialBgmReady: 'BGM Attached',
   chartsOfficialGuideAudio: 'Synth Guide Track',
@@ -918,7 +981,7 @@ export const EN_DICT: I18nDictionary = {
   chartsLoadDemoBtn: 'Load Demo',
   chartsSecLocalTitle: 'Local Chart & Audio Loader',
   chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
-  chartsDropzoneDesc: 'Drop .c2s, .sus, .ugc, Music.xml, or audio (.mp3/.ogg/.wav/.flac/.m4a) files or an entire song folder.',
+  chartsDropzoneDesc: 'Drop a .zip song pack, .c2s, .sus, .ugc, Music.xml, or audio (.mp3/.ogg/.wav/.flac/.m4a) files or an entire song folder.',
   chartsSelectFilesBtn: 'Select Files',
   chartsSelectFolderBtn: 'Select Folder',
   chartsSecFumenTitle: 'Music.xml Difficulties',
