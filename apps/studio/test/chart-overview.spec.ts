@@ -13,6 +13,7 @@ import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, overviewSpriteFamily } from '
 import { ChartOverview } from '../src/panels/chart-overview.js';
 import { chartOverviewText } from '../src/i18n/index.js';
 import { StudioStore } from '../src/store.js';
+import * as fileSave from '../src/ui/save-file.js';
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -591,19 +592,25 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
 function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
   vi.useFakeTimers();
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
-  let frame: FrameRequestCallback | undefined;
-  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1; });
-  vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined; });
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 0;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frames.set(++nextFrame, callback);
+    return nextFrame;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => { frames.delete(id); });
   const field = recordCanvas();
   const baked = recordCanvas();
   let chart = parseC2s(chartText);
   let pack = initialPack;
   let refreshChart: () => void;
+  let snapshot: (value: { curMs: number }) => void;
   const player = {
     getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getPlayOptions: () => DEFAULT_PLAY_OPTIONS,
     getAudioEngine: () => ({ getMediaMs: () => 0 }),
-    on: (key: string, listener: () => void) => {
+    on: (key: string, listener: (...args: never[]) => void) => {
       if (key === 'load') refreshChart = listener;
+      if (key === 'snapshot') snapshot = listener as typeof snapshot;
       return () => {};
     },
   } as unknown as MuniPlayer;
@@ -621,7 +628,8 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
   const origin = document.createElement('button');
   return {
     field, baked, skin, canvas, element: panel.element,
-    hasFrame: () => !!frame,
+    hasFrame: () => frames.size > 0,
+    snapshot: (curMs: number) => snapshot({ curMs }),
     chooseSkin: (value: 'official' | 'flat') => {
       skin.value = value;
       skin.dispatchEvent(new Event('change'));
@@ -632,9 +640,11 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
     setChart: (text: string) => { chart = parseC2s(text); refreshChart(); },
     paint: () => {
       field.ctx.drawImage.mockClear();
-      const callback = frame;
-      frame = undefined;
-      callback?.(0);
+      for (const id of [...frames.keys()]) {
+        const callback = frames.get(id);
+        frames.delete(id);
+        callback?.(0);
+      }
       return field.ctx.drawImage.mock.calls.map(([source]) => source as HTMLCanvasElement);
     },
   };
@@ -661,6 +671,26 @@ function deferredImage() {
   let resolve!: (image: CanvasImageSource) => void;
   const promise = new Promise<CanvasImageSource>((receive) => { resolve = receive; });
   return { promise, resolve };
+}
+
+function overviewButton(panel: ReturnType<typeof assetPanel>, text: string): HTMLButtonElement {
+  return [...panel.element.querySelectorAll('button')].find(button => button.getAttribute('aria-label') === text)!;
+}
+
+function mouseAt(canvas: HTMLCanvasElement, type: string, x: number, y: number) {
+  const event = new MouseEvent(type, { button: 0, bubbles: type !== 'pointerleave' });
+  Object.defineProperties(event, {
+    clientX: { value: x }, clientY: { value: y }, pointerType: { value: 'mouse' }, pointerId: { value: 1 },
+  });
+  canvas.dispatchEvent(event);
+}
+
+function noteScreenPosition(panel: ReturnType<typeof assetPanel>, chartText: string, tick: number, lane: number) {
+  const model = new OverviewModel(parseC2s(chartText), 2);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, tick, grid);
+  const [sx, , , sy, tx, ty] = panel.field.ctx.setTransform.mock.lastCall!;
+  return { x: (line.x + lane * LANE_WIDTH) * sx + tx, y: line.y * sy + ty, sx, sy };
 }
 
 it('defaults to flat without copying or decoding the note atlas and persists the toolbar selection', () => {
@@ -847,6 +877,198 @@ it('redraws on hover changes and keeps the judge highlight pinned after a touch 
   expect(highlight.every(fill => fill.w === 4 * LANE_WIDTH && fill.y > second.y)).toBe(true);
   pointer('pointermove', y - 30);
   expect(panel.hasFrame()).toBe(false);
+  panel.close();
+});
+
+it('retargets a stationary hover after wheel panning and restores the pinned note on canvas leave', () => {
+  const chartText = 'TAP\t0\t48\t4\t4\nFLK\t2\t48\t4\t4\tL\nTAP\t40\t48\t4\t4';
+  const panel = assetPanel(chartText, null);
+  const fills = trackFills(panel.field.ctx);
+  panel.open();
+  panel.paint();
+  const { x, y, sx } = noteScreenPosition(panel, chartText, 48, 6);
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  const wheel = (deltaX: number) => panel.canvas.dispatchEvent(new WheelEvent('wheel', { deltaX, clientX: x, clientY: y }));
+  overviewButton(panel, '判定区间').click();
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  panel.paint();
+  expect(detail.querySelector('strong')?.textContent).toBe('TAP');
+  expect(detail.dataset.pinned).toBe('true');
+
+  wheel(COLUMN_WIDTH * sx);
+  fills.length = 0;
+  panel.paint();
+  expect(detail.querySelector('strong')?.textContent).toBe('FLICK');
+  expect(detail.dataset.pinned).toBe('false');
+  const highlight = fills.filter(fill => fill.alpha === 0.75);
+  expect(highlight.length).toBeGreaterThan(0);
+  expect(highlight[0].x).toBeGreaterThan(COLUMN_WIDTH);
+  expect(panel.hasFrame()).toBe(false);
+
+  const sameDetail = detail.firstElementChild;
+  wheel(0.1);
+  panel.paint();
+  expect(detail.firstElementChild).toBe(sameDetail);
+  expect(panel.hasFrame()).toBe(false);
+
+  mouseAt(panel.canvas, 'pointerleave', x, y);
+  panel.paint();
+  expect(detail.querySelector('strong')?.textContent).toBe('TAP');
+  expect(detail.dataset.pinned).toBe('true');
+  const pinnedDetail = detail.firstElementChild;
+  wheel(-20);
+  panel.paint();
+  expect(detail.firstElementChild).toBe(pinnedDetail);
+  panel.close();
+});
+
+it.each(['zoom', 'follow'] as const)('clears stale hover when stationary %s moves the note away', (change) => {
+  const chartText = 'BPM\t0\t0\t120\nTAP\t0\t48\t4\t4\nFLK\t40\t48\t4\t4\tR';
+  const panel = assetPanel(chartText, null);
+  const fills = trackFills(panel.field.ctx);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chartText, 48, 6);
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  overviewButton(panel, '判定区间').click();
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  panel.paint();
+  expect(detail.hidden).toBe(false);
+
+  if (change === 'zoom') {
+    panel.canvas.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: 400, clientX: x, clientY: y }));
+  } else {
+    overviewButton(panel, '跟随播放').click();
+    panel.snapshot(parseC2s(chartText).judgeTicks[1].msec);
+  }
+  fills.length = 0;
+  panel.paint();
+  expect(detail.hidden).toBe(true);
+  expect(fills.some(fill => fill.alpha === 0.75)).toBe(false);
+  expect(panel.hasFrame()).toBe(false);
+  panel.close();
+});
+
+it('retargets a stationary hover when the arriving official sprite changes the hit area', async () => {
+  const atlas = deferredImage();
+  vi.spyOn(renderer, 'loadCanvasImage').mockReturnValue(atlas.promise);
+  const chartText = 'TAP\t0\t48\t4\t4';
+  const panel = assetPanel(chartText, testPack('/pack'));
+  panel.open();
+  panel.paint();
+  const { x, y, sy } = noteScreenPosition(panel, chartText, 48, 6);
+  const height = Math.floor(9 * sy);
+  const top = Math.round(y - height / 2);
+  const flatTop = y - 3.5 * sy;
+  const flatBottom = y + 3.5 * sy;
+  const edgeY = top < flatTop ? (top + flatTop) / 2 : (top + height + flatBottom) / 2;
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  mouseAt(panel.canvas, 'pointerenter', x, edgeY);
+  expect(detail.hidden).toBe(true);
+
+  panel.chooseSkin('official');
+  panel.paint();
+  expect(detail.hidden).toBe(true);
+  atlas.resolve(atlasCanvas());
+  await vi.advanceTimersByTimeAsync(0);
+  panel.paint();
+  expect(detail.querySelector('strong')?.textContent).toBe('TAP');
+
+  panel.chooseSkin('flat');
+  panel.paint();
+  expect(detail.hidden).toBe(true);
+  panel.close();
+});
+
+it.each(['close', 'chart', 'skin'] as const)('cancels the PNG atlas wait on %s without affecting the next export', async (change) => {
+  const oldAtlas = deferredImage();
+  const reopenedAtlas = deferredImage();
+  vi.spyOn(renderer, 'loadCanvasImage').mockReturnValueOnce(oldAtlas.promise).mockReturnValueOnce(reopenedAtlas.promise);
+  const save = vi.spyOn(fileSave, 'saveFile').mockResolvedValue();
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
+  const panel = assetPanel('TAP\t0\t48\t0\t4', testPack('/pack'));
+  const clearWait = vi.spyOn(window, 'clearTimeout');
+  panel.open();
+  panel.chooseSkin('official');
+  const png = overviewButton(panel, '保存 PNG');
+  png.click();
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(png.disabled).toBe(true);
+  expect(vi.getTimerCount()).toBe(2);
+  expect(toBlob).not.toHaveBeenCalled();
+
+  if (change === 'close') {
+    panel.close();
+    expect(vi.getTimerCount()).toBe(0);
+    panel.open();
+  } else if (change === 'chart') {
+    panel.setChart('TAP\t0\t96\t4\t4');
+  } else {
+    panel.chooseSkin('flat');
+  }
+  expect(clearWait).toHaveBeenCalledOnce();
+  expect(png.disabled).toBe(false);
+  expect(png.textContent).toBe('保存 PNG');
+  png.click();
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(png.disabled).toBe(true);
+  expect(png.textContent).toBe('正在保存…');
+  expect(save).not.toHaveBeenCalled();
+
+  oldAtlas.resolve(atlasCanvas());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(png.disabled).toBe(true);
+  expect(png.textContent).toBe('正在保存…');
+  expect(save).not.toHaveBeenCalled();
+  if (change === 'close') {
+    expect(toBlob).not.toHaveBeenCalled();
+    reopenedAtlas.resolve(atlasCanvas());
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  expect(toBlob).toHaveBeenCalledOnce();
+  const blob = new Blob(['png'], { type: 'image/png' });
+  toBlob.mock.calls[0][0](blob);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob);
+  expect(png.disabled).toBe(false);
+  expect(png.textContent).toBe('保存 PNG');
+  panel.close();
+});
+
+it('ignores obsolete PNG encoder callbacks after reopening', async () => {
+  const save = vi.spyOn(fileSave, 'saveFile').mockResolvedValue();
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
+  const panel = assetPanel('TAP\t0\t48\t0\t4', null);
+  panel.open();
+  const png = overviewButton(panel, '保存 PNG');
+  png.click();
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(toBlob).toHaveBeenCalledOnce();
+  panel.close();
+  panel.open();
+  expect(png.disabled).toBe(false);
+  png.click();
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(toBlob).toHaveBeenCalledTimes(2);
+
+  toBlob.mock.calls[0][0](new Blob(['stale']));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(save).not.toHaveBeenCalled();
+  expect(png.disabled).toBe(true);
+  expect(png.textContent).toBe('正在保存…');
+  const blob = new Blob(['new']);
+  toBlob.mock.calls[1][0](blob);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob);
+  expect(png.disabled).toBe(false);
   panel.close();
 });
 

@@ -28,6 +28,34 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string)
   return element;
 }
 
+function waitForExportFrame(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const frame = requestAnimationFrame(finish);
+    signal.addEventListener('abort', finish, { once: true });
+    function finish() {
+      signal.removeEventListener('abort', finish);
+      if (signal.aborted) cancelAnimationFrame(frame);
+      resolve();
+    }
+  });
+}
+
+function waitForExportAtlas(load: Promise<void>, delay: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(finish, delay);
+    signal.addEventListener('abort', finish, { once: true });
+    void load.then(finish, (error) => { cleanup(); reject(error); });
+    function cleanup() {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+    }
+    function finish() {
+      cleanup();
+      resolve();
+    }
+  });
+}
+
 export class ChartOverview {
   readonly element = node('dialog', 'chart-overview');
   private readonly viewport = node('div', 'overview-viewport');
@@ -51,6 +79,9 @@ export class ChartOverview {
   private atlasLoad: Promise<void> | null = null;
   private atlasAbort: AbortController | null = null;
   private readonly pointers = new Map<number, PointerEvent>();
+  private mouseX = NaN;
+  private mouseY = 0;
+  private hoverDirty = false;
   private readonly releases: Array<() => void> = [];
   private readonly resize = new ResizeObserver(() => this.resizeCanvas());
   private readonly columnLabel = node('span');
@@ -81,7 +112,7 @@ export class ChartOverview {
   private tapX = 0;
   private tapY = 0;
   private moved = false;
-  private exporting = false;
+  private exportJob: AbortController | null = null;
   private copy = chartOverviewText('en');
 
   constructor(
@@ -129,7 +160,7 @@ export class ChartOverview {
         this.updateGrid();
         this.centerAt(center ?? this.currentTick());
         this.constrain();
-        this.requestDraw();
+        this.requestViewDraw();
       }
     });
     columns.append(this.columnLabel, select);
@@ -201,10 +232,15 @@ export class ChartOverview {
     }, { passive: false });
     this.canvas.addEventListener('pointerdown', this.pointerDown);
     this.canvas.addEventListener('pointermove', this.pointerMove);
+    this.canvas.addEventListener('pointerenter', (event) => {
+      if (event.pointerType === 'mouse' && !this.pointers.size) this.hoverAt(event);
+    });
     this.canvas.addEventListener('pointerup', this.pointerUp);
     this.canvas.addEventListener('pointercancel', this.pointerCancel);
     this.canvas.addEventListener('lostpointercapture', this.pointerCancel);
-    this.viewport.addEventListener('pointerleave', () => this.inspect(this.pinned));
+    this.canvas.addEventListener('pointerleave', (event) => {
+      if (event.pointerType === 'mouse') this.clearHover();
+    });
   }
 
   open(origin: HTMLElement): void {
@@ -230,10 +266,12 @@ export class ChartOverview {
       this.player.on('modechange', () => this.syncPlayerOptions()),
       this.player.on('optionschange', () => this.syncPlayerOptions()),
       this.store.subscribe((next, prev) => {
-        if (next.overviewNoteSkin !== prev.overviewNoteSkin) this.syncSpritePack(true);
+        if (next.overviewNoteSkin !== prev.overviewNoteSkin) {
+          this.cancelExport();
+          this.syncSpritePack(true);
+        }
         if (next.locale !== prev.locale || next.activeChart !== prev.activeChart) {
           this.updateCopy();
-          this.syncExport();
         }
       }),
     );
@@ -246,8 +284,11 @@ export class ChartOverview {
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
     this.pointers.clear();
+    this.mouseX = NaN;
+    this.hoverDirty = false;
     this.pinned = this.inspected = undefined;
     this.model = null;
+    this.cancelExport();
     this.cancelAtlasLoad();
     this.spritePack = null;
     this.sprites.clear();
@@ -283,15 +324,25 @@ export class ChartOverview {
       button.title = copy[key];
       button.setAttribute('aria-label', copy[key]);
     }
-    this.exportButton.textContent = this.exporting ? copy.saving : copy.png;
+    this.syncExport();
     this.renderDetail();
   }
 
   private syncExport(): void {
-    this.exportButton.disabled = !this.model || this.exporting || !this.metadataReady();
+    this.exportButton.disabled = !this.model || !!this.exportJob || !this.metadataReady();
+    this.exportButton.textContent = this.exportJob ? this.copy.saving : this.copy.png;
+  }
+
+  private cancelExport(): void {
+    if (!this.exportJob) return;
+    const job = this.exportJob;
+    this.exportJob = null;
+    job.abort();
+    this.syncExport();
   }
 
   private refreshChart(): void {
+    this.cancelExport();
     const chart = this.player.getChart();
     if (!this.columnsOverridden) {
       this.measuresPerColumn = this.viewport.clientHeight < 480 ? 1 : 2;
@@ -323,7 +374,7 @@ export class ChartOverview {
       if (!this.model) return true;
       const ready = this.sprites.prepare(this.model.marks, pack, atlas);
       this.model.setSkin(this.sprites.hasNotes ? 'official' : 'flat');
-      this.requestDraw();
+      this.requestViewDraw();
       return ready;
     } finally {
       if (atlas) atlas.width = atlas.height = 1;
@@ -342,7 +393,7 @@ export class ChartOverview {
       this.cancelAtlasLoad();
       this.sprites.clearNotes();
       this.model?.setSkin('flat');
-      this.requestDraw();
+      this.requestViewDraw();
       return;
     }
     if (this.prepareSprites(pack, null)) {
@@ -398,7 +449,7 @@ export class ChartOverview {
     if (this.fitOnResize) this.fit(this.layoutMode);
     else {
       this.constrain();
-      this.requestDraw();
+      this.requestViewDraw();
     }
   }
 
@@ -432,7 +483,7 @@ export class ChartOverview {
       }
     }
     this.constrain();
-    this.requestDraw();
+    this.requestViewDraw();
   }
 
   private constrain(): void {
@@ -445,20 +496,29 @@ export class ChartOverview {
   private zoom(factor: number, x: number, y: number, toX = x, toY = y): void {
     if (!this.model) return;
     const old = this.scale;
+    const oldX = this.x;
+    const oldY = this.y;
     const min = this.fitScale() * (this.layoutMode === 'height' ? 0.75 : 1);
     this.scale = Math.max(min, Math.min(Math.max(5, min), this.scale * factor));
     this.x = toX - (x - this.x) * this.scale / old;
     this.y = toY - (y - this.y) * this.scale / old;
     this.fitOnResize = false;
     this.constrain();
-    this.requestDraw();
+    if (old !== this.scale || oldX !== this.x || oldY !== this.y) this.requestViewDraw();
   }
 
   private pan(dx: number, dy: number): void {
+    const oldX = this.x;
+    const oldY = this.y;
     this.x += dx;
     this.y += dy;
     this.fitOnResize = false;
     this.constrain();
+    if (oldX !== this.x || oldY !== this.y) this.requestViewDraw();
+  }
+
+  private requestViewDraw(): void {
+    this.hoverDirty = !Number.isNaN(this.mouseX);
     this.requestDraw();
   }
 
@@ -474,6 +534,7 @@ export class ChartOverview {
 
   private draw(): void {
     if (!this.width || !this.height) return;
+    if (this.hoverDirty) this.updateHover(false);
     const ctx = this.canvas.getContext('2d', this.canvasOptions);
     if (!ctx) return;
     ctx.resetTransform();
@@ -544,7 +605,7 @@ export class ChartOverview {
         this.constrain();
         left += this.x - oldX;
         top += this.y - oldY;
-        if (oldX !== this.x || oldY !== this.y) this.requestDraw();
+        if (oldX !== this.x || oldY !== this.y) this.requestViewDraw();
       }
     }
     this.playhead.hidden = false;
@@ -559,13 +620,44 @@ export class ChartOverview {
       this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch);
   }
 
-  private inspect(mark: OverviewMark | undefined): void {
-    if (mark === this.inspected) return;
-    const previousTick = this.inspected?.tickIndex ?? -1;
+  private clearHover(): void {
+    this.mouseX = NaN;
+    this.hoverDirty = false;
+    this.inspect(this.pinned);
+  }
+
+  private hoverAt(event: PointerEvent): void {
+    this.mouseX = event.clientX;
+    this.mouseY = event.clientY;
+    this.updateHover();
+  }
+
+  private updateHover(redraw = true): void {
+    this.hoverDirty = false;
+    const { left, top } = this.canvas.getBoundingClientRect();
+    const x = this.mouseX - left;
+    const y = this.mouseY - top;
+    if (!(x >= 0 && x < this.width && y >= 0 && y < this.height)) {
+      this.mouseX = NaN;
+      this.inspect(this.pinned, redraw);
+      return;
+    }
+    this.inspect(this.screenHit(x, y)?.mark ?? this.pinned, redraw);
+  }
+
+  private inspect(mark: OverviewMark | undefined, redraw = true): void {
+    const previous = this.inspected;
+    if (mark === previous) return;
+    const previousTick = previous?.tickIndex ?? -1;
     const tick = mark?.tickIndex ?? -1;
     this.inspected = mark;
+    if (mark && previous && tick < 0 && previousTick < 0 && mark.resTick === previous.resTick &&
+      mark.lane === previous.lane && mark.width === previous.width && mark.kind === previous.kind && mark.color === previous.color) {
+      if ((mark === this.pinned) !== (previous === this.pinned)) this.detail.dataset.pinned = String(mark === this.pinned);
+      return;
+    }
     if (tick >= 0) this.updateRanges();
-    if (this.layers.judge && previousTick !== tick) this.requestDraw();
+    if (redraw && this.layers.judge && previousTick !== tick) this.requestDraw();
     this.renderDetail();
   }
 
@@ -687,6 +779,7 @@ export class ChartOverview {
 
   private readonly pointerDown = (event: PointerEvent): void => {
     if (!this.model || event.button !== 0 || this.pointers.size >= 2) return;
+    if (event.pointerType !== 'mouse') this.clearHover();
     if (this.pointers.size === 0) {
       this.tapX = event.clientX;
       this.tapY = event.clientY;
@@ -698,15 +791,17 @@ export class ChartOverview {
 
   private readonly pointerMove = (event: PointerEvent): void => {
     const previous = this.pointers.get(event.pointerId);
-    const { left, top } = this.canvas.getBoundingClientRect();
     if (!previous) {
-      if (this.pointers.size === 0 && event.pointerType === 'mouse') {
-        this.inspect(this.screenHit(event.clientX - left, event.clientY - top)?.mark ?? this.pinned);
-      }
+      if (this.pointers.size === 0 && event.pointerType === 'mouse') this.hoverAt(event);
       return;
+    }
+    if (event.pointerType === 'mouse') {
+      this.mouseX = event.clientX;
+      this.mouseY = event.clientY;
     }
     this.pointers.set(event.pointerId, event);
     if (this.pointers.size === 2) {
+      const { left, top } = this.canvas.getBoundingClientRect();
       for (const other of this.pointers.values()) {
         if (other === event) continue;
         const oldDistance = Math.hypot(previous.clientX - other.clientX, previous.clientY - other.clientY);
@@ -735,36 +830,33 @@ export class ChartOverview {
 
   private async savePng(): Promise<void> {
     const model = this.model;
-    if (!model || this.exporting || !this.metadataReady()) return;
+    if (!model || this.exportJob || !this.metadataReady()) return;
     const meta = this.store.getState().activeChart;
-    this.exporting = true;
-    this.exportButton.disabled = true;
+    const job = this.exportJob = new AbortController();
+    const { signal } = job;
+    this.syncExport();
     this.status.textContent = '';
-    this.exportButton.textContent = this.copy.saving;
     try {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      if (this.model !== model) return;
+      await waitForExportFrame(signal);
+      if (signal.aborted) return;
       this.syncSpritePack();
       // A stalled download must not block the export. The drawn notes are ready by then.
       const deadline = performance.now() + ATLAS_EXPORT_WAIT_MS;
       while (this.atlasLoad && performance.now() < deadline) {
-        let timer = 0;
-        const timeout = new Promise<void>((resolve) => {
-          timer = window.setTimeout(resolve, deadline - performance.now());
-        });
-        await Promise.race([this.atlasLoad, timeout]);
-        window.clearTimeout(timer);
-        if (this.model !== model) return;
+        await waitForExportAtlas(this.atlasLoad, deadline - performance.now(), signal);
+        if (signal.aborted) return;
         this.syncSpritePack();
       }
       const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
+      if (signal.aborted) return;
       await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
     } catch {
-      this.status.textContent = this.copy.failed;
+      if (this.exportJob === job) this.status.textContent = this.copy.failed;
     } finally {
-      this.exporting = false;
-      this.syncExport();
-      this.exportButton.textContent = this.copy.png;
+      if (this.exportJob === job) {
+        this.exportJob = null;
+        this.syncExport();
+      }
     }
   }
 }
