@@ -48,3 +48,7 @@ Run the relevant gates before considering a change complete:
 4. `npm run test:e2e` — Playwright real WebGL2 browser E2E suite.
 5. `node scripts/verify-hdd-corpus.mjs` — when `MUNIPLAY_HDD_PATH` or `--hdd-path` is available locally (strictly read-only; run after parser or `ProgJudge` changes).
 6. Real rendered browser and screenshot inspection for any UI, layout, or shader change.
+
+## iOS personal packaging
+
+For a personal IPA, follow [ios/README.md](ios/README.md). Use the requested personal APK as the source and run the resource comparison before delivery. Keep the full graphics pack and the offline song catalog available in the package.
