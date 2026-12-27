@@ -5,6 +5,8 @@ import { WebGL2FieldRenderer } from './webgl2/renderer.js';
 export * from './types.js';
 export { DEFAULT_JUDGE_RANGE_CONFIG, normalizeJudgeRangeConfig } from './geometry/judge-ranges.js';
 export * from './assets/asset-pack.js';
+export { copyCanvasImage, createSurface, type CanvasSurface } from './assets/canvas-image.js';
+export { isSwappedAirColor } from './geometry/note-model-batcher.js';
 export * from './hud/types.js';
 export { DEFAULT_PLAYER_NAME, PLAYER_NAME_MAX_LENGTH, normalizePlayerName } from './hud/player-name.js';
 export * from './hud/flow.js';

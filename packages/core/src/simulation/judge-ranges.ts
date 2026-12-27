@@ -22,16 +22,6 @@ export interface JudgeRangeTable {
   readonly bounds: Float32Array;
 }
 
-export const JUDGE_RANGE_COLORS: Readonly<Record<
-  'heaven' | 'critical' | 'justice' | 'attack' | 'miss', readonly [number, number, number]
->> = {
-  heaven: [1, 1, 0.94],
-  critical: [1, 0.89, 0.08],
-  justice: [1, 0.34, 0.18],
-  attack: [0.07, 0.87, 1],
-  miss: [0.61, 0.39, 0.90],
-};
-
 /** Hue tells the input type; brightness alone tells the grade, so ranges read as one shape. */
 export const JUDGE_RANGE_TINTS: Readonly<Record<'ground' | 'air' | 'mine', readonly [number, number, number]>> = {
   ground: [0.66, 0.84, 1],

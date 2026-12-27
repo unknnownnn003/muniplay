@@ -1,10 +1,14 @@
 import {
-  JUDGE_RANGE_BOUNDS, buildChartLayout, buildJudgeRanges, chartTickAtMs, findChartColumn, layoutChartColumns, resTickToMsec,
+  JUDGE_RANGE_BOUNDS, buildChartLayout, buildJudgeRanges, chartTickAtMs, findChartColumn, formatNoteFraction, layoutChartColumns, resTickToMsec,
   type AirDirection, type ChartColumn, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
   type PlayOptions,
 } from '@muniplay/core';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
+export const TICK_HEIGHT = 1.5;
+export const LANE_WIDTH = 9;
+export const AIR_ARROW_HEIGHT = 18;
+export const OVERVIEW_MARK_REACH = 26;
 
 interface LanePoint {
   readonly resTick: number;
@@ -17,11 +21,35 @@ export interface OverviewMark extends LanePoint {
   readonly tickIndex: number;
   readonly direction?: AirDirection | 'L' | 'R';
   readonly style: 'head' | 'arrow' | 'checkpoint' | 'tail';
+  readonly color?: string;
+  readonly firstCrush?: boolean;
+  height: number;
+  above?: number;
 }
 
 export interface OverviewRibbon {
   readonly kind: MarkKind;
   readonly points: readonly LanePoint[];
+  readonly color?: string;
+}
+
+export function isAirMark(kind: MarkKind): boolean {
+  return kind === 'AIR' || kind === 'AIR_HOLD' || kind === 'AIR_SLIDE' || kind === 'AIR_CRUSH';
+}
+
+export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style']): number {
+  if (style === 'checkpoint') return 1.6;
+  if (style === 'arrow') return AIR_ARROW_HEIGHT;
+  if (style === 'tail' || kind === 'AIR_CRUSH' || isAirMark(kind)) return 12;
+  return 14;
+}
+
+export const arrowSpan = (width: number) => Math.min(width, 3);
+
+export function ribbonWidth(kind: MarkKind, width: number): number {
+  if (kind === 'AIR_HOLD' || kind === 'AIR_SLIDE') return Math.min(0.85, width * 0.36);
+  if (kind === 'AIR_CRUSH') return width * 0.7;
+  return width;
 }
 
 export interface OverviewColumn extends ChartColumn {
@@ -29,6 +57,7 @@ export interface OverviewColumn extends ChartColumn {
   readonly ribbons: OverviewRibbon[];
   readonly soflan: number[];
   readonly ranges: number[];
+  readonly tempoLabels: { resTick: number; text: string }[];
 }
 
 export function firstIndex<T>(items: ArrayLike<T>, value: number, key: (item: T) => number): number {
@@ -70,11 +99,85 @@ function bendAtTempo(points: readonly LanePoint[], chart: ChartData): readonly L
 export const atTick = (item: { resTick: number }) => item.resTick;
 export const atMeasureEnd = (item: { endTick: number }) => item.endTick;
 
+function fitMarks(marks: readonly OverviewMark[]): void {
+  for (let i = 0; i < marks.length; i++) {
+    const a = marks[i];
+    if (a.style === 'checkpoint' || a.style === 'arrow') continue;
+    for (let j = i + 1; j < marks.length; j++) {
+      const b = marks[j];
+      const gap = (b.resTick - a.resTick) * TICK_HEIGHT;
+      if (gap >= 17) break;
+      if (gap === 0 || b.style === 'checkpoint' || b.style === 'arrow' || isAirMark(a.kind) !== isAirMark(b.kind) ||
+        a.lane >= b.lane + b.width || b.lane >= a.lane + a.width) continue;
+      a.height = Math.min(a.height, gap * 0.85);
+      b.height = Math.min(b.height, gap * 0.85);
+    }
+  }
+
+  for (const arrow of marks) {
+    if (arrow.style !== 'arrow') continue;
+    const span = arrowSpan(arrow.width);
+    const left = arrow.lane + (arrow.width - span) / 2;
+    const right = left + span;
+    let start = 0;
+    let end = Infinity;
+    for (let i = firstIndex(marks, arrow.resTick, atTick); i < marks.length; i++) {
+      const mark = marks[i];
+      const gap = (mark.resTick - arrow.resTick) * TICK_HEIGHT;
+      if (gap > OVERVIEW_MARK_REACH + 7) break;
+      if (mark.style === 'arrow' || mark.style === 'checkpoint' || mark.lane >= right || mark.lane + mark.width <= left) continue;
+      if (gap === 0) start = Math.max(start, mark.height / 2);
+      else end = Math.min(end, gap - mark.height / 2);
+    }
+    if (start === 0) start = 7;
+    const space = Math.max(0, end - start);
+    const gap = Math.min(0.5, space / 8);
+    arrow.height = Math.min(AIR_ARROW_HEIGHT, space - 2 * gap);
+    arrow.above = start + gap + arrow.height / 2;
+  }
+}
+
+function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
+  let bpmIndex = firstIndex(layout.bpms, column.startTick, atTick);
+  let speedIndex = 0;
+  let measureIndex = column.firstMeasure;
+  while (measureIndex < column.endMeasure || bpmIndex < layout.bpms.length || speedIndex < column.soflan.length) {
+    const bpm = layout.bpms[bpmIndex];
+    const speed = layout.soflan[column.soflan[speedIndex]];
+    const bar = layout.measures[measureIndex];
+    const bpmTick = bpm?.resTick ?? Infinity;
+    const speedTick = speed ? Math.max(column.startTick, speed.startTick) : Infinity;
+    const meterTick = measureIndex < column.endMeasure ? bar.startTick : Infinity;
+    const resTick = Math.min(bpmTick, speedTick, meterTick);
+    if (resTick >= column.endTick) break;
+    const parts: string[] = [];
+    if (bpmTick === resTick) {
+      parts.push(`♩ ${+bpm.bpm.toFixed(2)}`);
+      bpmIndex++;
+    }
+    if (meterTick === resTick) {
+      const prev = layout.measures[measureIndex - 1];
+      if (!prev || prev.numerator !== bar.numerator || prev.denominator !== bar.denominator) {
+        parts.push(`${bar.numerator}/${bar.denominator}`);
+      }
+      measureIndex++;
+    }
+    if (speedTick === resTick) {
+      parts.push(`×${+speed.speedRate.toFixed(3)}`);
+      speedIndex++;
+    }
+    if (parts.length) column.tempoLabels.push({ resTick, text: parts.join(' · ') });
+  }
+}
+
 export class OverviewModel {
   readonly layout: ChartLayout;
   readonly notesById = new Map<number, NoteData>();
   readonly marks: OverviewMark[] = [];
-  private readonly ribbons: OverviewRibbon[] = [];
+  readonly measureLabels: readonly string[];
+  readonly densityLabels: readonly string[];
+  readonly rhythmLabels: readonly string[];
+  readonly ribbons: OverviewRibbon[] = [];
   private readonly rangesForTick = new Map<number, number[]>();
   private options: Pick<PlayOptions, 'judgePreset' | 'offsetB'> | null = null;
   columns: OverviewColumn[] = [];
@@ -84,7 +187,11 @@ export class OverviewModel {
   constructor(readonly chart: ChartData, measuresPerColumn: number) {
     const { notes, judgeTicks } = chart;
     this.layout = buildChartLayout(chart);
+    this.measureLabels = this.layout.measures.map(({ number }) => String(number));
+    this.densityLabels = this.layout.measures.map(({ count }) => String(count));
+    this.rhythmLabels = this.layout.moments.map(({ next }) => formatNoteFraction(next));
     for (const note of notes) this.notesById.set(note.id, note);
+    const startedCrushes = new Set<number>();
     for (let i = 0; i < judgeTicks.length; i++) {
       const tick = judgeTicks[i];
       const note = this.notesById.get(tick.noteId);
@@ -99,12 +206,13 @@ export class OverviewModel {
         case 'SLIDE_TICK': kind = 'SLIDE'; style = tick.isEndTick ? 'tail' : 'checkpoint'; break;
         case 'AIR': {
           kind = note.airType === 5 ? 'AIR_HOLD' : note.airType === 8 ? 'AIR_SLIDE' : 'AIR';
-          direction = tick.airDirection ?? 'AIR';
+          direction = tick.airDirection ?? note.airDirection ?? 'AIR';
           style = 'arrow';
           break;
         }
         case 'AIR_ACTION':
           kind = note.airType === 8 ? 'AIR_SLIDE' : 'AIR_HOLD';
+          if (tick.isEndTick) style = 'tail';
           break;
         case 'AIR_HOLD_TICK': kind = 'AIR_HOLD'; style = 'checkpoint'; break;
         case 'AIR_SLIDE_TICK': kind = 'AIR_SLIDE'; style = 'checkpoint'; break;
@@ -112,9 +220,18 @@ export class OverviewModel {
         case 'FLICK': kind = 'FLICK'; direction = note.flickDirection; break;
         default: kind = tick.category;
       }
-      this.marks.push({ resTick: tick.resTick, lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction });
+      const crush = kind === 'AIR_CRUSH';
+      const firstCrush = crush && !startedCrushes.has(note.id);
+      if (firstCrush) startedCrushes.add(note.id);
+      this.marks.push({
+        resTick: tick.resTick, lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction,
+        color: crush ? note.airCrushColor : isAirMark(kind) ? note.airColor : undefined,
+        firstCrush,
+        height: nominalMarkHeight(kind, style),
+      });
     }
     this.marks.sort((a, b) => a.resTick - b.resTick);
+    fitMarks(this.marks);
 
     for (const note of notes) {
       const tail = { resTick: note.endResTick, lane: note.endLane, width: note.endWidth };
@@ -122,7 +239,9 @@ export class OverviewModel {
       // SUS curve controls are already sampled into canonical slide nodes.
       if (note.slideNodes) this.ribbons.push({ kind: 'SLIDE', points: bendAtTempo(note.slideNodes, chart) });
       if (note.airSlideNodes) this.ribbons.push({ kind: 'AIR_SLIDE', points: bendAtTempo(note.airSlideNodes, chart) });
-      if (note.airCrushNodes) this.ribbons.push({ kind: 'AIR_CRUSH', points: bendAtTempo(note.airCrushNodes, chart) });
+      if (note.airCrushNodes && note.airCrushColor !== 'NON') {
+        this.ribbons.push({ kind: 'AIR_CRUSH', points: bendAtTempo(note.airCrushNodes, chart), color: note.airCrushColor });
+      }
       if (note.airType === 5 && note.airEndResTick !== undefined) {
         this.ribbons.push({ kind: 'AIR_HOLD', points: [tail, { ...tail, resTick: note.airEndResTick }] });
       }
@@ -132,7 +251,7 @@ export class OverviewModel {
 
   setColumns(measuresPerColumn: number): void {
     this.columns = layoutChartColumns(this.layout, measuresPerColumn).map((column) => ({
-      ...column, marks: [], ribbons: [], soflan: [], ranges: [],
+      ...column, marks: [], ribbons: [], soflan: [], ranges: [], tempoLabels: [],
     }));
     for (const mark of this.marks) this.columns[findChartColumn(this.columns, mark.resTick)].marks.push(mark);
     for (const ribbon of this.ribbons) {
@@ -142,6 +261,7 @@ export class OverviewModel {
     }
     this.layout.soflan.forEach((interval, i) =>
       this.indexSpan(interval.startTick, interval.endTick, (column) => column.soflan.push(i)));
+    for (const column of this.columns) setTempoLabels(column, this.layout);
     this.indexRanges();
   }
 
