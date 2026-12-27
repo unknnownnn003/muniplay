@@ -30,16 +30,16 @@ The generator reads `apps/studio/public/game-assets` by default. Pass `--source 
 
 The pack includes the playfield, note and judgement graphics, fonts, HUD, opening and result/skill assets, and all gameplay SE and TAP presets. It includes one fallback stage, penguin profile, normal outfit, nameplate, title, and voice. Songs, charts, jackets, and BGM are excluded by default. Add `--songs 3030,2999` to include selected songs, all their charts and jackets, and any BGM already present in the source pack.
 
-The source assets come from a commercial game. Generate the release pack locally. The repository owner decides whether to publish it and is responsible for confirming the applicable permissions.
+The release pack may include the official game assets needed for gameplay and may be published with them.
 
-## Shareable builds without game assets
+## Standalone builds
 
-These contain only this repository's code, its procedural graphics and the built-in demo songs. Players can import their own songs from a ZIP, see [`docs/SONG_PACK.md`](./docs/SONG_PACK.md).
+These build without game assets and contain only this repository's code, its procedural graphics and the built-in demo songs. Players can import their own songs from a ZIP, see [`docs/SONG_PACK.md`](./docs/SONG_PACK.md).
 
 ```sh
 npm --workspace @muniplay/studio run build:engine
 node scripts/build-standalone.mjs ./MuniPlay.html          # one file, opens with a double click
-node scripts/build-standalone.mjs ./personal.html <pack>    # same, with a local asset pack inside; not for sharing
+node scripts/build-standalone.mjs ./personal.html <pack>    # same, with an asset pack inside
 android/build.sh apps/studio/dist-engine ./MuniPlay.apk    # needs the Android SDK, see the script
 ```
 
@@ -77,7 +77,7 @@ node scripts/verify-hdd-corpus.mjs \
 
 ### Optional: Local Game Assets
 
-The player and Studio run without game assets, using procedural geometry and synthesized audio. If a prepared asset pack exists in the git-ignored `apps/studio/public/game-assets/` directory, Studio loads it automatically. This repository ships neither game assets nor extraction tools. You can also attach your own audio per song in the Charts panel, or set `MUNIPLAY_SONGS_DIR` (for example in the git-ignored `apps/studio/.env.local`) to a folder with `<musicId>.mp3` files and their `index.json`; the dev and preview servers then load the music of every song by default. See `docs/SPECIFICATION.md` section 6.
+The player and Studio run without game assets, using procedural geometry and synthesized audio. If a prepared asset pack exists in the git-ignored `apps/studio/public/game-assets/` directory, Studio loads it automatically. You can also attach your own audio per song in the Charts panel, or set `MUNIPLAY_SONGS_DIR` (for example in the git-ignored `apps/studio/.env.local`) to a folder with `<musicId>.mp3` files and their `index.json`; the dev and preview servers then load the music of every song by default. See `docs/SPECIFICATION.md` section 6.
 
 ---
 
