@@ -93,6 +93,8 @@ export type CustomSePresetSources = Partial<Record<SePresetId, CustomSePackSourc
 
 export interface SeCueBufferEntry {
   readonly buffer: AudioBuffer;
+  /** Simultaneous wave tracks represented by an extracted cue. */
+  readonly tracks?: number;
   readonly loopStartSec?: number;
   readonly loopEndSec?: number;
   readonly gain?: number;
@@ -313,6 +315,21 @@ function tapLoopAction(ctx: BaseAudioContext, hold: AudioBuffer, gain: number): 
   return { buffer, gain: gain * (30 / 90), releaseSec: 0.5 };
 }
 
+// chu.acb parallel sequences. A selector (Tap A..J) and a Type 6
+// sequence (Hold/Slide/Air loops) each start only one waveform.
+export function cueTracks(raw: SeCueRawSource): number {
+  if (typeof raw !== 'string') return 1;
+  switch (raw.split(/[?#]/, 1)[0].split('/').pop()) {
+    case 'se_air_cut_up.audio.json': // 58, tracks 92..94
+    case 'se_touch_answer.audio.json': return 3; // 44, tracks 44..46
+    case 'se_touch_hold_jcritical.audio.json':
+    case 'se_touch_slide_jcritical.audio.json':
+    case 'se_air_cut_break.audio.json': return 2; // 578, tracks 537..538
+    case 'se_skill_action_danger.audio.json': return 5; // 482
+    default: return 1;
+  }
+}
+
 async function decodeSePack(
   pack: CustomSePackSource,
   ctx?: BaseAudioContext | null,
@@ -357,6 +374,7 @@ async function decodeSePack(
       }
       loaded.set(slot, {
         buffer,
+        tracks: cueTracks(raw),
         loopStartSec: cue.loopStartSec,
         loopEndSec: cue.loopEndSec,
         gain: cue.gain,

@@ -293,6 +293,8 @@ interface SeVoice {
   level: number;
   releaseSec: number;
   startAt: number;
+  endAt: number;
+  tracks: number;
 }
 
 /** Loop state of `SimulationSnapshot` that drives the continuous voices. */
@@ -352,6 +354,8 @@ export class AudioEngine {
   private readonly loopTrack = new Uint8Array(3);
 
   // Retriggers share a voice across aliases and limited ACF categories.
+  // Pool ID 1 includes Voice_System and release tails. PlayMusic uses its own pools.
+  private readonly sePool: SeVoice[] = [];
   private readonly cueVoices = new Map<SeCueSlot, SeVoice>();
   private readonly batchSlots: SeCueSlot[] = [];
 
@@ -980,6 +984,7 @@ export class AudioEngine {
     this.bgmGainNode = null;
     this.seGainNode = null;
     this.duckNode = null;
+    this.sePool.length = 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -1237,7 +1242,23 @@ export class AudioEngine {
   ): SeVoice | null {
     const ctx = this.ctx;
     if (!ctx || ctx.state !== 'running') return null;
-    const now = ctx.currentTime + delaySec;
+    const time = ctx.currentTime;
+    const pool = this.sePool;
+    let live = 0;
+    let used = 0;
+    for (let i = 0; i < pool.length; i++) {
+      const v = pool[i];
+      if (v.endAt <= time || !v.tracks) continue;
+      pool[live++] = v;
+      used += v.tracks;
+    }
+    pool.length = live;
+    // 0xa9ac22, 0x12608ab..bc: check usage before Start, leaving one spare.
+    // A rejected request must not release the current owner of its cue.
+    const capacity = 153;
+    if (used >= capacity - 1) return null;
+    const tracks = entry.tracks ?? 1;
+    const now = time + delaySec;
     const source = ctx.createBufferSource();
     source.buffer = entry.buffer;
     if (loop) {
@@ -1253,14 +1274,29 @@ export class AudioEngine {
     const bus = systemVoice ? this.seGainNode : this.duckNode ?? this.seGainNode;
     source.connect(gain).connect(bus ?? ctx.destination);
     source.start(now);
-    return { key, source, gain, level, startAt: now, releaseSec: entry.releaseSec ?? DEFAULT_RELEASE_SEC };
+    // A multi-track start may still exhaust the pool. Ordinary SE share
+    // priority. Reclaim oldest first (1376e4d..1376ef5, equal-priority mode).
+    // A baked mix can stop only when its last represented track is stolen.
+    let excess = used + tracks - capacity;
+    for (let i = 0; excess > 0 && i < live; i++) {
+      const old = pool[i];
+      const take = Math.min(old.tracks, excess);
+      old.tracks -= take;
+      excess -= take;
+      if (!old.tracks) old.source.stop(time);
+    }
+    const voice = { key, source, gain, level, startAt: now, releaseSec: entry.releaseSec ?? DEFAULT_RELEASE_SEC,
+      tracks, endAt: loop ? Infinity : now + entry.buffer.duration };
+    pool.push(voice);
+    return voice;
   }
 
   private releaseVoice(voice: SeVoice): void {
-    if (!this.ctx) return;
+    if (!this.ctx || !voice.tracks) return;
     const now = this.ctx.currentTime;
     // A release envelope belongs only to a voice that has actually started.
     const pending = now < voice.startAt;
+    voice.endAt = Math.min(voice.endAt, pending ? now : now + voice.releaseSec);
     if (!pending) {
       voice.gain.gain.setValueAtTime(voice.level, now);
       voice.gain.gain.linearRampToValueAtTime(0, now + voice.releaseSec);
