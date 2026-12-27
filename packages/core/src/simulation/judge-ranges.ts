@@ -32,6 +32,22 @@ export const JUDGE_RANGE_COLORS: Readonly<Record<
   miss: [0.61, 0.39, 0.90],
 };
 
+/** Hue tells the input type; brightness alone tells the grade, so ranges read as one shape. */
+export const JUDGE_RANGE_TINTS: Readonly<Record<'ground' | 'air' | 'mine', readonly [number, number, number]>> = {
+  ground: [0.66, 0.84, 1],
+  air: [0.62, 0.93, 0.78],
+  mine: [1, 0.58, 0.52],
+};
+
+/** Fill strength from the outer window to the best one. MISS has no fill, only the outline of the whole range. */
+export const JUDGE_RANGE_STRENGTH: Readonly<Record<'heaven' | 'critical' | 'justice' | 'attack' | 'miss', number>> = {
+  heaven: 0.85,
+  critical: 0.56,
+  justice: 0.3,
+  attack: 0.13,
+  miss: 0,
+};
+
 const WINDOW_KEYS = [
   'FAST_MIS', 'FAST_ATK', 'FAST_JUS', 'FAST_JCR', 'FAST_JHV',
   'LATE_JHV', 'LATE_JCR', 'LATE_JUS', 'LATE_ATK', 'LATE_MIS',
