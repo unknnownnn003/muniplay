@@ -698,13 +698,37 @@ it('holds the chart through the skip, resumes the shutter silently and cancels o
   }
 });
 
+it.each([true, false])('applies stage setup only with a scheduled skill window (songIntro=%s)', async songIntro => {
+  const hudRenderer = {
+    setVisible() {}, setAssetPack() {}, isVisible: () => true, reset() {}, dispose() {}, render() {}, resize() {},
+    introLeadMs: 487 * 1000 / 60, hasSkillIntro: true,
+  };
+  const player = createMuniPlayer(document.createElement('div'), {
+    mode: 'play', songIntro, hudRenderer, arcadeHudVisible: true, enableKeyboard: false, enableCanvasPointer: false,
+  });
+  try {
+    player.setSkill('104003');
+    await player.load(SAMPLE_C2S);
+    const render = vi.spyOn(player.getRenderer(), 'render');
+    const hud = vi.spyOn(player.getHudRenderer()!, 'render');
+    player.stepFrame(0);
+    expect(render.mock.calls[0][0].openingSkillWindow).toBe(songIntro);
+    player.setSkill(null);
+    player.stepFrame(260);
+    expect(render.mock.calls.at(-1)![0].openingSkillWindow).toBe(false);
+    expect(hud.mock.calls.at(-1)![0].resultAt).toBeCloseTo(240 + 198);
+  } finally {
+    player.destroy();
+  }
+});
+
 it('starts skill groups once per phase and plays success on the result transition', async () => {
   let tick: FrameRequestCallback;
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { tick = cb; return 1; });
   vi.stubGlobal('cancelAnimationFrame', () => {});
   const hudRenderer = {
     setVisible() {}, setAssetPack() {}, isVisible: () => true, reset() {}, dispose() {}, render() {}, resize() {},
-    introLeadMs: 485 * 1000 / 60, hasSkillIntro: true,
+    introLeadMs: 487 * 1000 / 60, hasSkillIntro: true,
   };
   const player = createMuniPlayer(document.createElement('div'), {
     mode: 'autoplay', hudRenderer, arcadeHudVisible: true, enableKeyboard: false, enableCanvasPointer: false,

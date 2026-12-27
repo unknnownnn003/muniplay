@@ -159,8 +159,8 @@ describe('StageSceneRenderer: live 3D stage draw path', () => {
     const base = renderer['frame'];
     renderer.draw(0, 16 / 9, undefined, true);
     expect(renderer['frame'] - base).toBe(30 + 200 + 30 - 20);
-    renderer.draw(-485 / 0.06, 16 / 9, undefined, true);
-    expect(renderer['frame']).toBeCloseTo(base + 240 - 485);
+    renderer.draw(-487 / 0.06, 16 / 9, undefined, true);
+    expect(renderer['frame']).toBeCloseTo(base - 247);
     renderer.draw(0, 16 / 9);
     expect(renderer['frame']).toBe(base);
     renderer.dispose();

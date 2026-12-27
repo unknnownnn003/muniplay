@@ -92,7 +92,7 @@ describe('Surfride clip player', () => {
       hudLayout: { clips: sheet([leaf({})]) },
     } as unknown as GameAssetPack;
     const hud = new ArcadeHudRenderer(canvas, { assetPack: pack });
-    expect(hud.introLeadMs).toBeCloseTo((INTRO_FRAMES * 1000) / 60, 6);
+    expect(hud.introLeadMs).toBeCloseTo(((INTRO_FRAMES + 20) * 1000) / 60, 6);
 
     const clipDraws = (curFrame: number, over: Partial<SimulationSnapshot> = {}) => {
       draws.length = 0;
@@ -110,7 +110,9 @@ describe('Surfride clip player', () => {
       } as unknown as ArcadeHudFrameState);
       return draws.filter((d) => d.img === IMAGE).length;
     };
-    expect(clipDraws(-INTRO_FRAMES)).toBe(1);
+    expect(INTRO_FRAMES).toBe(227);
+    expect(clipDraws(-228)).toBe(0);
+    expect(clipDraws(-227)).toBe(1);
     expect(clipDraws(-1)).toBe(1);
     expect(clipDraws(0)).toBe(0);
     const end = { finished: true, cleared: true, lamp: 'AJC' } as const;
@@ -152,6 +154,20 @@ it.each([true, false])('plays mutually exclusive interruptions including their o
   expect(sample(200)).toEqual([]);
 });
 
+it('switches the READY clip after the authored 68 frames and 500 ms hold', () => {
+  const { ctx, draws } = createMockContext();
+  const clips = sheet([leaf({ x: 1 })]);
+  clips.clips.startOut = { length: 125, nodes: [leaf({ x: 2 })] };
+  const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+    assetPack: { hudTextures: { playing_00: {}, clips: IMAGE }, hudLayout: { clips } } as unknown as GameAssetPack,
+  });
+  for (const curFrame of [-130, -129]) {
+    hud.render({ curFrame, snapshot: { counts: {} }, song: { title: '', artist: '', difficultyId: 3, level: 15 },
+      options: DEFAULT_PLAY_OPTIONS } as unknown as ArcadeHudFrameState);
+  }
+  expect(draws.filter(d => d.img === IMAGE).map(d => d.matrix[4])).toEqual([1, 2]);
+});
+
 it('projects skill planes, binds selected art, restores the tile and keeps the empty pack silent', () => {
   const { ctx, draws } = createMockContext();
   const clips = sheet([]);
@@ -166,12 +182,12 @@ it('projects skill planes, binds selected art, restores the tile and keeps the e
     assetPack: pack as unknown as GameAssetPack,
   });
   hud.setSkill(buildSkillRuntime(BUILTIN_SKILLS['104003'], 1));
-  expect(hud.introLeadMs).toBeCloseTo(485 * 1000 / 60);
+  expect(hud.introLeadMs).toBeCloseTo(487 * 1000 / 60);
   const sample = (age: number) => {
     draws.length = 0;
     hud.render({
       snapshot: { finished: false, startSkillCount: 2, skillRemaining: 10, counts: {} },
-      curFrame: -455 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
+      curFrame: -457 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
       profile: { characterArt: art }, options: DEFAULT_PLAY_OPTIONS,
     } as unknown as ArcadeHudFrameState);
     return draws.filter(d => d.img === art).length;
@@ -184,7 +200,7 @@ it('projects skill planes, binds selected art, restores the tile and keeps the e
   expect(sample(215)).toBe(0);
   delete (clips.clips as Record<string, unknown>).skillFront;
   hud.setAssetPack(pack as unknown as GameAssetPack);
-  expect(hud.introLeadMs).toBeCloseTo(225 * 1000 / 60);
+  expect(hud.introLeadMs).toBeCloseTo(247 * 1000 / 60);
   expect(sample(52)).toBe(0);
 });
 
@@ -205,9 +221,10 @@ it('replaces the hand-drawn flash with each result clip at the correct boundary'
     } as unknown as ArcadeHudFrameState);
     return draws.filter(d => d.img === IMAGE).map(d => d.matrix[4]);
   };
-  expect(sample(119, true)).toEqual([]);
-  expect(sample(120, true)).toEqual([0]);
-  expect(sample(120, false)).toEqual([1]);
+  expect(sample(121, true)).toEqual([]);
+  expect(sample(121, false)).toEqual([]);
+  expect(sample(122, true)).toEqual([0]);
+  expect(sample(122, false)).toEqual([1]);
   expect(sample(230, true)).toEqual([2]);
   expect(sample(230, false)).toEqual([3]);
   expect(sample(179, false, true)).toEqual([1]);
@@ -262,11 +279,11 @@ it('keeps the pre-bonus game decision until result entry, including after a seek
     } as unknown as ArcadeHudFrameState);
     return draws.filter(d => d.img === IMAGE).map(d => d.matrix[4]);
   }
-  expect(sample(379, true)).toEqual([1]);
-  expect(sample(380, true)).toEqual([2]);
-  expect(sample(120, false)).toEqual([0]);
-  expect(sample(379, false)).toEqual([0]);
-  expect(sample(380, false)).toEqual([3]);
+  expect(sample(381, true)).toEqual([1]);
+  expect(sample(382, true)).toEqual([2]);
+  expect(sample(122, false)).toEqual([0]);
+  expect(sample(381, false)).toEqual([0]);
+  expect(sample(382, false)).toEqual([3]);
 });
 
 it('negates both static and sampled SurfRide RZ before composing a 2D child', () => {

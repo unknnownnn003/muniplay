@@ -52,6 +52,23 @@ const EARLY = ((4779 - 1 - (4546.6321875 + 5)) + (735 - (503.6269921875 + 5))) /
 const LATE = ((10106 - 1 - (9875.865 + 3.75)) + (10637 - (10406.4965625 + 5))) / 2;
 
 describe('Judge counts against real footage', () => {
+  // Integer 60 Hz simulation. The last MISS reaches the captured HUD
+  // within one frame of these samples for Tap, Hold and AIR respectively.
+  for (const [name, terminal, misses] of [
+    ['2999_04', 10521, 4902], ['3078_04', 9200, 2500], ['3030_03', 9135, 2356],
+  ] as const) {
+    const file = new URL(`../../../apps/studio/public/game-assets/charts/${name.slice(0, 4)}/${name}.c2s`, import.meta.url);
+    it.skipIf(!existsSync(file))(`keeps the no-input end of ${name} across a tail seek`, () => {
+      const chart = detectAndParseChart(readFileSync(file, 'utf8'), { filename: name + '.c2s' });
+      const engine = new SimulationEngine(chart, { mode: 'play' });
+      for (let f = 0; f < terminal; f++) engine.step(f);
+      expect(engine.getSnapshot().finished).toBe(false);
+      expect(engine.step(terminal).snapshot).toMatchObject({ finishFrame: terminal, counts: { mis: misses } });
+      expect(engine.seek(terminal + 66)).toMatchObject({ finished: true, finishFrame: terminal, judgedCount: 0 });
+      expect(engine.step(terminal + 67).judgeEvents).toHaveLength(0);
+    });
+  }
+
   it.skipIf(!existsSync(CHART))('matches the HUD of an untouched 2999 ULTIMA run', () => {
     const chart = detectAndParseChart(readFileSync(CHART, 'utf8'), { filename: '2999_04.c2s' });
     const engine = new SimulationEngine(chart, { mode: 'play' });

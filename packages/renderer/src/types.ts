@@ -800,6 +800,8 @@ export interface RenderFrameState {
   recentJudges: readonly JudgeEvent[];
   input: RenderInputVisualState;
   stagePalette?: number;
+  /** Whether GameSetup includes the opening skill window on this timeline. */
+  openingSkillWindow?: boolean;
   /** Optional Layer 14 on-track FieldInfo mode (defaults to 'COMBO'). */
   fieldInfoMode?: FieldInfoMode;
   /** Optional note Z-thickness multiplier (defaults to 1.0). */

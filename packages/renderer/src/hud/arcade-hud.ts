@@ -1,6 +1,6 @@
 import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, gaugeThresholdPoints, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
 import {
-  AWARD_DELAY, READY_FRAMES, gaugeDelay, resultDelay, SKILL_APPLY, SKILL_GROUP, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
+  AWARD_DELAY, READY_FRAMES, READY_OUT_FRAMES, setupFrames, gaugeDelay, resultDelay, SKILL_APPLY, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
 } from './flow.js';
 import { AvatarMotion } from './avatar-motion.js';
 import type { GameAssetPack } from '../types.js';
@@ -246,10 +246,7 @@ const SKILL_TAG_X: Record<ArcadeHudFrameTheme, number> = {
 const BANNER_DELAY_FRAMES = AWARD_DELAY;
 const CLEAR_FLASH_START = [0, 4, 7, 10, 13];
 
-/**
- * Song start sequence, in frames before chart time 0. Measured on four official recordings:
- * `A_in` starts 3.75 s and `A_out` 2.12 s ahead of the song in all of them.
- */
+/** ReadyGo lead in chart frames, excluding GameSetup. */
 export const INTRO_FRAMES = READY_FRAMES;
 // CHU_UI_Playing_01.A_start_skill_out: root 190->255, card and bust 100->255.
 const CARD_FILTER = Array.from({ length: 16 }, (_, i) => `brightness(${(190 + 65 * i / 15) / 255})`);
@@ -259,7 +256,6 @@ const ART_FILTER = Array.from({ length: 11 }, (_, i) => `brightness(${i / 10})`)
 /** d0341d normal solo timer, followed by A_TrackSkip_out / A_skill_window_death_out. */
 export const INTERRUPT_OUT_FRAME = 3 * 60;
 export const INTERRUPT_END_FRAME = INTERRUPT_OUT_FRAME + 20;
-const INTRO_OUT_FRAMES = 127;
 
 const DEG = Math.PI / 180;
 /** Advance of the thousands separator in unscaled digit pixels. */
@@ -710,7 +706,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   get introLeadMs(): number {
-    const lead = INTRO_FRAMES + (this.hasSkillIntro ? SKILL_GROUP : 0);
+    const lead = INTRO_FRAMES + setupFrames(this.hasSkillIntro);
     return this.visible && this.clips?.startIn ? (lead * 1000) / 60 : 0;
   }
 
@@ -885,11 +881,15 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     if (profile?.showCharacterWing !== false) {
       this.renderCharacterCard(ctx, profile, tex, state);
       const motions = pack.hudLayout?.avatarMotions;
-      if (motions) this.avatarMotion.update(motions, state.curFrame, state.snapshot);
+      const skillWindow = !!state.snapshot.startSkillCount && !state.practice &&
+        !!this.clips?.skillFront && !!this.clips.skillBack;
+      if (motions) this.avatarMotion.update(motions, state.curFrame, state.snapshot, skillWindow);
       // Playing_01 continues A_Avatar_out behind Playing_00's dimmer.
       // The foreground LINK_ref_Avatar_00 is a second instance.
       const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
-      if (exit < 80) this.renderAvatar(ctx, state.curFrame, tex, profile?.avatarTextures, exit);
+      if (exit < 80 && (!motions || this.avatarMotion.currentAction)) {
+        this.renderAvatar(ctx, state.curFrame, tex, profile?.avatarTextures, exit);
+      }
     }
     this.renderCredits(ctx, profile, tex.common_01);
     this.renderSequences(ctx, state);
@@ -972,7 +972,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       const clip = allJustice ? this.clips.allJustice : this.clips.fullCombo;
       clip?.draw(ctx, banner, params, profile?.showCharacterWing !== false ? this.paintClipAvatar : null);
     } else {
-      const out = state.curFrame + INTRO_OUT_FRAMES;
+      const out = state.curFrame + READY_OUT_FRAMES;
       if (out < 0) this.clips.startIn?.draw(ctx, intro, params);
       else this.clips.startOut?.draw(ctx, out, params);
     }

@@ -553,10 +553,10 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
       return mock.drawCalls.filter(c => c.img === tags.playing_00 && c.args[0] === 1682 && c.args[1] === 74);
     };
     expect(drawFailed(600)).toHaveLength(0);
-    expect(drawFailed(720)).toHaveLength(0);
-    expect(drawFailed(725)[0].args[5]).toBe(66);
-    expect(drawFailed(738)).toHaveLength(2);
-    expect(drawFailed(760)[0].args[5]).toBe(70);
+    expect(drawFailed(722)).toHaveLength(0);
+    expect(drawFailed(727)[0].args[5]).toBe(66);
+    expect(drawFailed(740)).toHaveLength(2);
+    expect(drawFailed(762)[0].args[5]).toBe(70);
     hud.reset();
     failed.skillFailed = true;
     expect(drawFailed(600)).toHaveLength(0);
@@ -565,7 +565,7 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
     const success = createBaseSnapshot({ gauge: 1, cleared: true, finished: true, lamp: 'CLEAR' });
     hud.render(createBaseFrameState({ curFrame: 600, snapshot: success }));
     mock.resetCounts();
-    hud.render(createBaseFrameState({ curFrame: 725, snapshot: success }));
+    hud.render(createBaseFrameState({ curFrame: 727, snapshot: success }));
     expect(mock.drawCalls.filter(c => c.args[0] === 1682 && c.args[1] === 2)).toHaveLength(2);
 
     // Without baked clips the lamp banner falls back to vector text

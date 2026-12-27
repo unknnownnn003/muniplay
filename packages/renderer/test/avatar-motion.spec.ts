@@ -19,6 +19,26 @@ function snapshot(mis: number, combo = 0, skillFailed = false, totalCount = 2356
 }
 
 describe('Playing_01 avatar', () => {
+  it.each([[-247, 0], [-227, 2]])('waves once from %i, restores the item and folds at Play', (start, entries) => {
+    const motion = new AvatarMotion();
+    const pack = { ...motions, start: { ...pose, length: 50 } };
+    const state = { ...snapshot(0), startSkillCount: entries };
+    const at = (frame: number) => {
+      motion.update(pack, frame, state);
+      return [motion.currentAction, motion.localFrame];
+    };
+    expect(at(start - 1)).toEqual(['', 0]);
+    expect(at(start)).toEqual(['start', 0]);
+    expect(at(start + 49)).toEqual(['start', 49]);
+    expect(at(start + 50)).toEqual(['idle', 0]);
+    expect(at(-4)).toEqual(['idle', -4 - start - 50]);
+    expect(at(-3)).toEqual(['play04', 0]);
+    expect(at(0)).toEqual(['play04', 3]);
+    expect(at(start + 21)).toEqual(['start', 21]);
+    motion.update(motions, start + 5, state);
+    expect(motion.currentAction).toBe('idle');
+  });
+
   it('selects every frame from the 3030 MASTER no-input MISS sequence', () => {
     const motion = new AvatarMotion();
     const events = [

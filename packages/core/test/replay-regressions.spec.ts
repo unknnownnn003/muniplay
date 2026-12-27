@@ -59,6 +59,20 @@ it('stops verification at recorded skill death', () => {
   expect(verifySerializedReplay(taps, serializeReplay(replay)).valid).toBe(true);
 });
 
+it('keeps the final AIR deadline open and restores its age on a later unscored seek', () => {
+  const c = chart('TAP\t1\t0\t0\t4\nAIR\t1\t0\t0\t4\tTAP\tDEF');
+  const e = new SimulationEngine(c, { mode: 'play' });
+  expect(e.seek(132)).toMatchObject({ finished: false, judgedCount: 0 });
+  expect(e.step(138).snapshot.finished).toBe(false);
+  expect(e.step(139).snapshot).toMatchObject({ finishFrame: 139, judgedCount: 1 });
+  expect(e.seek(205)).toMatchObject({ finishFrame: 139, score: 0, judgedCount: 0 });
+  const tail = e.step(206);
+  expect(tail.seEvents).toHaveLength(0);
+  expect(tail.judgeEvents).toHaveLength(0);
+  expect(e.exportReplay().inputs.map(x => x.frame)).toEqual([206]);
+  expect(e.seek(0).finishFrame).toBeUndefined();
+});
+
 it('does not add misses before a practice seek', () => {
   const e = new SimulationEngine(taps, { mode: 'play' });
   e.seek(200);

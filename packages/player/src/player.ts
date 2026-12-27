@@ -321,6 +321,7 @@ export class MuniPlayer {
   private startCuePending = false;
   private afterCuePending = false;
   private resultAt = Infinity;
+  private openingSkillWindow?: boolean;
   private resultPlayed = false;
 
   private interruptSnapshot: SimulationSnapshot | null = null;
@@ -564,6 +565,7 @@ export class MuniPlayer {
       }
 
       this.inputHub.releaseAll();
+      this.openingSkillWindow = undefined;
       this.baseChart = chart;
       this.sim = new SimulationEngine(chart, {
         mode: this.mode,
@@ -644,6 +646,7 @@ export class MuniPlayer {
     this.resetSequence();
     const lead = this.introLeadMs();
     this.startCuePending = lead > 0 && !!this.hudRenderer?.hasSkillIntro;
+    this.openingSkillWindow = this.startCuePending;
     this.lastSteppedFrame = -lead / MS_PER_FRAME;
     return this.audio.play(-lead);
   }
@@ -671,6 +674,7 @@ export class MuniPlayer {
     if (this.destroyed) return;
     this.playGeneration++;
     this.stopLoop();
+    this.openingSkillWindow = undefined;
     this.resetSequence();
     this.audio.stop();
     this.inputHub.releaseAll();
@@ -1074,6 +1078,10 @@ export class MuniPlayer {
     this.emit('practice', undefined);
     const res = this.sim.step(curFrame, input);
     this.lastSteppedFrame = curFrame;
+    // Manual frame exports must observe the same music-tail gate as playback.
+    if (res.snapshot.finished && !res.snapshot.skillFailed && !this.audio.getLoopRange() && this.resultAt === Infinity) {
+      this.prepareResult(res.snapshot, curFrame);
+    }
     this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
     this.pruneRecentJudges(curFrame);
     const curMs = curFrame * MS_PER_FRAME;
@@ -1419,6 +1427,10 @@ export class MuniPlayer {
     f.snapshot = snapshot ?? (this.sim ? this.sim.getSnapshot() : createEmptySnapshot(this.mode));
     f.input = this.inputHub.getVisualState();
     f.stagePalette = this.stagePalette;
+    // Keep the stage phase when the HUD is toggled during playback.
+    // Manual exports may seek without ever calling startSong().
+    f.openingSkillWindow = this.openingSkillWindow ??
+      (!!f.snapshot.startSkillCount && !!this.hudRenderer?.hasSkillIntro && this.introLeadMs() > 0);
     f.fieldInfoMode = this.fieldInfoMode;
     f.noteThickness = this.noteThickness;
     if (f.snapshot.skillFailed && f.snapshot.finishFrame !== undefined && !this.audio.getLoopRange()) {

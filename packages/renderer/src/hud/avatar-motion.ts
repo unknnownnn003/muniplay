@@ -1,5 +1,6 @@
 import type { SimulationSnapshot } from '@muniplay/core';
 import type { HudLayoutMetadata } from '../types.js';
+import { AVATAR_PLAY_FRAME, avatarStartFrame } from './flow.js';
 import { sampleClipTrack } from './clip-player.js';
 
 type Motions = NonNullable<HudLayoutMetadata['avatarMotions']>;
@@ -40,7 +41,7 @@ export class AvatarMotion {
     this.localFrame = 0;
   }
 
-  update(motions: Motions, frame: number, snapshot: SimulationSnapshot): void {
+  update(motions: Motions, frame: number, snapshot: SimulationSnapshot, skillWindow = !!snapshot.startSkillCount): void {
     if (frame < this.last) this.reset();
     const first = this.last === -Infinity;
     this.last = frame;
@@ -51,6 +52,19 @@ export class AvatarMotion {
     if (snapshot.skillFailed) {
       this.returnFrames.length = 0;
       this.select('death', frame);
+    } else if (frame < AVATAR_PLAY_FRAME && motions.idle) {
+      // d084fb queues slot 18 once. c5e01b..62 restores slot 0 on completion.
+      // Absolute origins also work for a seek into either clip or an old pack.
+      const start = avatarStartFrame(skillWindow);
+      if (frame < start) {
+        this.action = '';
+        this.localFrame = 0;
+        this.misses = misses;
+        return;
+      }
+      const idle = start + (motions.start?.length ?? 0);
+      this.action = frame < idle ? 'start' : 'idle';
+      this.start = frame < idle ? start : idle;
     } else {
       const miss = !first && misses !== this.misses;
       let requested = '';
@@ -67,7 +81,9 @@ export class AvatarMotion {
         this.start = frame;
         this.returnFrames.push(frame + motions.miss.length);
       } else if (requested) {
-        this.select(requested, frame);
+        const fromIntro = this.action === 'start' || this.action === 'idle' || (first && frame < 0);
+        this.select(requested, fromIntro && requested === 'play04' && !misses && !snapshot.combo
+          ? AVATAR_PLAY_FRAME : frame);
       } else if (!this.action) {
         this.select('idle', frame);
       }

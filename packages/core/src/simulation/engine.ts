@@ -144,6 +144,8 @@ function slideMask(areas: Float32Array, frame: number): number {
 
 const MAX_SCORE = 1_010_000;
 const RECORD_STRIDE = 6;
+const SEEK_GRACE = 10;
+const SCAN_FRAMES = 36;
 const TICK_PENDING = 0;
 const TICK_RESOLVED = 1;
 const TICK_FLICK_TAPPED = 2;
@@ -728,7 +730,7 @@ export class SimulationEngine {
       if (ground || air) {
         // The existing tick scanner looks ahead 36 frames. Include early
         // head presses and Air arming, then retain the final keep sample.
-        this.bodyStart[i] = frameAt(ground ? note.msec : note.endMsec) + b - 36;
+        this.bodyStart[i] = frameAt(ground ? note.msec : note.endMsec) + b - SCAN_FRAMES;
         if (note.noteType === 1) this.bodyStart[i] = Math.min(this.bodyStart[i], frameAt(note.msec) - reach);
         const end = Math.max(note.endMsec, air ? note.airEndMsec! : note.endMsec);
         this.bodyEnd[i] = Math.fround(frameAt(end) + b) + 1 -
@@ -887,10 +889,39 @@ export class SimulationEngine {
       return this.getSnapshot();
     }
 
+    // A practice seek skips old judgements. If it skips the entire chart,
+    // recover the presentation origin before restoring the unscored state.
+    const last = this.targetFrames[this.targetFrames.length - 1];
+    if (this.mode === 'play' && last < Math.fround(play - offset) - SEEK_GRACE) {
+      const finish = this.probeSilentTail(targetFrame, last);
+      this.reset();
+      this.snapshotScratch.finishFrame = finish;
+    }
     this.recordingStart = targetFrame;
     this.restorePlayStart(targetFrame);
     this.syncSnapshot();
     return this.getSnapshot();
+  }
+
+  /**
+   * The arcade counts the final judgement (bb2650), including late AIR.
+   * A detached seek has no past inputs. Sample just the last scan window
+   * on the 60 Hz chart grid with the ordinary checkers. The caller resets
+   * all scratch state, including scores and sounds, before returning.
+   */
+  private probeSilentTail(target: number, last: number): number | undefined {
+    const a = this.options.applyOffsetA ? this.options.offsetA : 0;
+    const first = Math.floor(last + a + this.options.offsetB) - SCAN_FRAMES;
+    this.restorePlayStart(first);
+    const end = Math.min(target, first + 2 * SCAN_FRAMES);
+    for (let frame = first; frame <= end && Number.isSafeInteger(frame); frame++) {
+      this.stepJudgeCount = this.stepSeCount = 0;
+      this.stepInteractive(frame);
+      // A hypothetical interruption is not part of the practice run.
+      if (this.scoreTracker.isSkillFailed()) return undefined;
+      if (this.activeScanStart === this.targetFrames.length) return frame;
+    }
+    return undefined;
   }
 
   private restorePlayStart(targetFrame: number): void {
@@ -909,12 +940,23 @@ export class SimulationEngine {
 
     // Play mode seek: skip prior ticks cleanly
     const ticks = this.chart.judgeTicks;
+    const pastTail = this.targetFrames[ticks.length - 1] < at - SEEK_GRACE;
     for (let i = 0; i < ticks.length; i++) {
-      if (this.targetFrames[i] < at - 10) {
+      if (this.targetFrames[i] < at - SEEK_GRACE) {
+        // AIR deadlines can extend beyond the ordinary seek grace. Keep
+        // those checkers open when jumping into the last late window.
+        const t = ticks[i];
+        const elapsed = Math.fround(play - this.targetFrames[i]);
+        if (pastTail && elapsed < SCAN_FRAMES &&
+            (t.category === 'AIR' || t.category === 'AIR_ACTION' || t.category === 'AIR_CRUSH_TICK')) {
+          const win = t.category === 'AIR_CRUSH_TICK' ? this.preset.AIR.LADDER : this.airMotion(t);
+          const centre = Math.fround(offset + this.preset.AIR.OFFSET + win.OFFSET);
+          if (elapsed < Math.fround(centre + win.LATE_MIS)) continue;
+        }
         // Seeking into a body skips the head event. Retain the owner for subsequent input.
         this.markLoopHead(ticks[i], Math.fround(this.targetFrames[i] + offset));
         this.tickState[i] = TICK_RESOLVED;
-        this.activeScanStart = i + 1;
+        if (this.activeScanStart === i) this.activeScanStart = i + 1;
       } else {
         break;
       }
@@ -1116,6 +1158,12 @@ export class SimulationEngine {
     return z >= SPACE.VISIBILITY_Z_MIN && z <= SPACE.VISIBILITY_Z_MAX;
   }
 
+  private airMotion(t: JudgeTick) {
+    const down = t.airDirection === 'ADW' || t.airDirection === 'ADL' || t.airDirection === 'ADR';
+    return t.category === 'AIR'
+      ? selectAirWindow(this.preset, this.chart.notes[t.noteId]?.noteType, down) : this.preset.AIR.ACTION;
+  }
+
   private stepInteractive(
     curFrame: number,
     input?: FrameInputEvent,
@@ -1149,7 +1197,7 @@ export class SimulationEngine {
 
     // Compute active scan window [activeScanStart, scanEnd) covering all judgeable ticks
     let scanEnd = this.activeScanStart;
-    while (scanEnd < n && ticks[scanEnd].frame <= judgeFrame + 36.0) {
+    while (scanEnd < n && ticks[scanEnd].frame <= judgeFrame + SCAN_FRAMES) {
       scanEnd++;
     }
 
@@ -1388,9 +1436,7 @@ export class SimulationEngine {
           if (this.actionStamp[t.noteId] === stepStamp) continue;
           this.actionStamp[t.noteId] = stepStamp;
         }
-        const down = t.airDirection === 'ADW' || t.airDirection === 'ADL' || t.airDirection === 'ADR';
-        const motion = t.category === 'AIR'
-          ? selectAirWindow(preset, notes[t.noteId]?.noteType, down) : preset.AIR.ACTION;
+        const motion = this.airMotion(t);
         const win = t.category === 'AIR_CRUSH_TICK' ? preset.AIR.LADDER : motion;
         const centre = Math.fround(offset + preset.AIR.OFFSET + win.OFFSET);
         if (!evaluateAirWindow(elapsed, win, this.evalScratch, centre)) continue;

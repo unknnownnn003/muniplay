@@ -1,5 +1,5 @@
 import type { AssetImageSource, StageSceneAsset, StageSceneMetadata, StageSceneSprite } from '../types.js';
-import { SKILL_GROUP } from '../hud/flow.js';
+import { SETUP_WAIT, setupFrames } from '../hud/flow.js';
 import { offsetHalfPixel } from '../math.js';
 import { createShaderProgram, EFFECT_FRAGMENT } from './shaders.js';
 import { MIXED_BATCH, SPRITE_BATCH, StageEmitterBatch } from './stage-emitter-batch.js';
@@ -1450,7 +1450,7 @@ export class StageSceneRenderer {
     // GameSetup starts the HUD and its 333 ms minimum wait together
     // (0xdd135e, 0xdd13eb, 0xdd3b45). Count only the extra wait in
     // the SDK's 60 Hz intro model. The estimated base lead includes setup.
-    const extra = openingSkill ? Math.max(0, SKILL_GROUP - Math.ceil(333 * 0.06)) : 0;
+    const extra = setupFrames(openingSkill) - SETUP_WAIT;
     const frame = curMs * 0.06 + STAGE_LEAD_FRAMES + extra;
     this.frame = frame;
     graph.evaluate(frame);
