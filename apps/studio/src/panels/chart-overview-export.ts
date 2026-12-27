@@ -37,6 +37,7 @@ export function exportChartOverview(
   tile.width = tile.height = TILE;
   const paint = tile.getContext('2d', { alpha: false });
   if (!ctx || !paint) return Promise.reject(new Error('Canvas unavailable'));
+  if (layers.judge) model.measureRangeLabels(paint);
   const { scale } = bitmap;
   const font = overviewFont(scale);
   const chartTop = Math.min(bitmap.height, Math.ceil(PNG_HEADER * scale));

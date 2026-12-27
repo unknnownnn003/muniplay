@@ -1,7 +1,7 @@
 import { AIR_COLOR_PALETTE } from '@muniplay/core';
 import { copyCanvasImage, createSurface, getNoteAtlasRect, isSwappedAirColor, type CanvasSurface, type GameAssetPack, type NoteAtlasRect } from '@muniplay/renderer';
 import {
-  LANE_WIDTH, arrowSpan, nominalMarkHeight, type MarkKind, type OverviewMark, type OverviewRibbon,
+  LANE_WIDTH, nominalMarkHeight, type MarkKind, type OverviewMark, type OverviewRibbon,
 } from './chart-overview-model.js';
 
 export { LANE_WIDTH };
@@ -10,8 +10,11 @@ export const MAX_OVERVIEW_SPRITES = 384;
 
 export const NOTE_COLORS: Record<MarkKind, string> = {
   TAP: '#ff5a5f', EXTAP: '#ffd21f', FLICK: '#8ecbff', HOLD: '#ff9f1c', SLIDE: '#3b7bff',
-  AIR: '#79e590', AIR_HOLD: '#81d6a0', AIR_SLIDE: '#f190c7', AIR_CRUSH: '#6fcae6', MINE: '#bf9aee',
+  AIR: '#3fe03a', AIR_HOLD: '#ff01b4', AIR_SLIDE: '#ff01b4', AIR_CRUSH: '#6fcae6', MINE: '#bf9aee',
 };
+
+export const airRibbonColor = (color: string | undefined) => color === 'PNK' ? '#e14ebd' : '#8fe01c';
+export const airLineColor = (color: string | undefined) => color === 'PNK' ? '#dd4eba' : '#6dff0b';
 
 const CRUSH_COLORS = Object.fromEntries(Object.entries(AIR_COLOR_PALETTE).map(([token, hex]) =>
   [token, `#${hex.toString(16).padStart(6, '0')}`]));
@@ -32,41 +35,34 @@ function arrowTilt(mark: OverviewMark): number {
   return 0;
 }
 
-const arrowTip = (mark: OverviewMark) => 0.5 + arrowTilt(mark) * 0.29;
-const arrowNotch = (mark: OverviewMark) => 0.5 + arrowTilt(mark) * 0.16;
+const CHEVRON_RISE = 0.44;
+const CHEVRON_THICKNESS = 1 - CHEVRON_RISE;
+const arrowLean = (mark: OverviewMark) => arrowTilt(mark) * 0.24;
 
 export function arrowContains(mark: OverviewMark, across: number, deltaY: number, height: number): boolean {
   const rise = 0.5 + (arrowDown(mark) ? deltaY : -deltaY) / height;
   if (rise < 0 || rise > 1) return false;
-  const tip = arrowTip(mark);
-  if (across < tip * rise || across > 1 + (tip - 1) * rise) return false;
-  if (rise >= 0.33) return true;
-  const notch = arrowNotch(mark);
-  return across <= notch * rise / 0.33 || across >= 1 + (notch - 1) * rise / 0.33;
+  const lean = arrowLean(mark);
+  const u = (across - Math.abs(lean) / 2 - lean * (rise - 0.5)) / (1 - Math.abs(lean));
+  if (u < 0 || u > 1) return false;
+  const bottom = (1 - 2 * Math.abs(u - 0.5)) * CHEVRON_RISE;
+  return rise >= bottom && rise <= bottom + CHEVRON_THICKNESS;
 }
 
 export function markColor(mark: OverviewMark): string {
   if (mark.kind === 'AIR_CRUSH') return crushColor(mark.color);
   if (mark.style === 'arrow') {
     const down = arrowDown(mark);
-    return down !== isSwappedAirColor(mark.color, down) ? NOTE_COLORS.AIR_SLIDE : NOTE_COLORS.AIR;
+    return down !== isSwappedAirColor(mark.color, down) ? '#ff74dc' : NOTE_COLORS.AIR;
+  }
+  if (mark.style === 'checkpoint' && (mark.kind === 'AIR_HOLD' || mark.kind === 'AIR_SLIDE')) {
+    return airLineColor(mark.color);
   }
   return NOTE_COLORS[mark.kind];
 }
 
 export function overviewSpriteFamily(mark: OverviewMark): string | null {
-  if (mark.style === 'checkpoint') return null;
-  if (mark.style === 'arrow') {
-    const down = arrowDown(mark);
-    const tilted = mark.direction !== undefined && mark.direction !== 'AIR' && mark.direction !== 'ADW';
-    const swapped = isSwappedAirColor(mark.color, down);
-    if (down) {
-      if (tilted) return swapped ? 'ntt_airdwtilt_grn' : 'ntt_airdwtilt';
-      return swapped ? 'ntt_airdw_grn' : 'ntt_airdw';
-    }
-    if (tilted) return swapped ? 'ntt_airuptilt_pnk' : 'ntt_airuptilt';
-    return swapped ? 'ntt_airup_pnk' : 'ntt_airup';
-  }
+  if (mark.style === 'checkpoint' || mark.style === 'arrow') return null;
   switch (mark.kind) {
     case 'TAP': return 'ntt_tap';
     case 'EXTAP': return 'ntt_extap';
@@ -75,7 +71,7 @@ export function overviewSpriteFamily(mark: OverviewMark): string | null {
     case 'SLIDE': return mark.style === 'tail' ? 'ntt_slideend' : 'ntt_slide';
     case 'MINE': return 'ntt_dmg';
     case 'AIR_CRUSH': return mark.firstCrush ? 'ntt_airladtop_bar' : 'ntt_airlad_bar';
-    default: return mark.style === 'tail' ? 'ntt_ahtap' : 'ntt_ahact';
+    default: return 'ntt_ahact';
   }
 }
 
@@ -122,10 +118,16 @@ export function drawSlicedNote(ctx: Context, atlas: CanvasSurface, rect: SpriteR
 export function arrowPath(ctx: Context, mark: OverviewMark, x: number, y: number, width: number, height: number): void {
   const down = arrowDown(mark);
   const base = down ? y : y + height;
-  ctx.moveTo(x, base);
-  ctx.lineTo(x + width * arrowTip(mark), down ? y + height : y);
-  ctx.lineTo(x + width, base);
-  ctx.lineTo(x + width * arrowNotch(mark), base + (down ? 1 : -1) * height * 0.33);
+  const h = down ? height : -height;
+  const lean = arrowLean(mark) * width;
+  const left = x + Math.abs(lean) / 2;
+  const w = width - Math.abs(lean);
+  ctx.moveTo(left - lean / 2, base);
+  ctx.lineTo(left + w / 2 + lean * (CHEVRON_RISE - 0.5), base + h * CHEVRON_RISE);
+  ctx.lineTo(left + w - lean / 2, base);
+  ctx.lineTo(left + w + lean * (CHEVRON_THICKNESS - 0.5), base + h * CHEVRON_THICKNESS);
+  ctx.lineTo(left + w / 2 + lean / 2, base + h);
+  ctx.lineTo(left + lean * (CHEVRON_THICKNESS - 0.5), base + h * CHEVRON_THICKNESS);
   ctx.closePath();
 }
 
@@ -147,21 +149,12 @@ export function spriteSourceTop(sprite: OverviewSprite, height: number): number 
 }
 
 function paintSprite(ctx: Context, mark: OverviewMark, source: CanvasSurface, rect: SpriteRect, w: number, h: number): void {
-  if (mark.style === 'arrow') {
-    ctx.beginPath();
-    arrowPath(ctx, mark, 0, 0, w, h);
-    ctx.clip();
-    if (arrowDown(mark)) { ctx.translate(0, h); ctx.scale(1, -1); }
-    // The upper part of the source contains the coloured face above the fading trail.
-    ctx.drawImage(source, rect.x, rect.y, rect.w, Math.ceil(rect.h * 0.58), 0, 0, w, h);
-  } else {
-    drawSlicedNote(ctx, source, rect, w, h);
-    if (mark.kind === 'AIR_CRUSH') {
-      ctx.globalCompositeOperation = 'source-atop';
-      ctx.globalAlpha = 0.45;
-      ctx.fillStyle = markColor(mark);
-      ctx.fillRect(0, 0, w, h);
-    }
+  drawSlicedNote(ctx, source, rect, w, h);
+  if (mark.kind === 'AIR_CRUSH') {
+    ctx.globalCompositeOperation = 'source-atop';
+    ctx.globalAlpha = 0.45;
+    ctx.fillStyle = markColor(mark);
+    ctx.fillRect(0, 0, w, h);
   }
 }
 
@@ -227,7 +220,7 @@ export class OverviewSprites {
       const family = overviewSpriteFamily(mark);
       if (!family) continue;
       const lanes = Math.max(1, Math.min(16, Math.round(mark.width)));
-      const variant = mark.kind === 'AIR_CRUSH' ? markColor(mark) : mark.style === 'arrow' ? mark.direction ?? '' : '';
+      const variant = mark.kind === 'AIR_CRUSH' ? markColor(mark) : '';
       const key = `${family}/${lanes}/${variant}`;
       let sprite = used.get(key);
       if (sprite === undefined && used.size < this.limit) {
@@ -245,7 +238,7 @@ export class OverviewSprites {
               sources.set(rectKey, source);
             }
             if (source) {
-              const width = (mark.style === 'arrow' ? arrowSpan(lanes) : lanes) * LANE_WIDTH;
+              const width = lanes * LANE_WIDTH;
               sprite = bakeSprite(mark, width, source.surface, source.rect);
               if (sprite) official.set(key, sprite);
             }
