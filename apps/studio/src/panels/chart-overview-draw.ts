@@ -305,7 +305,7 @@ function drawRangeLabels(ctx: CanvasRenderingContext2D, range: OverviewRange, co
   const pixelScaleX = view.pixelScaleX ?? view.pixelScale ?? view.scale;
   const halfHeight = 6 / view.scale;
   for (let i = 0; i < range.labels.length; i++) {
-    const { early, late, darkAt, full, value } = range.labels[i];
+    const { early, late, bound, darkAt, full, value } = range.labels[i];
     if (early >= high || late <= low || (late - early) * TICK_HEIGHT < 2 * halfHeight) continue;
     let text = '';
     let bestX = 0;
@@ -313,6 +313,8 @@ function drawRangeLabels(ctx: CanvasRenderingContext2D, range: OverviewRange, co
     let bestWidth = 0;
     for (let j = 0; j < range.fills.length; j++) {
       const fill = range.fills[j];
+      // A band cut short by a neighbouring note does not reach the boundary it would name.
+      if (bound < fill.early || bound > fill.late) continue;
       const top = tickY(base, Math.min(late, fill.late, column.endTick));
       const bottom = tickY(base, Math.max(early, fill.early, column.startTick));
       const width = (fill.right - fill.left) * LANE_WIDTH * view.scale - 6;

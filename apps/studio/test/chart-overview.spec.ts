@@ -323,6 +323,27 @@ it('labels roomy grade bands, falls back to boundary values, and caches text mea
   expect(ctx.measureText).not.toHaveBeenCalled();
 });
 
+it('prints a boundary only where the filled band reaches it', () => {
+  const labels = (chart: string) => {
+    const model = new OverviewModel(parseC2s(chart), 1);
+    model.setRanges(DEFAULT_PLAY_OPTIONS);
+    const grid = overviewGrid(model);
+    const { ctx, canvasContext } = recordCanvas();
+    model.measureRangeLabels(canvasContext);
+    drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
+      left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 5, pixelScale: 10,
+    });
+    return ctx.fillText.mock.calls.map(([label]) => label as string);
+  };
+  const single = labels('BPM\t0\t0\t150\nTAP\t0\t96\t0\t8');
+  expect(single).toContain('JUSTICE +66.7');
+  // 100 ms apart: each JUSTICE band is cut 50 ms from its note, before the 66.7 ms boundary.
+  const pair = labels('BPM\t0\t0\t150\nTAP\t0\t96\t0\t8\nTAP\t0\t120\t0\t8');
+  expect(pair.filter(label => label === 'JUSTICE +66.7')).toHaveLength(1);
+  expect(pair.filter(label => label === 'JUSTICE −66.7')).toHaveLength(1);
+  expect(pair.filter(label => label === 'JC +33.3')).toHaveLength(2);
+});
+
 it('merges adjacent simultaneous air windows with matching timing and keeps the selected Air width exact', () => {
   const chart = parseC2s([
     ...[0, 2, 4, 10].flatMap(lane => [`TAP\t0\t48\t${lane}\t2`, `AIR\t0\t48\t${lane}\t2\tTAP\tDEF`]),

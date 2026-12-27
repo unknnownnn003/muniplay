@@ -20,6 +20,8 @@ export interface RangeText {
 interface RangeLabel {
   readonly early: number;
   readonly late: number;
+  /** The grade boundary, in ticks, that the printed value belongs to. */
+  readonly bound: number;
   readonly darkAt: number;
   readonly full: RangeText;
   readonly value: RangeText;
@@ -84,7 +86,7 @@ export function layoutGroundFills(chart: ChartData, table: JudgeRangeTable, tick
       const value = `${ms < 0 ? '−' : '+'}${Math.abs(ms).toFixed(1)}`;
       const name = mine ? 'MINE' : BAND_LABELS[band];
       const darkAt = name === 'JHV' ? 0.42 : name === 'JC' ? 0.49 : Infinity;
-      range.labels.push({ early, late, darkAt, full: intern(`${name} ${value}`), value: intern(value) });
+      range.labels.push({ early, late, bound: ticks[bound], darkAt, full: intern(`${name} ${value}`), value: intern(value) });
     };
     for (let i = 0; i < count; i++) {
       const from = ticks[start + i];
