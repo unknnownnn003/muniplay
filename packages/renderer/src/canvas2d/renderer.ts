@@ -37,9 +37,10 @@ import {
   type JudgePopupDecision,
 } from '../geometry/glyph-atlas.js';
 import {
-  AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD, AIR_STRIP_MIN, BAND_COLORS, BAND_GAP_HALF,
-  COLUMN_FRACTION, COLUMN_MAX_WIDTH, COLUMN_MIN_HALF_PX, COLUMN_OUTLINE_PX,
-  EDGE_WIDTH, JUDGE_BAND_FLOATS, JudgeBandGap, JudgeBandPart, JudgeRangeGeometry,
+  AIR_CAP_MIN_PX, AIR_CAP_PX, AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD, AIR_STRIP_MIN, BAND_COLORS,
+  JUDGE_BAND_FLOATS, JUDGE_FRAME_CAP_PX, JUDGE_FRAME_DIVIDER_HALF_PX, JUDGE_FRAME_FILL_ALPHA,
+  JUDGE_FRAME_INSET_PX, JUDGE_FRAME_SHADE_ALPHA, JUDGE_FRAME_SIDE_PX,
+  JudgeBandEdge, JudgeBandPart, JudgeRangeGeometry,
 } from '../geometry/judge-ranges.js';
 import { NOTE_Z_MAX, NOTE_Z_MIN } from '../geometry/note-mesh.js';
 import {
@@ -206,90 +207,98 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     if (!batch.count) return 0;
     const ctx = this.ctx;
     const data = batch.data;
+    const matrix = this.camera.viewProj;
     let calls = 0;
     ctx.save();
     for (let i = 0; i < batch.count * JUDGE_BAND_FLOATS; i += JUDGE_BAND_FLOATS) {
       const x0 = data[i], x1 = data[i + 1], z0 = data[i + 2], z1 = data[i + 3];
-      const y = data[i + 4], color = data[i + 5];
-      const part = data[i + 6];
-      const css = JUDGE_BAND_CSS[color];
-      ctx.globalAlpha = data[i + 7];
+      const y = data[i + 4];
+      const css = JUDGE_BAND_CSS[data[i + 5]];
+      const air = data[i + 6] === JudgeBandPart.AIR;
+      const alpha = data[i + 7];
+      const edges = data[i + 8];
       const a = this.proj(x0, y, z0, this.p0);
       const b = this.proj(x1, y, z0, this.p1);
-      if (a.w <= 0 || b.w <= 0) continue;
-      ctx.beginPath();
-      if (part === JudgeBandPart.EDGE || part === JudgeBandPart.AIR_CAP) {
-        ctx.strokeStyle = css;
-        ctx.lineWidth = EDGE_WIDTH;
-        const left = part === JudgeBandPart.AIR_CAP ? b.x - judgeAirStripWidth(b.x - a.x, x1 - x0) : a.x;
-        ctx.moveTo(left, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-      } else {
-        const c = this.proj(x0, y, z1, this.p2);
-        const d = this.proj(x1, y, z1, this.p3);
-        if (c.w <= 0 || d.w <= 0) continue;
-        const gap = data[i + 8];
-        const dy = c.y - a.y;
-        const dxLeft = c.x - a.x;
-        const dxRight = d.x - b.x;
-        const trim = Math.min(0.5, BAND_GAP_HALF / Math.abs(dy));
-        const startTrim = gap & JudgeBandGap.START ? trim : 0;
-        const endTrim = gap & JudgeBandGap.END ? trim : 0;
-        const startY = a.y + startTrim * dy;
-        const endY = c.y - endTrim * dy;
-        const startLeft = a.x + startTrim * dxLeft;
-        const startRight = b.x + startTrim * dxRight;
-        const endLeft = c.x - endTrim * dxLeft;
-        const endRight = d.x - endTrim * dxRight;
-        ctx.fillStyle = css;
-        if (part === JudgeBandPart.FILL) {
-          const fraction = Math.min(COLUMN_FRACTION, COLUMN_MAX_WIDTH / (x1 - x0));
-          const startWidth = startRight - startLeft;
-          const endWidth = endRight - endLeft;
-          const startRim = Math.min(COLUMN_OUTLINE_PX, startWidth * 0.25);
-          const endRim = Math.min(COLUMN_OUTLINE_PX, endWidth * 0.25);
-          const startHalf = Math.min(startWidth * 0.5 - startRim, Math.max(COLUMN_MIN_HALF_PX, fraction * startWidth * 0.5));
-          const endHalf = Math.min(endWidth * 0.5 - endRim, Math.max(COLUMN_MIN_HALF_PX, fraction * endWidth * 0.5));
-          const sl = (startLeft + startRight) * 0.5 - startHalf;
-          const sr = sl + 2 * startHalf;
-          const el = (endLeft + endRight) * 0.5 - endHalf;
-          const er = el + 2 * endHalf;
-          ctx.moveTo(sl, startY);
-          ctx.lineTo(sr, startY);
-          ctx.lineTo(er, endY);
-          ctx.lineTo(el, endY);
-          ctx.closePath();
-          ctx.fill();
+      const c = this.proj(x0, y, z1, this.p2);
+      const d = this.proj(x1, y, z1, this.p3);
+      if (a.w <= 0 || c.w <= 0 || a.y === c.y) continue;
+      const startY = a.y, endY = c.y;
+      const w0 = b.x - a.x, w1 = d.x - c.x;
+      const judgeW = matrix[7] * y + matrix[11] * SPACE.Z_JUDGE + matrix[15];
+      const scale0 = Math.min(1, judgeW / a.w), scale1 = Math.min(1, judgeW / c.w);
+      const left = (edges & JudgeBandEdge.LEFT) !== 0;
+      const right = (edges & JudgeBandEdge.RIGHT) !== 0;
+      const inset0 = air ? 0 : Math.min(JUDGE_FRAME_INSET_PX * scale0, w0 * 0.1);
+      const inset1 = air ? 0 : Math.min(JUDGE_FRAME_INSET_PX * scale1, w1 * 0.1);
+      const left0 = a.x + (left ? inset0 : 0), left1 = c.x + (left ? inset1 : 0);
+      const right0 = b.x - (right ? inset0 : 0), right1 = d.x - (right ? inset1 : 0);
+      const side0 = air ? judgeAirStripWidth(w0, x1 - x0) : Math.min(JUDGE_FRAME_SIDE_PX * scale0, w0 * 0.35);
+      const side1 = air ? judgeAirStripWidth(w1, x1 - x0) : Math.min(JUDGE_FRAME_SIDE_PX * scale1, w1 * 0.35);
+      const innerLeft0 = left0 + (left ? side0 * (air ? 0.5 : 1) : 0);
+      const innerLeft1 = left1 + (left ? side1 * (air ? 0.5 : 1) : 0);
+      const innerRight0 = right0 - (right ? side0 : 0);
+      const innerRight1 = right1 - (right ? side1 : 0);
 
-          ctx.fillStyle = '#000';
-          ctx.beginPath();
-          ctx.moveTo(sl - startRim, startY);
-          ctx.lineTo(sl, startY);
-          ctx.lineTo(el, endY);
-          ctx.lineTo(el - endRim, endY);
-          ctx.closePath();
-          ctx.moveTo(sr, startY);
-          ctx.lineTo(sr + startRim, startY);
-          ctx.lineTo(er + endRim, endY);
-          ctx.lineTo(er, endY);
-          ctx.closePath();
-          calls++;
-        } else {
-          const startWidth = judgeAirStripWidth(startRight - startLeft, x1 - x0);
-          const endWidth = judgeAirStripWidth(endRight - endLeft, x1 - x0);
-          ctx.moveTo(startRight - startWidth, startY);
-          ctx.lineTo(startRight, startY);
-          ctx.lineTo(endRight, endY);
-          ctx.lineTo(endRight - endWidth, endY);
-          ctx.closePath();
-        }
-        ctx.fill();
+      const clipX0 = data[i + 9], clipX1 = data[i + 10], clipZ0 = data[i + 11], clipZ1 = data[i + 12];
+      const clipped = x0 !== clipX0 || x1 !== clipX1 || z0 !== clipZ0 || z1 !== clipZ1;
+      if (clipped) {
+        this.proj(clipX0, y, clipZ0, a);
+        this.proj(clipX1, y, clipZ0, b);
+        this.proj(clipX0, y, clipZ1, c);
+        this.proj(clipX1, y, clipZ1, d);
+        ctx.save();
+        ctx.beginPath();
+        this.judgeQuad(a.x, b.x, a.y, c.x, d.x, c.y);
+        ctx.clip();
       }
-      calls++;
+
+      const cap0 = edges & JudgeBandEdge.START_CAP ? (air ? Math.max(AIR_CAP_MIN_PX, AIR_CAP_PX * scale0) : JUDGE_FRAME_CAP_PX * scale0)
+        : edges & JudgeBandEdge.START ? JUDGE_FRAME_DIVIDER_HALF_PX * scale0 : 0;
+      const cap1 = edges & JudgeBandEdge.END_CAP ? (air ? Math.max(AIR_CAP_MIN_PX, AIR_CAP_PX * scale1) : JUDGE_FRAME_CAP_PX * scale1)
+        : edges & JudgeBandEdge.END ? JUDGE_FRAME_DIVIDER_HALF_PX * scale1 : 0;
+      const dy = endY - startY;
+      const t0 = Math.min(0.5, cap0 / Math.abs(dy));
+      const t1 = Math.min(0.5, cap1 / Math.abs(dy));
+      const midY0 = startY + t0 * dy, midY1 = endY - t1 * dy;
+      const ml0 = left0 + t0 * (left1 - left0), ml1 = left1 + t1 * (left0 - left1);
+      const mr0 = right0 + t0 * (right1 - right0), mr1 = right1 + t1 * (right0 - right1);
+      const il0 = innerLeft0 + t0 * (innerLeft1 - innerLeft0), il1 = innerLeft1 + t1 * (innerLeft0 - innerLeft1);
+      const ir0 = innerRight0 + t0 * (innerRight1 - innerRight0), ir1 = innerRight1 + t1 * (innerRight0 - innerRight1);
+      if (!air && midY0 !== midY1) {
+        ctx.beginPath();
+        this.judgeQuad(il0, ir0, midY0, il1, ir1, midY1);
+        ctx.globalAlpha = alpha * JUDGE_FRAME_SHADE_ALPHA;
+        ctx.fillStyle = '#000';
+        ctx.fill();
+        ctx.globalAlpha = alpha * JUDGE_FRAME_FILL_ALPHA;
+        ctx.fillStyle = css;
+        ctx.fill();
+        calls += 2;
+      }
+      if (cap0 || cap1 || left || right) {
+        ctx.beginPath();
+        if (cap0) this.judgeQuad(left0, right0, startY, ml0, mr0, midY0);
+        if (left) this.judgeQuad(ml0, il0, midY0, ml1, il1, midY1);
+        if (right) this.judgeQuad(ir0, mr0, midY0, ir1, mr1, midY1);
+        if (cap1) this.judgeQuad(ml1, mr1, midY1, left1, right1, endY);
+        ctx.fillStyle = css;
+        ctx.globalAlpha = alpha;
+        ctx.fill();
+        calls++;
+      }
+      if (clipped) ctx.restore();
     }
     ctx.restore();
     return calls;
+  }
+
+  private judgeQuad(left0: number, right0: number, y0: number, left1: number, right1: number, y1: number): void {
+    const ctx = this.ctx;
+    ctx.moveTo(left0, y0);
+    ctx.lineTo(right0, y0);
+    ctx.lineTo(right1, y1);
+    ctx.lineTo(left1, y1);
+    ctx.closePath();
   }
 
   resetTimeline(): void {
