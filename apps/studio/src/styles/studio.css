@@ -2824,7 +2824,7 @@ select {
   border-radius: 2px;
 }
 
-.overview-column-select {
+.overview-select {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2835,7 +2835,7 @@ select {
 .overview-heading button,
 .overview-controls button,
 .overview-layers button,
-.overview-column-select select {
+.overview-select select {
   min-width: 32px;
   min-height: 28px;
   height: 28px;
@@ -2843,7 +2843,7 @@ select {
   padding-inline: 7px;
 }
 
-.overview-column-select select {
+.overview-select select {
   border: 1px solid var(--hairline-strong);
   border-radius: var(--radius-sm);
   padding: 0 4px;
@@ -2852,11 +2852,15 @@ select {
   font: inherit;
 }
 
+.overview-select select:disabled {
+  opacity: 0.55;
+}
+
 @media (any-pointer: coarse) {
   .overview-heading button,
   .overview-controls button,
   .overview-layers button,
-  .overview-column-select select {
+  .overview-select select {
     min-width: 40px;
     min-height: 40px;
   }

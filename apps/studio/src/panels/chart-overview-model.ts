@@ -3,14 +3,14 @@ import {
   type AirDirection, type ChartColumn, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
   type PlayOptions,
 } from '@muniplay/core';
+import type { OverviewNoteSkin } from '../store.js';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
 export const TICK_HEIGHT = 1.5;
 export const LANE_WIDTH = 9;
-export const AIR_ARROW_HEIGHT = 18;
+export const AIR_ARROW_HEIGHT = 16;
 export const OVERVIEW_MARK_REACH = 27;
-const HEAD_HEIGHT = 16;
-const MARK_GAP_FILL = 0.9;
+const OFFICIAL_HEIGHT = 9;
 
 interface LanePoint {
   readonly resTick: number;
@@ -27,6 +27,7 @@ export interface OverviewMark extends LanePoint {
   readonly firstCrush?: boolean;
   height: number;
   above?: number;
+  darkEdge?: boolean;
 }
 
 export interface OverviewRibbon {
@@ -39,12 +40,11 @@ export function isAirMark(kind: MarkKind): boolean {
   return kind === 'AIR' || kind === 'AIR_HOLD' || kind === 'AIR_SLIDE' || kind === 'AIR_CRUSH';
 }
 
-export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style']): number {
+export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], skin: OverviewNoteSkin): number {
   if (style === 'checkpoint') return 1.6;
   if (style === 'arrow') return AIR_ARROW_HEIGHT;
-  if (kind === 'AIR_CRUSH') return 9;
-  if (style === 'tail' || isAirMark(kind)) return 12;
-  return HEAD_HEIGHT;
+  if (kind === 'AIR_CRUSH') return skin === 'official' ? 7 : 5;
+  return skin === 'official' ? OFFICIAL_HEIGHT : 7;
 }
 
 export const arrowSpan = (width: number) => Math.min(width, 3);
@@ -59,8 +59,15 @@ export interface OverviewColumn extends ChartColumn {
   readonly marks: OverviewMark[];
   readonly ribbons: OverviewRibbon[];
   readonly soflan: number[];
-  readonly ranges: number[];
+  readonly ranges: OverviewRange[];
   readonly tempoLabels: { resTick: number; text: string }[];
+}
+
+interface OverviewRange {
+  readonly row: number;
+  readonly lane: number;
+  width: number;
+  readonly gap: number;
 }
 
 export function firstIndex<T>(items: ArrayLike<T>, value: number, key: (item: T) => number): number {
@@ -102,18 +109,20 @@ function bendAtTempo(points: readonly LanePoint[], chart: ChartData): readonly L
 export const atTick = (item: { resTick: number }) => item.resTick;
 export const atMeasureEnd = (item: { endTick: number }) => item.endTick;
 
-function fitMarks(marks: readonly OverviewMark[]): void {
+function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void {
+  for (const mark of marks) mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
   for (let i = 0; i < marks.length; i++) {
     const a = marks[i];
     if (a.style === 'checkpoint' || a.style === 'arrow') continue;
     for (let j = i + 1; j < marks.length; j++) {
       const b = marks[j];
       const gap = (b.resTick - a.resTick) * TICK_HEIGHT;
-      if (gap >= HEAD_HEIGHT / MARK_GAP_FILL) break;
+      if (gap >= OFFICIAL_HEIGHT + 1.5) break;
       if (gap === 0 || b.style === 'checkpoint' || b.style === 'arrow' || isAirMark(a.kind) !== isAirMark(b.kind) ||
         a.lane >= b.lane + b.width || b.lane >= a.lane + a.width) continue;
-      a.height = Math.min(a.height, gap * MARK_GAP_FILL);
-      b.height = Math.min(b.height, gap * MARK_GAP_FILL);
+      const height = gap - Math.min(1.5, gap / 4);
+      a.height = Math.min(a.height, height);
+      b.height = Math.min(b.height, height);
     }
   }
 
@@ -182,13 +191,12 @@ export class OverviewModel {
   readonly rhythmLabels: readonly string[];
   readonly ribbons: OverviewRibbon[] = [];
   private readonly rangesForTick = new Map<number, number[]>();
-  private readonly drawableRanges: number[] = [];
+  private readonly drawableRanges: OverviewRange[] = [];
   private options: Pick<PlayOptions, 'judgePreset' | 'offsetB'> | null = null;
   columns: OverviewColumn[] = [];
   ranges: JudgeRangeTable | null = null;
   rangeTicks = new Float64Array(0);
-  visibleRangeStarts = new Float64Array(0);
-  visibleRangeEnds = new Float64Array(0);
+  private skin: OverviewNoteSkin = 'flat';
 
   constructor(readonly chart: ChartData, measuresPerColumn: number) {
     const { notes, judgeTicks } = chart;
@@ -233,11 +241,11 @@ export class OverviewModel {
         resTick: tick.resTick, lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction,
         color: crush ? note.airCrushColor : isAirMark(kind) ? note.airColor : undefined,
         firstCrush,
-        height: nominalMarkHeight(kind, style),
+        height: 0,
       });
     }
     this.marks.sort((a, b) => a.resTick - b.resTick);
-    fitMarks(this.marks);
+    fitMarks(this.marks, this.skin);
 
     for (const note of notes) {
       const tail = { resTick: note.endResTick, lane: note.endLane, width: note.endWidth };
@@ -253,6 +261,28 @@ export class OverviewModel {
       }
     }
     this.setColumns(measuresPerColumn);
+    for (const column of this.columns) {
+      for (const mark of column.marks) {
+        if (mark.kind !== 'TAP') continue;
+        mark.darkEdge = column.ribbons.some(({ kind, points }) => {
+          if (kind !== 'HOLD' && kind !== 'SLIDE') return false;
+          if (mark.resTick < points[0].resTick || mark.resTick > points[points.length - 1].resTick) return false;
+          const i = firstIndex(points, mark.resTick, atTick);
+          const b = points[i];
+          const a = points[i - 1] ?? b;
+          const u = a === b ? 0 : (mark.resTick - a.resTick) / (b.resTick - a.resTick);
+          const lane = a.lane + (b.lane - a.lane) * u;
+          const width = a.width + (b.width - a.width) * u;
+          return lane < mark.lane + mark.width && mark.lane < lane + width;
+        });
+      }
+    }
+  }
+
+  setSkin(skin: OverviewNoteSkin): void {
+    if (this.skin === skin) return;
+    this.skin = skin;
+    fitMarks(this.marks, skin);
   }
 
   setColumns(measuresPerColumn: number): void {
@@ -287,12 +317,7 @@ export class OverviewModel {
       if (rows) rows.push(i);
       else this.rangesForTick.set(table.tickIndex[i], [i]);
     }
-    this.visibleRangeStarts = new Float64Array(table.count);
-    this.visibleRangeEnds = new Float64Array(table.count);
-    this.drawableRanges.length = 0;
-    this.layoutPillars(table);
-    this.layoutAirBands(table);
-    this.drawableRanges.sort((a, b) => a - b);
+    this.layoutRanges(table);
     this.indexRanges();
   }
 
@@ -300,96 +325,51 @@ export class OverviewModel {
     return this.rangesForTick.get(mark.tickIndex);
   }
 
-  private layoutAirBands(table: JudgeRangeTable): void {
-    const groups = new Map<string, number[]>();
-    const centres = new Float64Array(table.count);
+  private layoutRanges(table: JudgeRangeTable): void {
+    this.drawableRanges.length = 0;
+    const groups = new Map<string, OverviewRange[]>();
+    const moments = this.layout.moments;
     for (let row = 0; row < table.count; row++) {
-      if (table.kind[row] !== JudgeRangeKind.AIR && table.kind[row] !== JudgeRangeKind.AIR_CRUSH) continue;
       const tick = this.chart.judgeTicks[table.tickIndex[row]].resTick;
+      const i = firstIndex(moments, tick, atTick);
+      const prev = moments[i - 1]?.resTick ?? -Infinity;
+      const next = moments[moments[i]?.resTick === tick ? i + 1 : i]?.resTick ?? Infinity;
+      const gap = Math.min(tick - prev, next - tick) * TICK_HEIGHT;
+      const range = { row, lane: table.lane[row], width: table.width[row], gap };
+      if (table.kind[row] !== JudgeRangeKind.AIR && table.kind[row] !== JudgeRangeKind.AIR_CRUSH) {
+        this.drawableRanges.push(range);
+        continue;
+      }
       const centreMs = table.centreMs?.[row] ?? table.targetMs[row];
       const bounds = table.bounds.subarray(row * JUDGE_RANGE_BOUNDS, (row + 1) * JUDGE_RANGE_BOUNDS);
       const key = `${tick}/${table.targetMs[row]}/${centreMs}/${bounds.join(',')}`;
       const group = groups.get(key);
-      if (group) group.push(row);
-      else groups.set(key, [row]);
-      centres[row] = chartTickAtMs(this.chart, centreMs);
+      if (group) group.push(range);
+      else groups.set(key, [range]);
     }
-    const air: number[] = [];
     for (const group of groups.values()) {
-      const leftEdges = new Set(group.map(row => table.lane[row]));
-      const rightEdges = new Set<number>();
-      for (const row of group) {
-        const right = table.lane[row] + table.width[row];
-        // An adjoining note extends the group past this edge.
-        if (leftEdges.has(right) || rightEdges.has(right)) continue;
-        rightEdges.add(right);
-        air.push(row);
-      }
-    }
-
-    air.sort((a, b) => centres[a] - centres[b] || a - b);
-    const starts = this.visibleRangeStarts;
-    const ends = this.visibleRangeEnds;
-    const previousAtEdge = new Map<number, number>();
-    for (const row of air) {
-      const right = table.lane[row] + table.width[row];
-      const start = this.rangeTicks[row * JUDGE_RANGE_BOUNDS];
-      const end = this.rangeTicks[(row + 1) * JUDGE_RANGE_BOUNDS - 1];
-      starts[row] = start;
-      ends[row] = end;
-      const previous = previousAtEdge.get(right);
-      if (previous !== undefined && ends[previous] > start) {
-        const midpoint = (centres[previous] + centres[row]) / 2;
-        const cut = Math.max(start, Math.min(midpoint, ends[previous], end));
-        ends[previous] = starts[row] = cut;
-      }
-      previousAtEdge.set(right, row);
-      this.drawableRanges.push(row);
-    }
-  }
-
-  private layoutPillars(table: JudgeRangeTable): void {
-    const starts = this.visibleRangeStarts;
-    const ends = this.visibleRangeEnds;
-    const previousAtCenter = new Map<number, number>();
-    for (const [tickIndex, rows] of this.rangesForTick) {
-      if (table.kind[rows[0]] === JudgeRangeKind.AIR || table.kind[rows[0]] === JudgeRangeKind.AIR_CRUSH) continue;
-      const tick = this.chart.judgeTicks[tickIndex];
-      const center = tick.lane + tick.width / 2;
-      let row = rows[0];
-      if (rows.length > 1) {
-        // Use the centre lane's window when the arbiter splits a note across lanes.
-        const lane = Math.floor(center);
-        let nearest = Infinity;
-        for (const candidate of rows) {
-          const left = table.lane[candidate];
-          const distance = Math.max(0, left - lane, lane - (left + table.width[candidate] - 1));
-          if (distance >= nearest) continue;
-          row = candidate;
-          nearest = distance;
-          if (nearest === 0) break;
+      group.sort((a, b) => a.lane - b.lane);
+      let merged = group[0];
+      for (let i = 1; i < group.length; i++) {
+        const next = group[i];
+        if (next.lane <= merged.lane + merged.width) {
+          merged.width = Math.max(merged.width, next.lane + next.width - merged.lane);
+        } else {
+          this.drawableRanges.push(merged);
+          merged = next;
         }
       }
-      this.drawableRanges.push(row);
-      const start = this.rangeTicks[row * JUDGE_RANGE_BOUNDS];
-      const end = this.rangeTicks[(row + 1) * JUDGE_RANGE_BOUNDS - 1];
-      starts[row] = start;
-      ends[row] = end;
-      const previous = previousAtCenter.get(center);
-      if (previous !== undefined && starts[previous] < start && start < ends[previous] && ends[previous] < end) {
-        // Give touching pillars a shared seam even when the actual windows overlap.
-        starts[row] = ends[previous] = (start + ends[previous]) / 2;
-      }
-      previousAtCenter.set(center, row);
+      this.drawableRanges.push(merged);
     }
+    this.drawableRanges.sort((a, b) => a.row - b.row);
   }
 
   private indexRanges(): void {
     for (const column of this.columns) column.ranges.length = 0;
     const ticks = this.rangeTicks;
-    for (const row of this.drawableRanges) {
-      const i = row * JUDGE_RANGE_BOUNDS;
-      this.indexSpan(ticks[i], ticks[i + JUDGE_RANGE_BOUNDS - 1], (column) => column.ranges.push(row));
+    for (const range of this.drawableRanges) {
+      const i = range.row * JUDGE_RANGE_BOUNDS;
+      this.indexSpan(ticks[i], ticks[i + JUDGE_RANGE_BOUNDS - 1], (column) => column.ranges.push(range));
     }
   }
 

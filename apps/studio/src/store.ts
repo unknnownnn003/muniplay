@@ -29,6 +29,7 @@ import type { StudioLocale } from './i18n/index.js';
 
 export type DrawerTab = 'options' | 'charts' | 'analytics' | 'input';
 export type StudioQuality = PlayerQuality | 'minimal';
+export type OverviewNoteSkin = 'flat' | 'official';
 
 export type { JudgeTierDetail, JudgeDetailMatrix } from '@muniplay/core';
 
@@ -58,6 +59,7 @@ export interface ActiveChartMetadata {
 
 export interface StudioState {
   readonly locale: StudioLocale;
+  readonly overviewNoteSkin: OverviewNoteSkin;
   readonly quality: StudioQuality;
   readonly debugOverlay: boolean;
   readonly arcadeHudVisible: boolean;
@@ -102,6 +104,7 @@ export interface StudioState {
 
 interface PersistedPreferences {
   locale?: StudioLocale;
+  overviewNoteSkin?: OverviewNoteSkin;
   quality?: StudioQuality;
   debugOverlay?: boolean;
   arcadeHudVisible?: boolean;
@@ -230,6 +233,7 @@ function savePersisted(state: StudioState): void {
   try {
     const payload: PersistedPreferences = {
       locale: state.locale,
+      overviewNoteSkin: state.overviewNoteSkin,
       quality: state.quality,
       debugOverlay: state.debugOverlay,
       arcadeHudVisible: state.arcadeHudVisible,
@@ -333,6 +337,7 @@ export class StudioStore {
 
     this.state = {
       locale,
+      overviewNoteSkin: saved.overviewNoteSkin === 'official' ? 'official' : 'flat',
       quality: saved.quality === 'minimal' || isPlayerQuality(saved.quality) ? saved.quality : 'auto',
       debugOverlay: saved.debugOverlay === true,
       arcadeHudVisible: saved.arcadeHudVisible ?? true,
@@ -496,6 +501,11 @@ export class StudioStore {
   setLocale(locale: StudioLocale): void {
     if (locale === this.state.locale || !VALID_LOCALES.has(locale)) return;
     this.commit({ ...this.state, locale }, true);
+  }
+
+  setOverviewNoteSkin(overviewNoteSkin: OverviewNoteSkin): void {
+    if (overviewNoteSkin === this.state.overviewNoteSkin) return;
+    this.commit({ ...this.state, overviewNoteSkin }, true);
   }
 
   setArcadeHudVisible(arcadeHudVisible: boolean): void {
