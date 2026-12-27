@@ -1,3 +1,4 @@
+import { ResultScreen, type ResultLabels } from '@muniplay/renderer';
 import {
   type ChartData,
   type ChartFormat,
@@ -22,6 +23,7 @@ import {
   detectChartFormat,
   normalizePlayOptions,
   resolveMapGaugeConfig,
+  summarizeResultJudgements,
 } from '@muniplay/core';
 import {
   ArcadeHudRenderer, loadHudClipPages, reloadUploadedFieldImages, INTERRUPT_END_FRAME, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
@@ -144,6 +146,8 @@ export interface MuniPlayerOptions {
   hudSongInfo?: Partial<ArcadeHudSongInfo>;
   /** Play the arcade HUD's song start sequence ahead of the song (default `true`). */
   songIntro?: boolean;
+  /** Show the result on the HUD canvas after eligible playback (default false). */
+  autoResult?: boolean;
   /** Optional initial HUD player profile. */
   hudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
   /** Optional SDHD stage backdrop ID (e.g. `'000012'`). */
@@ -168,6 +172,7 @@ export interface MuniPlayerEventMap {
   /** Manual stepping, or enabling a loop or nonstandard rate during a run. */
   practice: undefined;
   ended: { snapshot: SimulationSnapshot };
+  resultchange: { visible: boolean };
   judge: JudgeHistoryEntry;
   snapshot: SimulationSnapshot;
   optionschange: PlayOptions;
@@ -358,6 +363,12 @@ export class MuniPlayer {
   private startCuePending = false;
   private afterCuePending = false;
   private resultAt = Infinity;
+  private autoResult = false;
+  private resultPractice = false;
+  private resultScreen: ResultScreen | null = null;
+  private resultLabels?: ResultLabels;
+  private bestScore?: number;
+  private previousResultBest?: number;
   private openingSkillWindow?: boolean;
   private resultPlayed = false;
 
@@ -421,6 +432,7 @@ export class MuniPlayer {
     this.stageId = options?.stageId ?? null;
     this.fieldWallId = options?.fieldWallId ?? '0001';
     this.locale = options?.locale ?? 'en';
+    this.autoResult = options?.autoResult ?? false;
 
     this.rendererFactory = options?.createRenderer;
     this.rendererOptions = {
@@ -566,6 +578,7 @@ export class MuniPlayer {
     bgm?: AudioSourceInput | null,
   ): Promise<ChartData> {
     this.assertNotDestroyed();
+    this.hideResult();
     this.pause();
     const id = ++this.chartLoadId;
     const checkCurrent = () => {
@@ -638,6 +651,8 @@ export class MuniPlayer {
       this.audio.setMusicOffsetMs(chart.header.waveOffsetMs ?? 0);
       this.audio.stop();
       this.state = 'ready';
+      this.resultPractice = false;
+      this.bestScore = this.previousResultBest = undefined;
       this.renderCurrentFrame(0);
       this.emit('load', { chart: this.sim.getChart() });
       this.emit('snapshot', this.sim.getSnapshot());
@@ -653,6 +668,7 @@ export class MuniPlayer {
     this.assertNotDestroyed();
     if (!this.sim) return;
 
+    this.hideResult();
     const gen = ++this.playGeneration;
     const pack = this.assetPack;
     const needsClips = pack && this.arcadeHudVisible && !pack.hudClipAtlas && !pack.hudTextures.clips &&
@@ -670,6 +686,7 @@ export class MuniPlayer {
       if (this.destroyed || gen !== this.playGeneration) return;
     }
     if (this.state === 'ended') {
+      this.resultPractice = false;
       this.interruptMs = -1;
       this.inputHub.releaseAll();
       this.sim.reset();
@@ -688,6 +705,7 @@ export class MuniPlayer {
 
     if (this.destroyed || gen !== this.playGeneration) return;
 
+    this.resultPractice ||= this.audio.getPlaybackRate() !== 1 || !!this.audio.getLoopRange();
     this.state = 'playing';
     this.startLoop();
     this.emit('play', { curMs: this.audio.getMediaMs() });
@@ -730,6 +748,9 @@ export class MuniPlayer {
 
   stop(): void {
     if (this.destroyed) return;
+    this.hideResult();
+    this.resultPractice = false;
+    this.previousResultBest = undefined;
     this.playGeneration++;
     this.stopLoop();
     this.openingSkillWindow = undefined;
@@ -759,6 +780,8 @@ export class MuniPlayer {
 
   seek(ms: number): void {
     this.assertNotDestroyed();
+    this.hideResult();
+    this.resultPractice = true;
     const targetMs = Number.isFinite(ms) ? ms : 0;
     this.inputHub.drainEvents();
     const resume = this.interruptMs >= 0 && this.state === 'playing';
@@ -819,6 +842,8 @@ export class MuniPlayer {
 
   setMode(mode: SimulationMode, replay?: ReplayData): void {
     this.assertNotDestroyed();
+    this.hideResult();
+    if (this.state === 'playing' || this.state === 'paused') this.resultPractice = true;
     if (this.interruptMs >= 0) this.seek(this.audio.getMediaMs());
     this.resetSequence();
     // Discard edges from the previous simulation while retaining live sensors.
@@ -872,6 +897,7 @@ export class MuniPlayer {
     this.audio.setPlaybackRate(rate);
     this.sim?.reserveRecording(this.audio.getPlaybackRate());
     if (this.audio.getPlaybackRate() !== 1 && (this.state === 'playing' || this.state === 'paused')) {
+      this.resultPractice = true;
       this.emit('practice', undefined);
     }
   }
@@ -887,6 +913,7 @@ export class MuniPlayer {
     if (this.audio.getLoopRange()) this.resetSequence();
     if (this.interruptMs >= 0 && this.audio.getLoopRange()) this.seek(this.audio.getMediaMs());
     if (this.audio.getLoopRange() && (this.state === 'playing' || this.state === 'paused')) {
+      this.resultPractice = true;
       this.emit('practice', undefined);
     }
   }
@@ -901,8 +928,9 @@ export class MuniPlayer {
   }
 
   /** Supply the current chart and difficulty's record for BORDER BEST and TRACK SKIP. */
-  setBestScore(score: number): void {
-    this.setPlayOptions({ trackSkipBestScore: score });
+  setBestScore(score: number | null): void {
+    this.bestScore = score ?? undefined;
+    this.setPlayOptions({ trackSkipBestScore: score ?? 0 });
   }
 
   setFieldInfoMode(mode: FieldInfoMode): void {
@@ -1096,6 +1124,68 @@ export class MuniPlayer {
     this.resize();
   }
 
+  setAutoResult(enabled: boolean): void {
+    this.autoResult = enabled;
+  }
+
+  setResultLabels(labels: ResultLabels): void {
+    this.resultLabels = labels;
+    this.resultScreen?.setLabels(labels);
+  }
+
+  isResultVisible(): boolean {
+    return this.resultScreen?.visible ?? false;
+  }
+
+  setResultDetails(visible: boolean): void {
+    this.resultScreen?.setDetails(visible);
+  }
+
+  showResult(): boolean {
+    if (this.destroyed || this.state === 'playing' || !this.hudCanvas ||
+        !this.sim || typeof requestAnimationFrame !== 'function') return false;
+    const snapshot = this.sim.getSnapshot();
+    if (!snapshot.finished && !snapshot.skillFailed) return false;
+    if (!this.resultScreen) {
+      try {
+        this.resultScreen = new ResultScreen(this.hudCanvas, cue => this.audio.playCue(cue, this.playOptions));
+      } catch {
+        return false;
+      }
+    }
+    if (this.resultScreen.visible) return true;
+    const chart = this.sim.getChart();
+    const skill = this.sim.getSkill();
+    this.resultScreen.show({
+      snapshot,
+      hud: this.hudRenderer ? {
+        renderer: this.hudRenderer,
+        state: {
+          curFrame: snapshot.curFrame, curMs: snapshot.curMs,
+          options: this.playOptions, snapshot, song: this.hudSongInfo, profile: this.hudPlayerProfile,
+        },
+      } : undefined,
+      previousBest: this.state === 'ended' ? this.previousResultBest : this.bestScore,
+      recordEligible: this.state === 'ended' && this.mode === 'play' && !this.resultPractice &&
+        !snapshot.skillFailed && !snapshot.trackSkipped && snapshot.totalCount > 0 &&
+        snapshot.judgedCount === snapshot.totalCount,
+      song: this.hudSongInfo,
+      character: this.hudPlayerProfile.characterArt,
+      skill: skill?.hudSkill,
+      skillLimit: skill?.useLimit ? Math.min(999, Math.max(0, skill.useNum)) : undefined,
+      detail: summarizeResultJudgements(chart.judgeTicks, this.judgeHistory),
+    }, this.assetPack, this.resultLabels);
+    this.emit('resultchange', { visible: true });
+    return true;
+  }
+
+  hideResult(): void {
+    if (!this.resultScreen?.visible) return;
+    this.resultScreen.hide();
+    this.renderCurrentFrame(this.audio.getMediaMs());
+    this.emit('resultchange', { visible: false });
+  }
+
   getTelemetry(): PlayerTelemetry {
     return {
       state: this.state,
@@ -1181,6 +1271,8 @@ export class MuniPlayer {
   stepFrame(curFrame: number, input?: FrameInputEvent, render = true): StepResult | null {
     this.assertNotDestroyed();
     if (!this.sim) return null;
+    this.hideResult();
+    this.resultPractice = true;
     this.emit('practice', undefined);
     const res = this.sim.step(curFrame, input);
     this.lastSteppedFrame = curFrame;
@@ -1298,6 +1390,7 @@ export class MuniPlayer {
 
   destroy(): void {
     if (this.destroyed) return;
+    this.resultScreen?.hide();
     this.destroyed = true;
     this.stopLoop();
 
@@ -1497,8 +1590,11 @@ export class MuniPlayer {
     this.state = 'ended';
     if (this.pendingQuality || this.qualityLayoutPending) this.prepareSelectedQuality();
     const final = this.sim!.getSnapshot();
+    this.previousResultBest = this.bestScore;
     this.emit('snapshot', final);
     this.emit('ended', { snapshot: final });
+    if (this.state === 'ended' && this.autoResult && !this.resultPractice && this.mode !== 'replay' &&
+        !this.audio.getLoopRange()) this.showResult();
   }
 
   private handleStepResult(
@@ -1556,12 +1652,21 @@ export class MuniPlayer {
       ? Math.min(1, 1920 / w, 1080 / h) : Math.min(1, 1280 / w, 720 / h);
     if (this.hudRenderer instanceof ArcadeHudRenderer && limit < 1) {
       this.hudRenderer.resize(w * limit, h * limit, 1);
-    } else {
-      this.hudRenderer?.resize(w / dpr, h / dpr, dpr);
+    } else if (this.hudRenderer) {
+      this.hudRenderer.resize(w / dpr, h / dpr, dpr);
+    } else if (this.hudCanvas) {
+      // The result screen draws here without an arcade HUD.
+      const width = Math.round(w * limit), height = Math.round(h * limit);
+      if (this.hudCanvas.width !== width) this.hudCanvas.width = width;
+      if (this.hudCanvas.height !== height) this.hudCanvas.height = height;
     }
   }
 
   private renderCurrentFrame(curMs: number, snapshot?: SimulationSnapshot, nowPerfMs?: number): void {
+    if (this.resultScreen?.visible) {
+      this.resultScreen.redraw();
+      return;
+    }
     if (this.contextLost || this.destroyed) return;
     const started = performance.now();
     this.hudCpuMs = 0;

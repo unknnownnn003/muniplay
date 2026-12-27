@@ -746,6 +746,42 @@ function bootstrapStudio(): void {
   player = playerEl.player!;
 
   const best = new BestScores(player);
+  player.setAutoResult(true);
+  const resultActions = document.createElement('div');
+  resultActions.className = 'stage-result-actions';
+  resultActions.hidden = true;
+  resultActions.setAttribute('role', 'group');
+  const resultDetails = document.createElement('button');
+  const resultRetry = document.createElement('button');
+  const resultBack = document.createElement('button');
+  for (const button of [resultDetails, resultRetry, resultBack]) {
+    button.type = 'button';
+    resultActions.append(button);
+  }
+  stageViewport.append(resultActions);
+
+  let showResultDetails = false;
+  let previousResultFocus: HTMLElement | null = null;
+  const updateResultControls = (locale: StudioLocale) => {
+    resultActions.setAttribute('aria-label', t(locale, 'resultActions'));
+    resultDetails.textContent = t(locale, showResultDetails ? 'resultSummary' : 'resultNotes');
+    resultDetails.setAttribute('aria-pressed', String(showResultDetails));
+    resultRetry.textContent = t(locale, 'resultRetry');
+    resultBack.textContent = t(locale, 'resultBack');
+  };
+  const toggleResultDetails = () => {
+    showResultDetails = !showResultDetails;
+    player.setResultDetails(showResultDetails);
+    updateResultControls(store.getState().locale);
+  };
+  const exitResult = () => {
+    player.stop();
+    if (store.getState().theaterMode) store.setTheaterMode(false);
+    store.setDrawerTab('charts');
+  };
+  resultDetails.addEventListener('click', toggleResultDetails);
+  resultRetry.addEventListener('click', () => { void player.play(); });
+  resultBack.addEventListener('click', exitResult);
 
   // Apply persisted preferences onto the live player
   player.setPlayOptions(initialState.playOptions);
@@ -930,6 +966,13 @@ function bootstrapStudio(): void {
       btn.textContent = t(locale, tabKeys[id]);
     }
     analyticsPanel.setLocale(locale);
+    updateResultControls(locale);
+    player.setResultLabels({
+      score: t(locale, 'resultScore'), best: t(locale, 'resultBest'),
+      newRecord: t(locale, 'resultNewRecord'), combo: t(locale, 'resultCombo'),
+      skill: t(locale, 'resultSkill'), clear: t(locale, 'resultClear'),
+      failed: t(locale, 'resultFailed'), notes: t(locale, 'resultNotes'),
+    });
     applyPlayerLocale(player, playerEl, locale);
   };
 
@@ -953,7 +996,7 @@ function bootstrapStudio(): void {
   // --- Subscribe Store Changes -> Player & Panels ---
   const syncKeyboardEnabled = () => {
     const s = store.getState();
-    const shouldCapture = s.mode === 'play' || s.activeDrawerTab === 'input';
+    const shouldCapture = !player.isResultVisible() && (s.mode === 'play' || s.activeDrawerTab === 'input');
     player.getKeyboardAdapter()?.setEnabled(shouldCapture);
   };
 
@@ -1102,6 +1145,19 @@ function bootstrapStudio(): void {
       showOpeningSequence();
     }
   });
+  player.on('resultchange', ({ visible }) => {
+    resultActions.hidden = !visible;
+    showResultDetails = false;
+    updateResultControls(store.getState().locale);
+    syncKeyboardEnabled();
+    if (visible) {
+      previousResultFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      resultRetry.focus();
+    } else {
+      previousResultFocus?.focus();
+      previousResultFocus = null;
+    }
+  });
   player.on('pause', () => bottomDock.setPlaying(false));
   player.on('stop', () => {
     bottomDock.setPlaying(false);
@@ -1221,6 +1277,19 @@ function bootstrapStudio(): void {
     if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (controllerPanel.isListeningForKey()) return;
     const target = ev.target as HTMLElement | null;
+    if (player.isResultVisible()) {
+      if (ev.code === 'Escape') {
+        ev.preventDefault();
+        exitResult();
+      } else if (!ev.repeat && ev.code === 'KeyD') {
+        ev.preventDefault();
+        toggleResultDetails();
+      } else if (!ev.repeat && ev.code === 'KeyR') {
+        ev.preventDefault();
+        void player.play();
+      }
+      return;
+    }
     if (
       target &&
       (target.tagName === 'INPUT' ||

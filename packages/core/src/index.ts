@@ -8,5 +8,6 @@ export * from './parsers/index.js';
 export * from './simulation/judge.js';
 export * from './simulation/arbiter.js';
 export * from './simulation/score.js';
+export * from './simulation/result.js';
 export * from './simulation/engine.js';
 export * from './simulation/replay.js';

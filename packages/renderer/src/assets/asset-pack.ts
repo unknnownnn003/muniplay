@@ -123,9 +123,9 @@ async function fetchJson<T>(url: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function loadAssetImage(url: string): Promise<AssetImageSource> {
+export async function loadAssetImage(url: string, signal?: AbortSignal): Promise<AssetImageSource> {
   if (typeof createImageBitmap === 'function' && typeof fetch === 'function') {
-    const response = await fetch(url);
+    const response = await (signal ? fetch(url, { signal }) : fetch(url));
     if (!response.ok) {
       throw new Error(`HTTP ${response.status} fetching image ${url}`);
     }

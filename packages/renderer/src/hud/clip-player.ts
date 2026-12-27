@@ -18,9 +18,10 @@ const enum Track {
   Width,
   Crop,
   Mask,
+  Height,
   Count,
 }
-const TRACK_NAMES: readonly string[] = ['x', 'y', 'r', 'sx', 'sy', 'a', 'd', 'w', 'c', 'm'];
+const TRACK_NAMES: readonly string[] = ['x', 'y', 'r', 'sx', 'sy', 'a', 'd', 'w', 'c', 'm', 'h'];
 
 /** Values that the layouts leave to the game. */
 export interface HudClipParams {
@@ -86,7 +87,7 @@ export class HudClip {
     this.length = data.length;
     this.nodes = data.nodes.map((n) => {
       const base = new Float64Array(Track.Count);
-      base.set([n.x, n.y, n.r ?? 0, n.sx, n.sy, n.a ?? 1, n.d ?? 1, n.w ?? 0, n.c ?? 0, 0]);
+      base.set([n.x, n.y, n.r ?? 0, n.sx, n.sy, n.a ?? 1, n.d ?? 1, n.w ?? 0, n.c ?? 0, 0, n.h ?? 0]);
       return {
         // Keep a single shape across text, groups, 3D planes and sprites. Reading pivots
         // from heterogeneous JSON objects boxes doubles on the hot draw path in V8.
@@ -193,7 +194,7 @@ export class HudClip {
           if (k <= 0) continue;
           ctx.globalCompositeOperation = 'lighter';
           ctx.globalAlpha = outerAlpha * alpha * k;
-          this.drawMaskedImage(ctx, data, glows[g].sprite, -data.px!, -data.py!, values[Track.Width], data.h!);
+          this.drawMaskedImage(ctx, data, glows[g].sprite, -data.px!, -data.py!, values[Track.Width], values[Track.Height]);
         }
       }
       ctx.restore();
@@ -220,13 +221,14 @@ export class HudClip {
     else if (data.role === 'norm') index = params.norm;
     const id = sprites[index < 0 ? 0 : index >= sprites.length ? sprites.length - 1 : index];
     const flip = data.flip ?? 0;
-    const h = data.h!;
+    const h = this.values[Track.Height];
     let x = -data.px!;
-    let y = -data.py!;
+    const py = data.h ? data.py! * h / data.h : 0;
+    let y = -py;
     if (flip) {
       ctx.scale(flip & 1 ? -1 : 1, flip & 2 ? -1 : 1);
       if (flip & 1) x = data.px! - width;
-      if (flip & 2) y = data.py! - h;
+      if (flip & 2) y = py - h;
     }
     if (data.add) ctx.globalCompositeOperation = 'lighter';
     if (data.role === 'norm') {
@@ -245,7 +247,15 @@ export class HudClip {
     const r = this.rects[id];
     const image = this.spriteImage(id);
     if (!data.mask || !this.scratch) {
-      ctx.drawImage(image, r[0], r[1], r[2], r[3], x, y, width, h);
+      if (r.length > 5) {
+        // Packed results trim transparent edges without changing the cast box.
+        const sx = width / r[7];
+        const sy = h / r[8];
+        ctx.drawImage(image, r[0], r[1], r[2], r[3],
+          x + r[5] * sx, y + r[6] * sy, r[2] * sx, r[3] * sy);
+      } else {
+        ctx.drawImage(image, r[0], r[1], r[2], r[3], x, y, width, h);
+      }
       return;
     }
     // Wipe: the mask window slides from its first crop to its second

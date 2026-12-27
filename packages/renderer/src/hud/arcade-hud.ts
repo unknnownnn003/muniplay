@@ -822,6 +822,35 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     if (!(pack && playing00)) this.renderSequences(ctx, state);
   }
 
+  renderResultHeader(ctx: Canvas2DContext, state: ArcadeHudFrameState): void {
+    const playing = this.assetPack?.hudTextures.playing_00;
+    if (playing && this.assetPack) {
+      this.renderSurfboardHeader(ctx, state, playing, this.assetPack.hudTextures, true);
+      this.renderTopLeftNamePlate(ctx, state, this.assetPack.hudTextures);
+    } else {
+      this.renderVectorFallbackHud(ctx, state, true);
+    }
+  }
+
+  renderResultAvatar(ctx: Canvas2DContext, state: ArcadeHudFrameState, action: string, age: number): void {
+    const textures = this.assetPack?.hudTextures;
+    if (!textures || state.profile?.showCharacterWing === false) return;
+    const clip = this.avatarClips[action];
+    const idle = this.avatarClips.idle;
+    const props = state.profile?.avatarTextures;
+    if (clip && age < clip.length) {
+      this.costume = props ?? null;
+      clip.draw(ctx, age, this.avatarParams, null, ctx.globalAlpha);
+    } else if (idle) {
+      this.costume = props ?? null;
+      idle.draw(ctx, Math.max(0, age - (clip?.length ?? 0)) % Math.max(1, idle.length),
+        this.avatarParams, null, ctx.globalAlpha);
+    } else {
+      this.renderAvatarFigure(ctx, age, textures, props);
+    }
+    this.costume = null;
+  }
+
   reset(): void {
     this.avatarMotion.reset();
     this.gaugeFrame = -Infinity;
@@ -935,16 +964,10 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     pack: GameAssetPack,
     playing00: CanvasImageSource,
   ): void {
-    const { song, profile } = state;
+    const { profile } = state;
     const tex = pack.hudTextures;
 
-    // Top difficulty wings (the left one is squeezed from 598 to 586 px in the layout)
-    const diffRowY = resolveDifficultyRowY(song.difficultyId, song.difficultyName);
-    ctx.drawImage(playing00, 0, diffRowY, 598, 182, 0, 0, 586, 182);
-    ctx.drawImage(playing00, 598, diffRowY, 586, 182, 1334, 0, 586, 182);
-
-    this.renderTopCenterPanel(ctx, state, playing00, tex);
-    this.renderTopRightSongCard(ctx, state, playing00);
+    this.renderSurfboardHeader(ctx, state, playing00, tex);
     if (profile?.showCharacterWing !== false) {
       const skillWindow = !!state.snapshot.startSkillCount && !state.practice &&
         !!this.clips?.skillFront && !!this.clips.skillBack;
@@ -971,6 +994,20 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.renderSequences(ctx, state);
     // The name plate stays above the end sequence's dimmer
     this.renderTopLeftNamePlate(ctx, state, tex);
+  }
+
+  private renderSurfboardHeader(
+    ctx: Canvas2DContext, state: ArcadeHudFrameState, playing00: CanvasImageSource,
+    tex: Record<string, CanvasImageSource>, result = false,
+  ): void {
+    const { song } = state;
+    // Top difficulty wings (the left one is squeezed from 598 to 586 px in the layout)
+    const diffRowY = resolveDifficultyRowY(song.difficultyId, song.difficultyName);
+    ctx.drawImage(playing00, 0, diffRowY, 598, 182, 0, 0, 586, 182);
+    ctx.drawImage(playing00, 598, diffRowY, 586, 182, 1334, 0, 586, 182);
+
+    this.renderTopCenterPanel(ctx, state, playing00, tex, result);
+    this.renderTopRightSongCard(ctx, state, playing00);
   }
 
   /** Frame of the running ALL JUSTICE / FULL COMBO animation, or -1. */
@@ -1132,6 +1169,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     state: ArcadeHudFrameState,
     playing00: CanvasImageSource,
     tex: Record<string, CanvasImageSource>,
+    result = false,
   ): void {
     const { snapshot, song, profile } = state;
 
@@ -1162,14 +1200,14 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     const spec = snapshot.gaugeSpec ?? resolveGaugeSpec(song.difficultyId, song.level);
     // The score tracker already knows the outcome. Reveal the grouped points at d02a8c / d03687.
     const before = snapshot.beforeAfterPoints;
-    const holding = !!snapshot.afterSkillCount && before !== undefined &&
+    const holding = !result && !!snapshot.afterSkillCount && before !== undefined &&
       this.gaugeResultFrame(state) < SKILL_WAIT + SKILL_APPLY;
-    const entering = state.curFrame < SKILL_IN_FRAME + SKILL_APPLY && !!snapshot.startSkillCount;
+    const entering = !result && state.curFrame < SKILL_IN_FRAME + SKILL_APPLY && !!snapshot.startSkillCount;
     const points = entering ? 0 : holding ? before : snapshot.gaugePoints;
     const gauge = entering || holding
       ? computeGaugeVisualStateFromPoints(points!, false, spec, this.gaugeScratch)
       : resolveSnapshotGaugeState(snapshot, spec, this.gaugeScratch);
-    if (points !== undefined && Number.isFinite(points)) {
+    if (!result && points !== undefined && Number.isFinite(points)) {
       if (snapshot.skillFailed) this.gaugeFrame = -Infinity;
       this.updateGauge(state.curFrame, gauge, spec, points);
       gauge.filledBoxes = this.displayedBoxes;
@@ -1218,6 +1256,19 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
     // Exclusively own the result casts (35..69) once their animation starts. This also
     // covers the blue FAILED illumination and the CrossEff flipbooks absent in older packs.
+    if (result) {
+      if (snapshot.cleared && !snapshot.skillFailed) {
+        for (let i = 0; i < CLEAR_LETTER_CROP_X.length; i++) {
+          const w = CLEAR_LETTER_CROP_W[i];
+          ctx.drawImage(playing00, CLEAR_LETTER_CROP_X[i], 2, w, 70,
+            CLEAR_LETTER_CENTERS_X[i] - w / 2, 61, w, 70);
+        }
+      } else {
+        ctx.drawImage(playing00, 1682, 74, 216, 64, 856, 70, 216, 64);
+      }
+      return;
+    }
+
     if (snapshot.finished && this.clips && !state.practice) {
       const game = this.gaugeResultFrame(state);
       const result = state.curFrame - (snapshot.skillFailed
@@ -1859,7 +1910,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   // Vector Fallback HUD (when assetPack === null & visible explicitly enabled)
   // ============================================================================
 
-  private renderVectorFallbackHud(ctx: Canvas2DContext, state: ArcadeHudFrameState): void {
+  private renderVectorFallbackHud(ctx: Canvas2DContext, state: ArcadeHudFrameState, result = false): void {
     const { snapshot, song, options, profile, curFrame, curMs } = state;
     const diffIdx = resolveDifficultyIndex(song.difficultyId, song.difficultyName);
     const diffColor = DIFFICULTY_COLORS[diffIdx];
@@ -1961,7 +2012,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.strokeText('C L E A R', 960, 99);
       ctx.fillStyle = '#ffe159';
       ctx.fillText('C L E A R', 960, 99);
-    } else if (this.gaugeResultFrame(state) > 0) {
+    } else if (result || this.gaugeResultFrame(state) > 0) {
       ctx.font = FONT_VEC_CLEAR;
       ctx.textAlign = 'center';
       ctx.lineWidth = 5;
@@ -2093,6 +2144,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.fillText('RATING', 214, 146);
     ctx.fillStyle = '#ffffff';
     ctx.fillText(this.vecRatingStr, 294, 146);
+
+    if (result) return;
 
     // 5. Optional Left-Wing Avatar Pedestal & Footer
     if (profile?.showCharacterWing !== false) {

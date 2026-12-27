@@ -123,3 +123,16 @@ it('saves a perfect BORDER run with mixed hold and tap gauge weights', () => {
   expect(f.best.score).toBe(1_010_000);
   expect(f.data.size).toBe(1);
 });
+
+it('distinguishes a zero-point local record from a chart with no record', () => {
+  const f = fixture();
+  expect(f.setBestScore).toHaveBeenLastCalledWith(null);
+  f.play();
+  f.finish({ score: 0, cleared: false });
+  expect(f.setBestScore).toHaveBeenLastCalledWith(0);
+  expect([...f.data.values()]).toEqual(['0']);
+  f.select('official.2999.4');
+  expect(f.setBestScore).toHaveBeenLastCalledWith(0);
+  f.select('official.2999.3');
+  expect(f.setBestScore).toHaveBeenLastCalledWith(null);
+});

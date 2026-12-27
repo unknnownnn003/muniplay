@@ -92,6 +92,11 @@ export interface IArcadeHudRenderer {
   isVisible(): boolean;
   resize(viewportWidthCss: number, viewportHeightCss: number, dpr?: number): void;
   render(state: ArcadeHudFrameState): void;
+  /** Composites the final gameplay strip in the caller's 1920×1080 space. */
+  renderResultHeader?(ctx: CanvasRenderingContext2D, state: ArcadeHudFrameState): void;
+  /** Paints the costume at a result SRD reference cast's local origin. */
+  renderResultAvatar?(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+    state: ArcadeHudFrameState, action: string, age: number): void;
   /** Lead-in the song start sequence needs before chart time 0; 0 or omitted without one. */
   readonly introLeadMs?: number;
   readonly hasSkillIntro?: boolean;

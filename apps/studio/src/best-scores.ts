@@ -16,12 +16,13 @@ function validScore(score: number): boolean {
   return Number.isInteger(score) && score >= 0 && score <= 1_010_000;
 }
 
-function read(key: string): number {
+function read(key: string): number | null {
   try {
-    const value = Number(window.localStorage.getItem(PREFIX + key));
-    return validScore(value) ? value : 0;
+    const raw = window.localStorage.getItem(PREFIX + key);
+    const value = Number(raw);
+    return raw !== null && validScore(value) ? value : null;
   } catch {
-    return 0;
+    return null;
   }
 }
 
@@ -29,14 +30,14 @@ function read(key: string): number {
 export class BestScores {
   private key = '';
   private run: 'ready' | 'manual' | 'practice' = 'ready';
-  private record = 0;
+  private record: number | null = null;
 
   constructor(private readonly player: MuniPlayer) {
     player.on('load', () => {
       this.key = '';
-      this.record = 0;
+      this.record = null;
       this.run = 'ready';
-      player.setBestScore(0);
+      player.setBestScore(null);
     });
     player.on('stop', () => { this.run = 'ready'; });
     player.on('seek', () => { this.run = 'practice'; });
@@ -56,7 +57,7 @@ export class BestScores {
   }
 
   get score(): number {
-    return this.record;
+    return this.record ?? 0;
   }
 
   select(chart: ChartData, key: string): void {
@@ -71,7 +72,7 @@ export class BestScores {
     this.run = 'ready';
     if (!manual || !this.key || s.mode !== 'play' || !s.finished || s.trackSkipped || s.skillFailed ||
         s.totalCount <= 0 || s.judgedCount !== s.totalCount || !validScore(s.score)) return;
-    const previous = Math.max(this.record, read(this.key));
+    const previous = Math.max(this.record ?? -1, read(this.key) ?? -1);
     const next = Math.max(previous, s.score);
     if (next === this.record) return;
     this.record = next;

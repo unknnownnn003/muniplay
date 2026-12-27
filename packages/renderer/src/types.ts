@@ -719,6 +719,7 @@ export interface GameAssetManifest {
     metadata: string;
     textures: Record<string, string>;
   };
+  result?: { metadata: string; image?: string; pages?: string[] };
   officialCharts: OfficialChartManifestEntry[];
   seManifest: string | null;
   voiceManifest?: string;

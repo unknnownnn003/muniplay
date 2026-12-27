@@ -1,6 +1,18 @@
 export type StudioLocale = 'zh-CN' | 'en';
 
 export interface I18nDictionary {
+  readonly resultScore: string;
+  readonly resultBest: string;
+  readonly resultNewRecord: string;
+  readonly resultCombo: string;
+  readonly resultSkill: string;
+  readonly resultClear: string;
+  readonly resultFailed: string;
+  readonly resultNotes: string;
+  readonly resultSummary: string;
+  readonly resultRetry: string;
+  readonly resultBack: string;
+  readonly resultActions: string;
   // Document & Shell
   readonly pageTitle: string;
   readonly drawerAriaLabel: string;
@@ -321,6 +333,18 @@ export interface I18nDictionary {
 }
 
 export const ZH_CN_DICT: I18nDictionary = {
+  resultScore: '分数',
+  resultBest: '最高分',
+  resultNewRecord: '新纪录',
+  resultCombo: '最大连击',
+  resultSkill: '技能',
+  resultClear: '通过',
+  resultFailed: '未通过',
+  resultNotes: '音符明细',
+  resultSummary: '返回总览',
+  resultRetry: '再来一次',
+  resultBack: '返回',
+  resultActions: '结算操作',
   // Document & Shell
   pageTitle: 'MuniPlay Studio — 中二节奏 (CHUNITHM) 街机谱面游玩与仿真工作台',
   drawerAriaLabel: '工作台侧边栏面板',
@@ -641,6 +665,18 @@ export const ZH_CN_DICT: I18nDictionary = {
 };
 
 export const EN_DICT: I18nDictionary = {
+  resultScore: 'Score',
+  resultBest: 'Best score',
+  resultNewRecord: 'New record',
+  resultCombo: 'Max combo',
+  resultSkill: 'Skill',
+  resultClear: 'CLEAR',
+  resultFailed: 'FAILED',
+  resultNotes: 'Note details',
+  resultSummary: 'Summary',
+  resultRetry: 'Play again',
+  resultBack: 'Back',
+  resultActions: 'Result actions',
   // Document & Shell
   pageTitle: 'MuniPlay Studio — CHUNITHM Arcade Chart Workbench',
   drawerAriaLabel: 'Workbench inspector drawer',

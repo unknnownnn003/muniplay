@@ -1989,3 +1989,34 @@ select {
   border-color: rgba(255, 214, 64, 0.45);
   color: #ffe58a;
 }
+
+.stage-result-actions {
+  position: absolute;
+  z-index: 6;
+  inset: auto 16px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.stage-result-actions[hidden] {
+  display: none;
+}
+
+.stage-result-actions button {
+  pointer-events: auto;
+  border: 1px solid #a1b1ea;
+  border-radius: 6px;
+  background: #202957;
+  color: #fff;
+  padding: 8px 14px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.stage-result-actions button:focus-visible {
+  outline: 3px solid #83eae9;
+  outline-offset: 2px;
+}
