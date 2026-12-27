@@ -18,6 +18,7 @@ import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, judge: false, density: false };
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, width: 1, height: 1 };
 const NOTE_FALLBACK_DELAY_MS = 600;
+const ATLAS_EXPORT_WAIT_MS = 5000;
 const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
 const signed = (value: number) => `${value > 0 ? '+' : ''}${compact(value)}`;
 type CopyKey = keyof ReturnType<typeof chartOverviewText>;
@@ -728,8 +729,15 @@ export class ChartOverview {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       if (this.model !== model) return;
       this.syncSpritePack();
-      while (this.atlasLoad) {
-        await this.atlasLoad;
+      // A stalled download must not block the export. The drawn notes are ready by then.
+      const deadline = performance.now() + ATLAS_EXPORT_WAIT_MS;
+      while (this.atlasLoad && performance.now() < deadline) {
+        let timer = 0;
+        const timeout = new Promise<void>((resolve) => {
+          timer = window.setTimeout(resolve, deadline - performance.now());
+        });
+        await Promise.race([this.atlasLoad, timeout]);
+        window.clearTimeout(timer);
         if (this.model !== model) return;
         this.syncSpritePack();
       }

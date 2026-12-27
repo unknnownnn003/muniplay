@@ -189,7 +189,7 @@ it.each([
   ['en', 'Judgement ranges · Air · TAP up'],
 ] as const)('labels the asymmetric Air legend in %s', (locale, title) => {
   const legend = document.createElement('section');
-  renderJudgeRangeLegend(legend, 'normal', 3, true, locale);
+  renderJudgeRangeLegend(legend, 'normal', 3, 'air', locale);
   expect(legend.getAttribute('aria-label')).toBe(title);
   expect([...legend.querySelectorAll('li')].map(item => item.textContent)).toEqual([
     'JHV0 / +150', 'JUSTICE−83.3 / +233.3', 'ATTACK−166.7 / +316.7', 'MISS<−166.7 / >+316.7',
@@ -249,6 +249,33 @@ it('updates the mounted legend on Studio controls and hides it during results', 
   expect(legend.hidden).toBe(true);
   player.hideResult();
   expect(legend.hidden).toBe(false);
+  store.setJudgeRanges({ air: false });
+  expect(legend.hidden).toBe(true);
+  store.setJudgeRanges({ flick: true, opacity: 0 });
+  expect(legend.hidden).toBe(true);
+  store.setJudgeRanges({ opacity: 0.8 });
+  expect(legend.hidden).toBe(false);
   store.setJudgeRanges({ enabled: false });
   expect(legend.hidden).toBe(true);
+});
+
+it('keeps saved filters but replaces an opacity saved for the earlier translucent bands', () => {
+  new StudioStore().setJudgeRanges({ enabled: true, flick: false, opacity: 0.55 });
+  const key = localStorage.key(0)!;
+  const saved = JSON.parse(localStorage.getItem(key)!);
+  expect(new StudioStore().getState().judgeRanges.opacity).toBe(0.55);
+  delete saved.judgeRangeStyle;
+  localStorage.setItem(key, JSON.stringify(saved));
+  expect(new StudioStore().getState().judgeRanges).toMatchObject({
+    enabled: true, flick: false, opacity: DEFAULT_JUDGE_RANGE_CONFIG.opacity,
+  });
+});
+
+it('shows the Flick window when only Flick is on', () => {
+  const legend = document.createElement('section');
+  renderJudgeRangeLegend(legend, 'lv3', 3, 'flick', 'en');
+  const { FAST_ATK } = JUDGE_TIMING_PRESETS.lv3.FLICK.TAP;
+  expect(legend.getAttribute('aria-label')).toBe('Judgement ranges · Flick · Press');
+  expect([...legend.querySelectorAll('li')].pop()!.textContent)
+    .toBe(`MISS>${Number((-FAST_ATK * MS_PER_FRAME).toFixed(1))}`);
 });

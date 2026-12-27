@@ -4,24 +4,29 @@ import { JUDGE_RANGE_COPY } from '../i18n/index.js';
 import type { StudioState, StudioStore } from '../store.js';
 import { formatJudgeMs, judgeRangeGrades, styleJudgeGrade } from './judge-range-scale.js';
 
-function airOnly({ judgeRanges: { air, ground, flick } }: StudioState): boolean {
-  return air && !ground && !flick;
+type LegendWindow = 'ground' | 'flick' | 'air';
+
+/** The first enabled type with graded windows. Mines have none. */
+function legendWindow({ judgeRanges: { enabled, opacity, ground, flick, air } }: StudioState): LegendWindow | null {
+  if (!enabled || opacity === 0) return null;
+  return ground ? 'ground' : flick ? 'flick' : air ? 'air' : null;
 }
 
 export function renderJudgeRangeLegend(
-  legend: HTMLElement, presetName: JudgePresetName, difficulty: number, air: boolean, locale: keyof typeof JUDGE_RANGE_COPY,
+  legend: HTMLElement, presetName: JudgePresetName, difficulty: number, type: LegendWindow, locale: keyof typeof JUDGE_RANGE_COPY,
 ): void {
   const copy = JUDGE_RANGE_COPY[locale];
-  const title = air ? copy.airScale : copy.groundScale;
+  const title = copy[`${type}Scale`];
   const heading = document.createElement('div');
   heading.className = 'judge-range-legend-heading';
   heading.textContent = `${title} (ms)`;
   legend.setAttribute('aria-label', `${copy.enabled} · ${title}`);
-  legend.dataset.air = String(air);
+  legend.dataset.air = String(type === 'air');
 
   const list = document.createElement('ul');
   const preset = JUDGE_TIMING_PRESETS[presetName];
-  const window = air ? selectAirWindow(preset, undefined, false) : selectTapWindow(preset, difficulty, false);
+  const window = type === 'air' ? selectAirWindow(preset, undefined, false)
+    : type === 'flick' ? preset.FLICK.TAP : selectTapWindow(preset, difficulty, false);
   for (const { grade, label, interval: [fast, late] } of judgeRangeGrades(window)) {
     const row = document.createElement('li');
     const swatch = document.createElement('span');
@@ -68,7 +73,7 @@ export function mountJudgeRangeLegend(element: MuniPlayerElement, store: StudioS
 
   const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(position);
   function syncVisibility(): void {
-    const hidden = !store.getState().judgeRanges.enabled || player.isResultVisible();
+    const hidden = !legendWindow(store.getState()) || player.isResultVisible();
     if (legend.hidden === hidden) return;
     legend.hidden = hidden;
     if (hidden) {
@@ -81,11 +86,11 @@ export function mountJudgeRangeLegend(element: MuniPlayerElement, store: StudioS
   }
 
   function sync(next: StudioState, prev?: StudioState): void {
-    const air = airOnly(next);
-    if (next.judgeRanges.enabled && (!prev?.judgeRanges.enabled || air !== airOnly(prev) ||
+    const type = legendWindow(next);
+    if (type && (!prev || type !== legendWindow(prev) ||
         next.playOptions.judgePreset !== prev.playOptions.judgePreset || next.locale !== prev.locale ||
         next.activeChart.difficulty !== prev.activeChart.difficulty)) {
-      renderJudgeRangeLegend(legend, next.playOptions.judgePreset, next.activeChart.difficulty, air, next.locale);
+      renderJudgeRangeLegend(legend, next.playOptions.judgePreset, next.activeChart.difficulty, type, next.locale);
     }
     syncVisibility();
   }
