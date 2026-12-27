@@ -53,6 +53,7 @@ select {
   display: flex;
   flex-direction: column;
   width: 100vw;
+  height: 100%;
   height: 100dvh;
   background: var(--cabinet-void);
   overflow: hidden;
@@ -571,6 +572,8 @@ select {
 }
 
 .stage-viewport {
+  --stage-width: 100cqw;
+  --stage-height: 100cqh;
   position: relative;
   flex: 1 1 auto;
   min-width: 0;
@@ -599,7 +602,7 @@ select {
 
 .stage-air-preview {
   position: absolute;
-  width: min(100cqw, calc(100cqh * 16 / 9));
+  width: min(var(--stage-width), calc(var(--stage-height) * 16 / 9));
   aspect-ratio: 16 / 9;
   top: 50%;
   left: 50%;
@@ -2086,6 +2089,70 @@ select {
   display: none;
 }
 
+.performance-panel > summary {
+  min-height: 32px;
+  padding-block: 7px;
+  cursor: pointer;
+}
+
+.performance-report {
+  display: block;
+  width: 100%;
+  margin-block: 6px;
+  padding: 8px;
+  resize: vertical;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--inset-well);
+  color: var(--ink-secondary);
+  font: 12px/1.5 var(--font-mono);
+}
+
+.stage-debug-overlay {
+  position: absolute;
+  z-index: 28;
+  inset: var(--debug-safe-top, 0px) var(--safe-right) var(--debug-safe-bottom, 0px) var(--safe-left);
+  pointer-events: none;
+  user-select: none;
+}
+
+.studio-shell[data-theater='true'] .stage-debug-overlay {
+  --debug-safe-top: var(--safe-top);
+  --debug-safe-bottom: var(--safe-bottom);
+}
+
+.stage-debug-text {
+  position: absolute;
+  contain: layout paint;
+  width: var(--debug-width, 0px);
+  max-height: 29px;
+  overflow: hidden;
+  padding: 3px 4px;
+  background: rgb(5 8 16 / 88%);
+  color: #eef2f9;
+  font: 10px/11px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: pre;
+}
+
+.stage-debug-text:empty {
+  display: none;
+}
+
+.stage-debug-text[data-layout='stacked'] {
+  max-height: 56px;
+}
+
+.stage-debug-text[data-layout='side'] {
+  max-height: 68px;
+  font-size: 9px;
+  line-height: 10px;
+}
+
+.stage-debug-text:is([data-layout='bar'], [data-layout='corner']) {
+  font-size: clamp(7px, calc((var(--debug-width) - 8px) / 30), 10px);
+}
+
 @media (pointer: coarse) {
   html,
   body {
@@ -2119,12 +2186,14 @@ select {
     --frame-safe-top: 0px;
     --frame-safe-bottom: 0px;
     --frame-width: min(
-      calc(100cqw - var(--safe-left) - var(--safe-right)),
-      calc((100cqh - var(--frame-safe-top) - var(--frame-safe-bottom)) * 16 / 9)
+      calc(var(--stage-width) - var(--safe-left) - var(--safe-right)),
+      calc((var(--stage-height) - var(--frame-safe-top) - var(--frame-safe-bottom)) * 16 / 9)
     );
     --frame-height: calc(var(--frame-width) * 9 / 16);
-    --frame-left: clamp(var(--safe-left), calc((100cqw - var(--frame-width)) / 2),
-      calc(100cqw - var(--safe-right) - var(--frame-width)));
+    --frame-left: clamp(var(--safe-left), calc((var(--stage-width) - var(--frame-width)) / 2),
+      calc(var(--stage-width) - var(--safe-right) - var(--frame-width)));
+    --frame-top: clamp(var(--frame-safe-top), calc((var(--stage-height) - var(--frame-height)) / 2),
+      calc(var(--stage-height) - var(--frame-safe-bottom) - var(--frame-height)));
   }
 
   .studio-shell[data-theater='true'] .stage-viewport {
@@ -2137,8 +2206,7 @@ select {
     width: var(--frame-width);
     aspect-ratio: 16 / 9;
     left: var(--frame-left);
-    top: clamp(var(--frame-safe-top), calc((100cqh - var(--frame-height)) / 2),
-      calc(100cqh - var(--frame-safe-bottom) - var(--frame-height)));
+    top: var(--frame-top);
   }
 
   .stage-air-preview {
@@ -2150,6 +2218,49 @@ select {
   .stage-result-actions button {
     min-width: 40px;
     min-height: 40px;
+  }
+
+  .studio-shell[data-theater='true'][data-playing='true'] .theater-exit-pill {
+    display: none;
+  }
+
+  .studio-shell[data-theater='true'][data-playing='true'] .stage-touch-pause {
+    display: grid;
+  }
+
+  .stage-touch-pause {
+    position: absolute;
+    z-index: 60;
+    place-items: center;
+    bottom: max(4px, calc(9% - var(--safe-bottom)));
+    right: max(4px,
+      calc((var(--stage-width) - var(--frame-left) - var(--frame-width) - var(--safe-right) - 40px) / 2));
+    margin: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-sm);
+    background: rgba(11, 15, 23, 0.78);
+    color: var(--ink-primary);
+    cursor: pointer;
+  }
+
+  .stage-touch-pause[data-side='left'] {
+    right: auto;
+    left: max(4px, calc((var(--frame-left) - var(--safe-left) - 40px) / 2));
+  }
+
+  .stage-touch-pause:is([data-side='top'], [data-side='corner']) {
+    right: 4px;
+    bottom: auto;
+    top: max(4px, calc((var(--frame-top) - var(--safe-top) - 40px) / 2));
+  }
+
+  .stage-touch-pause[data-side='bottom'] {
+    right: 4px;
+    bottom: max(4px,
+      calc((var(--stage-height) - var(--frame-top) - var(--frame-height) - var(--safe-bottom) - 40px) / 2));
   }
 }
 
@@ -2215,7 +2326,7 @@ select {
   }
 
   .studio-shell[data-theater='true'] .theater-exit-pill,
-  .studio-dock :is(.touch-deck-band, .transport-readout, .loop-controls) {
+  .studio-dock :is(.transport-readout, .loop-controls) {
     display: none;
   }
 
@@ -2241,30 +2352,6 @@ select {
     align-items: center;
   }
 
-  .studio-shell[data-theater='true'][data-playing='true'] .stage-touch-pause {
-    position: absolute;
-    z-index: 60;
-    display: grid;
-    place-items: center;
-    bottom: max(calc(var(--safe-bottom) + 4px), 9%);
-    right: max(4px,
-      calc((100cqw - var(--frame-left) - var(--frame-width) - var(--safe-right) - 40px) / 2));
-    margin-inline: var(--safe-left) var(--safe-right);
-    width: 40px;
-    height: 40px;
-    padding: 0;
-    border: 1px solid var(--hairline-strong);
-    border-radius: var(--radius-sm);
-    background: rgba(11, 15, 23, 0.78);
-    color: var(--ink-primary);
-    cursor: pointer;
-  }
-
-  .studio-shell[data-theater='true'][data-playing='true'] .stage-touch-pause[data-side='left'] {
-    right: auto;
-    left: max(4px, calc((var(--frame-left) - var(--safe-left) - 40px) / 2));
-  }
-
   .stage-frame .opening-card {
     min-width: 0;
   }
@@ -2274,7 +2361,7 @@ select {
   }
 }
 
-@media (pointer: coarse) and (orientation: portrait) {
+@media (pointer: coarse) and (orientation: portrait) and (max-width: 600px) {
   .studio-shell > :not(.stage-rotate-prompt) {
     visibility: hidden;
   }

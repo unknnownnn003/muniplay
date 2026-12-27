@@ -71,6 +71,7 @@ import type {
   ProjectedPoint,
   RenderFrameState,
   RendererTelemetry,
+  RenderQuality,
 } from '../types.js';
 import { getStagePalette } from '../webgl2/palettes.js';
 
@@ -105,6 +106,10 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
   private assetPack: GameAssetPack | null = null;
   private stageId: string = DEFAULT_STAGE_ID;
   private fieldWallId: FieldWallId = '0001';
+  private qualityPlan: RenderQuality | 'auto';
+  private cssWidth = 1280;
+  private cssHeight = 720;
+  private dpr = 1;
   private bufferWidth = 1280;
   private bufferHeight = 720;
   private readonly viewport: OpticalViewport = { x: 0, y: 0, width: 1280, height: 720, aspect: 16 / 9 };
@@ -141,6 +146,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
   constructor(options: FieldRendererOptions) {
     this.canvas = options.canvas;
+    this.qualityPlan = options.quality ?? 'high';
     this.maxDpr = options.maxDpr ?? 2;
     this.aspectMode = options.aspectMode ?? 'locked-16-9';
     this.defaultStagePalette = options.stagePalette ?? 0;
@@ -163,7 +169,24 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
   setChart(chart: ChartIR | null): void {
     this.chart = chart;
+    this.resetTimeline();
+  }
+
+  resetTimeline(): void {
     this.judgePopupBatcher.clearPopups();
+  }
+
+  prepareQuality(quality: RenderQuality | 'auto'): void {
+    if (quality === this.qualityPlan) return;
+    const wasPlain = this.qualityPlan === 'low' || this.qualityPlan === 'minimal';
+    this.qualityPlan = quality;
+    this.resize(this.cssWidth, this.cssHeight, this.dpr);
+    if (wasPlain) this.setStageId(this.stageId);
+  }
+
+  supportsQuality(quality: RenderQuality): boolean {
+    return this.qualityPlan === 'auto' || this.qualityPlan === quality ||
+      ((this.qualityPlan === 'high' || this.qualityPlan === 'medium') && (quality === 'high' || quality === 'medium'));
   }
 
   setAssetPack(pack: GameAssetPack | null): void {
@@ -175,7 +198,9 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
   setStageId(stageId: string | null): void {
     this.stageId = resolveStageId(null, stageId);
-    if (this.assetPack) void loadStageBackdropImage(this.assetPack, this.stageId);
+    if (this.assetPack && this.qualityPlan !== 'low' && this.qualityPlan !== 'minimal') {
+      void loadStageBackdropImage(this.assetPack, this.stageId);
+    }
   }
 
   setFieldWallId(wallId: FieldWallId): void {
@@ -184,9 +209,16 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
   resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {
     if (this.disposed) return;
+    this.cssWidth = widthCssPx;
+    this.cssHeight = heightCssPx;
+    this.dpr = dpr;
     const clampedDpr = Math.max(1, Math.min(this.maxDpr, Number.isFinite(dpr) ? dpr : 1));
-    const w = Math.max(1, Math.round(widthCssPx * clampedDpr));
-    const h = Math.max(1, Math.round(heightCssPx * clampedDpr));
+    const rawW = Math.max(1, Math.round(widthCssPx * clampedDpr));
+    const rawH = Math.max(1, Math.round(heightCssPx * clampedDpr));
+    const reduction = this.qualityPlan === 'low' ? Math.min(1, 1280 / rawW, 720 / rawH)
+      : this.qualityPlan === 'minimal' ? Math.min(1, 960 / rawW, 540 / rawH) : 1;
+    const w = Math.max(1, Math.round(rawW * reduction));
+    const h = Math.max(1, Math.round(rawH * reduction));
     if (this.canvas.width !== w) this.canvas.width = w;
     if (this.canvas.height !== h) this.canvas.height = h;
     this.bufferWidth = w;
@@ -216,6 +248,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       this.shadowBatcher.allocCount +
       this.groundRibbonBatcher.allocCount +
       this.airRibbonBatcher.allocCount;
+    this.telemetry.canvasWidth = this.bufferWidth;
+    this.telemetry.canvasHeight = this.bufferHeight;
     return { ...this.telemetry };
   }
 
@@ -329,6 +363,12 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     return true;
   }
 
+  advanceEffects(state: RenderFrameState): void {
+    if (this.disposed) return;
+    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, state.options,
+      this.chart?.notes, 0, this.chart?.judgeTicks);
+  }
+
   render(state: RenderFrameState): void {
     if (this.disposed) return;
     const ctx = this.ctx;
@@ -366,7 +406,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       ? (pack.stageImages[this.stageId] ?? pack.stageImages[fallbackStage] ??
         (pack.manifest?.fallbackStageId ? pack.stageScenes?.[fallbackStage]?.textures.images[0] : null))
       : null;
-    if (state.quality === 'low') {
+    const quality = state.quality ?? this.qualityPlan;
+    if (quality === 'low' || quality === 'minimal') {
       // The canvas already has a solid background.
     } else if (stageImg && canDrawImage) {
       ctx.drawImage(stageImg as CanvasImageSource, vp.x, vp.y, vp.width, vp.height);
@@ -811,7 +852,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     }
 
     // 3D World-Z JudgePos Popups (shared GlyphQuadBatcher)
-    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, opts, chart?.notes, 0, chart?.judgeTicks);
+    this.advanceEffects(state);
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';

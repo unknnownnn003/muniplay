@@ -25,6 +25,7 @@ import { DEFAULT_PLAYER_NAME, normalizePlayerName, type ArcadeHudFrameTheme, typ
 import type { StudioLocale } from './i18n/index.js';
 
 export type DrawerTab = 'options' | 'charts' | 'analytics' | 'input';
+export type StudioQuality = PlayerQuality | 'minimal';
 
 export type { JudgeTierDetail, JudgeDetailMatrix } from '@muniplay/core';
 
@@ -54,7 +55,8 @@ export interface ActiveChartMetadata {
 
 export interface StudioState {
   readonly locale: StudioLocale;
-  readonly quality: PlayerQuality;
+  readonly quality: StudioQuality;
+  readonly debugOverlay: boolean;
   readonly arcadeHudVisible: boolean;
   readonly arcadeHudWingVisible: boolean;
   readonly stageIdOverride: string | 'auto';
@@ -96,7 +98,8 @@ export interface StudioState {
 
 interface PersistedPreferences {
   locale?: StudioLocale;
-  quality?: PlayerQuality;
+  quality?: StudioQuality;
+  debugOverlay?: boolean;
   arcadeHudVisible?: boolean;
   arcadeHudWingVisible?: boolean;
   stageIdOverride?: string | 'auto';
@@ -111,6 +114,7 @@ interface PersistedPreferences {
   masterSeVolume?: number;
   sePreset?: SePresetId;
   touchDeckVisible?: boolean;
+  touchDeckChoice?: boolean;
   touchAirOptions?: Partial<TouchAirOptions>;
   keyboardBindings?: KeyboardBindingConfig;
   brokenithmUrl?: string;
@@ -221,6 +225,7 @@ function savePersisted(state: StudioState): void {
     const payload: PersistedPreferences = {
       locale: state.locale,
       quality: state.quality,
+      debugOverlay: state.debugOverlay,
       arcadeHudVisible: state.arcadeHudVisible,
       arcadeHudWingVisible: state.arcadeHudWingVisible,
       stageIdOverride: state.stageIdOverride,
@@ -234,7 +239,7 @@ function savePersisted(state: StudioState): void {
       bgmVolume: state.bgmVolume,
       masterSeVolume: state.masterSeVolume,
       sePreset: state.sePreset,
-      touchDeckVisible: state.touchDeckVisible,
+      touchDeckChoice: state.touchDeckVisible,
       touchAirOptions: state.touchAirOptions,
       keyboardBindings: state.keyboardBindings,
       brokenithmUrl: state.brokenithmUrl,
@@ -264,7 +269,7 @@ export class StudioStore {
   private state: StudioState;
   private readonly listeners = new Set<StoreListener>();
 
-  constructor() {
+  constructor(defaultTouchDeckVisible = true) {
     const saved = loadPersisted();
     const detail = saved.judgeDetail ?? saved.playOptions?.judgeDetail;
     const defaults: JudgeDetailMatrix = { jcr: 'ALL', jus: 'ALL', atk: 'ALL' };
@@ -320,7 +325,8 @@ export class StudioStore {
 
     this.state = {
       locale,
-      quality: isPlayerQuality(saved.quality) ? saved.quality : 'auto',
+      quality: saved.quality === 'minimal' || isPlayerQuality(saved.quality) ? saved.quality : 'auto',
+      debugOverlay: saved.debugOverlay === true,
       arcadeHudVisible: saved.arcadeHudVisible ?? true,
       arcadeHudWingVisible: saved.arcadeHudWingVisible ?? true,
       stageIdOverride,
@@ -341,7 +347,8 @@ export class StudioStore {
       sePreset,
       playbackRate: 1.0,
       pitchMode: 'varispeed',
-      touchDeckVisible: saved.touchDeckVisible ?? true,
+      // Versions up to 0.1.2 saved the old default on touch devices along with every other setting.
+      touchDeckVisible: saved.touchDeckChoice ?? (defaultTouchDeckVisible ? saved.touchDeckVisible ?? true : false),
       touchAirOptions: normalizeTouchAirOptions(saved.touchAirOptions),
       keyboardBindings,
       brokenithmUrl: saved.brokenithmUrl || 'ws://localhost:1606',
@@ -430,6 +437,7 @@ export class StudioStore {
       {
         ...this.state,
         quality: 'auto',
+        debugOverlay: false,
         arcadeHudVisible: true,
         arcadeHudWingVisible: true,
         stageIdOverride: 'auto',
@@ -458,9 +466,14 @@ export class StudioStore {
     );
   }
 
-  setQuality(quality: PlayerQuality): void {
-    if (!isPlayerQuality(quality) || quality === this.state.quality) return;
+  setQuality(quality: StudioQuality): void {
+    if (quality === this.state.quality || (quality !== 'minimal' && !isPlayerQuality(quality))) return;
     this.commit({ ...this.state, quality }, true);
+  }
+
+  setDebugOverlay(debugOverlay: boolean): void {
+    if (debugOverlay === this.state.debugOverlay) return;
+    this.commit({ ...this.state, debugOverlay }, true);
   }
 
   setLocale(locale: StudioLocale): void {

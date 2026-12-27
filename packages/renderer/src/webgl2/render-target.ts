@@ -5,15 +5,15 @@ export class RenderTarget {
   private readonly depth: WebGLRenderbuffer | null;
   ready = false;
 
-  constructor(private readonly gl: WebGL2RenderingContext, private readonly format: number, depth = true) {
+  constructor(private readonly gl: WebGL2RenderingContext, private readonly format: number, private readonly needsDepth = true) {
     this.framebuffer = gl.createFramebuffer();
     this.color = gl.createTexture();
-    this.depth = depth ? gl.createRenderbuffer() : null;
+    this.depth = needsDepth ? gl.createRenderbuffer() : null;
   }
 
   resize(width: number, height: number): void {
     const gl = this.gl;
-    if (!this.framebuffer || !this.color) return;
+    if (!this.framebuffer || !this.color || (this.needsDepth && !this.depth)) return;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
     gl.bindTexture(gl.TEXTURE_2D, this.color);
     gl.texImage2D(gl.TEXTURE_2D, 0, this.format, width, height, 0, gl.RGBA,
@@ -25,7 +25,7 @@ export class RenderTarget {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.color, 0);
     if (this.depth) {
       gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
-      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, 0, gl.DEPTH_COMPONENT24, width, height);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depth);
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);
     }

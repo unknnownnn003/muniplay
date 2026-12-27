@@ -3,9 +3,10 @@ import { t } from '../i18n/index.js';
 import { createButton, setButtonLabel } from '../ui/primitives.js';
 import { type PackSong } from './indexer.js';
 import { SongPackLibrary } from './library.js';
+import { ZipDeflateUnavailable } from './zip.js';
 
 type Status =
-  | { type: 'reading' | 'saving' | 'invalid' | 'deleteFailed'; name: string }
+  | { type: 'reading' | 'saving' | 'invalid' | 'deflateUnavailable' | 'deleteFailed'; name: string }
   | { type: 'checking'; name: string; done: number; total: number }
   | { type: 'done'; count: number; skipped: number; temporary: boolean };
 
@@ -91,8 +92,11 @@ export class SongPackControls {
         temporary ||= pack.songs.length > 0 && !saved;
         this.status = { type: 'done', count, skipped, temporary };
         if (pack.songs.length) this.catalogChanged();
-      } catch {
-        this.status = { type: 'invalid', name: file.name };
+      } catch (error) {
+        this.status = {
+          type: error instanceof ZipDeflateUnavailable ? 'deflateUnavailable' : 'invalid',
+          name: file.name,
+        };
         this.render(false);
       }
     }
@@ -191,6 +195,7 @@ class SongPackView {
         break;
       case 'saving': message = t(loc, 'packsSaving', status); break;
       case 'invalid': message = t(loc, 'packsInvalid', status); break;
+      case 'deflateUnavailable': message = t(loc, 'packsDeflateUnavailable', status); break;
       case 'deleteFailed': message = t(loc, 'packsDeleteFailed', status); break;
       case 'done':
         message = t(loc, 'packsDone', { count: status.count, skipped: status.skipped });

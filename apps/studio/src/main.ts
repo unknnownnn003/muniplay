@@ -73,6 +73,7 @@ import { LoaderPanel, extractDroppedFiles } from './panels/loader-panel.js';
 import { SongPackControls } from './song-pack/controls.js';
 import { isPackSong, libraryChartId } from './song-pack/indexer.js';
 import { OptionsPanel } from './panels/options-drawer.js';
+import type { StudioTelemetry } from './panels/performance-panel.js';
 import {
   applyPlayerAssetPack,
   applyPlayerFieldWallId,
@@ -234,10 +235,12 @@ function bootstrapStudio(): void {
 
   defineMuniPlayer('muni-player');
 
-  const store = new StudioStore();
-  const initialState = store.getState();
+  const touch = window.matchMedia?.('(pointer: coarse)');
   const compactTouch = window.matchMedia?.('(pointer: coarse) and (max-height: 600px)');
-  const portraitTouch = window.matchMedia?.('(pointer: coarse) and (orientation: portrait)');
+  const portraitTouch = window.matchMedia?.('(pointer: coarse) and (orientation: portrait) and (max-width: 600px)');
+  const narrow = window.matchMedia?.('(max-width: 1120px)');
+  const store = new StudioStore(!touch?.matches);
+  const initialState = store.getState();
 
   let assetPack: GameAssetPack | null = null;
   let officialCatalog: OfficialChartMeta[] = [];
@@ -294,11 +297,11 @@ function bootstrapStudio(): void {
   stageViewport.append(stageFrame);
 
   const playerEl = document.createElement('muni-player') as MuniPlayerElement;
-  if (window.matchMedia?.('(pointer: coarse)').matches) playerEl.setAttribute('fixed-frame', '');
+  if (touch?.matches) playerEl.setAttribute('fixed-frame', '');
   playerEl.canvasTouchSurface = stageViewport;
   playerEl.setTouchAirOptions(initialState.touchAirOptions);
   playerEl.setAttribute('mode', initialState.mode);
-  playerEl.setQuality(initialState.quality);
+  playerEl.setAttribute('quality', initialState.quality);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
   playerEl.setAttribute('lang', initialState.locale);
 
@@ -518,8 +521,7 @@ function bootstrapStudio(): void {
       });
       bottomDock.setChart(res.chart, player.getAudioEngine().getDurationMs());
       loaderPanel.updateChartTelemetry(res.chart);
-      headerBar.updateSnapshot(player.getSnapshot());
-      analyticsPanel.update(player.getSnapshot());
+      refreshSnapshot();
       const loaded = t(locale, pack ? 'packsLoaded' : 'toastLoadedOfficial', {
         title: song.title, diff: getDifficultyCode(diff.id), lv: levelDisplay,
       });
@@ -614,8 +616,21 @@ function bootstrapStudio(): void {
   });
 
   // --- Drawer Panels ---
+  let reportGpuTiming = false;
+  let diagnosticsEnabled = false;
+  function syncDiagnostics(): void {
+    const enabled = reportGpuTiming || store.getState().debugOverlay;
+    if (enabled === diagnosticsEnabled) return;
+    diagnosticsEnabled = enabled;
+    const element = playerEl as MuniPlayerElement & { setDiagnostics?(enabled: boolean): void };
+    element.setDiagnostics?.(enabled);
+  }
   const optionsPanel = new OptionsPanel(store, {
     onTouchAirPreview: previewTouchAir,
+    onDiagnostics: enabled => {
+      reportGpuTiming = enabled;
+      syncDiagnostics();
+    },
     onPreviewSe: (preset) => {
       void player
         .getAudioEngine()
@@ -684,8 +699,7 @@ function bootstrapStudio(): void {
     });
     bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
     loaderPanel.updateChartTelemetry(chart);
-    headerBar.updateSnapshot(player.getSnapshot());
-    analyticsPanel.update(player.getSnapshot());
+    refreshSnapshot();
     showToast(
       t(store.getState().locale, 'toastLoadedDemo', {
         title: demo.title,
@@ -764,8 +778,7 @@ function bootstrapStudio(): void {
       });
       bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
       loaderPanel.updateChartTelemetry(chart);
-      headerBar.updateSnapshot(player.getSnapshot());
-      analyticsPanel.update(player.getSnapshot());
+      refreshSnapshot();
       showToast(t(store.getState().locale, 'toastLoadedLocal', { name: filename }));
     },
     onLoadLocalAudio: async (audioFile) => {
@@ -823,9 +836,11 @@ function bootstrapStudio(): void {
   root.appendChild(bottomDock.element);
   root.appendChild(theaterExitBtn);
   root.appendChild(rotatePrompt);
+  stageViewport.append(optionsPanel.performance.overlay);
 
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
   player = playerEl.player!;
+  syncDiagnostics();
 
   const best = new BestScores(player);
   player.setAutoResult(true);
@@ -1065,25 +1080,68 @@ function bootstrapStudio(): void {
   // Wire optical touch deck & hardware controllers into MuniPlayer's InputHub
   bottomDock.attachInputHub(player.getInputHub());
   controllerPanel.attachInputHub(player.getInputHub());
-  player.on('touchcontactschange', stats => controllerPanel.updateTouchStats(stats));
+  player.on('touchcontactschange', stats => {
+    if (inputVisible) controllerPanel.updateTouchStats(stats);
+  });
 
-  // Sync optical 16x2 deck width to match the 16:9 playfield width cleanly
-  const syncOpticalDeckSize = () => {
+  const syncPausePosition = () => {
+    if (!touch?.matches || !store.getState().theaterMode || player.getState() !== 'playing') return;
     const rect = stageViewport.getBoundingClientRect();
-    bottomDock.syncOpticalWidth(rect.width, rect.height);
-    if (!compactTouch?.matches || !store.getState().theaterMode) return;
     const frame = stageFrame.getBoundingClientRect();
     const style = getComputedStyle(touchPause);
-    const width = touchPause.offsetWidth + 8;
-    const left = frame.left - rect.left - parseFloat(style.marginLeft);
     const right = rect.right - frame.right - parseFloat(style.marginRight);
-    touchPause.dataset.side = right < width && left >= width ? 'left' : 'right';
+    const left = frame.left - rect.left - parseFloat(style.marginLeft);
+    const top = frame.top - rect.top - parseFloat(style.marginTop);
+    const bottom = rect.bottom - frame.bottom - parseFloat(style.marginBottom);
+    const side = right >= 48 ? 'right' : left >= 48 ? 'left' : top >= 48 ? 'top' : bottom >= 48 ? 'bottom' : 'corner';
+    if (touchPause.dataset.side !== side) touchPause.dataset.side = side;
+  };
+
+  const positionDebugOverlay = () => {
+    const panel = optionsPanel.performance;
+    if (panel.overlay.hidden) return;
+    // On desktop the field canvas includes its letterbox, while the HUD fits the optical viewport.
+    const frame = player.getHudCanvas()?.getBoundingClientRect();
+    panel.positionOverlay(frame?.width && frame.height ? frame : stageFrame.getBoundingClientRect(),
+      [touchPause.getBoundingClientRect(), theaterExitBtn.getBoundingClientRect()]);
+  };
+
+  let debugLayoutObserver: ResizeObserver | undefined;
+  const syncDebugOverlay = () => {
+    const show = store.getState().debugOverlay && player.getState() === 'playing' &&
+      !player.isResultVisible() && !document.hidden && !portraitTouch?.matches;
+    optionsPanel.performance.setOverlayVisible(show);
+    const hud = player.getHudCanvas();
+    if (show && hud && !debugLayoutObserver && typeof ResizeObserver !== 'undefined') {
+      debugLayoutObserver = new ResizeObserver(positionDebugOverlay);
+      debugLayoutObserver.observe(hud);
+    } else if (!show && debugLayoutObserver) {
+      debugLayoutObserver.disconnect();
+      debugLayoutObserver = undefined;
+    }
+    positionDebugOverlay();
+  };
+
+  const containerUnits = window.CSS?.supports?.('width', '1cqw') && window.CSS.supports('height', '1cqh');
+  const syncStageSize = (width: number, height: number) => {
+    if (!containerUnits) {
+      stageViewport.style.setProperty('--stage-width', `${width}px`);
+      stageViewport.style.setProperty('--stage-height', `${height}px`);
+    }
+    if (deckVisible) bottomDock.syncOpticalWidth(width, height);
+    syncPausePosition();
+    positionDebugOverlay();
+  };
+  const measureStageSize = () => {
+    const { width, height } = stageViewport.getBoundingClientRect();
+    syncStageSize(width, height);
   };
   if (typeof ResizeObserver !== 'undefined') {
-    const stageRo = new ResizeObserver(() => syncOpticalDeckSize());
+    const stageRo = new ResizeObserver(([{ contentRect }]) => syncStageSize(contentRect.width, contentRect.height));
     stageRo.observe(stageViewport);
+  } else {
+    window.addEventListener('resize', measureStageSize);
   }
-  syncOpticalDeckSize();
 
   // --- Subscribe Store Changes -> Player & Panels ---
   const syncKeyboardEnabled = () => {
@@ -1110,12 +1168,15 @@ function bootstrapStudio(): void {
   syncKeyboardEnabled();
 
   store.subscribe((next, prev) => {
-    root.dataset.theater = String(next.theaterMode);
+    if (next.theaterMode !== prev.theaterMode) root.dataset.theater = String(next.theaterMode);
     if (next.activeDrawerTab !== prev.activeDrawerTab) {
       syncDrawerDom(next.activeDrawerTab);
-      if (next.activeDrawerTab === 'analytics') analyticsPanel.update(player.getSnapshot());
     }
-    if (next.quality !== prev.quality) playerEl.setQuality(next.quality);
+    if (next.quality !== prev.quality) {
+      playerEl.setAttribute('quality', next.quality);
+      const telemetry: StudioTelemetry = player.getTelemetry();
+      optionsPanel.setQualityPending(!!telemetry.qualityPending);
+    }
     if (next.touchAirOptions !== prev.touchAirOptions) playerEl.setTouchAirOptions(next.touchAirOptions);
 
     if (next.locale !== prev.locale) {
@@ -1189,17 +1250,6 @@ function bootstrapStudio(): void {
       player.getKeyboardAdapter()?.setBindings(next.keyboardBindings);
     }
     if (
-      next.theaterMode !== prev.theaterMode ||
-      next.touchDeckVisible !== prev.touchDeckVisible ||
-      next.activeDrawerTab !== prev.activeDrawerTab
-    ) {
-      requestAnimationFrame(() => {
-        player.resize();
-        syncOpticalDeckSize();
-      });
-    }
-
-    if (
       next.skillId !== prev.skillId ||
       next.skillGrade !== prev.skillGrade ||
       next.characterId !== prev.characterId ||
@@ -1223,13 +1273,131 @@ function bootstrapStudio(): void {
     optionsPanel.syncState(next);
     loaderPanel.syncState(next);
     controllerPanel.syncState(next);
+    if (next.debugOverlay !== prev.debugOverlay) {
+      syncDiagnostics();
+      syncDebugOverlay();
+    }
+    if (next.theaterMode !== prev.theaterMode ||
+        next.touchDeckVisible !== prev.touchDeckVisible ||
+        next.activeDrawerTab !== prev.activeDrawerTab) {
+      syncLiveUi();
+      requestAnimationFrame(measureStageSize);
+    }
   });
 
   // --- Wire Player Events -> HUD & Autoplay Touch-Deck Highlights ---
-  const activeAutoHits: Array<{ lane: number; width: number; isAir: boolean; expirePerfMs: number }> =
-    [];
+  const activeAutoHits: Array<{ lane: number; width: number; isAir: boolean; expirePerfMs: number }> = [];
   let batchStepping = false;
   let touchHintShown = false;
+  let headerVisible = false;
+  let deckVisible = false;
+  let analyticsVisible = false;
+  let inputVisible = false;
+  let unsubscribeSnapshot: (() => void) | undefined;
+  let unsubscribeJudge: (() => void) | undefined;
+  let uiRaf: number | null = null;
+  let lastUiBucket = -1;
+  let lastTimeBucket = -1;
+
+  function refreshSnapshot(snapshot?: SimulationSnapshot | null): void {
+    if (!headerVisible && !analyticsVisible) return;
+    const current = snapshot === undefined ? player.getSnapshot() : snapshot;
+    if (headerVisible) headerBar.updateSnapshot(current);
+    if (analyticsVisible) analyticsPanel.update(current);
+  }
+
+  function onSnapshot(snapshot: SimulationSnapshot): void {
+    if (batchStepping) return;
+    if (player.getState() !== 'playing') bottomDock.updatePlaybackTime(snapshot.curMs);
+    refreshSnapshot(snapshot);
+  }
+
+  function onJudge(entry: JudgeHistoryEntry): void {
+    if (batchStepping || player.getState() !== 'playing' || player.getMode() === 'play') return;
+    const tick = player.getChart()?.judgeTicks[entry.tickId];
+    if (!tick) return;
+    const isAir = tick.category === 'AIR' || tick.category === 'AIR_ACTION' ||
+      tick.category === 'AIR_HOLD_TICK' || tick.category === 'AIR_SLIDE_TICK' || tick.category === 'AIR_CRUSH_TICK';
+    activeAutoHits.push({ lane: tick.lane, width: tick.width, isAir, expirePerfMs: performance.now() + 95 });
+    if (activeAutoHits.length > 48) activeAutoHits.splice(0, activeAutoHits.length - 48);
+  }
+
+  function updateInputLights(now: number, playing: boolean, curMs: number): void {
+    if (!deckVisible && !inputVisible) return;
+    const { groundMask, airMask } = player.getInputHub().getVisualState();
+    if (inputVisible) controllerPanel.updateLiveMonitor(groundMask, airMask);
+    if (!deckVisible) return;
+    if (playing && player.getMode() !== 'play') {
+      const auto = computeAutoplayVisualMasks(player.getChart(), curMs, activeAutoHits, now);
+      bottomDock.updateSensorLights(groundMask, airMask, auto.groundMask, auto.airMask);
+    } else {
+      bottomDock.updateSensorLights(groundMask, airMask, 0, 0);
+    }
+  }
+
+  function uiLoop(now: number): void {
+    uiRaf = requestAnimationFrame(uiLoop);
+    const bucket = Math.floor(now * 60 / 1000);
+    if (bucket === lastUiBucket) return;
+    lastUiBucket = bucket;
+    const playing = player.getState() === 'playing';
+    const curMs = playing ? player.getAudioEngine().getMediaMs(now) : 0;
+    const timeBucket = Math.floor(bucket / 2);
+    if (headerVisible && playing && timeBucket !== lastTimeBucket) {
+      lastTimeBucket = timeBucket;
+      bottomDock.updatePlaybackTime(curMs);
+    }
+    updateInputLights(now, playing, curMs);
+  }
+
+  function syncLiveUi(): void {
+    const state = store.getState();
+    const visible = !state.theaterMode && !portraitTouch?.matches && !document.hidden;
+    headerVisible = visible;
+    deckVisible = visible && state.touchDeckVisible;
+    analyticsVisible = visible && state.activeDrawerTab === 'analytics';
+    inputVisible = visible && state.activeDrawerTab === 'input';
+    optionsPanel.performance.setVisible(visible && state.activeDrawerTab === 'options');
+    syncDebugOverlay();
+    bottomDock.setTimelineVisibility(visible, visible && !narrow?.matches && !compactTouch?.matches);
+    if (visible) {
+      unsubscribeSnapshot ??= player.on('snapshot', onSnapshot);
+      const playing = player.getState() === 'playing';
+      const now = performance.now();
+      const curMs = player.getAudioEngine().getMediaMs(now);
+      refreshSnapshot();
+      bottomDock.updatePlaybackTime(curMs);
+      if (inputVisible) controllerPanel.updateTouchStats(player.getTouchContactStats());
+      updateInputLights(now, playing, curMs);
+    } else {
+      unsubscribeSnapshot?.();
+      unsubscribeSnapshot = undefined;
+    }
+    if (deckVisible) unsubscribeJudge ??= player.on('judge', onJudge);
+    else {
+      unsubscribeJudge?.();
+      unsubscribeJudge = undefined;
+      activeAutoHits.length = 0;
+    }
+    const animate = deckVisible || inputVisible || (visible && player.getState() === 'playing');
+    if (animate) uiRaf ??= requestAnimationFrame(uiLoop);
+    else if (uiRaf !== null) {
+      cancelAnimationFrame(uiRaf);
+      uiRaf = null;
+    }
+  }
+
+  let unsubscribePerformance: (() => void) | undefined;
+  let nextPerformanceSample = -Infinity;
+  const samplePerformance = () => {
+    if (player.getState() !== 'playing') return;
+    const now = performance.now();
+    if (now < nextPerformanceSample) return;
+    nextPerformanceSample = now + 1000;
+    const telemetry: StudioTelemetry = player.getTelemetry();
+    optionsPanel.performance.update(telemetry, store.getState().quality, player.getCanvas());
+    optionsPanel.setQualityPending(!!telemetry.qualityPending);
+  };
   const showTouchInterruptionHint = () => {
     if (touchHintShown || player.getTouchContactStats().interruptions === 0) return;
     touchHintShown = true;
@@ -1241,13 +1409,16 @@ function bootstrapStudio(): void {
       player.pause();
       return;
     }
-    if (compactTouch?.matches) {
-      headerBar.setPopoverOpen(false);
-      store.setDrawerTab(null);
-      store.setTheaterMode(true);
-    }
     root.dataset.playing = 'true';
     bottomDock.setPlaying(true);
+    if (compactTouch?.matches) store.setDrawerTab(null); // here the drawer floats over the field
+    if (touch?.matches && !store.getState().touchDeckVisible) {
+      headerBar.setPopoverOpen(false);
+      store.setTheaterMode(true);
+      requestAnimationFrame(measureStageSize);
+    }
+    syncLiveUi();
+    unsubscribePerformance ??= player.on('snapshot', samplePerformance);
     hideToast();
     const mediaMs = player.getAudioEngine().getMediaMs();
     // Negative media time already belongs to the native READY or skill sequence.
@@ -1261,6 +1432,7 @@ function bootstrapStudio(): void {
   });
   player.on('resultchange', ({ visible }) => {
     resultActions.hidden = !visible;
+    syncDebugOverlay();
     showResultDetails = false;
     updateResultControls(store.getState().locale);
     syncKeyboardEnabled();
@@ -1272,110 +1444,51 @@ function bootstrapStudio(): void {
       previousResultFocus = null;
     }
   });
-  portraitTouch?.addEventListener?.('change', () => {
-    if (portraitTouch.matches) player.pause();
-  });
-  player.on('pause', () => {
-    showTouchInterruptionHint();
-    root.dataset.playing = 'false';
-    bottomDock.setPlaying(false);
-    if (compactTouch?.matches || portraitTouch?.matches) store.setTheaterMode(false);
-  });
-  player.on('stop', () => {
+  for (const query of [narrow, compactTouch, portraitTouch]) {
+    query?.addEventListener?.('change', () => {
+      if (query === portraitTouch && portraitTouch?.matches) player.pause();
+      syncLiveUi();
+    });
+  }
+  document.addEventListener('visibilitychange', syncLiveUi);
+  const leaveTouchTheater = () => {
+    if (touch?.matches && store.getState().theaterMode) store.setTheaterMode(false);
+  };
+  const finishPlaybackUi = (curMs: number, snapshot?: SimulationSnapshot) => {
+    unsubscribePerformance?.();
+    unsubscribePerformance = undefined;
+    optionsPanel.setQualityPending(false);
     root.dataset.playing = 'false';
     bottomDock.setPlaying(false);
     activeAutoHits.length = 0;
-    bottomDock.updatePlaybackTime(0);
-    headerBar.updateSnapshot(player.getSnapshot());
-    analyticsPanel.update(player.getSnapshot());
+    syncLiveUi();
+    bottomDock.updatePlaybackTime(curMs);
+    refreshSnapshot(snapshot);
+  };
+  player.on('pause', ({ curMs }) => {
+    showTouchInterruptionHint();
+    leaveTouchTheater();
+    finishPlaybackUi(curMs);
+  });
+  player.on('stop', () => {
+    leaveTouchTheater();
+    finishPlaybackUi(0);
   });
   player.on('ended', ({ snapshot }) => {
     showTouchInterruptionHint();
-    root.dataset.playing = 'false';
-    if (compactTouch?.matches) {
-      queueMicrotask(() => {
-        if (player.getState() === 'ended' && !player.isResultVisible()) store.setTheaterMode(false);
-      });
-    }
-    bottomDock.setPlaying(false);
-    bottomDock.updatePlaybackTime(snapshot.curMs);
-    headerBar.updateSnapshot(snapshot);
-    analyticsPanel.update(snapshot);
+    finishPlaybackUi(snapshot.curMs, snapshot);
+    // The result screen opens after this event and keeps the theater.
+    queueMicrotask(() => {
+      if (player.getState() === 'ended' && !player.isResultVisible()) leaveTouchTheater();
+    });
   });
   player.on('seek', ({ curMs }) => {
     activeAutoHits.length = 0;
     bottomDock.updatePlaybackTime(curMs);
-    headerBar.updateSnapshot(player.getSnapshot());
-    analyticsPanel.update(player.getSnapshot());
+    refreshSnapshot();
   });
-  player.on('snapshot', (snap) => {
-    if (!batchStepping && player.getState() !== 'playing') bottomDock.updatePlaybackTime(snap.curMs);
-    headerBar.updateSnapshot(snap);
-    if (!batchStepping && store.getState().activeDrawerTab === 'analytics') {
-      analyticsPanel.update(snap);
-    }
-  });
-  player.on('judge', (entry) => {
-    if (player.getMode() !== 'play') {
-      const chart = player.getChart();
-      const tick = chart?.judgeTicks[entry.tickId];
-      if (tick) {
-        const isAir =
-          tick.category === 'AIR' ||
-          tick.category === 'AIR_ACTION' ||
-          tick.category === 'AIR_HOLD_TICK' ||
-          tick.category === 'AIR_SLIDE_TICK' ||
-          tick.category === 'AIR_CRUSH_TICK';
-        activeAutoHits.push({
-          lane: tick.lane,
-          width: tick.width,
-          isAir,
-          expirePerfMs: performance.now() + 95,
-        });
-        if (activeAutoHits.length > 48) {
-          activeAutoHits.splice(0, activeAutoHits.length - 48);
-        }
-      }
-    }
-  });
-
-  // The minimap and sensor lights have their own UI cadence.
-  let lastUiBucket = -1;
-  let lastTimeBucket = -1;
-  const uiLoop = (nowPerfMs: number) => {
-    requestAnimationFrame(uiLoop);
-    const bucket = Math.floor(nowPerfMs * 60 / 1000);
-    if (bucket === lastUiBucket) return;
-    lastUiBucket = bucket;
-    const playing = player.getState() === 'playing';
-    const curMs = playing ? player.getAudioEngine().getMediaMs(nowPerfMs) : 0;
-    const timeBucket = Math.floor(bucket / 2);
-    if (playing && timeBucket !== lastTimeBucket) {
-      lastTimeBucket = timeBucket;
-      bottomDock.updatePlaybackTime(curMs);
-    }
-
-    const vis = player.getInputHub().getVisualState();
-    let autoGround = 0;
-    let autoAir = 0;
-    if (player.getMode() !== 'play' && playing) {
-      const autoMasks = computeAutoplayVisualMasks(
-        player.getChart(),
-        curMs,
-        activeAutoHits,
-        nowPerfMs,
-      );
-      autoGround = autoMasks.groundMask;
-      autoAir = autoMasks.airMask;
-    }
-    bottomDock.updateSensorLights(vis.groundMask, vis.airMask, autoGround, autoAir);
-
-    const activeTab = store.getState().activeDrawerTab;
-    if (activeTab === 'input') {
-      controllerPanel.updateLiveMonitor(vis.groundMask, vis.airMask);
-    }
-  };
-  requestAnimationFrame(uiLoop);
+  syncLiveUi();
+  measureStageSize();
 
   // --- Global Drag-and-Drop Chart / Music.xml / Audio ---
   let dragDepth = 0;
@@ -1665,8 +1778,7 @@ function bootstrapStudio(): void {
 
       const elapsedMs = performance.now() - t0;
       const snap = player.getSnapshot()!;
-      headerBar.updateSnapshot(snap);
-      analyticsPanel.update(snap);
+      refreshSnapshot(snap);
       bottomDock.updatePlaybackTime(chart.finalMsec);
 
       return {

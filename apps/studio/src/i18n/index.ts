@@ -61,6 +61,7 @@ export interface I18nDictionary {
   readonly packsChecking: string;
   readonly packsSaving: string;
   readonly packsInvalid: string;
+  readonly packsDeflateUnavailable: string;
   readonly packsDeleteFailed: string;
   readonly packsDone: string;
   readonly packsNotSaved: string;
@@ -162,6 +163,35 @@ export interface I18nDictionary {
   readonly optQualityHigh: string;
   readonly optQualityMedium: string;
   readonly optQualityLow: string;
+  readonly optQualityMinimal: string;
+  readonly optQualityPending: string;
+  readonly performanceTitle: string;
+  readonly performanceGpuTiming: string;
+  readonly performanceGpuTimingDesc: string;
+  readonly performanceDebugOverlay: string;
+  readonly performanceDebugOverlayDesc: string;
+  readonly performanceClockError: string;
+  readonly performanceNoSample: string;
+  readonly performanceCopy: string;
+  readonly performanceCopied: string;
+  readonly performanceCopyFailed: string;
+  readonly performanceUnknown: string;
+  readonly performanceVersion: string;
+  readonly performanceEngine: string;
+  readonly performanceDevice: string;
+  readonly performanceGpu: string;
+  readonly performanceBackend: string;
+  readonly performanceQuality: string;
+  readonly performanceCanvas: string;
+  readonly performanceInternal: string;
+  readonly performanceHud: string;
+  readonly performanceMsaa: string;
+  readonly performanceRaf: string;
+  readonly performancePresent: string;
+  readonly performanceP95: string;
+  readonly performanceLongFrames: string;
+  readonly performanceFrameTime: string;
+  readonly performanceViewport: string;
   readonly optArcadeHudLabel: string;
   readonly optArcadeHudDesc: string;
   readonly optArcadeWingLabel: string;
@@ -424,6 +454,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   packsChecking: '正在校验 {name}（{done}/{total} 首）…',
   packsSaving: '正在保存 {name}…',
   packsInvalid: '无法读取 {name}。请检查 ZIP 和 songs.json（如有）。',
+  packsDeflateUnavailable: '当前浏览器无法解压 {name}。请更新浏览器，或用「仅存储（不压缩）」方式重新打包 ZIP。',
   packsDeleteFailed: '无法删除曲包 {name}。',
   packsDone: '已导入 {count} 首，跳过 {skipped} 首。',
   packsNotSaved: '存储空间不足或无法保存，曲包仅在本次会话可用。',
@@ -520,11 +551,40 @@ export const ZH_CN_DICT: I18nDictionary = {
   optSecFieldTitle: '场地与舞台视觉',
   optSecFieldTag: '3D 舞台 / 挡板',
   optQualityLabel: '画质',
-  optQualityDesc: '自动按帧时间调整舞台效果与分辨率。Windows 用户可在「设置 → 系统 → 显示 → 图形」中为浏览器选择高性能 GPU。',
+  optQualityDesc: '自动按帧时间调节画质。低档上限 1280×720，极速档上限 960×540。两档均关闭抗锯齿并简化 HUD。',
   optQualityAuto: '自动',
   optQualityHigh: '高',
   optQualityMedium: '中',
   optQualityLow: '低',
+  optQualityMinimal: '极速',
+  optQualityPending: '暂停后生效',
+  performanceTitle: '性能信息',
+  performanceGpuTiming: 'GPU 计时',
+  performanceGpuTimingDesc: 'GPU 计时本身有少量开销。',
+  performanceDebugOverlay: '调试信息',
+  performanceDebugOverlayDesc: '游玩时显示帧率和渲染数据，并开启 GPU 计时。',
+  performanceClockError: '音频时钟误差',
+  performanceNoSample: '播放后可查看性能信息。',
+  performanceCopy: '复制性能信息',
+  performanceCopied: '已复制',
+  performanceCopyFailed: '复制失败，可手动选择文本复制。',
+  performanceUnknown: '未知',
+  performanceVersion: '应用版本',
+  performanceEngine: '浏览器内核',
+  performanceDevice: '设备型号',
+  performanceGpu: 'GPU',
+  performanceBackend: '渲染后端',
+  performanceQuality: '所选档 / 实际档',
+  performanceCanvas: '场地画布',
+  performanceInternal: '场地内部分辨率',
+  performanceHud: 'HUD 分辨率',
+  performanceMsaa: 'MSAA 样本数',
+  performanceRaf: 'rAF 频率',
+  performancePresent: '呈现频率',
+  performanceP95: '帧间隔 P95',
+  performanceLongFrames: '长帧占比',
+  performanceFrameTime: 'CPU / HUD / GPU 耗时',
+  performanceViewport: 'CSS 视口 / DPR',
   optArcadeHudLabel: '街机游玩界面 (Arcade HUD)',
   optArcadeHudDesc: '显示原版 1920×1080 街机顶部信息栏、血条与分数框',
   optArcadeWingLabel: '角色与企鹅伴侣',
@@ -787,6 +847,7 @@ export const EN_DICT: I18nDictionary = {
   packsChecking: 'Checking {name} ({done}/{total} songs)…',
   packsSaving: 'Saving {name}…',
   packsInvalid: 'Could not read {name}. Check the ZIP and songs.json, if included.',
+  packsDeflateUnavailable: 'This browser cannot decompress {name}. Update your browser or recreate the ZIP with Store (no compression).',
   packsDeleteFailed: 'Could not delete {name}.',
   packsDone: 'Imported {count} songs, skipped {skipped}.',
   packsNotSaved: 'Storage is full or unavailable. This pack is available for this session.',
@@ -883,11 +944,40 @@ export const EN_DICT: I18nDictionary = {
   optSecFieldTitle: 'Field & Stage Visuals',
   optSecFieldTag: 'STAGE / WALL',
   optQualityLabel: 'Graphics quality',
-  optQualityDesc: 'Auto adjusts stage effects and resolution based on frame times. On Windows, choose the high-performance GPU for your browser in Settings → System → Display → Graphics.',
+  optQualityDesc: 'Auto adjusts to frame times. Low caps resolution at 1280×720 and Fastest at 960×540. Both disable MSAA and simplify the HUD.',
   optQualityAuto: 'Auto',
   optQualityHigh: 'High',
   optQualityMedium: 'Medium',
   optQualityLow: 'Low',
+  optQualityMinimal: 'Fastest',
+  optQualityPending: 'Applies when paused',
+  performanceTitle: 'Performance info',
+  performanceGpuTiming: 'GPU timing',
+  performanceGpuTimingDesc: 'GPU timing adds a small amount of overhead.',
+  performanceDebugOverlay: 'Debug overlay',
+  performanceDebugOverlayDesc: 'Show frame rates and rendering metrics during play, with GPU timing enabled.',
+  performanceClockError: 'Audio clock error',
+  performanceNoSample: 'Play a chart to see performance info.',
+  performanceCopy: 'Copy performance info',
+  performanceCopied: 'Copied',
+  performanceCopyFailed: 'Copy failed. Select the text to copy it manually.',
+  performanceUnknown: 'Unknown',
+  performanceVersion: 'App version',
+  performanceEngine: 'Browser engine',
+  performanceDevice: 'Device model',
+  performanceGpu: 'GPU',
+  performanceBackend: 'Renderer',
+  performanceQuality: 'Selected / active quality',
+  performanceCanvas: 'Field canvas',
+  performanceInternal: 'Internal field resolution',
+  performanceHud: 'HUD resolution',
+  performanceMsaa: 'MSAA samples',
+  performanceRaf: 'rAF rate',
+  performancePresent: 'Present rate',
+  performanceP95: 'Frame interval P95',
+  performanceLongFrames: 'Long frames',
+  performanceFrameTime: 'CPU / HUD / GPU time',
+  performanceViewport: 'CSS viewport / DPR',
   optArcadeHudLabel: 'Arcade HUD',
   optArcadeHudDesc: 'Show authentic 1920×1080 Surfboard top bar, Clear Gauge & Score frame',
   optArcadeWingLabel: 'Character & Penguin Wing',

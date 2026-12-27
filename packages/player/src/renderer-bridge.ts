@@ -6,8 +6,10 @@ import {
   type FieldWallId,
   type GameAssetPack,
   type IFieldRenderer,
+  type IArcadeHudRenderer as RendererHud,
   type PointerUnprojection,
   type RenderFrameState,
+  type RenderQuality,
   type RendererTelemetry,
   computeOpticalViewport,
   createFieldRenderer,
@@ -28,7 +30,6 @@ export type {
   FieldWallId,
   GameAssetManifest,
   GameAssetPack,
-  IArcadeHudRenderer,
   IFieldRenderer,
   OfficialChartDifficultyMeta,
   OfficialChartManifestEntry,
@@ -43,6 +44,10 @@ export type {
   StageManifestEntry,
   StageMetadata,
 } from '@muniplay/renderer';
+
+export interface IArcadeHudRenderer extends RendererHud {
+  setReduced?(reduced: boolean): void;
+}
 
 export type FieldRendererFactory = (options: FieldRendererOptions) => IFieldRenderer;
 
@@ -237,11 +242,13 @@ export class FallbackFieldRenderer implements IFieldRenderer {
   private cssWidth = 640;
   private cssHeight = 360;
   private dpr = 1;
+  private qualityPlan: RenderQuality | 'auto';
   private drawCalls = 0;
   private activeNotes = 0;
 
   constructor(options: FieldRendererOptions) {
     this.canvas = options.canvas;
+    this.qualityPlan = options.quality ?? 'high';
     this.maxDpr = options.maxDpr ?? 2;
     this.aspectMode = options.aspectMode ?? 'locked-16-9';
     const isJsdom =
@@ -274,13 +281,32 @@ export class FallbackFieldRenderer implements IFieldRenderer {
     // No-op in lightweight Canvas2D fallback renderer
   }
 
+  prepareQuality(quality: RenderQuality | 'auto'): void {
+    if (this.qualityPlan === quality) return;
+    this.qualityPlan = quality;
+    this.resize(this.cssWidth, this.cssHeight, this.dpr);
+  }
+
+  supportsQuality(quality: RenderQuality): boolean {
+    return this.qualityPlan === 'auto' || this.qualityPlan === quality ||
+      ((this.qualityPlan === 'high' || this.qualityPlan === 'medium') && (quality === 'high' || quality === 'medium'));
+  }
+
   resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {
     this.cssWidth = Math.max(1, widthCssPx);
     this.cssHeight = Math.max(1, heightCssPx);
     this.dpr = Math.max(1, Math.min(this.maxDpr, dpr));
-    this.canvas.width = Math.round(this.cssWidth * this.dpr);
-    this.canvas.height = Math.round(this.cssHeight * this.dpr);
+    const rawW = Math.round(this.cssWidth * this.dpr);
+    const rawH = Math.round(this.cssHeight * this.dpr);
+    const reduction = this.qualityPlan === 'low' ? Math.min(1, 1280 / rawW, 720 / rawH)
+      : this.qualityPlan === 'minimal' ? Math.min(1, 960 / rawW, 540 / rawH) : 1;
+    const w = Math.max(1, Math.round(rawW * reduction));
+    const h = Math.max(1, Math.round(rawH * reduction));
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== h) this.canvas.height = h;
   }
+
+  advanceEffects(): void {}
 
   render(state: RenderFrameState): void {
     this.drawCalls = 0;
@@ -353,6 +379,8 @@ export class FallbackFieldRenderer implements IFieldRenderer {
       activeNotes: this.activeNotes,
       activeRibbonQuads: 0,
       resourceAllocCount: 0,
+      canvasWidth: this.canvas.width,
+      canvasHeight: this.canvas.height,
     };
   }
 

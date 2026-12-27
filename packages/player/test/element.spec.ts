@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   MUNI_PLAYER_OBSERVED_ATTRIBUTES,
   MuniPlayerElement,
+  MuniPlayer,
   createMuniPlayer,
   defineMuniPlayer,
 } from '../src/index.js';
@@ -56,6 +57,25 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
 
     el.remove();
     expect(el.player).toBeNull();
+  });
+
+  it('forwards diagnostics enabled before connection and while mounted', () => {
+    defineMuniPlayer();
+    const el = document.createElement('muni-player') as MuniPlayerElement;
+    const setDiagnostics = vi.spyOn(MuniPlayer.prototype, 'setDiagnostics');
+    try {
+      el.setQuality('minimal');
+      el.setDiagnostics(true);
+      document.body.appendChild(el);
+      expect(el.getTelemetry()?.activeQuality).toBe('minimal');
+      expect(setDiagnostics.mock.contexts[0]).toBe(el.player);
+      expect(setDiagnostics).toHaveBeenLastCalledWith(true);
+      el.setDiagnostics(false);
+      expect(setDiagnostics).toHaveBeenLastCalledWith(false);
+    } finally {
+      el.remove();
+      setDiagnostics.mockRestore();
+    }
   });
 
   it('uses a shared BEST target before mount, after load and on removal', async () => {

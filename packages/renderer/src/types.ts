@@ -803,7 +803,7 @@ export interface RenderInputVisualState {
 }
 
 /** Resolved rendering preset. Presentation only. */
-export type RenderQuality = 'high' | 'medium' | 'low';
+export type RenderQuality = 'high' | 'medium' | 'low' | 'minimal';
 
 export interface RenderFrameState {
   /** Defaults to high for standalone renderers. */
@@ -841,6 +841,9 @@ export interface RendererTelemetry {
   /** CPU submission time and bytes for the last frame's arcade triangle stream. */
   arcadeUploadMs?: number;
   arcadeUploadBytes?: number;
+  adapter?: string;
+  canvasWidth?: number;
+  canvasHeight?: number;
   /** Optical size before presentation scaling. */
   renderWidth?: number;
   renderHeight?: number;
@@ -892,10 +895,13 @@ export interface IFieldRenderer {
   resize(widthCssPx: number, heightCssPx: number, dpr?: number): void;
   /** Optical rectangle in canvas buffer pixels, measured from the top left. */
   getViewportPixels?(): Readonly<OpticalViewport>;
+  /** Consume time-sensitive visual state on a callback with no draw. */
+  advanceEffects?(state: RenderFrameState): void;
   render(state: RenderFrameState): void;
   unprojectPointer(normX: number, normY: number): PointerUnprojection;
   getTelemetry(): RendererTelemetry;
   getGpuFrameMs?(): number | null;
+  setGpuTiming?(enabled: boolean): void;
   /** Device hint for the auto controller's initial preset. */
   getInitialQuality?(): RenderQuality;
   /** Prepare targets at a layout or transport boundary. */

@@ -7,6 +7,8 @@ const U32_MAX = 0xffffffff;
 const U16_MAX = 0xffff;
 const MiB = 1024 * 1024;
 
+export class ZipDeflateUnavailable extends Error {}
+
 export interface ZipEntry {
   readonly path: string;
   readonly flags: number;
@@ -270,7 +272,12 @@ function descriptorMatches(view: DataView, entry: ZipEntry, at: number): boolean
 }
 
 function inflate(source: Blob): ReadableStream<Uint8Array<ArrayBuffer>> {
-  const decoder = new DecompressionStream('deflate-raw');
+  let decoder: DecompressionStream;
+  try {
+    decoder = new DecompressionStream('deflate-raw');
+  } catch {
+    throw new ZipDeflateUnavailable('This browser does not support deflate-raw');
+  }
   let offset = 0;
   return new ReadableStream<Uint8Array<ArrayBuffer>>({
     async pull(controller) {

@@ -19,6 +19,10 @@ export class MinimapScrubber {
   readonly element: HTMLDivElement;
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
+  private readonly base = document.createElement('canvas');
+  private readonly playedBase = document.createElement('canvas');
+  private readonly baseCtx: CanvasRenderingContext2D | null;
+  private readonly playedBaseCtx: CanvasRenderingContext2D | null;
   private readonly opts: MinimapScrubberOptions;
   private readonly resizeObserver: ResizeObserver | null = null;
 
@@ -35,6 +39,9 @@ export class MinimapScrubber {
   private cssW = 320;
   private cssH = 46;
   private dpr = 1;
+  private visible = true;
+  private baseDirty = true;
+  private lastDrawnMs = -1;
 
   constructor(opts: MinimapScrubberOptions) {
     this.opts = opts;
@@ -47,6 +54,8 @@ export class MinimapScrubber {
     this.canvas.setAttribute('aria-label', 'Timeline minimap scrubber');
     this.element.appendChild(this.canvas);
     this.ctx = this.canvas.getContext('2d');
+    this.baseCtx = this.ctx ? this.base.getContext('2d') : null;
+    this.playedBaseCtx = this.ctx ? this.playedBase.getContext('2d') : null;
 
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     this.canvas.addEventListener('pointermove', this.onPointerMove);
@@ -70,6 +79,7 @@ export class MinimapScrubber {
 
   setChart(chart: ChartData | null, audioDurationMs = 0): void {
     this.chart = chart;
+    this.baseDirty = true;
     this.densityBins.fill(0);
     this.maxBinDensity = 1;
 
@@ -96,12 +106,23 @@ export class MinimapScrubber {
 
   setProgress(curMs: number): void {
     this.curMs = Math.max(0, Math.min(this.durationMs, curMs));
-    this.draw();
+    if (this.curMs !== this.lastDrawnMs || this.baseDirty) this.draw();
+  }
+
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    if (!visible) {
+      this.lastDrawnMs = -1;
+      this.hoverMs = null;
+      this.dragTarget = 'none';
+    }
   }
 
   setLoopRange(startMs: number | null, endMs: number | null): void {
+    if (this.loopStartMs === startMs && this.loopEndMs === endMs) return;
     this.loopStartMs = startMs;
     this.loopEndMs = endMs;
+    this.baseDirty = true;
     this.draw();
   }
 
@@ -123,11 +144,16 @@ export class MinimapScrubber {
   }
 
   private resize(w: number, h: number): void {
-    this.cssW = Math.max(1, w);
-    this.cssH = Math.max(1, h);
-    this.dpr = Math.min(2, window.devicePixelRatio || 1);
-    this.canvas.width = Math.round(this.cssW * this.dpr);
-    this.canvas.height = Math.round(this.cssH * this.dpr);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (!this.baseDirty && w === this.cssW && h === this.cssH && dpr === this.dpr) return;
+    this.cssW = w;
+    this.cssH = h;
+    this.dpr = dpr;
+    const width = Math.max(1, Math.round(w * dpr));
+    const height = Math.max(1, Math.round(h * dpr));
+    if (this.canvas.width !== width) this.canvas.width = width;
+    if (this.canvas.height !== height) this.canvas.height = height;
+    this.baseDirty = true;
     this.draw();
   }
 
@@ -181,11 +207,13 @@ export class MinimapScrubber {
       const end = this.loopEndMs ?? this.durationMs;
       const clampedA = Math.max(0, Math.min(end - 250, ms));
       this.loopStartMs = clampedA;
+      this.baseDirty = true;
       this.opts.onLoopChange(this.loopStartMs, this.loopEndMs);
     } else if (this.dragTarget === 'loopB') {
       const start = this.loopStartMs ?? 0;
       const clampedB = Math.min(this.durationMs, Math.max(start + 250, ms));
       this.loopEndMs = clampedB;
+      this.baseDirty = true;
       this.opts.onLoopChange(this.loopStartMs, this.loopEndMs);
     } else {
       // Update hover cursor for draggable A/B handles
@@ -212,19 +240,18 @@ export class MinimapScrubber {
     }
   };
 
-  private draw(): void {
-    const ctx = this.ctx;
-    if (!ctx) return;
-
+  private drawBase(ctx: CanvasRenderingContext2D, played: boolean): void {
     const w = this.cssW;
     const h = this.cssH;
-
+    const canvas = ctx.canvas;
+    if (canvas.width !== this.canvas.width) canvas.width = this.canvas.width;
+    if (canvas.height !== this.canvas.height) canvas.height = this.canvas.height;
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
 
     // 1. Inset well background
     ctx.fillStyle = '#080b12';
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(0, 0, canvas.width / this.dpr, canvas.height / this.dpr);
 
     // Subtle baseline & mid grid
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
@@ -274,15 +301,13 @@ export class MinimapScrubber {
       // 4. Note-Density Histogram Bars
       const barW = w / DENSITY_BINS;
       const plotH = h - 14;
-      const playX = this.msToX(this.curMs);
       for (let i = 0; i < DENSITY_BINS; i++) {
         const v = this.densityBins[i];
         if (v <= 0) continue;
         const norm = v / this.maxBinDensity;
         const barH = Math.max(2, norm * plotH);
         const bx = i * barW;
-        const passed = bx <= playX;
-        ctx.fillStyle = passed
+        ctx.fillStyle = played
           ? `rgba(58, 196, 255, ${0.35 + norm * 0.5})`
           : `rgba(148, 168, 198, ${0.18 + norm * 0.34})`;
         ctx.fillRect(bx, h - 4 - barH, Math.max(1, barW - 0.6), barH);
@@ -317,6 +342,30 @@ export class MinimapScrubber {
       }
     }
 
+    ctx.restore();
+  }
+
+  private draw(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.visible || !this.baseCtx || !this.playedBaseCtx) return;
+    if (this.baseDirty) {
+      this.drawBase(this.baseCtx, false);
+      this.drawBase(this.playedBaseCtx, true);
+      this.baseDirty = false;
+    }
+    const w = this.cssW;
+    const h = this.cssH;
+    const px = this.msToX(this.curMs);
+    const barW = w / DENSITY_BINS;
+    const playedWidth = Math.min(this.canvas.width, Math.round((Math.floor(px / barW) + 1) * barW * this.dpr));
+    ctx.drawImage(this.base, 0, 0);
+    if (playedWidth > 0) {
+      const height = this.canvas.height;
+      ctx.drawImage(this.playedBase, 0, 0, playedWidth, height, 0, 0, playedWidth, height);
+    }
+    ctx.save();
+    ctx.scale(this.dpr, this.dpr);
+
     // 6. Hover Preview Line + Time Readout
     if (this.hoverMs !== null) {
       const hx = this.msToX(this.hoverMs);
@@ -334,7 +383,6 @@ export class MinimapScrubber {
     }
 
     // 7. Live Playhead Cursor
-    const px = this.msToX(this.curMs);
     ctx.fillStyle = '#eef2f9';
     ctx.fillRect(px - 1, 0, 2, h);
     ctx.fillStyle = '#3ac4ff';
@@ -346,5 +394,6 @@ export class MinimapScrubber {
     ctx.fill();
 
     ctx.restore();
+    this.lastDrawnMs = this.curMs;
   }
 }

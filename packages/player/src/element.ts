@@ -305,6 +305,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private pendingAssetPack: GameAssetPack | null = null;
   private pendingFieldInfo?: FieldInfoMode;
   private quality: PlayerQuality = 'high';
+  private diagnostics = false;
   private pendingBestScore?: number;
   private pendingArcadeHudVisible?: boolean;
   private pendingHudSongInfo?: Partial<ArcadeHudSongInfo>;
@@ -482,6 +483,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
     const initOpts = this.buildInitialOptions();
     const player = new MuniPlayer(this.canvasEl, initOpts);
+    if (this.diagnostics) player.setDiagnostics(true);
     this.playerInstance = player;
 
     this.touchDeckAdapter = new VirtualTouchDeckAdapter(this.deckGroundEl, player.getInputHub(), {
@@ -764,6 +766,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   getSnapshot(): SimulationSnapshot | null {
     return this.playerInstance?.getSnapshot() ?? null;
+  }
+
+  setDiagnostics(enabled: boolean): void {
+    this.diagnostics = enabled;
+    this.playerInstance?.setDiagnostics(enabled);
   }
 
   getTelemetry(): PlayerTelemetry | null {

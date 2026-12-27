@@ -98,7 +98,8 @@ export default defineConfig(({ mode }) => ({
     port: 4173,
   },
   build: {
-    target: 'es2022',
+    target: 'chrome99',
+    cssTarget: 'chrome99',
     outDir: mode === 'engine' ? 'dist-engine' : mode === 'release' ? 'dist-release' : 'dist',
   },
 }));
