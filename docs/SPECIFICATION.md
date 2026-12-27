@@ -105,6 +105,10 @@ The runtime reads the footer into +0x174 (0x11fbb05–0x11fbb24), then clears an
 
 ---
 
+### Canvas touch input
+
+Touches reconcile against the surface's active contact list and map to the ground at `y = 0`, freezing the projected lane boundaries at `VISIBILITY_Z_MIN` beyond the visible field and limiting a resting fingertip to at most three columns. Vertical motion preserves the held ground sensors while AIR reads six projected beam thresholds scaled between the configured start height and range above the judge line, as percentages of the optical frame height.
+
 ### Solo skill and interruption state
 
 - Every supported substance of type 0 through 3 contributes a start entry (0xdb64e0–0xdb6780). Only eligible scene 1 assists contribute start points. Scene 2 accumulates per rule (0xbb642f, 0xbb4eff). End entries require eligible scene 2 or 3 and a nonzero amount (0xdb74ef–0xdb76ac). Scene 2 can also add a flat award to the accumulated amount for FC (1), AJ (3) or all grades at least Justice Critical (4). Scene 3 adds its flat value once regardless of the award check (0xdb7562–0xdb762c). Both groups sum integer hundredths, convert once and apply a single 0.0001 epsilon when recovering from zero (0xd02a64, 0xd03665, 0x7f1660, 0xbb8390, 0xbb9548). The HUD requests one window per group, waits 500 ms before the request, sums the entries after the 800 ms timer, and waits 500 ms after character completion (0xd028cc–0xd02afa, 0xd034ec–0xd036d5).

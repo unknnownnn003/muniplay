@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 import { JudgeGrade, SimulationEngine, SPACE, parseC2s } from '@muniplay/core';
 import { createCameraMatrices, projectWorldToScreen } from '@muniplay/renderer';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { MuniPlayer } from '../src/player.js';
+import {
+  DEFAULT_TOUCH_AIR_OPTIONS, TOUCH_AIR_LIMITS, getTouchAirBeamY, unprojectCameraRay,
+} from '../src/renderer-bridge.js';
 
 const width = 390 * 16 / 9;
 const height = 390;
@@ -18,9 +21,14 @@ function project(lane: number, y = 0, z = SPACE.Z_JUDGE) {
 function setup(notes: string[] = []) {
   const surface = document.createElement('div');
   const canvas = document.createElement('canvas');
+  const testSurface = document.createElement('div');
   surface.append(canvas);
+  const button = document.createElement('button');
+  surface.append(button);
   canvas.getBoundingClientRect = () => ({ left, top: 0, width, height }) as DOMRect;
-  const player = new MuniPlayer(canvas, { fixedFrame: true, canvasTouchSurface: surface, enableKeyboard: false });
+  const player = new MuniPlayer(canvas, {
+    fixedFrame: true, canvasTouchSurface: surface, canvasTouchTestSurface: testSurface, enableKeyboard: false,
+  });
   const hub = player.getInputHub();
   let frame = 0;
   hub.setPerfTimeToFrame(() => frame);
@@ -45,10 +53,10 @@ function setup(notes: string[] = []) {
     }
   }
 
-  return { hub, player, pointer, step, judgements, ticks: chart.judgeTicks };
+  return { hub, player, pointer, step, judgements, ticks: chart.judgeTicks, canvas, testSurface, button };
 }
 
-it('maps the projected judge line, ground below and height above to optical lanes on touch', () => {
+it('maps the judge line and ground below and keeps the start lane on a vertical AIR swipe', () => {
   const { hub, player, pointer } = setup();
   pointer('pointerdown', project(5.5), 1);
   pointer('pointerdown', project(10.5, 0, SPACE.Z_JUDGE + 15), 2);
@@ -57,7 +65,7 @@ it('maps the projected judge line, ground below and height above to optical lane
   pointer('pointermove', project(10.5), 2);
   expect(hub.getAirMask()).toBe(0);
   pointer('pointerup', project(5.5), 1);
-  pointer('pointermove', project(10.5, 30), 2);
+  pointer('pointermove', [project(10.5)[0], project(10.5, 30)[1]], 2);
   expect(hub.getLanesMask()).toBe(1 << 10);
   expect(hub.getAirMask()).toBe(63);
   pointer('pointercancel', project(10.5, 30), 2);
@@ -127,22 +135,151 @@ it.each(['L', 'R'])('judges a fast %s FLICK between two samples', direction => {
   player.destroy();
 });
 
-it('judges an upward swipe, sustained AIR-HOLD and AIR-ACTION on release', () => {
-  const { player, pointer, step, judgements } = setup([
-    'TAP\t1\t0\t4\t4', 'AHD\t1\t0\t4\t4\tTAP\t192\tDEF',
+it('keeps far lane boundaries continuous and caps fingertip overlap', () => {
+  const [, farY] = project(8, 0, SPACE.VISIBILITY_Z_MIN);
+  const hit = (y: number) => unprojectCameraRay(0.54, y / height, undefined, true);
+  expect(hit(farY).rawLane).toBeCloseTo(hit(farY + 0.001).rawLane, 3);
+  expect(hit(farY).rawLane).toBeCloseTo(hit(0).rawLane, 5);
+  expect(hit(0).laneRadius).toBe(0.95);
+  expect(hit(project(8)[1]).laneRadius).toBeCloseTo(0.35);
+});
+
+it('judges a direct TAP on the visible lane high in the track', () => {
+  const { player, pointer, step, judgements } = setup(['TAP\t1\t0\t1\t1']);
+  step(119);
+  step(120, () => pointer('pointerdown', project(1.5, 0, -340)));
+  expect(judgements).toEqual([['TAP', JudgeGrade.JUSTICE_HEAVEN, undefined]]);
+  player.destroy();
+});
+
+it.each([[2, 1, 0], [13, 14, 15]])('keeps an edge AIR swipe in lane %i through Core judgement', (lane, tap, flick) => {
+  const { hub, player, pointer, step, judgements } = setup([
+    `TAP\t1\t0\t${lane}\t1`, `AIR\t1\t0\t${lane}\t1\tTAP\tAIR`,
+    `TAP\t1\t0\t${tap}\t1`, `FLK\t1\t0\t${flick}\t1`,
   ]);
-  for (let frame = 100; frame <= 205; frame++) {
+  const base = project(lane + 0.5);
+  const beam6 = getTouchAirBeamY(DEFAULT_TOUCH_AIR_OPTIONS, 6) * height - 1;
+  step(119);
+  step(120, () => pointer('pointerdown', base));
+  for (let i = 1; i <= 3; i++) {
+    step(120 + i, () => pointer('pointermove', [base[0], base[1] + (beam6 - base[1]) * i / 3]));
+    expect(hub.getLanesMask()).toBe(1 << lane);
+  }
+  step(126, () => pointer('pointerup', [base[0], beam6]));
+  for (let f = 127; f <= 150; f++) step(f);
+  expect(judgements).toEqual(expect.arrayContaining([
+    ['TAP', JudgeGrade.JUSTICE_HEAVEN, undefined], ['AIR', JudgeGrade.JUSTICE_HEAVEN, undefined],
+    ['TAP', JudgeGrade.GUILTY, undefined], ['FLICK', JudgeGrade.GUILTY, undefined],
+  ]));
+  player.destroy();
+});
+
+it.each(['diagonal', 'drift'])('judges a %s SLIDE through Core', motion => {
+  const { player, pointer, step, ticks, judgements } = setup(['SLD\t1\t0\t2\t3\t192\t11\t3\tSLD']);
+  for (let frame = 110; frame <= 185; frame++) {
     step(frame, () => {
-      if (frame === 120) {
-        pointer('pointerdown', project(5.5));
-        pointer('pointermove', project(5.5, 12));
-      }
-      if (frame === 180) pointer('pointerup', project(5.5, 12));
+      if (frame < 120 || frame > 181) return;
+      const progress = Math.min(1, (frame - 120) / 60);
+      const drift = motion === 'diagonal' ? 42 * progress : 8 * Math.sin(progress * Math.PI);
+      pointer(frame === 120 ? 'pointerdown' : frame === 181 ? 'pointerup' : 'pointermove',
+        project(3.5 + progress * 9, 0, SPACE.Z_JUDGE - drift));
     });
   }
-  expect(judgements.map(([kind, grade]) => [kind, grade])).toEqual(
-    ['TAP', 'AIR', 'AIR_HOLD_TICK', 'AIR_HOLD_TICK', 'AIR_ACTION']
+  expect(judgements.map(hit => hit[1])).toEqual(ticks.map(() => JudgeGrade.JUSTICE_HEAVEN));
+  player.destroy();
+});
+
+it.each([
+  ['minimum', TOUCH_AIR_LIMITS.minStartPercent, TOUCH_AIR_LIMITS.minRangePercent],
+  ['default', DEFAULT_TOUCH_AIR_OPTIONS.startPercent, DEFAULT_TOUCH_AIR_OPTIONS.rangePercent],
+  ['maximum', TOUCH_AIR_LIMITS.maxStartPercent, TOUCH_AIR_LIMITS.maxRangePercent],
+] as const)('judges AIR up, AIR down and AIR-HOLD/ACTION at the %s setting', (_, startPercent, rangePercent) => {
+  const { hub, player, pointer, step, judgements } = setup([
+    'TAP\t1\t0\t4\t4', 'AHD\t1\t0\t4\t4\tTAP\t192\tDEF',
+    'TAP\t2\t0\t4\t4', 'AIR\t2\t0\t4\t4\tTAP\tADW',
+  ]);
+  player.setTouchAirOptions({ startPercent, rangePercent });
+  const base = project(5.5);
+  const air = player.getTouchAirOptions();
+  const point = (beam: number) => [base[0], getTouchAirBeamY(air, beam) * height - 0.05] as const;
+  const belowAir = [base[0], getTouchAirBeamY(air, 1) * height + 0.05] as const;
+  for (let frame = 100; frame <= 270; frame++) {
+    step(frame, () => {
+      if (frame === 120) {
+        pointer('pointerdown', base);
+        expect(hub.getAirMask()).toBe(0);
+        pointer('pointermove', belowAir);
+        expect(hub.getAirMask()).toBe(0);
+        pointer('pointermove', point(6));
+        expect(hub.getAirMask()).toBe(63);
+      } else if (frame === 180) {
+        pointer('pointermove', belowAir);
+        expect(hub.getAirMask()).toBe(0);
+      } else if (frame === 181) {
+        pointer('pointerup', belowAir);
+      } else if (frame === 230) {
+        pointer('pointerdown', point(6));
+      } else if (frame === 240) {
+        pointer('pointermove', base);
+        expect(hub.getAirMask()).toBe(0);
+      } else if (frame === 241) {
+        pointer('pointerup', base);
+      }
+    });
+  }
+  expect(judgements.filter(([kind]) => kind !== 'TAP').map(([kind, grade]) => [kind, grade])).toEqual(
+    ['AIR', 'AIR_HOLD_TICK', 'AIR_HOLD_TICK', 'AIR_ACTION', 'AIR']
       .map(kind => [kind, JudgeGrade.JUSTICE_HEAVEN]),
   );
+  player.destroy();
+});
+
+it('reconciles all native contacts, ignores compatibility pointers and isolates test and control touches', () => {
+  vi.stubGlobal('Touch', class {});
+  const { hub, player, pointer, canvas, testSurface, button } = setup();
+  vi.unstubAllGlobals();
+
+  function contact(target: HTMLElement, id: number, lane: number): Touch {
+    const [clientX, clientY] = project(lane);
+    return { target, identifier: id, clientX, clientY } as Touch;
+  }
+
+  function send(target: HTMLElement, type: string, touches: Touch[], changedTouches: Touch[]) {
+    const ev = new TouchEvent(type, { bubbles: true, cancelable: true, touches, changedTouches });
+    target.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }
+
+  const contacts = Array.from({ length: 10 }, (_, id) => contact(canvas, id, id + 0.5));
+  const ui = contact(button, 10, 11.5);
+  expect(send(button, 'touchstart', [ui], [ui])).toBe(false);
+  pointer('pointerdown', project(12.5), 40);
+  expect(hub.getLanesMask()).toBe(0);
+  expect(send(canvas, 'touchstart', [...contacts, ui], [contacts[0]])).toBe(true);
+  expect(player.getTouchContactStats()).toEqual({ current: 10, peak: 10, interruptions: 0 });
+  expect(hub.getLanesMask()).toBe(0x3ff);
+  expect(send(canvas, 'touchend', [...contacts.slice(0, 9), ui], [contacts[9]])).toBe(true);
+  expect(hub.getLanesMask()).toBe(0x1ff);
+  pointer('pointercancel', project(9.5), 40);
+  expect(player.getTouchContactStats()).toEqual({ current: 9, peak: 10, interruptions: 1 });
+  expect(hub.getLanesMask()).toBe(0x1ff);
+  expect(send(canvas, 'touchcancel', contacts.slice(0, 3), contacts.slice(3, 9))).toBe(true);
+  expect(player.getTouchContactStats()).toEqual({ current: 3, peak: 10, interruptions: 1 });
+  expect(hub.getLanesMask()).toBe(7);
+  send(canvas, 'touchcancel', [], contacts.slice(0, 3));
+  expect(player.getTouchContactStats()).toEqual({ current: 0, peak: 10, interruptions: 1 });
+  expect(hub.getLanesMask()).toBe(0);
+
+  for (const type of ['click', 'dblclick', 'contextmenu']) {
+    const mouseEvent = () => Object.defineProperty(new MouseEvent(type, { bubbles: true, cancelable: true }),
+      'pointerType', { value: 'touch' });
+    expect(canvas.dispatchEvent(mouseEvent())).toBe(false);
+    expect(button.dispatchEvent(mouseEvent())).toBe(true);
+  }
+
+  const testContacts = contacts.map((_, id) => contact(testSurface, id, id + 0.5));
+  expect(send(testSurface, 'touchstart', testContacts, testContacts)).toBe(true);
+  expect(player.getTouchContactStats().current).toBe(10);
+  expect(hub.getLanesMask()).toBe(0);
   player.destroy();
 });

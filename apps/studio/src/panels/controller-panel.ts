@@ -5,6 +5,7 @@ import {
   type InputHub,
   type KeyboardBindingConfig,
   type SerialProtocolMode,
+  type TouchContactStats,
   WebHidControllerAdapter,
   WebSerialControllerAdapter,
   WebUsbControllerAdapter,
@@ -52,6 +53,10 @@ function shortKeyLabel(code: string): string {
 
 export class ControllerPanel {
   readonly element: HTMLDivElement;
+  readonly touchTestSurface: HTMLDivElement;
+  private readonly touchTestTitle: HTMLHeadingElement;
+  private readonly touchTestStatsEl: HTMLOutputElement;
+  private touchStats: TouchContactStats = { current: 0, peak: 0, interruptions: 0 };
 
   private locale: StudioLocale;
   private readonly hasHid = typeof navigator !== 'undefined' && 'hid' in navigator;
@@ -117,6 +122,19 @@ export class ControllerPanel {
 
     const s = store.getState();
     this.locale = s.locale;
+
+    const touchTest = createSection(t(this.locale, 'inpTouchTestTitle'));
+    this.touchTestTitle = touchTest.titleEl;
+    this.touchTestSurface = document.createElement('div');
+    this.touchTestSurface.className = 'touch-test-surface';
+    this.touchTestSurface.dataset.testid = 'touch-test-surface';
+    this.touchTestSurface.textContent = t(this.locale, 'inpTouchTestPrompt');
+    this.touchTestStatsEl = document.createElement('output');
+    this.touchTestStatsEl.className = 'ctrl-desc mono';
+    this.touchTestStatsEl.dataset.testid = 'touch-test-stats';
+    this.updateTouchStats(this.touchStats);
+    touchTest.section.append(this.touchTestSurface, this.touchTestStatsEl);
+    this.element.append(touchTest.section);
 
     // =========================================================================
     // 1. Virtual Touch Deck & Polling Rate
@@ -447,6 +465,9 @@ export class ControllerPanel {
 
   private applyLocale(): void {
     const loc = this.locale;
+    this.touchTestTitle.textContent = t(loc, 'inpTouchTestTitle');
+    this.touchTestSurface.textContent = t(loc, 'inpTouchTestPrompt');
+    this.updateTouchStats(this.touchStats);
     this.deckSecHead.titleEl.textContent = t(loc, 'inpSecDeckTitle');
     if (this.deckSecHead.tagEl) this.deckSecHead.tagEl.textContent = t(loc, 'inpSecDeckTag');
     this.touchDeckSwitch.setCopy(t(loc, 'inpTouchDeckLabel'), t(loc, 'inpTouchDeckDesc'));
@@ -519,6 +540,11 @@ export class ControllerPanel {
     this.inputRateSeg.setValue(state.playOptions.inputRateHz);
     this.wsUrlInput.value = state.brokenithmUrl;
     this.renderKeybindLabels(state.keyboardBindings);
+  }
+
+  updateTouchStats(stats: TouchContactStats): void {
+    this.touchStats = stats;
+    this.touchTestStatsEl.textContent = t(this.locale, 'inpTouchTestStats', { ...stats });
   }
 
   updateLiveMonitor(groundMask: number, airMask: number): void {

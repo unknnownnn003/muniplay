@@ -1,3 +1,5 @@
+import { SPACE } from '@muniplay/core';
+import { createCameraMatrices, projectWorldToScreen } from '@muniplay/renderer';
 import { expect, test } from '@playwright/test';
 
 function expectClose(value: number, target: number) {
@@ -56,6 +58,100 @@ for (const [width, height, touch, dpr] of [
 
 test.describe('landscape controls', () => {
   test.use({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true });
+
+  test('receives ten contacts, releases them independently and reports a system cancel once', async ({ page }) => {
+    await page.route('**/game-assets/manifest.json', route => route.fulfill({ status: 404 }));
+    await page.goto('/');
+    await page.evaluate(async () => {
+      const { readyPromise, player } = window.__MUNIPLAY__!;
+      await readyPromise;
+      await player.play();
+    });
+    await expect(page.locator('#app')).toHaveAttribute('data-playing', 'true');
+    const frame = (await page.getByTestId('stage-frame').boundingBox())!;
+    const camera = createCameraMatrices();
+    const points = Array.from({ length: 10 }, (_, id) => {
+      const p = projectWorldToScreen(SPACE.FIELD_X_MIN + (id + 0.5) * SPACE.LANE_WIDTH,
+        0, SPACE.Z_JUDGE, frame.width, frame.height, camera.viewProj);
+      return { x: frame.x + p.x, y: frame.y + p.y, id };
+    });
+    const client = await page.context().newCDPSession(page);
+    const read = () => page.evaluate(() => {
+      const { player } = window.__MUNIPLAY__!;
+      return { ...player.getTouchContactStats(), lanes: player.getInputHub().getLanesMask() };
+    });
+
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points });
+    expect(await read()).toEqual({ current: 10, peak: 10, interruptions: 0, lanes: 0x3ff });
+    for (let current = 9; current > 0; current--) {
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [points[current]] });
+      expect(await read()).toEqual({ current, peak: 10, interruptions: 0, lanes: (1 << current) - 1 });
+    }
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    expect(await read()).toEqual({ current: 0, peak: 10, interruptions: 0, lanes: 0 });
+
+    const toast = page.locator('.stage-status-toast');
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points });
+    await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+    expect(await read()).toEqual({ current: 0, peak: 10, interruptions: 1, lanes: 0 });
+    await expect(toast).not.toHaveText(/系统手势打断/);
+    await page.getByTestId('touch-pause').tap();
+    await expect(toast).toHaveText(/系统手势打断/);
+    await expect(toast).toHaveAttribute('data-visible', 'true');
+
+    await page.getByTestId('drawer-trigger-options').tap();
+    await page.getByTestId('drawer-tab-input').tap();
+    const pad = (await page.getByTestId('touch-test-surface').boundingBox())!;
+    const testPoints = points.map(({ id }) => ({
+      x: pad.x + pad.width * (0.1 + 0.2 * (id % 5)),
+      y: pad.y + pad.height * (id < 5 ? 0.3 : 0.7), id,
+    }));
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: testPoints });
+    await expect(page.getByTestId('touch-test-stats')).toHaveText('当前 10 · 本次最多 10 · 被系统打断 1 次');
+    expect((await read()).lanes).toBe(0);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+    await expect(page.getByTestId('touch-test-stats')).toHaveText('当前 0 · 本次最多 10 · 被系统打断 2 次');
+
+    await page.evaluate(async () => {
+      const { player } = window.__MUNIPLAY__!;
+      await player.play();
+      player.pause();
+    });
+    await expect(toast).toHaveAttribute('data-visible', 'false');
+  });
+
+  test('previews touch AIR bands, persists the sliders and restores the defaults', async ({ page }) => {
+    await page.route('**/game-assets/manifest.json', route => route.fulfill({ status: 404 }));
+    await page.goto('/');
+    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    const settings = () => page.evaluate(() => window.__MUNIPLAY__!.player.getTouchAirOptions());
+    const defaults = await settings();
+    await page.getByTestId('drawer-trigger-options').tap();
+    const slider = page.getByTestId('opt-touch-air-range');
+    await slider.scrollIntoViewIfNeeded();
+    const box = (await slider.boundingBox())!;
+    const preview = page.getByTestId('stage-air-preview');
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await expect(preview).toHaveAttribute('data-visible', 'true');
+    await page.mouse.move(box.x + box.width * 0.8, box.y + box.height / 2);
+    const saved = await settings();
+    expect(saved.rangePercent).toBeGreaterThan(defaults.rangePercent);
+    expect(saved.startPercent).toBe(defaults.startPercent);
+    const frameBox = (await page.getByTestId('stage-frame').boundingBox())!;
+    const overlayBox = (await preview.boundingBox())!;
+    for (const key of ['x', 'y', 'width', 'height'] as const) expectClose(overlayBox[key], frameBox[key]);
+    expect(await preview.evaluate(el => getComputedStyle(el).pointerEvents)).toBe('none');
+    await page.mouse.up();
+    await expect(preview).toHaveAttribute('data-visible', 'false');
+
+    await page.reload();
+    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    expect(await settings()).toEqual(saved);
+    await page.getByTestId('drawer-trigger-options').tap();
+    await page.getByTestId('opt-touch-air-reset').tap();
+    expect(await settings()).toEqual(defaults);
+  });
 
   test('scrolls options, starts from the demo picker, pauses, and reaches result actions', async ({ page }) => {
     await page.route('**/game-assets/manifest.json', route => route.fulfill({ status: 404 }));

@@ -20,6 +20,14 @@ export interface I18nDictionary {
   readonly closeDrawerAria: string;
   readonly exitTheater: string;
   readonly touchPause: string;
+  readonly touchInterrupted: string;
+  readonly inpTouchTestTitle: string;
+  readonly inpTouchTestPrompt: string;
+  readonly inpTouchTestStats: string;
+  readonly optTouchAirTitle: string;
+  readonly optTouchAirStart: string;
+  readonly optTouchAirRange: string;
+  readonly optTouchAirReset: string;
   readonly rotatePrompt: string;
   readonly dropOverlayTitle: string;
   readonly dropOverlaySub: string;
@@ -375,6 +383,14 @@ export const ZH_CN_DICT: I18nDictionary = {
   closeDrawerAria: '关闭面板',
   exitTheater: '退出影院',
   touchPause: '暂停',
+  touchInterrupted: '系统手势打断了多指触控，请在手机设置里关闭三指截屏等多指手势，或把本应用加入游戏模式',
+  inpTouchTestTitle: '触点自检',
+  inpTouchTestPrompt: '在这里同时放下多根手指',
+  inpTouchTestStats: '当前 {current} · 本次最多 {peak} · 被系统打断 {interruptions} 次',
+  optTouchAirTitle: '触摸 AIR（占 16:9 画框高度）',
+  optTouchAirStart: 'AIR 起始高度',
+  optTouchAirRange: 'AIR 判定范围',
+  optTouchAirReset: '恢复默认',
   rotatePrompt: '请横屏',
   dropOverlayTitle: '拖入 ZIP 曲包、CHUNITHM 谱面或音频文件',
   dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
@@ -730,6 +746,14 @@ export const EN_DICT: I18nDictionary = {
   closeDrawerAria: 'Close drawer',
   exitTheater: 'Exit Theater',
   touchPause: 'Pause',
+  touchInterrupted: 'A system gesture interrupted multi-touch. Turn off gestures such as three-finger screenshots in your phone settings, or add this app to Game Mode.',
+  inpTouchTestTitle: 'Multi-touch test',
+  inpTouchTestPrompt: 'Place several fingers here at once',
+  inpTouchTestStats: 'Active {current} · Peak {peak} · System interruptions {interruptions}',
+  optTouchAirTitle: 'Touch AIR (% of 16:9 frame height)',
+  optTouchAirStart: 'AIR start height',
+  optTouchAirRange: 'AIR detection range',
+  optTouchAirReset: 'Restore defaults',
   rotatePrompt: 'Please rotate to landscape',
   dropOverlayTitle: 'Drop a ZIP Song Pack, CHUNITHM Chart, or Audio',
   dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',

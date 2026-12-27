@@ -42,6 +42,7 @@ import {
   InputHub,
   KeyboardAdapter,
   type KeyboardBindingConfig,
+  type TouchContactStats,
 } from './input/index.js';
 import {
   type ArcadeHudFrameState,
@@ -59,6 +60,10 @@ import {
   type RenderQuality,
   type RendererBackendType,
   type RendererTelemetry,
+  type TouchAirOptions,
+  type TouchUnprojection,
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  normalizeTouchAirOptions,
   unprojectCameraRay,
   computeOpticalViewport,
   createFieldRendererSync,
@@ -138,6 +143,9 @@ export interface MuniPlayerOptions {
   keyboardBindings?: Partial<KeyboardBindingConfig>;
   enableCanvasPointer?: boolean;
   canvasTouchSurface?: HTMLElement;
+  /** Optional surface for touch diagnostics, with no gameplay output. */
+  canvasTouchTestSurface?: HTMLElement;
+  touchAirOptions?: Partial<TouchAirOptions>;
   /** Optional 2D overlay canvas locked to the 16:9 optical viewport for `ArcadeHudRenderer`. */
   hudCanvas?: HTMLCanvasElement;
   /** Optional pre-created 2D HUD renderer instance (useful for custom overlays or testing). */
@@ -180,6 +188,7 @@ export interface MuniPlayerEventMap {
   judge: JudgeHistoryEntry;
   snapshot: SimulationSnapshot;
   optionschange: PlayOptions;
+  touchcontactschange: TouchContactStats;
   modechange: { mode: SimulationMode };
   contextlost: undefined;
   contextrestored: { backend: 'webgl2' | 'canvas2d' };
@@ -192,6 +201,8 @@ type EventHandler<T> = (payload: T) => void;
 const END_SEQUENCE_MS = 3300;
 const MAX_RECENT_JUDGES = 24;
 const RECENT_JUDGE_TTL_FRAMES = 32;
+const EMPTY_TOUCH_CONTACT_STATS: TouchContactStats = Object.freeze({ current: 0, peak: 0, interruptions: 0 });
+
 const RESULT_VOICE_DELAY_SEC = 0.05;
 
 const DIFFICULTY_NAMES: Readonly<Record<number, string>> = Object.freeze({
@@ -308,6 +319,9 @@ export class MuniPlayer {
   private readonly audio: AudioEngine;
   private readonly inputHub: InputHub;
   private readonly pointerAdapter: CanvasPointerAdapter | null;
+  private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
+  private touchViewport = computeOpticalViewport(1, 1);
+  private readonly touchHit: TouchUnprojection = { rawLane: 0, lane: -1, row: 0, airZone: 0 };
   private readonly keyboardAdapter: KeyboardAdapter | null;
 
   private readonly snapCanvasToDevicePixels: boolean;
@@ -525,6 +539,7 @@ export class MuniPlayer {
       },
     });
 
+    this.setTouchAirOptions(options?.touchAirOptions ?? {});
     this.inputHub = new InputHub({
       perfTimeToFrame: (ts) => this.audio.perfTimeToFrame(ts),
     });
@@ -533,13 +548,13 @@ export class MuniPlayer {
       this.pointerAdapter = new CanvasPointerAdapter(this.canvas, this.inputHub, {
         unprojectPointer: (nx, ny) => this.renderer.unprojectPointer(nx, ny),
         touchSurface: options?.canvasTouchSurface,
+        touchTestSurface: options?.canvasTouchTestSurface,
+        onTouchContactsChange: stats => this.emit('touchcontactschange', stats),
         unprojectTouch: (nx, ny) => {
-          const bw = this.canvas.width, bh = this.canvas.height;
-          const vp = this.renderer.getViewportPixels?.() ??
-            computeOpticalViewport(bw, bh, this.rendererOptions.aspectMode);
-          const x = (nx * bw - vp.x) / vp.width;
-          const y = Math.max(0, Math.min(1, (ny * bh - vp.y) / vp.height));
-          return unprojectCameraRay(x, y, vp.aspect, true);
+          const vp = this.touchViewport;
+          const x = (nx * this.canvas.width - vp.x) / vp.width;
+          const y = Math.max(0, Math.min(1, (ny * this.canvas.height - vp.y) / vp.height));
+          return unprojectCameraRay(x, y, vp.aspect, true, this.touchHit, this.touchAirOptions);
         },
       });
       this.pointerAdapter.attach();
@@ -1235,6 +1250,19 @@ export class MuniPlayer {
     return this.sim ? this.sim.getChart() : this.baseChart;
   }
 
+  setTouchAirOptions(options: Partial<TouchAirOptions>): void {
+    this.touchAirOptions = normalizeTouchAirOptions({ ...this.touchAirOptions, ...options });
+  }
+
+  getTouchAirOptions(): TouchAirOptions {
+    return this.touchAirOptions;
+  }
+
+  /** Live touch totals for the lifetime of this player. */
+  getTouchContactStats(): TouchContactStats {
+    return this.pointerAdapter?.getTouchContactStats() ?? EMPTY_TOUCH_CONTACT_STATS;
+  }
+
   getInputHub(): InputHub {
     return this.inputHub;
   }
@@ -1353,6 +1381,7 @@ export class MuniPlayer {
       const scale = Math.min(this.rendererOptions.maxDpr ?? 2, Math.max(1, ratio));
       const units = Math.max(1, Math.min(maxUnits, Math.floor(Math.min(w / 16, h / 9) * scale + 0.0001)));
       this.renderer.resize(units * 16, units * 9, 1);
+      this.updateTouchViewport();
       if (this.hudCanvas) {
         this.hudCanvas.style.left = '0';
         this.hudCanvas.style.top = '0';
@@ -1374,11 +1403,11 @@ export class MuniPlayer {
       this.canvas.style.height = `${h}px`;
     }
     this.renderer.resize(w, h, ratio);
+    const actual = this.updateTouchViewport();
 
     if (this.hudCanvas) {
       this.hudDirty = true;
       const scale = Math.max(1, Math.min(this.rendererOptions.maxDpr ?? 2, ratio));
-      const actual = this.renderer.getViewportPixels?.();
       const bw = Math.max(1, actual ? this.canvas.width : Math.round(w * scale));
       const bh = Math.max(1, actual ? this.canvas.height : Math.round(h * scale));
       const vp = actual ?? computeOpticalViewport(bw, bh, this.rendererOptions.aspectMode ?? 'locked-16-9');
@@ -1402,6 +1431,14 @@ export class MuniPlayer {
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  private updateTouchViewport(): Readonly<ReturnType<typeof computeOpticalViewport>> | undefined {
+    const actual = this.renderer.getViewportPixels?.();
+    this.touchViewport = actual ?? computeOpticalViewport(
+      this.canvas.width, this.canvas.height, this.rendererOptions.aspectMode,
+    );
+    return actual;
   }
 
   private releaseInput(): void {

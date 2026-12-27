@@ -24,6 +24,7 @@ import {
   type PlayerTelemetry,
   SYSTEM_VOICE_GAIN,
   defineMuniPlayer,
+  getTouchAirBeamY,
 } from '@muniplay/player';
 import {
   DEFAULT_STAGE_ID,
@@ -269,14 +270,14 @@ function bootstrapStudio(): void {
     }
     toastEl.dataset.visible = 'false';
   };
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, duration = 1800) => {
     toastEl.textContent = msg;
     toastEl.dataset.visible = 'true';
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toastEl.dataset.visible = 'false';
       toastTimer = null;
-    }, 1800);
+    }, duration);
   };
 
   // --- Mount `<muni-player>` inside Central Stage ---
@@ -295,6 +296,7 @@ function bootstrapStudio(): void {
   const playerEl = document.createElement('muni-player') as MuniPlayerElement;
   if (window.matchMedia?.('(pointer: coarse)').matches) playerEl.setAttribute('fixed-frame', '');
   playerEl.canvasTouchSurface = stageViewport;
+  playerEl.setTouchAirOptions(initialState.touchAirOptions);
   playerEl.setAttribute('mode', initialState.mode);
   playerEl.setQuality(initialState.quality);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
@@ -327,7 +329,28 @@ function bootstrapStudio(): void {
         </div>
       </div>
     </div>`;
-  stageFrame.append(playerEl, openingOverlay);
+  const airPreview = document.createElement('div');
+  airPreview.className = 'stage-air-preview';
+  airPreview.dataset.testid = 'stage-air-preview';
+  airPreview.setAttribute('aria-hidden', 'true');
+  const airBands = Array.from({ length: 6 }, () => document.createElement('div'));
+  airPreview.append(...airBands);
+  let airPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  const previewTouchAir = (mode: 'show' | 'hide' | 'flash') => {
+    clearTimeout(airPreviewTimer);
+    if (mode !== 'hide') {
+      const options = store.getState().touchAirOptions;
+      for (let i = 0; i < airBands.length; i++) {
+        const top = i === 5 ? 0 : getTouchAirBeamY(options, i + 2);
+        const bottom = getTouchAirBeamY(options, i + 1);
+        airBands[i].style.top = `${top * 100}%`;
+        airBands[i].style.height = `${(bottom - top) * 100}%`;
+      }
+    }
+    airPreview.dataset.visible = String(mode !== 'hide');
+    if (mode === 'flash') airPreviewTimer = setTimeout(() => previewTouchAir('hide'), 900);
+  };
+  stageFrame.append(playerEl, openingOverlay, airPreview);
   stageViewport.appendChild(dropOverlay);
   stageViewport.appendChild(toastEl);
 
@@ -347,9 +370,6 @@ function bootstrapStudio(): void {
     store.setTheaterMode(false);
   });
   stageViewport.append(touchPause);
-  stageViewport.addEventListener('contextmenu', (ev) => {
-    if (compactTouch?.matches) ev.preventDefault();
-  });
 
   const rotatePrompt = document.createElement('p');
   rotatePrompt.className = 'stage-rotate-prompt';
@@ -595,6 +615,7 @@ function bootstrapStudio(): void {
 
   // --- Drawer Panels ---
   const optionsPanel = new OptionsPanel(store, {
+    onTouchAirPreview: previewTouchAir,
     onPreviewSe: (preset) => {
       void player
         .getAudioEngine()
@@ -789,6 +810,7 @@ function bootstrapStudio(): void {
   });
 
   const controllerPanel = new ControllerPanel(store);
+  playerEl.canvasTouchTestSurface = controllerPanel.touchTestSurface;
 
   drawerBody.appendChild(optionsPanel.element);
   drawerBody.appendChild(loaderPanel.element);
@@ -1043,6 +1065,7 @@ function bootstrapStudio(): void {
   // Wire optical touch deck & hardware controllers into MuniPlayer's InputHub
   bottomDock.attachInputHub(player.getInputHub());
   controllerPanel.attachInputHub(player.getInputHub());
+  player.on('touchcontactschange', stats => controllerPanel.updateTouchStats(stats));
 
   // Sync optical 16x2 deck width to match the 16:9 playfield width cleanly
   const syncOpticalDeckSize = () => {
@@ -1093,6 +1116,7 @@ function bootstrapStudio(): void {
       if (next.activeDrawerTab === 'analytics') analyticsPanel.update(player.getSnapshot());
     }
     if (next.quality !== prev.quality) playerEl.setQuality(next.quality);
+    if (next.touchAirOptions !== prev.touchAirOptions) playerEl.setTouchAirOptions(next.touchAirOptions);
 
     if (next.locale !== prev.locale) {
       applyShellLocale(next.locale);
@@ -1205,6 +1229,12 @@ function bootstrapStudio(): void {
   const activeAutoHits: Array<{ lane: number; width: number; isAir: boolean; expirePerfMs: number }> =
     [];
   let batchStepping = false;
+  let touchHintShown = false;
+  const showTouchInterruptionHint = () => {
+    if (touchHintShown || player.getTouchContactStats().interruptions === 0) return;
+    touchHintShown = true;
+    showToast(t(store.getState().locale, 'touchInterrupted'), 6500);
+  };
 
   player.on('play', () => {
     if (portraitTouch?.matches) {
@@ -1246,6 +1276,7 @@ function bootstrapStudio(): void {
     if (portraitTouch.matches) player.pause();
   });
   player.on('pause', () => {
+    showTouchInterruptionHint();
     root.dataset.playing = 'false';
     bottomDock.setPlaying(false);
     if (compactTouch?.matches || portraitTouch?.matches) store.setTheaterMode(false);
@@ -1259,6 +1290,7 @@ function bootstrapStudio(): void {
     analyticsPanel.update(player.getSnapshot());
   });
   player.on('ended', ({ snapshot }) => {
+    showTouchInterruptionHint();
     root.dataset.playing = 'false';
     if (compactTouch?.matches) {
       queueMicrotask(() => {
@@ -1505,7 +1537,7 @@ function bootstrapStudio(): void {
   // All WebGL2 textures are uploaded BEFORE frame 0 telemetry baselines are recorded (resourceAllocDelta === 0).
   const readyPromise = (async () => {
     const renderer = player.getRenderer();
-    const pack = location.protocol === 'file:' ? null : await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL, {
+    const pack = location.protocol === 'file:' && !('muniplayAssets' in window) ? null : await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL, {
       preloadHudClips: store.getState().arcadeHudVisible,
       streamWebGL: renderer.backend === 'webgl2',
       loadStageScenes: renderer.supportsQuality?.('medium') !== false || renderer.supportsQuality?.('high') !== false,

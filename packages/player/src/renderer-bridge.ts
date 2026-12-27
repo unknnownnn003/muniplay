@@ -59,6 +59,66 @@ export function getRegisteredFieldRendererFactory(): FieldRendererFactory | null
   return registeredRendererFactory;
 }
 
+const cameraFy = CAMERA_MOTION_0.target[1] - CAMERA_MOTION_0.eye[1];
+const cameraFz = CAMERA_MOTION_0.target[2] - CAMERA_MOTION_0.eye[2];
+const cameraTanHalfFov = Math.tan(CAMERA_MOTION_0.fovYDeg * Math.PI / 360);
+
+function projectFieldY(height: number, worldZ: number = SPACE.Z_JUDGE): number {
+  const y = height - CAMERA_MOTION_0.eye[1];
+  const z = worldZ - CAMERA_MOTION_0.eye[2];
+  return 0.5 - (-cameraFz * y + cameraFy * z) /
+    (2 * cameraTanHalfFov * (cameraFy * y + cameraFz * z));
+}
+
+export interface TouchAirOptions {
+  /** Height above the judge line as a percentage of the optical frame height. */
+  readonly startPercent: number;
+  /** Distance from beam 1 to beam 6 as a percentage of the optical frame height. */
+  readonly rangePercent: number;
+}
+
+export const TOUCH_AIR_LIMITS = {
+  minStartPercent: 1,
+  maxStartPercent: 20,
+  minRangePercent: 3,
+  maxRangePercent: 65,
+} as const;
+
+const touchJudgeY = projectFieldY(0);
+const touchFarY = projectFieldY(0, SPACE.VISIBILITY_Z_MIN);
+const firstBeamY = projectFieldY(SPACE.AIR_HEIGHT_UNIT);
+const lastBeamY = projectFieldY(6 * SPACE.AIR_HEIGHT_UNIT);
+const touchBeamFractions = Array.from({ length: 6 }, (_, i) =>
+  (firstBeamY - projectFieldY((i + 1) * SPACE.AIR_HEIGHT_UNIT)) / (firstBeamY - lastBeamY));
+const touchJudgeDistance = (CAMERA_MOTION_0.eye[1] * -cameraFy +
+  (CAMERA_MOTION_0.eye[2] - SPACE.Z_JUDGE) * -cameraFz) / Math.hypot(cameraFy, cameraFz);
+
+export const DEFAULT_TOUCH_AIR_OPTIONS: TouchAirOptions = Object.freeze({
+  startPercent: (touchJudgeY - firstBeamY) * 100,
+  rangePercent: (firstBeamY - lastBeamY) * 100,
+});
+
+export function normalizeTouchAirOptions(options?: Partial<TouchAirOptions>): TouchAirOptions {
+  const { startPercent, rangePercent } = options ?? DEFAULT_TOUCH_AIR_OPTIONS;
+  return {
+    startPercent: startPercent !== undefined && Number.isFinite(startPercent)
+      ? Math.max(TOUCH_AIR_LIMITS.minStartPercent, Math.min(TOUCH_AIR_LIMITS.maxStartPercent, startPercent))
+      : DEFAULT_TOUCH_AIR_OPTIONS.startPercent,
+    rangePercent: rangePercent !== undefined && Number.isFinite(rangePercent)
+      ? Math.max(TOUCH_AIR_LIMITS.minRangePercent, Math.min(TOUCH_AIR_LIMITS.maxRangePercent, rangePercent))
+      : DEFAULT_TOUCH_AIR_OPTIONS.rangePercent,
+  };
+}
+
+/** Normalized optical Y of the lower boundary of beam 1 through 6. */
+export function getTouchAirBeamY(options: TouchAirOptions, beam: number): number {
+  return touchJudgeY - (options.startPercent + options.rangePercent * touchBeamFractions[beam - 1]) / 100;
+}
+
+export interface TouchUnprojection extends PointerUnprojection {
+  laneRadius?: number;
+}
+
 /**
  * Analytical inverse camera ray unprojection matching SDHD `CAMERA_MOTION_0`
  * (`eye = [0, 57, 44]`, `target = [0, 3, -146.5]`, `fovY = 27.5 deg`, `aspect = 16/9`).
@@ -70,7 +130,9 @@ export function unprojectCameraRay(
   normY: number,
   aspect = CAMERA_MOTION_0.aspect,
   touch = false,
-): PointerUnprojection {
+  out: TouchUnprojection = { rawLane: 0, lane: -1, row: 0, airZone: 0 },
+  touchAir = DEFAULT_TOUCH_AIR_OPTIONS,
+): TouchUnprojection {
   const [ex, ey, ez] = CAMERA_MOTION_0.eye;
   const [tx, ty, tz] = CAMERA_MOTION_0.target;
 
@@ -97,9 +159,9 @@ export function unprojectCameraRay(
   const uz = rx * fy - ry * fx;
 
   const ndcX = normX * 2 - 1;
-  const ndcY = 1 - normY * 2;
+  const ndcY = 1 - (touch ? Math.max(touchFarY, normY) : normY) * 2;
 
-  const tanHalfFov = Math.tan((CAMERA_MOTION_0.fovYDeg * Math.PI) / 360);
+  const tanHalfFov = cameraTanHalfFov;
   const camX = ndcX * aspect * tanHalfFov;
   const camY = ndcY * tanHalfFov;
 
@@ -108,14 +170,17 @@ export function unprojectCameraRay(
   const dz = fz + rz * camX + uz * camY;
 
   if (touch) {
-    const tJudge = (SPACE.Z_JUDGE - ez) / dz;
-    const height = ey + dy * tJudge;
-    const airZone = Math.max(0, Math.min(6, Math.floor(height / SPACE.AIR_HEIGHT_UNIT)));
-    // Use the judge plane above the line, where the ground ray can run out to the horizon.
-    const t = height >= 0 ? tJudge : -ey / dy;
+    const tFar = (SPACE.VISIBILITY_Z_MIN - ez) / dz;
+    const t = dy < 0 ? Math.min(-ey / dy, tFar) : tFar;
     const rawLane = (ex + dx * t - SPACE.FIELD_X_MIN) / SPACE.LANE_WIDTH;
-    const lane = rawLane >= 0 && rawLane < SPACE.LANE_COUNT ? Math.floor(rawLane) : -1;
-    return { rawLane, lane, row: height < 0 ? 1 : 0, airZone };
+    let airZone = 6;
+    while (airZone > 0 && normY > getTouchAirBeamY(touchAir, airZone)) airZone--;
+    out.rawLane = rawLane;
+    out.lane = rawLane >= 0 && rawLane < SPACE.LANE_COUNT ? Math.floor(rawLane) : -1;
+    out.row = normY > touchJudgeY ? 1 : 0;
+    out.airZone = airZone;
+    out.laneRadius = Math.min(0.95, 0.35 * t / touchJudgeDistance);
+    return out;
   }
 
   let worldX = 0;
@@ -151,7 +216,11 @@ export function unprojectCameraRay(
   const lane = rawLane >= 0 && rawLane < SPACE.LANE_COUNT ? Math.floor(rawLane) : -1;
   const row: 0 | 1 = worldZ < SPACE.Z_JUDGE ? 0 : 1;
 
-  return { rawLane, lane, row, airZone };
+  out.rawLane = rawLane;
+  out.lane = lane;
+  out.row = row;
+  out.airZone = airZone;
+  return out;
 }
 
 /**

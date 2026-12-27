@@ -14,7 +14,14 @@ import {
   type TrackSkipMode,
   resolveSpeedValue,
 } from '@muniplay/core';
-import { type FieldInfoMode, type PlayerQuality, SE_PRESETS, type SePresetId } from '@muniplay/player';
+import {
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  TOUCH_AIR_LIMITS,
+  type FieldInfoMode,
+  type PlayerQuality,
+  SE_PRESETS,
+  type SePresetId,
+} from '@muniplay/player';
 import {
   type ArcadeHudFrameTheme,
   type FieldWallId,
@@ -46,6 +53,7 @@ import {
 
 export interface OptionsPanelCallbacks {
   onPreviewSe: (preset: SePresetId) => void;
+  onTouchAirPreview?: (mode: 'show' | 'hide' | 'flash') => void;
 }
 
 type NoteSeKey = 'exTapSeVolume' | 'slideHoldSeVolume' | 'airSeVolume' | 'flickSeVolume' | 'skillSeVolume';
@@ -246,6 +254,10 @@ export class OptionsPanel {
   private readonly sePresetSelect: SelectControl<SePresetId>;
   private readonly previewSeBtn: HTMLButtonElement;
   private readonly resetAllBtn: HTMLButtonElement;
+  private readonly touchAirTitle: HTMLHeadingElement;
+  private readonly touchAirStart: SliderControl;
+  private readonly touchAirRange: SliderControl;
+  private readonly touchAirReset: HTMLButtonElement;
 
   // Catalog-driven profile / skill / appearance controls (populated by setCatalog).
   private catalog: StudioCatalog = EMPTY_CATALOG;
@@ -800,6 +812,54 @@ export class OptionsPanel {
     presetRow.appendChild(this.sePresetSelect.element);
     this.sePresetSelect.element.style.width = '100%';
 
+    const touchAir = createSection(t(this.locale, 'optTouchAirTitle'));
+    this.touchAirTitle = touchAir.titleEl;
+    let dragId: number | null = null;
+    const endDrag = (ev: PointerEvent) => {
+      if (ev.pointerId !== dragId) return;
+      dragId = null;
+      window.removeEventListener('pointerup', endDrag, true);
+      window.removeEventListener('pointercancel', endDrag, true);
+      this.callbacks.onTouchAirPreview?.('hide');
+    };
+    const setUpAirSlider = (key: 'startPercent' | 'rangePercent', label: 'optTouchAirStart' | 'optTouchAirRange',
+      testId: string, min: number, max: number): SliderControl => {
+      const slider = createSlider({
+        label: t(this.locale, label),
+        min, max, step: 0.1,
+        value: s.touchAirOptions[key],
+        defaultValue: DEFAULT_TOUCH_AIR_OPTIONS[key],
+        formatValue: v => `${v.toFixed(1)}%`,
+        onChange: v => {
+          this.store.setTouchAirOptions({ [key]: v });
+          this.callbacks.onTouchAirPreview?.(dragId === null ? 'flash' : 'show');
+        },
+        testId,
+      });
+      slider.element.querySelector('input')!.addEventListener('pointerdown', ev => {
+        if (ev.button !== 0 || dragId !== null) return;
+        dragId = ev.pointerId;
+        window.addEventListener('pointerup', endDrag, true);
+        window.addEventListener('pointercancel', endDrag, true);
+        this.callbacks.onTouchAirPreview?.('show');
+      });
+      return slider;
+    };
+    this.touchAirStart = setUpAirSlider('startPercent', 'optTouchAirStart', 'opt-touch-air-start',
+      TOUCH_AIR_LIMITS.minStartPercent, TOUCH_AIR_LIMITS.maxStartPercent);
+    this.touchAirRange = setUpAirSlider('rangePercent', 'optTouchAirRange', 'opt-touch-air-range',
+      TOUCH_AIR_LIMITS.minRangePercent, TOUCH_AIR_LIMITS.maxRangePercent);
+    this.touchAirReset = createButton({
+      label: t(this.locale, 'optTouchAirReset'),
+      variant: 'ghost',
+      testId: 'opt-touch-air-reset',
+      onClick: () => {
+        this.store.setTouchAirOptions(DEFAULT_TOUCH_AIR_OPTIONS);
+        this.callbacks.onTouchAirPreview?.('flash');
+      },
+    });
+    touchAir.section.append(this.touchAirStart.element, this.touchAirRange.element, this.touchAirReset);
+
     const resetRow = document.createElement('div');
     resetRow.style.display = 'flex';
     resetRow.style.justifyContent = 'flex-end';
@@ -818,7 +878,7 @@ export class OptionsPanel {
     for (const { slider } of this.noteSeSliders) audioSec.section.appendChild(slider.element);
     audioSec.section.appendChild(this.appendSeSelect.element);
     audioSec.section.appendChild(presetRow);
-    this.element.appendChild(audioSec.section);
+    this.element.append(touchAir.section, audioSec.section);
     this.element.appendChild(resetRow);
     this.renderProfileSection();
 
@@ -918,6 +978,10 @@ export class OptionsPanel {
     this.sePresetSelect.setCopy(t(loc, 'optSePresetLabel'));
     setButtonLabel(this.previewSeBtn, t(loc, 'optSeTestBtn'));
     setButtonLabel(this.resetAllBtn, t(loc, 'optResetAllBtn'));
+    this.touchAirTitle.textContent = t(loc, 'optTouchAirTitle');
+    this.touchAirStart.setLabel(t(loc, 'optTouchAirStart'), resetTitle);
+    this.touchAirRange.setLabel(t(loc, 'optTouchAirRange'), resetTitle);
+    setButtonLabel(this.touchAirReset, t(loc, 'optTouchAirReset'));
   }
 
   syncState(state: StudioState): void {
@@ -926,6 +990,8 @@ export class OptionsPanel {
       this.applyLocale();
     }
 
+    this.touchAirStart.setValue(state.touchAirOptions.startPercent);
+    this.touchAirRange.setValue(state.touchAirOptions.rangePercent);
     const o = state.playOptions;
     this.speedSlider.setValue(speedToTableIndex(o.speed));
     this.speedSonicBtn.dataset.active = String(o.speed === 'SONIC');

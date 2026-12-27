@@ -11,6 +11,9 @@ import {
 } from '@muniplay/core';
 import {
   DEFAULT_KEYBOARD_BINDINGS,
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  normalizeTouchAirOptions,
+  type TouchAirOptions,
   type FieldInfoMode,
   type KeyboardBindingConfig,
   type PitchMode,
@@ -69,6 +72,7 @@ export interface StudioState {
   readonly playbackRate: number; // 0.25 .. 2.00
   readonly pitchMode: PitchMode;
   readonly touchDeckVisible: boolean;
+  readonly touchAirOptions: TouchAirOptions;
   readonly keyboardBindings: KeyboardBindingConfig;
   readonly brokenithmUrl: string;
   readonly activeDrawerTab: DrawerTab | null;
@@ -107,6 +111,7 @@ interface PersistedPreferences {
   masterSeVolume?: number;
   sePreset?: SePresetId;
   touchDeckVisible?: boolean;
+  touchAirOptions?: Partial<TouchAirOptions>;
   keyboardBindings?: KeyboardBindingConfig;
   brokenithmUrl?: string;
   skillId?: string;
@@ -230,6 +235,7 @@ function savePersisted(state: StudioState): void {
       masterSeVolume: state.masterSeVolume,
       sePreset: state.sePreset,
       touchDeckVisible: state.touchDeckVisible,
+      touchAirOptions: state.touchAirOptions,
       keyboardBindings: state.keyboardBindings,
       brokenithmUrl: state.brokenithmUrl,
       skillId: state.skillId,
@@ -336,6 +342,7 @@ export class StudioStore {
       playbackRate: 1.0,
       pitchMode: 'varispeed',
       touchDeckVisible: saved.touchDeckVisible ?? true,
+      touchAirOptions: normalizeTouchAirOptions(saved.touchAirOptions),
       keyboardBindings,
       brokenithmUrl: saved.brokenithmUrl || 'ws://localhost:1606',
       activeDrawerTab: null,
@@ -436,6 +443,7 @@ export class StudioStore {
         bgmVolume: 0.85,
         masterSeVolume: 0.85,
         sePreset: 'A',
+        touchAirOptions: DEFAULT_TOUCH_AIR_OPTIONS,
         skillId: '000000',
         skillGrade: 1,
         characterId: '000000',
@@ -520,6 +528,11 @@ export class StudioStore {
 
   setPitchMode(pitchMode: PitchMode): void {
     this.commit({ ...this.state, pitchMode }, false);
+  }
+
+  setTouchAirOptions(options: Partial<TouchAirOptions>): void {
+    const touchAirOptions = normalizeTouchAirOptions({ ...this.state.touchAirOptions, ...options });
+    this.commit({ ...this.state, touchAirOptions }, true);
   }
 
   setTouchDeckVisible(touchDeckVisible: boolean): void {

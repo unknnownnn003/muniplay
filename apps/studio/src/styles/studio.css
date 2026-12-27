@@ -579,6 +579,7 @@ select {
   align-items: center;
   justify-content: center;
   container-type: size;
+  touch-action: none;
   background: #000;
   overflow: hidden;
 }
@@ -594,6 +595,54 @@ select {
   height: 100%;
   min-height: 0;
   background: transparent;
+}
+
+.stage-air-preview {
+  position: absolute;
+  width: min(100cqw, calc(100cqh * 16 / 9));
+  aspect-ratio: 16 / 9;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 25;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 240ms var(--ease-out);
+}
+
+.stage-air-preview[data-visible='true'] {
+  opacity: 1;
+  transition-duration: 0ms;
+}
+
+.stage-air-preview > div {
+  position: absolute;
+  inset-inline: 0;
+  border-top: 1px solid rgb(121 232 255 / 80%);
+  background: rgb(55 206 243 / 17%);
+}
+
+.stage-air-preview > div:first-child {
+  border-bottom: 1px solid rgb(121 232 255 / 80%);
+}
+
+.stage-air-preview > div:last-child {
+  border-top: 0;
+  background: rgb(55 206 243 / 9%);
+}
+
+.touch-test-surface {
+  display: grid;
+  min-height: 132px;
+  place-items: center;
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--deck-elevated);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 
 .stage-drop-overlay {
@@ -631,6 +680,7 @@ select {
   position: absolute;
   right: 12px;
   bottom: 9%; /* clear of the arcade HUD: above the credit line, beside the field */
+  max-width: min(480px, calc(100% - 24px));
   transform: translateY(8px);
   z-index: 35;
   padding: 6px 12px;
@@ -2075,7 +2125,6 @@ select {
     --frame-height: calc(var(--frame-width) * 9 / 16);
     --frame-left: clamp(var(--safe-left), calc((100cqw - var(--frame-width)) / 2),
       calc(100cqw - var(--safe-right) - var(--frame-width)));
-    touch-action: none;
   }
 
   .studio-shell[data-theater='true'] .stage-viewport {
@@ -2090,6 +2139,12 @@ select {
     left: var(--frame-left);
     top: clamp(var(--frame-safe-top), calc((100cqh - var(--frame-height)) / 2),
       calc(100cqh - var(--frame-safe-bottom) - var(--frame-height)));
+  }
+
+  .stage-air-preview {
+    inset: 0;
+    width: 100%;
+    transform: none;
   }
 
   .stage-result-actions button {

@@ -25,14 +25,17 @@ import {
   isPlayerQuality,
   type PlayerTelemetry,
 } from './player.js';
-import type {
-  ArcadeHudPlayerProfile,
-  ArcadeHudSongInfo,
-  FieldInfoMode,
-  FieldRendererFactory,
-  FieldWallId,
-  GameAssetPack,
-  IFieldRenderer,
+import {
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  normalizeTouchAirOptions,
+  type TouchAirOptions,
+  type ArcadeHudPlayerProfile,
+  type ArcadeHudSongInfo,
+  type FieldInfoMode,
+  type FieldRendererFactory,
+  type FieldWallId,
+  type GameAssetPack,
+  type IFieldRenderer,
 } from './renderer-bridge.js';
 
 export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
@@ -152,6 +155,8 @@ const SHADOW_STYLES = `
   width: 100%;
   height: 100%;
   touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 
 .mp-hud-canvas {
@@ -309,6 +314,9 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   /** Optional touch surface surrounding the canvas. Set before connecting the element. */
   canvasTouchSurface?: HTMLElement;
+  /** Optional diagnostics surface. Set before connecting the element. */
+  canvasTouchTestSurface?: HTMLElement;
+  private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
 
   constructor() {
     super();
@@ -691,6 +699,15 @@ export class MuniPlayerElement extends BaseHTMLElement {
     return this.playerInstance ? this.playerInstance.getAssetPack() : this.pendingAssetPack;
   }
 
+  setTouchAirOptions(options: Partial<TouchAirOptions>): void {
+    this.touchAirOptions = normalizeTouchAirOptions({ ...this.getTouchAirOptions(), ...options });
+    this.playerInstance?.setTouchAirOptions(this.touchAirOptions);
+  }
+
+  getTouchAirOptions(): TouchAirOptions {
+    return this.playerInstance?.getTouchAirOptions() ?? this.touchAirOptions;
+  }
+
   setArcadeHudVisible(visible: boolean): void {
     this.pendingArcadeHudVisible = Boolean(visible);
     this.playerInstance?.setArcadeHudVisible(this.pendingArcadeHudVisible);
@@ -811,6 +828,8 @@ export class MuniPlayerElement extends BaseHTMLElement {
       snapCanvasToDevicePixels: true,
       fixedFrame: this.hasAttribute('fixed-frame'),
       canvasTouchSurface: this.canvasTouchSurface,
+      canvasTouchTestSurface: this.canvasTouchTestSurface,
+      touchAirOptions: this.touchAirOptions,
       assetPack: this.pendingAssetPack,
       arcadeHudVisible: this.pendingArcadeHudVisible,
       hudSongInfo: this.pendingHudSongInfo,
@@ -878,6 +897,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     forward('judge');
     forward('snapshot');
     forward('optionschange');
+    forward('touchcontactschange');
     forward('modechange');
     forward('contextlost');
     forward('contextrestored');
