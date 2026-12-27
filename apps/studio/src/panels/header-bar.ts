@@ -1,11 +1,10 @@
 import type { SimulationMode, SimulationSnapshot } from '@muniplay/core';
 import type { OfficialChartMeta } from '@muniplay/renderer';
 import { type StudioLocale, t } from '../i18n/index.js';
-import {
-  DEFAULT_GAME_ASSETS_BASE_URL,
-  formatOfficialLevel,
-  resolveGameAssetUrl,
-} from '../official-charts.js';
+import { formatChartLevel } from '../official-charts.js';
+import type { SongPackControls } from '../song-pack/controls.js';
+import { LibraryJackets, searchLibrary } from '../song-pack/gallery.js';
+import { isPackSong, libraryChartId } from '../song-pack/indexer.js';
 import type { ActiveChartMetadata, DrawerTab, StudioState } from '../store.js';
 import {
   type SegmentedControl,
@@ -47,6 +46,9 @@ export class HeaderBar {
   private readonly officialPopoverHeadEl: HTMLDivElement;
   private readonly officialPopoverListEl: HTMLDivElement;
   private readonly officialPopoverFooterBtn: HTMLButtonElement;
+  private readonly officialSearchEl: HTMLInputElement;
+  private readonly packView: ReturnType<SongPackControls['createView']>;
+  private readonly jackets: LibraryJackets;
   private readonly drawerButtons = new Map<DrawerTab, HTMLButtonElement>();
   private readonly localeBtn: HTMLButtonElement;
   private readonly theaterBtn: HTMLButtonElement;
@@ -66,6 +68,7 @@ export class HeaderBar {
   constructor(
     initialState: StudioState,
     private readonly callbacks: HeaderBarCallbacks,
+    songPacks: SongPackControls,
   ) {
     this.locale = initialState.locale;
     this.activeChart = initialState.activeChart;
@@ -189,6 +192,18 @@ export class HeaderBar {
     this.officialPopoverHeadEl = document.createElement('div');
     this.officialPopoverHeadEl.className = 'official-quick-head';
 
+    this.packView = songPacks.createView(this.locale);
+    this.jackets = new LibraryJackets(songPacks.library);
+    const libraryControls = document.createElement('div');
+    libraryControls.className = 'official-quick-foot';
+    this.officialSearchEl = document.createElement('input');
+    this.officialSearchEl.type = 'search';
+    this.officialSearchEl.className = 'select-field';
+    this.officialSearchEl.style.width = '100%';
+    this.officialSearchEl.style.minHeight = '40px';
+    this.officialSearchEl.addEventListener('input', () => this.renderOfficialPopover());
+    libraryControls.append(this.packView.element, this.officialSearchEl);
+
     this.officialPopoverListEl = document.createElement('div');
     this.officialPopoverListEl.className = 'official-quick-list';
 
@@ -206,6 +221,7 @@ export class HeaderBar {
     popFoot.appendChild(this.officialPopoverFooterBtn);
 
     this.officialPopoverEl.appendChild(this.officialPopoverHeadEl);
+    this.officialPopoverEl.appendChild(libraryControls);
     this.officialPopoverEl.appendChild(this.officialPopoverListEl);
     this.officialPopoverEl.appendChild(popFoot);
 
@@ -369,6 +385,7 @@ export class HeaderBar {
       setButtonLabel(btn, t(loc, tabKeyMap[id]));
     }
 
+    this.packView.setLocale(loc);
     setButtonLabel(this.officialQuickBtn, t(loc, 'officialQuickBtn'), t(loc, 'officialQuickTitle'));
     setButtonLabel(this.officialPopoverFooterBtn, t(loc, 'officialQuickOpenDrawer'));
     setButtonLabel(
@@ -383,27 +400,29 @@ export class HeaderBar {
   private renderOfficialPopover(): void {
     const loc = this.locale;
     this.officialPopoverHeadEl.textContent = t(loc, 'officialQuickHeader');
-    this.officialPopoverListEl.innerHTML = '';
+    this.officialSearchEl.placeholder = t(loc, 'loadSearchPlaceholder');
+    this.officialSearchEl.setAttribute('aria-label', this.officialSearchEl.placeholder);
+    this.jackets.clear();
+    this.officialPopoverListEl.replaceChildren();
 
-    if (this.officialCatalog.length === 0) {
+    const query = this.officialSearchEl.value;
+    const songs = searchLibrary(this.officialCatalog, query).slice(0, 36);
+    if (songs.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'ctrl-desc';
       empty.style.padding = '10px 8px';
-      empty.textContent = t(loc, 'officialQuickEmpty');
+      empty.textContent = t(loc, this.officialCatalog.length > 0 ? 'loadNoResults' : 'packsEmpty');
       this.officialPopoverListEl.appendChild(empty);
       return;
     }
 
-    for (const song of this.officialCatalog) {
+    for (const song of songs) {
+      const fromPack = isPackSong(song);
       const row = document.createElement('div');
       row.className = 'official-quick-row';
       row.dataset.musicId = song.musicId;
 
-      const thumb = document.createElement('img');
-      thumb.className = 'official-quick-thumb';
-      thumb.alt = song.title;
-      thumb.loading = 'lazy';
-      thumb.src = resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, song.jacket);
+      const thumb = this.jackets.create(song, 'official-quick-thumb');
 
       const meta = document.createElement('div');
       meta.className = 'official-quick-meta';
@@ -414,7 +433,8 @@ export class HeaderBar {
 
       const sub = document.createElement('div');
       sub.className = 'official-quick-sub mono';
-      sub.textContent = `${song.artist} · ${song.stageName || song.stageId}`;
+      const source = fromPack ? t(loc, 'packsSource', { name: song.packName }) : song.stageName || song.stageId;
+      sub.textContent = [song.artist, source].filter(Boolean).join(' · ');
 
       const pills = document.createElement('div');
       pills.className = 'official-diff-pills';
@@ -425,8 +445,14 @@ export class HeaderBar {
         pill.dataset.diff = String(diff.id);
         pill.dataset.musicId = song.musicId;
         pill.dataset.diffId = String(diff.id);
-        pill.textContent = `${getDifficultyCode(diff.id)} ${formatOfficialLevel(diff.level, diff.levelDecimal)}`;
-        pill.title = `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes`;
+        pill.dataset.chartId = libraryChartId(song, idx);
+        if (fromPack) {
+          pill.style.minHeight = '40px';
+          pill.style.minWidth = '40px';
+        }
+        pill.textContent = `${getDifficultyCode(diff.id)} ${formatChartLevel(song, diff)}`;
+        pill.title = fromPack ? `${diff.type} · ${diff.file}`
+          : `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes`;
         pill.addEventListener('click', () => {
           this.setPopoverOpen(false);
           this.callbacks.onSelectOfficialChart(song, idx);
@@ -450,10 +476,7 @@ export class HeaderBar {
     const pills = this.officialPopoverListEl.querySelectorAll<HTMLButtonElement>('.diff-pill-btn');
     for (let i = 0; i < pills.length; i++) {
       const p = pills[i];
-      const active =
-        Boolean(this.activeChart.isOfficial) &&
-        this.activeChart.musicId === p.dataset.musicId &&
-        String(this.activeChart.officialDiffId) === p.dataset.diffId;
+      const active = this.activeChart.musicId === p.dataset.musicId && this.activeChart.id === p.dataset.chartId;
       p.dataset.active = String(active);
     }
   }
@@ -504,7 +527,7 @@ export class HeaderBar {
     const paceCode = snap.trackSkipped
       ? 'SKIPPED'
       : snap.judgedCount > 0 && snap.counts.mis === 0
-        ? snap.counts.atk === 0 && snap.counts.jus === 0 && snap.counts.jcr === 0
+        ? snap.counts.atk === 0 && snap.counts.jus === 0
           ? 'AJC'
           : snap.counts.atk === 0
             ? 'AJ'

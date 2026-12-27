@@ -1,4 +1,4 @@
-import { MS_PER_FRAME, SPACE } from './constants.js';
+import { MS_PER_FRAME, SPACE, type JudgeTimingPreset } from './constants.js';
 import type {
   AirSlideNode,
   ChartData,
@@ -164,16 +164,17 @@ export function getDcmMultiplier(
   const dcms = chart.dcmIntervals;
   if (dcms.length === 0) return 1.0;
 
-  const evalMs = (curFrame + deltaFrame) * MS_PER_FRAME + 1.0;
-  let mult = 1.0;
+  // b41518..b41537 and 11f9975 use separately rounded add/mul/add.
+  const f = Math.fround;
+  const evalMs = f(f(f(f(curFrame) + f(deltaFrame)) * f(MS_PER_FRAME)) + 1);
   for (let i = 0; i < dcms.length; i++) {
     const d = dcms[i];
     if (d.rate === 0) continue;
     if (evalMs >= d.startMs && evalMs < d.endMs) {
-      mult *= d.rate;
+      return Math.fround(d.rate); // 11f99aa returns the first non-zero match.
     }
   }
-  return mult;
+  return 1;
 }
 
 /**
@@ -186,7 +187,9 @@ export function calcPosZ(
   dcmMultiplier = 1.0,
   zJudge: number = SPACE.Z_JUDGE,
 ): number {
-  return zJudge - deltaFrame * speedValue * SPACE.SCROLL_BASE_FACTOR * dcmMultiplier;
+  const f = Math.fround;
+  const scaled = f(f(f(deltaFrame) * SPACE.SCROLL_BASE_FACTOR) * f(speedValue));
+  return f(f(zJudge) - f(scaled * f(dcmMultiplier)));
 }
 
 /** Center X coordinate in 3D space for a note spanning [lane, lane + width]. */
@@ -199,14 +202,14 @@ export function calcPosXEdge(lane: number): number {
   return SPACE.FIELD_X_MIN + lane * SPACE.LANE_WIDTH;
 }
 
-/** Y coordinate in 3D space for an air height unit. */
+/** World Y for a chart height (1 is the ground plane). */
 export function calcPosY(height: number): number {
-  return height * SPACE.AIR_HEIGHT_UNIT;
+  return Math.fround((Math.fround(height) - 1) * SPACE.AIR_HEIGHT_UNIT);
 }
 
 /** Y coordinate in 3D space for an AirAction / AirCrush bar (+0.15 offset). */
 export function calcPosYBar(height: number): number {
-  return height * SPACE.AIR_HEIGHT_UNIT + SPACE.AIR_BAR_Y_OFFSET;
+  return Math.fround(calcPosY(height) + Math.fround(SPACE.AIR_BAR_Y_OFFSET));
 }
 
 export interface SlideSample {
@@ -328,4 +331,63 @@ export function sampleAirSlideState(
   const out: AirSlideSample = { lane: 0, width: 1, height: 1 };
   sampleAirSlideStateInto(nodes, targetMs, out);
   return out;
+}
+
+/** Interpolate the instant at which an expanded edge crosses the lane centre.
+ * b3e8b4..b3e9b1 and b3ea10..b3eaee interpolate time and AREA separately. */
+function crossing(x: number, a: number, b: number, start: number, end: number,
+  areaA: number, areaB: number): number {
+  const f = Math.fround;
+  const da = Math.abs(f(x - a));
+  const db = Math.abs(f(x - b));
+  const inv = f(1 / f(da + db));
+  const wa = f(db * inv);
+  const wb = f(da * inv);
+  const frame = f(f(start * wa) + f(end * wb));
+  return f(frame + f(f(areaA * wa) + f(areaB * wb)));
+}
+
+/** Precompute the inclusive state-5 contact interval for each segment and lane.
+ * Each triple stores the lane bit and its first and last eligible frames. */
+export function buildSlideContactAreas(
+  nodes: readonly SlideNode[], preset: JudgeTimingPreset, offset: number, trigger = false,
+): Float32Array {
+  const f = Math.fround;
+  const result: number[] = [];
+  for (let i = 1; i < nodes.length; i++) {
+    const a = nodes[i - 1];
+    const b = nodes[i];
+    const wa = preset.SLIDE[Math.max(1, Math.min(16, Math.round(a.width)))];
+    const wb = preset.SLIDE[Math.max(1, Math.min(16, Math.round(b.width)))];
+    const pa = f((f(wa.WIDTH) - a.width) * 0.5);
+    const pb = f((f(wb.WIDTH) - b.width) * 0.5);
+    const start = f(f(a.msec) * f(0.06));
+    const end = f(f(b.msec) * f(0.06));
+    const af = f((trigger ? wa.TRIG_FAST : wa.AREA_FAST) + offset);
+    const bf = f((trigger ? wb.TRIG_FAST : wb.AREA_FAST) + offset);
+    const al = f((trigger ? wa.TRIG_LATE : wa.AREA_LATE) + offset);
+    const bl = f((trigger ? wb.TRIG_LATE : wb.AREA_LATE) + offset);
+    const rightA = a.lane + a.width;
+    const rightB = b.lane + b.width;
+    for (let lane = 0; lane < 16; lane++) {
+      if (lane < Math.min(a.lane, b.lane) || lane >= Math.max(rightA, rightB)) continue;
+      const x = lane + 0.5;
+      let enter = f(start + af);
+      let exit = f(end + bl);
+      if (lane < a.lane) enter = crossing(x, f(a.lane - pa), f(b.lane - pb), start, end, af, bf);
+      else if (lane >= rightA) enter = crossing(x, f(rightA + pa), f(rightB + pb), start, end, af, bf);
+      if (lane < b.lane) exit = crossing(x, f(a.lane - pa), f(b.lane - pb), start, end, al, bl);
+      else if (lane >= rightB) exit = crossing(x, f(rightA + pa), f(rightB + pb), start, end, al, bl);
+      result.push(1 << lane, enter, exit);
+    }
+  }
+  return Float32Array.from(result);
+}
+
+export function touchesSlideArea(areas: Float32Array, playFrame: number, mask: number): boolean {
+  if (!mask) return false;
+  for (let i = 0; i < areas.length; i += 3) {
+    if ((mask & areas[i]) && playFrame >= areas[i + 1] && playFrame <= areas[i + 2]) return true;
+  }
+  return false;
 }

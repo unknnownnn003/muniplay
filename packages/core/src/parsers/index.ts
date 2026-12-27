@@ -64,13 +64,23 @@ export function detectChartFormat(text: string, filename?: string): DetectedChar
 }
 
 /**
+ * Official files are named `<musicId>_<slot>.c2s` and their own DIFFICULT header is always 00.
+ * A header that names a difficulty wins.
+ */
+function difficultyFromFilename(filename: string | undefined, text: string): number | undefined {
+  if (/^DIFFICULT\t0*[1-9]/m.test(text)) return undefined;
+  const slot = /(?:^|[\\/])\d{4}_0([0-5])\.c2s$/i.exec(filename?.split(/[?#]/, 1)[0] ?? '');
+  return slot ? Number(slot[1]) : undefined;
+}
+
+/**
  * Auto-detects format and parses `.c2s`, `.sus`, or `.ugc` into canonical `ChartData`.
  */
 export function detectAndParseChart(text: string, options?: ParseChartOptions): ChartData {
   const fmt = options?.format ?? detectChartFormat(text, options?.filename);
   switch (fmt) {
     case 'c2s':
-      return parseC2s(text, options);
+      return parseC2s(text, { ...options, difficulty: options?.difficulty ?? difficultyFromFilename(options?.filename, text) });
     case 'sus':
       return parseSus(text, options);
     case 'ugc':

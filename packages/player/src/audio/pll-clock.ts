@@ -26,7 +26,7 @@ export type ExternalMediaClockProvider = () => ExternalMediaClockSample | null;
 export interface PllAudioClockOptions {
   /** Custom monotonic clock in ms (defaults to `performance.now()`). */
   now?: () => number;
-  /** Maximum fractional skew clamp (default `0.005` = +-0.5%). */
+  /** Maximum fractional skew after acquisition (default `0.005` = +-0.5%). */
   maxSkew?: number;
   /** Hard-snap threshold in milliseconds for seek/underrun recovery (default `80`). */
   hardSnapMs?: number;
@@ -48,6 +48,9 @@ export interface PllDiagnostics {
 
 const DEFAULT_MAX_SKEW = 0.005; // +-0.5%
 const DEFAULT_HARD_SNAP_MS = 80;
+/** Until the clock has met the sound once it may run this much off, or the output latency would take ten seconds to close. */
+const ACQUIRE_SKEW = 0.1;
+const ACQUIRED_MS = 2;
 const MIN_PLAYBACK_RATE = 0.25;
 const MAX_PLAYBACK_RATE = 2.0;
 
@@ -68,8 +71,8 @@ function clamp(v: number, min: number, max: number): number {
  * - Fuses `AudioContext.getOutputTimestamp()` (with fallback to
  *   `currentTime - baseLatency - outputLatency`) and `performance.now()`.
  * - Guarantees strictly monotonic output during normal playback (no backward jitter).
- * - Clamps clock skew to +-0.5% (`[0.995, 1.005]`).
- * - Hard-snaps when phase error >= 80 ms (seek or audio underrun).
+ * - Acquires within ±10% skew, then tracks within ±0.5% by default.
+ * - After acquisition, hard-snaps when phase error >= 80 ms (seek or audio underrun).
  * - Translates DOM event timestamps (`performance.now()`) to sub-frame media ms/frames.
  * - Falls back seamlessly to standalone wall-clock mode when playing without BGM
  *   or before `AudioContext` unlock.
@@ -89,6 +92,10 @@ export class PllAudioClock {
   private lastPerfMs = 0;
   private skew = 1.0;
   private integrator = 0;
+  private acquiring = false;
+  private acquireSamples = 0;
+  private acquireErrorMs = 0;
+  private previousSkew = 1;
   private lastPhaseErrorMs = 0;
   private hardSnapCount = 0;
 
@@ -109,6 +116,15 @@ export class PllAudioClock {
     this.lastPerfMs = this.nowFn();
   }
 
+  private resetLoop(): void {
+    this.acquiring = true;
+    this.acquireSamples = 0;
+    this.acquireErrorMs = 0;
+    this.skew = this.previousSkew = 1;
+    this.integrator = 0;
+    this.lastPhaseErrorMs = 0;
+  }
+
   /** Starts or restarts the clock at `mediaMs` in standalone wall-clock mode. */
   startWallClock(mediaMs = 0, nowPerfMs = this.nowFn()): void {
     this.audioCtx = null;
@@ -116,9 +132,7 @@ export class PllAudioClock {
     this.mode = 'wallclock';
     this.estMediaMs = mediaMs;
     this.lastPerfMs = nowPerfMs;
-    this.skew = 1.0;
-    this.integrator = 0;
-    this.lastPhaseErrorMs = 0;
+    this.resetLoop();
     this.running = true;
   }
 
@@ -140,16 +154,13 @@ export class PllAudioClock {
     this.externalProvider = null;
     this.mode = 'audiocontext';
     this.anchorMediaMs = mediaMs;
-    const sample = this.readAudioTimestamp(audioCtx, nowPerfMs);
     this.anchorContextTimeSec =
       audioStartTimeSec !== undefined && Number.isFinite(audioStartTimeSec)
         ? audioStartTimeSec
-        : sample.contextTime;
+        : this.outputTimeSec(audioCtx, nowPerfMs);
     this.estMediaMs = mediaMs;
     this.lastPerfMs = nowPerfMs;
-    this.skew = 1.0;
-    this.integrator = 0;
-    this.lastPhaseErrorMs = 0;
+    this.resetLoop();
     this.running = true;
   }
 
@@ -166,9 +177,7 @@ export class PllAudioClock {
     this.mode = 'media-element';
     this.estMediaMs = mediaMs;
     this.lastPerfMs = nowPerfMs;
-    this.skew = 1.0;
-    this.integrator = 0;
-    this.lastPhaseErrorMs = 0;
+    this.resetLoop();
     this.running = true;
   }
 
@@ -188,8 +197,7 @@ export class PllAudioClock {
     this.mode = 'audiocontext';
     this.anchorContextTimeSec = audioStartTimeSec;
     this.anchorMediaMs = anchorMediaMs;
-    this.integrator = 0;
-    this.skew = 1.0;
+    this.resetLoop();
   }
 
   /** Detaches external audio source and continues smoothly on wall-clock. */
@@ -198,9 +206,7 @@ export class PllAudioClock {
     this.audioCtx = null;
     this.externalProvider = null;
     this.mode = 'wallclock';
-    this.integrator = 0;
-    this.skew = 1.0;
-    this.lastPhaseErrorMs = 0;
+    this.resetLoop();
   }
 
   pause(nowPerfMs = this.nowFn()): number {
@@ -214,11 +220,9 @@ export class PllAudioClock {
   resume(nowPerfMs = this.nowFn()): void {
     if (this.running) return;
     this.lastPerfMs = nowPerfMs;
-    this.integrator = 0;
-    this.skew = 1.0;
+    this.resetLoop();
     if (this.mode === 'audiocontext' && this.audioCtx) {
-      const sample = this.readAudioTimestamp(this.audioCtx, nowPerfMs);
-      this.anchorContextTimeSec = sample.contextTime;
+      this.anchorContextTimeSec = this.outputTimeSec(this.audioCtx, nowPerfMs);
       this.anchorMediaMs = this.estMediaMs;
     }
     this.running = true;
@@ -228,9 +232,7 @@ export class PllAudioClock {
     this.running = false;
     this.estMediaMs = 0;
     this.anchorMediaMs = 0;
-    this.skew = 1.0;
-    this.integrator = 0;
-    this.lastPhaseErrorMs = 0;
+    this.resetLoop();
   }
 
   /**
@@ -244,15 +246,12 @@ export class PllAudioClock {
     this.estMediaMs = targetMediaMs;
     this.lastPerfMs = nowPerfMs;
     this.anchorMediaMs = targetMediaMs;
-    this.integrator = 0;
-    this.skew = 1.0;
-    this.lastPhaseErrorMs = 0;
+    this.resetLoop();
     if (this.mode === 'audiocontext' && this.audioCtx) {
       if (audioStartTimeSec !== undefined && Number.isFinite(audioStartTimeSec)) {
         this.anchorContextTimeSec = audioStartTimeSec;
       } else {
-        const sample = this.readAudioTimestamp(this.audioCtx, nowPerfMs);
-        this.anchorContextTimeSec = sample.contextTime;
+        this.anchorContextTimeSec = this.outputTimeSec(this.audioCtx, nowPerfMs);
       }
     }
   }
@@ -264,12 +263,10 @@ export class PllAudioClock {
     }
     this.playbackRate = clamped;
     if (this.mode === 'audiocontext' && this.audioCtx) {
-      const sample = this.readAudioTimestamp(this.audioCtx, nowPerfMs);
-      this.anchorContextTimeSec = sample.contextTime;
+      this.anchorContextTimeSec = this.outputTimeSec(this.audioCtx, nowPerfMs);
       this.anchorMediaMs = this.estMediaMs;
     }
-    this.integrator = 0;
-    this.skew = 1.0;
+    this.resetLoop();
   }
 
   getPlaybackRate(): number {
@@ -298,17 +295,27 @@ export class PllAudioClock {
       return this.estMediaMs;
     }
 
-    const rawDtMs = nowPerfMs - this.lastPerfMs;
-    const dtMs = rawDtMs > 0 ? rawDtMs : 0;
+    // An rAF timestamp can precede a play or rate change in the same frame.
+    const dtMs = nowPerfMs - this.lastPerfMs;
+    if (dtMs <= 0) return this.estMediaMs;
+    this.previousSkew = this.skew;
     this.lastPerfMs = nowPerfMs;
 
     // 1. Free-running prediction using current skew (guaranteed >= estMediaMs)
-    const predictedMs = this.estMediaMs + dtMs * this.playbackRate * this.skew;
+    // Events have already been timestamped on this slope. Change only the next interval.
+    const elapsed = dtMs * this.playbackRate;
+    const predictedMs = this.estMediaMs + elapsed * this.skew;
 
     // 2. Observe reference media time (if locked to AudioContext or MediaElement)
     const observedMs = this.sampleObservedMediaMs(nowPerfMs);
     if (observedMs === null) {
       this.estMediaMs = predictedMs;
+      // A paused or exhausted media element has no reference to chase.
+      if (this.acquiring) {
+        this.skew = 1;
+        this.acquireSamples = 0;
+        this.acquireErrorMs = 0;
+      }
       this.lastPhaseErrorMs = 0;
       return this.estMediaMs;
     }
@@ -316,31 +323,39 @@ export class PllAudioClock {
     const phaseErrorMs = observedMs - predictedMs;
     this.lastPhaseErrorMs = phaseErrorMs;
 
-    // 3. Hard-snap on seek/underrun (>= 80 ms divergence)
-    if (Math.abs(phaseErrorMs) >= this.hardSnapMs) {
+    if (this.acquiring) {
+      // Average observations at a common time, accounting for the skew already applied.
+      // Alternating timestamp jitter need not ever produce a single sample within 2 ms.
+      this.acquireErrorMs += elapsed * (1 - this.skew);
+      this.acquireErrorMs += (phaseErrorMs - this.acquireErrorMs) / ++this.acquireSamples;
+      if (Math.abs(phaseErrorMs) > ACQUIRED_MS && Math.abs(this.acquireErrorMs) > ACQUIRED_MS) {
+        const correction = this.acquireErrorMs / Math.max(100, elapsed);
+        this.skew = 1 + clamp(correction, -ACQUIRE_SKEW, ACQUIRE_SKEW);
+        this.estMediaMs = predictedMs;
+        return predictedMs;
+      }
+      this.acquiring = false;
+    } else if (Math.abs(phaseErrorMs) >= this.hardSnapMs) {
+      // A newly scheduled source may still be in the output queue. Only snap once locked.
       this.estMediaMs = observedMs;
       this.integrator = 0;
-      this.skew = 1.0;
+      this.skew = this.previousSkew = 1;
       this.hardSnapCount++;
       return this.estMediaMs;
     }
 
-    // 4. 2nd-order PI controller updating fractional skew offset within [-maxSkew, +maxSkew]
     const dtSec = clamp(dtMs * 0.001, 0.001, 0.1);
     const errorSec = phaseErrorMs * 0.001;
-
     this.integrator = clamp(
       this.integrator + this.ki * errorSec * dtSec,
       -this.maxSkew,
       this.maxSkew,
     );
     const skewOffset = clamp(this.kp * errorSec + this.integrator, -this.maxSkew, this.maxSkew);
-    this.skew = 1.0 + skewOffset;
+    this.skew = Math.max(0, 1.0 + skewOffset);
 
-    // Advance monotonically using the updated bounded skew
-    const nextMs = this.estMediaMs + dtMs * this.playbackRate * this.skew;
-    this.estMediaMs = nextMs >= this.estMediaMs ? nextMs : this.estMediaMs;
-    return this.estMediaMs;
+    this.estMediaMs = predictedMs;
+    return predictedMs;
   }
 
   /**
@@ -367,7 +382,8 @@ export class PllAudioClock {
       return this.estMediaMs;
     }
     const deltaPerfMs = eventTimeStamp - this.lastPerfMs;
-    return this.estMediaMs + deltaPerfMs * this.playbackRate * this.skew;
+    const skew = deltaPerfMs < 0 ? this.previousSkew : this.skew;
+    return this.estMediaMs + deltaPerfMs * this.playbackRate * skew;
   }
 
   /**
@@ -391,21 +407,14 @@ export class PllAudioClock {
 
   private sampleObservedMediaMs(nowPerfMs: number): number | null {
     if (this.mode === 'audiocontext' && this.audioCtx) {
-      const sample = this.readAudioTimestamp(this.audioCtx, nowPerfMs);
-      if (!Number.isFinite(sample.contextTime)) return null;
-      // Extrapolate sample forward/backward to nowPerfMs
-      const dtSinceSampleMs = nowPerfMs - sample.performanceTime;
-      const clampedExtMs = clamp(dtSinceSampleMs, -50, 50);
-      return (
-        this.anchorMediaMs +
-        (sample.contextTime - this.anchorContextTimeSec) * 1000 * this.playbackRate +
-        clampedExtMs * this.playbackRate
-      );
+      const output = this.outputTimeSec(this.audioCtx, nowPerfMs);
+      if (!Number.isFinite(output)) return null;
+      return this.anchorMediaMs + (output - this.anchorContextTimeSec) * 1000 * this.playbackRate;
     }
 
     if (this.mode === 'media-element' && this.externalProvider) {
       const sample = this.externalProvider();
-      if (!sample || !Number.isFinite(sample.mediaMs)) return null;
+      if (!sample || !Number.isFinite(sample.mediaMs) || !Number.isFinite(sample.performanceTimeMs)) return null;
       const dtSinceSampleMs = clamp(nowPerfMs - sample.performanceTimeMs, -50, 50);
       return sample.mediaMs + dtSinceSampleMs * this.playbackRate;
     }
@@ -413,7 +422,7 @@ export class PllAudioClock {
     return null;
   }
 
-  private readAudioTimestamp(ctx: AudioClockSource, nowPerfMs: number): AudioTimestampSample {
+  private outputTimeSec(ctx: AudioClockSource, nowPerfMs: number): number {
     if (typeof ctx.getOutputTimestamp === 'function') {
       try {
         const ts = ctx.getOutputTimestamp();
@@ -425,10 +434,7 @@ export class PllAudioClock {
           Number.isFinite(ts.performanceTime) &&
           ts.performanceTime > 0
         ) {
-          return {
-            contextTime: ts.contextTime,
-            performanceTime: ts.performanceTime,
-          };
+          return ts.contextTime + clamp(nowPerfMs - ts.performanceTime, -50, 50) * 0.001;
         }
       } catch {
         // Fallback below
@@ -437,9 +443,7 @@ export class PllAudioClock {
 
     const baseLat = typeof ctx.baseLatency === 'number' && Number.isFinite(ctx.baseLatency) ? ctx.baseLatency : 0;
     const outLat = typeof ctx.outputLatency === 'number' && Number.isFinite(ctx.outputLatency) ? ctx.outputLatency : 0;
-    return {
-      contextTime: Math.max(0, ctx.currentTime - baseLat - outLat),
-      performanceTime: nowPerfMs,
-    };
+    // Negative while a fresh context is filling the device queue.
+    return ctx.currentTime - baseLat - outLat;
   }
 }

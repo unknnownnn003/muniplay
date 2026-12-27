@@ -237,6 +237,9 @@ export interface NoteData {
   timelineId: number;
   endTimelineId: number;
 
+  /** Tutorial keep checkpoints inside a timeline-0 stop. No grade or combo. */
+  disabledKeepMsec?: number[];
+
   // Slide body nodes (includes head node at index 0)
   slideNodes?: SlideNode[];
 
@@ -379,9 +382,10 @@ export type SeEventKind =
   | 'AIR_CRUSH'
   | 'HOLD_END'
   | 'SLIDE_END'
-  | 'MINE_OK'
+  | 'TAP_MISS'
   | 'MINE_HIT'
   | 'COUNT_IN'
+  | 'SKILL_PENALTY'
   | 'ERROR_APPEND';
 
 export interface SeEvent {
@@ -392,10 +396,14 @@ export interface SeEvent {
   timingSide?: JudgeTimingSide;
   airDirection?: AirDirection;
   isBarDownbeat?: boolean;
+  /** A compound Hold/Slide action already supplies the body instead of cue 57. */
+  compoundHead?: boolean;
 }
 
 export interface JudgeEvent {
   tickId: number;
+  /** Measured manual slash, or NONE for a pressed Flick that timed out. */
+  flickMotion?: 'L' | 'R' | 'NONE';
   noteId: number;
   category: JudgeTickCategory;
   grade: JudgeGrade;
@@ -410,6 +418,8 @@ export interface JudgeEvent {
 export interface TouchInputState {
   /** Bitmask of 16 ground lanes currently touched (bit i = lane i, 0..15). */
   lanesMask: number;
+  /** Optional raw contacts, bit 2 * lane + row (0 upper, 1 lower), before merging. */
+  groundMask?: number;
   /** Bitmask of lanes with a fresh rising-edge press on this step. */
   pressMask: number;
   /** Optional continuous pointer positions (lane units 0..16) for accurate flick velocity. */
@@ -454,6 +464,8 @@ export interface SimulationSnapshot {
   gauge: number;
   /** Final Clear Gauge points with skill modifiers (`gaugeState+0xc8`; set 34 max = 240,000). */
   gaugePoints?: number;
+  /** Clear quota and capacity in stock boxes, as configured for this run. */
+  gaugeSpec?: Readonly<{ norm: number; max: number }>;
   /** Raw Clear Gauge points without skill modifiers (`gaugeState+0xd8`). */
   rawGaugePoints?: number;
   /** Completed gauge boxes (`gaugeStockNum`). */
@@ -461,15 +473,34 @@ export interface SimulationSnapshot {
   cleared: boolean;
   /** True once a Death Penalty skill (e.g. 10 Guilty) has forced the song to end. */
   skillFailed?: boolean;
+  /** First terminal judgement in chart frames. A skip sets both failure bits (bb9741). */
+  finishFrame?: number;
+  /** db6410 / db73b0 queue sizes, one cut-in per nonempty group. */
+  startSkillCount?: number;
+  afterSkillCount?: number;
+  /** Gauge before the deferred (scene 2/3) group, valid when afterSkillCount > 0. */
+  beforeAfterPoints?: number;
+  /** DIS_NUM_limit. Undefined for a skill with no countdown. */
+  skillRemaining?: number;
+  /** SkillPlaying +0xe0. The HUD also refreshes on rule activation without a countdown change. */
+  skillActionCount?: number;
   trackSkipped: boolean;
   judgedCount: number;
   totalCount: number;
   counts: JudgeGradeCounts;
+  /** A Hold is being touched now. Its loop voice may go on, quieter, through a lapse. */
   holdLoopActive: boolean;
   slideLoopActive: boolean;
   airHoldLoopActive: boolean;
   /** Index of the note that owns each sounding Hold / Slide loop voice, `-1` when free. */
   holdLoopKeys?: Int32Array;
+  /** Parallel to holdLoopKeys. A nonzero byte selects the Slide cue. */
+  holdLoopSlides?: Uint8Array;
+  holdLoopLevels?: Float32Array;
+  /** Active AirHold/AirSlide loop owners. */
+  airHoldLoopKeys?: Int32Array;
+  /** Parallel to airHoldLoopKeys. Silent owners continue advancing through a gap. */
+  airHoldLoopLevels?: Float32Array;
   finished: boolean;
 }
 
@@ -480,10 +511,18 @@ export interface StepResult {
 }
 
 export interface ReplayData {
+  skill?: import('./skills.js').SkillRuntime | null;
+  gaugeConfig?: import('./simulation/score.js').ResolvedGaugeConfig;
   version: 1;
   chartId: string;
   options: PlayOptions;
   inputs: FrameInputEvent[];
+  /** Practice seek origin, in media frames. */
+  startFrame?: number;
+  /** Held sensors before the first sample, one 16-bit lane mask per row (upper first). */
+  startHeldRows?: number;
+  /** Hold visibility depends on scroll settings. Indexed by input, even at equal timestamps. */
+  scrollChanges?: { sample: number; speed: PlayOptions['speed']; applyDcm: boolean }[];
   expectedScore: number;
   expectedMaxCombo: number;
   expectedCounts: JudgeGradeCounts;

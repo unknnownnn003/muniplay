@@ -1,12 +1,34 @@
 export type StudioLocale = 'zh-CN' | 'en';
 
 export interface I18nDictionary {
+  readonly resultScore: string;
+  readonly resultBest: string;
+  readonly resultNewRecord: string;
+  readonly resultCombo: string;
+  readonly resultSkill: string;
+  readonly resultClear: string;
+  readonly resultFailed: string;
+  readonly resultNotes: string;
+  readonly resultSummary: string;
+  readonly resultRetry: string;
+  readonly resultBack: string;
+  readonly resultActions: string;
   // Document & Shell
   readonly pageTitle: string;
   readonly drawerAriaLabel: string;
   readonly closeDrawerTitle: string;
   readonly closeDrawerAria: string;
   readonly exitTheater: string;
+  readonly touchPause: string;
+  readonly touchInterrupted: string;
+  readonly inpTouchTestTitle: string;
+  readonly inpTouchTestPrompt: string;
+  readonly inpTouchTestStats: string;
+  readonly optTouchAirTitle: string;
+  readonly optTouchAirStart: string;
+  readonly optTouchAirRange: string;
+  readonly optTouchAirReset: string;
+  readonly rotatePrompt: string;
   readonly dropOverlayTitle: string;
   readonly dropOverlaySub: string;
 
@@ -31,6 +53,28 @@ export interface I18nDictionary {
   readonly officialQuickTitle: string;
   readonly officialQuickHeader: string;
   readonly officialQuickEmpty: string;
+  readonly packsImport: string;
+  readonly packsEmpty: string;
+  readonly packsSource: string;
+  readonly packsStorageUnavailable: string;
+  readonly packsReading: string;
+  readonly packsChecking: string;
+  readonly packsSaving: string;
+  readonly packsInvalid: string;
+  readonly packsDeleteFailed: string;
+  readonly packsDone: string;
+  readonly packsNotSaved: string;
+  readonly packsManage: string;
+  readonly packsSummary: string;
+  readonly packsSessionOnly: string;
+  readonly packsDelete: string;
+  readonly packsDeleteName: string;
+  readonly packsGuide: string;
+  readonly packsLoaded: string;
+  readonly packsLoadError: string;
+  readonly libraryNext: string;
+  readonly libraryPrevious: string;
+  readonly libraryPage: string;
   readonly officialQuickOpenDrawer: string;
 
   // Bottom Dock & Transport
@@ -80,6 +124,7 @@ export interface I18nDictionary {
   readonly optTrackSkipLabel: string;
   readonly optTrackSkipDesc: string;
   readonly trackSkipOff: string;
+  readonly trackSkipBest: string;
   readonly trackSkipBorder: string;
   readonly trackSkipS: string;
   readonly trackSkipSPlus: string;
@@ -111,6 +156,12 @@ export interface I18nDictionary {
   // Options Drawer — Section 3: Field & Stage Visuals
   readonly optSecFieldTitle: string;
   readonly optSecFieldTag: string;
+  readonly optQualityLabel: string;
+  readonly optQualityDesc: string;
+  readonly optQualityAuto: string;
+  readonly optQualityHigh: string;
+  readonly optQualityMedium: string;
+  readonly optQualityLow: string;
   readonly optArcadeHudLabel: string;
   readonly optArcadeHudDesc: string;
   readonly optArcadeWingLabel: string;
@@ -125,6 +176,8 @@ export interface I18nDictionary {
   readonly stageAutoOption: string;
   readonly optSecProfileTitle: string;
   readonly optSecProfileTag: string;
+  readonly optPlayerNameLabel: string;
+  readonly optPlayerNameDesc: string;
   readonly optCharacterLabel: string;
   readonly optCharacterDesc: string;
   readonly optCharacterImageLabel: string;
@@ -138,7 +191,6 @@ export interface I18nDictionary {
   readonly optProfileDefault: string;
   readonly openingTrackStart: string;
   readonly openingSkipHint: string;
-  readonly openingSkillReady: string;
   readonly loadSearchPlaceholder: string;
   readonly loadShowMore: string;
   readonly loadNoResults: string;
@@ -186,6 +238,7 @@ export interface I18nDictionary {
   readonly fieldInfoBorderSSPlus: string;
   readonly fieldInfoBorderSSS: string;
   readonly fieldInfoBorderSSSPlus: string;
+  readonly fieldInfoBest: string;
   readonly fieldInfoFastLate: string;
 
   // Options Drawer — Section 5: Audio & SE
@@ -199,8 +252,10 @@ export interface I18nDictionary {
   readonly optSlideHoldSeLabel: string;
   readonly optAirSeLabel: string;
   readonly optFlickSeLabel: string;
+  readonly optSkillSeLabel: string;
   readonly optGainSuffix: string;
   readonly optAppendSeLabel: string;
+  readonly appendSeSkill: string;
   readonly appendSeOff: string;
   readonly appendSeMiss: string;
   readonly appendSeAttack: string;
@@ -215,7 +270,6 @@ export interface I18nDictionary {
   readonly chartsSecOfficialTitle: string;
   readonly chartsSecOfficialTag: string;
   readonly chartsOfficialLoading: string;
-  readonly chartsOfficialUnavailable: string;
   readonly chartsOfficialAttachBgm: string;
   readonly chartsOfficialBgmReady: string;
   readonly chartsOfficialGuideAudio: string;
@@ -310,14 +364,36 @@ export interface I18nDictionary {
 }
 
 export const ZH_CN_DICT: I18nDictionary = {
+  resultScore: '分数',
+  resultBest: '最高分',
+  resultNewRecord: '新纪录',
+  resultCombo: '最大连击',
+  resultSkill: '技能',
+  resultClear: '通过',
+  resultFailed: '未通过',
+  resultNotes: '音符明细',
+  resultSummary: '返回总览',
+  resultRetry: '再来一次',
+  resultBack: '返回',
+  resultActions: '结算操作',
   // Document & Shell
   pageTitle: 'MuniPlay Studio — 中二节奏 (CHUNITHM) 街机谱面游玩与仿真工作台',
   drawerAriaLabel: '工作台侧边栏面板',
   closeDrawerTitle: '关闭面板 (Esc)',
   closeDrawerAria: '关闭面板',
   exitTheater: '退出影院',
-  dropOverlayTitle: '拖入 CHUNITHM 谱面、Music.xml 或音频文件',
-  dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+  touchPause: '暂停',
+  touchInterrupted: '系统手势打断了多指触控，请在手机设置里关闭三指截屏等多指手势，或把本应用加入游戏模式',
+  inpTouchTestTitle: '触点自检',
+  inpTouchTestPrompt: '在这里同时放下多根手指',
+  inpTouchTestStats: '当前 {current} · 本次最多 {peak} · 被系统打断 {interruptions} 次',
+  optTouchAirTitle: '触摸 AIR（占 16:9 画框高度）',
+  optTouchAirStart: 'AIR 起始高度',
+  optTouchAirRange: 'AIR 判定范围',
+  optTouchAirReset: '恢复默认',
+  rotatePrompt: '请横屏',
+  dropOverlayTitle: '拖入 ZIP 曲包、CHUNITHM 谱面或音频文件',
+  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
 
   // Header Bar
   headerGaugeLabel: '血条',
@@ -337,9 +413,31 @@ export const ZH_CN_DICT: I18nDictionary = {
   theaterTitle: '切换沉浸式影院模式 (F)',
   localeSwitchTitle: '切换界面语言 (中文 / English)',
   officialQuickBtn: '官方谱面',
-  officialQuickTitle: '快速切换 8 首 CHUNITHM MATE 官方示例谱面',
-  officialQuickHeader: 'CHUNITHM MATE 官方示例谱面 (8 曲 / 35 谱)',
+  officialQuickTitle: '快速选曲与导入曲包',
+  officialQuickHeader: '快速选曲',
   officialQuickEmpty: '未检测到本地街机资源包 (/game-assets/)',
+  packsImport: '导入曲包 (.zip)',
+  packsEmpty: '选择或拖入 ZIP 曲包，即可把歌曲加入曲库。',
+  packsSource: '曲包 · {name}',
+  packsStorageUnavailable: '此处无法使用持久存储，导入的曲包仅在本次会话可用。',
+  packsReading: '正在读取 {name}…',
+  packsChecking: '正在校验 {name}（{done}/{total} 首）…',
+  packsSaving: '正在保存 {name}…',
+  packsInvalid: '无法读取 {name}。请检查 ZIP 和 songs.json（如有）。',
+  packsDeleteFailed: '无法删除曲包 {name}。',
+  packsDone: '已导入 {count} 首，跳过 {skipped} 首。',
+  packsNotSaved: '存储空间不足或无法保存，曲包仅在本次会话可用。',
+  packsManage: '管理曲包（{count}）',
+  packsSummary: '{name} · {count} 首',
+  packsSessionOnly: '仅本次会话',
+  packsDelete: '删除',
+  packsDeleteName: '删除曲包 {name}',
+  packsGuide: '音频缺失或无法播放，已使用节拍引导音。',
+  packsLoaded: '已加载谱面：{title} [{diff} {lv}]',
+  packsLoadError: '无法加载曲包谱面。',
+  libraryNext: '下一页',
+  libraryPrevious: '上一页',
+  libraryPage: '第 {page} / {pages} 页',
   officialQuickOpenDrawer: '打开完整选曲抽屉',
 
   // Bottom Dock & Transport
@@ -389,6 +487,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optTrackSkipLabel: '提前跳过 (Track Skip)',
   optTrackSkipDesc: '当理论最高分低于目标线时立即结束',
   trackSkipOff: '关闭 (OFF)',
+  trackSkipBest: '本谱本地最佳 (BEST)',
   trackSkipBorder: '通关线 Clear Border (70%)',
   trackSkipS: 'Rank S (975,000)',
   trackSkipSPlus: 'Rank S+ (990,000)',
@@ -420,6 +519,12 @@ export const ZH_CN_DICT: I18nDictionary = {
   // Options Drawer — Section 3: Field & Stage Visuals
   optSecFieldTitle: '场地与舞台视觉',
   optSecFieldTag: '3D 舞台 / 挡板',
+  optQualityLabel: '画质',
+  optQualityDesc: '自动按帧时间调整舞台效果与分辨率。Windows 用户可在「设置 → 系统 → 显示 → 图形」中为浏览器选择高性能 GPU。',
+  optQualityAuto: '自动',
+  optQualityHigh: '高',
+  optQualityMedium: '中',
+  optQualityLow: '低',
   optArcadeHudLabel: '街机游玩界面 (Arcade HUD)',
   optArcadeHudDesc: '显示原版 1920×1080 街机顶部信息栏、血条与分数框',
   optArcadeWingLabel: '角色与企鹅伴侣',
@@ -434,6 +539,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   stageAutoOption: '跟随曲目 (Auto)',
   optSecProfileTitle: '角色 · 技能 · 外观',
   optSecProfileTag: 'SKILL / LOOK',
+  optPlayerNameLabel: '玩家名',
+  optPlayerNameDesc: '最多 {max} 个全角字符。留空使用 {name}。',
   optCharacterLabel: '角色',
   optCharacterDesc: '选择 HUD 角色立绘与头像 (Chara.xml 全量目录)',
   optCharacterImageLabel: '角色差分立绘',
@@ -447,8 +554,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optProfileDefault: '默认',
   openingTrackStart: 'TRACK START',
   openingSkipHint: '点击 / 按任意键跳过开场演出',
-  openingSkillReady: '技能发动',
-  loadSearchPlaceholder: '搜索曲名 / 曲师 / ID…',
+  loadSearchPlaceholder: '搜索曲名 / 曲师 / 曲包 / ID…',
   loadShowMore: '加载更多 ({count})',
   loadNoResults: '没有匹配的曲目',
   optFieldWallLabel: '挡板高度 (Field Wall)',
@@ -475,26 +581,27 @@ export const ZH_CN_DICT: I18nDictionary = {
   judgePos2: '上',
   judgePos3: '天',
   optJudgeDetailLabel: '判定详情矩阵（JCR / JUS / ATK）',
-  judgeTierAll: '全部',
+  judgeTierAll: '两者',
   judgeTierJudge: '仅判定',
   judgeTierFastLate: '仅快慢',
   judgeTierOff: '关闭',
   jhvRuleLead: 'JHV (±1.0f) 规则：',
-  jhvRuleBody: 'Justice Heaven 内部精准判定无条件隐藏 FAST/LATE 提示，与实机 SDHD 行为一致。',
+  jhvRuleBody: 'JHV 与 JCR 共用主字开关，JHV 永不显示快慢。三类判定分别设置，MISS 始终显示。',
   optShowJhvLabel: '区分 Justice Heaven (JHV)',
   optShowJhvDesc: '将 ±1.0f 的 JHV 与 ±2.0f 的 JCR 分色显示',
   optFieldInfoLabel: '轨道中央信息 (Layer 14)',
-  optFieldInfoDesc: '轨道正中水印信息显示内容',
+  optFieldInfoDesc: 'BEST 使用本机该谱面的常速完整手动成绩，缺记录时目标为 0',
   fieldInfoOff: '关闭 (OFF)',
   fieldInfoCombo: '连击数 (Combo)',
   fieldInfoScore: '当前分数 (Score +)',
-  fieldInfoScoreMinus: '理论扣分 (Score -)',
+  fieldInfoScoreMinus: '剩余理论分 (Score -)',
   fieldInfoBorderS: 'S 线余量 (975k)',
   fieldInfoBorderSPlus: 'S+ 线余量 (990k)',
   fieldInfoBorderSS: 'SS 线余量 (1,000k)',
   fieldInfoBorderSSPlus: 'SS+ 线余量 (1,005k)',
   fieldInfoBorderSSS: 'SSS 线余量 (1,007.5k)',
   fieldInfoBorderSSSPlus: 'SSS+ 线余量 (1,009k)',
+  fieldInfoBest: '本谱本地最佳余量 (BORDER BEST)',
   fieldInfoFastLate: 'FAST / LATE 计数',
 
   // Options Drawer — Section 5: Audio & SE
@@ -508,8 +615,10 @@ export const ZH_CN_DICT: I18nDictionary = {
   optSlideHoldSeLabel: 'SLIDE / HOLD 音量 (Slide/Hold SE)',
   optAirSeLabel: 'AIR 音量 (Air SE)',
   optFlickSeLabel: 'FLICK 音量 (Flick SE)',
+  optSkillSeLabel: '技能发动与追加判定音量',
   optGainSuffix: '增益',
   optAppendSeLabel: '判定附加音效',
+  appendSeSkill: '技能计数变化',
   appendSeOff: '关闭 (OFF)',
   appendSeMiss: '仅 MISS',
   appendSeAttack: 'ATTACK 及以下',
@@ -521,10 +630,9 @@ export const ZH_CN_DICT: I18nDictionary = {
   sliderResetTitle: '双击滑块或数值恢复默认值',
 
   // Charts Drawer (Loader Panel)
-  chartsSecOfficialTitle: '官方示例谱面',
-  chartsSecOfficialTag: '8 曲 · 35 谱',
+  chartsSecOfficialTitle: '曲库',
+  chartsSecOfficialTag: '选曲',
   chartsOfficialLoading: '正在加载 CHUNITHM MATE 官方示例谱面目录...',
-  chartsOfficialUnavailable: '未找到 /game-assets/manifest.json，运行资源提取脚本后即可启用 8 首官方示例曲目。',
   chartsOfficialAttachBgm: '挂载原曲音频',
   chartsOfficialBgmReady: '已挂载原曲',
   chartsOfficialGuideAudio: '合成节拍引导音',
@@ -534,7 +642,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   chartsLoadDemoBtn: '加载谱面',
   chartsSecLocalTitle: '本地谱面与音频加载',
   chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
-  chartsDropzoneDesc: '拖入 .c2s、.sus、.ugc、Music.xml 或音频（.mp3/.ogg/.wav/.flac/.m4a），支持整目录拖入。',
+  chartsDropzoneDesc: '拖入 .zip 曲包、.c2s、.sus、.ugc、Music.xml 或音频（.mp3/.ogg/.wav/.flac/.m4a），支持整目录拖入。',
   chartsSelectFilesBtn: '选择文件',
   chartsSelectFolderBtn: '选择曲目文件夹',
   chartsSecFumenTitle: 'Music.xml 多难度列表',
@@ -619,14 +727,36 @@ export const ZH_CN_DICT: I18nDictionary = {
 };
 
 export const EN_DICT: I18nDictionary = {
+  resultScore: 'Score',
+  resultBest: 'Best score',
+  resultNewRecord: 'New record',
+  resultCombo: 'Max combo',
+  resultSkill: 'Skill',
+  resultClear: 'CLEAR',
+  resultFailed: 'FAILED',
+  resultNotes: 'Note details',
+  resultSummary: 'Summary',
+  resultRetry: 'Play again',
+  resultBack: 'Back',
+  resultActions: 'Result actions',
   // Document & Shell
   pageTitle: 'MuniPlay Studio — CHUNITHM Arcade Chart Workbench',
   drawerAriaLabel: 'Workbench inspector drawer',
   closeDrawerTitle: 'Close Drawer (Esc)',
   closeDrawerAria: 'Close drawer',
   exitTheater: 'Exit Theater',
-  dropOverlayTitle: 'Drop CHUNITHM Chart, Music.xml, or Audio',
-  dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+  touchPause: 'Pause',
+  touchInterrupted: 'A system gesture interrupted multi-touch. Turn off gestures such as three-finger screenshots in your phone settings, or add this app to Game Mode.',
+  inpTouchTestTitle: 'Multi-touch test',
+  inpTouchTestPrompt: 'Place several fingers here at once',
+  inpTouchTestStats: 'Active {current} · Peak {peak} · System interruptions {interruptions}',
+  optTouchAirTitle: 'Touch AIR (% of 16:9 frame height)',
+  optTouchAirStart: 'AIR start height',
+  optTouchAirRange: 'AIR detection range',
+  optTouchAirReset: 'Restore defaults',
+  rotatePrompt: 'Please rotate to landscape',
+  dropOverlayTitle: 'Drop a ZIP Song Pack, CHUNITHM Chart, or Audio',
+  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
 
   // Header Bar
   headerGaugeLabel: 'GAUGE',
@@ -646,9 +776,31 @@ export const EN_DICT: I18nDictionary = {
   theaterTitle: 'Toggle distraction-free Theater mode (F)',
   localeSwitchTitle: 'Switch UI language (中文 / English)',
   officialQuickBtn: 'Official',
-  officialQuickTitle: 'Quick-select from 8 CHUNITHM MATE Official Showcase Charts',
-  officialQuickHeader: 'CHUNITHM MATE Official Showcase (8 Songs / 35 Charts)',
+  officialQuickTitle: 'Quick song selection and pack import',
+  officialQuickHeader: 'Quick Song Selection',
   officialQuickEmpty: 'No local game-asset pack found (/game-assets/)',
+  packsImport: 'Import song pack (.zip)',
+  packsEmpty: 'Choose or drop a ZIP song pack to add its songs to your library.',
+  packsSource: 'Pack · {name}',
+  packsStorageUnavailable: 'Persistent storage is unavailable. Imported packs are available for this session.',
+  packsReading: 'Reading {name}…',
+  packsChecking: 'Checking {name} ({done}/{total} songs)…',
+  packsSaving: 'Saving {name}…',
+  packsInvalid: 'Could not read {name}. Check the ZIP and songs.json, if included.',
+  packsDeleteFailed: 'Could not delete {name}.',
+  packsDone: 'Imported {count} songs, skipped {skipped}.',
+  packsNotSaved: 'Storage is full or unavailable. This pack is available for this session.',
+  packsManage: 'Manage song packs ({count})',
+  packsSummary: '{name} · {count} songs',
+  packsSessionOnly: 'This session',
+  packsDelete: 'Delete',
+  packsDeleteName: 'Delete song pack {name}',
+  packsGuide: 'Using guide audio. The song audio is missing or could not play.',
+  packsLoaded: 'Loaded chart: {title} [{diff} {lv}]',
+  packsLoadError: 'Could not load the song pack chart.',
+  libraryNext: 'Next page',
+  libraryPrevious: 'Previous page',
+  libraryPage: 'Page {page} of {pages}',
   officialQuickOpenDrawer: 'Open Full Charts Drawer',
 
   // Bottom Dock & Transport
@@ -698,6 +850,7 @@ export const EN_DICT: I18nDictionary = {
   optTrackSkipLabel: 'Track Skip',
   optTrackSkipDesc: 'Triggers when ceiling score cannot reach target',
   trackSkipOff: 'OFF',
+  trackSkipBest: 'BEST · local chart record',
   trackSkipBorder: 'Clear Border (70%)',
   trackSkipS: 'Rank S (975,000)',
   trackSkipSPlus: 'Rank S+ (990,000)',
@@ -729,6 +882,12 @@ export const EN_DICT: I18nDictionary = {
   // Options Drawer — Section 3: Field & Stage Visuals
   optSecFieldTitle: 'Field & Stage Visuals',
   optSecFieldTag: 'STAGE / WALL',
+  optQualityLabel: 'Graphics quality',
+  optQualityDesc: 'Auto adjusts stage effects and resolution based on frame times. On Windows, choose the high-performance GPU for your browser in Settings → System → Display → Graphics.',
+  optQualityAuto: 'Auto',
+  optQualityHigh: 'High',
+  optQualityMedium: 'Medium',
+  optQualityLow: 'Low',
   optArcadeHudLabel: 'Arcade HUD',
   optArcadeHudDesc: 'Show authentic 1920×1080 Surfboard top bar, Clear Gauge & Score frame',
   optArcadeWingLabel: 'Character & Penguin Wing',
@@ -743,6 +902,8 @@ export const EN_DICT: I18nDictionary = {
   stageAutoOption: 'Auto (Follow Song)',
   optSecProfileTitle: 'Character · Skill · Appearance',
   optSecProfileTag: 'SKILL / LOOK',
+  optPlayerNameLabel: 'Player name',
+  optPlayerNameDesc: 'Up to {max} full-width characters. Leave blank to use {name}.',
   optCharacterLabel: 'Character',
   optCharacterDesc: 'Select the HUD character bust & icon (full Chara.xml catalog)',
   optCharacterImageLabel: 'Character Art Variation',
@@ -756,8 +917,7 @@ export const EN_DICT: I18nDictionary = {
   optProfileDefault: 'Default',
   openingTrackStart: 'TRACK START',
   openingSkipHint: 'Click or press any key to skip the opening',
-  openingSkillReady: 'SKILL READY',
-  loadSearchPlaceholder: 'Search title / artist / ID…',
+  loadSearchPlaceholder: 'Search title / artist / pack / ID…',
   loadShowMore: 'Show more ({count})',
   loadNoResults: 'No matching songs',
   optFieldWallLabel: 'Field Wall (Lane Cover)',
@@ -784,26 +944,27 @@ export const EN_DICT: I18nDictionary = {
   judgePos2: 'High',
   judgePos3: 'Sky',
   optJudgeDetailLabel: 'Judge Detail Matrix (JCR / JUS / ATK)',
-  judgeTierAll: 'All',
+  judgeTierAll: 'Both',
   judgeTierJudge: 'Judge',
   judgeTierFastLate: 'F/L',
   judgeTierOff: 'OFF',
   jhvRuleLead: 'JHV (±1.0f) Rule:',
-  jhvRuleBody: 'Justice Heaven unconditionally suppresses FAST/LATE indicators, matching cabinet SDHD behavior.',
+  jhvRuleBody: 'JHV uses the JCR label setting and never shows FAST/LATE. Each grade is independent. MISS stays visible.',
   optShowJhvLabel: 'Distinguish Justice Heaven (JHV)',
   optShowJhvDesc: 'Highlight ±1.0f JHV separately from ±2.0f JCR',
   optFieldInfoLabel: 'Field Info (Layer 14)',
-  optFieldInfoDesc: 'On-track center watermark display',
+  optFieldInfoDesc: 'BEST uses full-speed manual runs saved on this device for this chart. The initial target is 0.',
   fieldInfoOff: 'OFF',
   fieldInfoCombo: 'Combo',
   fieldInfoScore: 'Score (+)',
-  fieldInfoScoreMinus: 'Score Minus (-)',
+  fieldInfoScoreMinus: 'Score Minus (ceiling)',
   fieldInfoBorderS: 'Border S (975k)',
   fieldInfoBorderSPlus: 'Border S+ (990k)',
   fieldInfoBorderSS: 'Border SS (1,000k)',
   fieldInfoBorderSSPlus: 'Border SS+ (1,005k)',
   fieldInfoBorderSSS: 'Border SSS (1,007.5k)',
   fieldInfoBorderSSSPlus: 'Border SSS+ (1,009k)',
+  fieldInfoBest: 'BORDER BEST · local margin',
   fieldInfoFastLate: 'FAST / LATE Count',
 
   // Options Drawer — Section 5: Audio & SE
@@ -817,8 +978,10 @@ export const EN_DICT: I18nDictionary = {
   optSlideHoldSeLabel: 'Slide / Hold SE',
   optAirSeLabel: 'Air SE',
   optFlickSeLabel: 'Flick SE',
+  optSkillSeLabel: 'Skill and extra judgement SE',
   optGainSuffix: 'gain',
   optAppendSeLabel: 'Judge Append SE',
+  appendSeSkill: 'Skill counter',
   appendSeOff: 'OFF',
   appendSeMiss: 'MISS Only',
   appendSeAttack: 'ATTACK & Below',
@@ -830,10 +993,9 @@ export const EN_DICT: I18nDictionary = {
   sliderResetTitle: 'Double-click to reset to default',
 
   // Charts Drawer (Loader Panel)
-  chartsSecOfficialTitle: 'Official Showcase Charts',
-  chartsSecOfficialTag: '8 SONGS · 35 CHARTS',
+  chartsSecOfficialTitle: 'Song Library',
+  chartsSecOfficialTag: 'CHARTS',
   chartsOfficialLoading: 'Loading CHUNITHM MATE official showcase catalog...',
-  chartsOfficialUnavailable: 'No /game-assets/manifest.json found. Run the asset extractor to enable the 8 official showcase songs.',
   chartsOfficialAttachBgm: 'Attach BGM',
   chartsOfficialBgmReady: 'BGM Attached',
   chartsOfficialGuideAudio: 'Synth Guide Track',
@@ -843,7 +1005,7 @@ export const EN_DICT: I18nDictionary = {
   chartsLoadDemoBtn: 'Load Demo',
   chartsSecLocalTitle: 'Local Chart & Audio Loader',
   chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
-  chartsDropzoneDesc: 'Drop .c2s, .sus, .ugc, Music.xml, or audio (.mp3/.ogg/.wav/.flac/.m4a) files or an entire song folder.',
+  chartsDropzoneDesc: 'Drop a .zip song pack, .c2s, .sus, .ugc, Music.xml, or audio (.mp3/.ogg/.wav/.flac/.m4a) files or an entire song folder.',
   chartsSelectFilesBtn: 'Select Files',
   chartsSelectFolderBtn: 'Select Folder',
   chartsSecFumenTitle: 'Music.xml Difficulties',
@@ -956,6 +1118,15 @@ export function formatOfficialLevel(level: number, levelDecimal = 0): string {
   const safeLevel = Math.max(0, Math.floor(level));
   if (safeLevel === 0) return '—';
   return levelDecimal >= 50 ? `${safeLevel}+` : String(safeLevel);
+}
+
+/** Level label of a catalogue chart. WORLD'S END has an attribute character and one to five stars. */
+export function formatChartLevel(
+  song: { worldsEnd?: { tag: string; stars: number } | null },
+  diff: { id: number; level: number; levelDecimal?: number },
+): string {
+  if (diff.id !== 5 || !song.worldsEnd) return formatOfficialLevel(diff.level, diff.levelDecimal);
+  return song.worldsEnd.tag + '★'.repeat((song.worldsEnd.stars + 1) >> 1);
 }
 
 export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{

@@ -21,16 +21,21 @@ import {
   type MuniPlayerEventMap,
   type MuniPlayerOptions,
   type PlayerLocale,
+  type PlayerQuality,
+  isPlayerQuality,
   type PlayerTelemetry,
 } from './player.js';
-import type {
-  ArcadeHudPlayerProfile,
-  ArcadeHudSongInfo,
-  FieldInfoMode,
-  FieldRendererFactory,
-  FieldWallId,
-  GameAssetPack,
-  IFieldRenderer,
+import {
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  normalizeTouchAirOptions,
+  type TouchAirOptions,
+  type ArcadeHudPlayerProfile,
+  type ArcadeHudSongInfo,
+  type FieldInfoMode,
+  type FieldRendererFactory,
+  type FieldWallId,
+  type GameAssetPack,
+  type IFieldRenderer,
 } from './renderer-bridge.js';
 
 export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
@@ -48,6 +53,8 @@ export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
   'note-thickness',
   'judge-pos',
   'field-info',
+  'quality',
+  'best-score',
   'playback-rate',
   'controls',
   'touch-deck',
@@ -68,6 +75,7 @@ const VALID_FIELD_INFO = new Set<FieldInfoMode>([
   'BORDER_SS_PLUS',
   'BORDER_SSS',
   'BORDER_SSS_PLUS',
+  'BORDER_BEST',
   'FAST_LATE',
 ]);
 
@@ -136,11 +144,19 @@ const SHADOW_STYLES = `
   overflow: hidden;
 }
 
+:host([fixed-frame]) .mp-stage {
+  min-height: 0;
+}
+
 .mp-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
   touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
 }
 
 .mp-hud-canvas {
@@ -266,7 +282,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
   }
 
   private readonly root: ShadowRoot;
-  private readonly stageEl: HTMLDivElement;
   private readonly canvasEl: HTMLCanvasElement;
   private readonly hudCanvasEl: HTMLCanvasElement;
   private readonly touchDeckEl: HTMLDivElement;
@@ -280,7 +295,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   private playerInstance: MuniPlayer | null = null;
   private touchDeckAdapter: VirtualTouchDeckAdapter | null = null;
-  private resizeObserver: ResizeObserver | null = null;
   private unsubscribers: Array<() => void> = [];
   private customRenderer?: IFieldRenderer;
   private customRendererFactory?: FieldRendererFactory;
@@ -289,11 +303,20 @@ export class MuniPlayerElement extends BaseHTMLElement {
   // Pre-connect / mirrored state for JS API methods
   private currentLocale: PlayerLocale = 'en';
   private pendingAssetPack: GameAssetPack | null = null;
+  private pendingFieldInfo?: FieldInfoMode;
+  private quality: PlayerQuality = 'high';
+  private pendingBestScore?: number;
   private pendingArcadeHudVisible?: boolean;
   private pendingHudSongInfo?: Partial<ArcadeHudSongInfo>;
   private pendingHudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
   private pendingStageId: string | null = null;
   private pendingFieldWallId?: FieldWallId;
+
+  /** Optional touch surface surrounding the canvas. Set before connecting the element. */
+  canvasTouchSurface?: HTMLElement;
+  /** Optional diagnostics surface. Set before connecting the element. */
+  canvasTouchTestSurface?: HTMLElement;
+  private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
 
   constructor() {
     super();
@@ -396,7 +419,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.root.appendChild(style);
     this.root.appendChild(wrapper);
 
-    this.stageEl = stage;
     this.canvasEl = canvas;
     this.hudCanvasEl = hudCanvas;
     this.touchDeckEl = touchDeck;
@@ -471,18 +493,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.wirePlayerEvents(player);
     this.syncControlLabels();
 
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver((entries) => {
-        for (let i = 0; i < entries.length; i++) {
-          const cr = entries[i].contentRect;
-          if (cr.width > 0 && cr.height > 0) {
-            player.resize(cr.width, cr.height);
-          }
-        }
-      });
-      this.resizeObserver.observe(this.stageEl);
-    }
-
     this.dispatchMuniEvent('ready', { backend: player.getRenderer().backend });
 
     // Auto-load if `src` attribute was set prior to connection
@@ -493,10 +503,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
   }
 
   disconnectedCallback(): void {
-    if (this.resizeObserver) {
-      this.resizeObserver.disconnect();
-      this.resizeObserver = null;
-    }
     for (let i = 0; i < this.unsubscribers.length; i++) {
       this.unsubscribers[i]();
     }
@@ -518,6 +524,20 @@ export class MuniPlayerElement extends BaseHTMLElement {
     newValue: string | null,
   ): void {
     if (oldValue === newValue) return;
+    if (name === 'quality') {
+      this.quality = isPlayerQuality(newValue) ? newValue : 'high';
+      this.playerInstance?.setQuality(this.quality);
+      return;
+    }
+    if (name === 'best-score') {
+      this.setBestScore(parseNumberAttr(newValue) ?? 0);
+      return;
+    }
+    if (name === 'field-info') {
+      const mode = (newValue ?? 'COMBO').trim().toUpperCase() as FieldInfoMode;
+      if (VALID_FIELD_INFO.has(mode)) this.setFieldInfoMode(mode);
+      return;
+    }
     if (!this.playerInstance) return;
 
     const p = this.playerInstance;
@@ -582,11 +602,6 @@ export class MuniPlayerElement extends BaseHTMLElement {
         if (v !== undefined) p.setPlayOptions({ judgePosIndex: v });
         break;
       }
-      case 'field-info': {
-        const fi = (newValue ?? '').trim().toUpperCase() as FieldInfoMode;
-        if (VALID_FIELD_INFO.has(fi)) p.setFieldInfoMode(fi);
-        break;
-      }
       case 'playback-rate': {
         const v = parseNumberAttr(newValue);
         if (v !== undefined) p.setPlaybackRate(v);
@@ -635,6 +650,16 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.playerInstance?.setPlayOptions(partial);
   }
 
+  setQuality(quality: PlayerQuality): void {
+    if (!isPlayerQuality(quality)) return;
+    if (this.getAttribute('quality') === quality) this.playerInstance?.setQuality(quality);
+    else this.setAttribute('quality', quality);
+  }
+
+  getQuality(): PlayerQuality {
+    return this.playerInstance?.getQuality() ?? this.quality;
+  }
+
   setPlaybackRate(rate: number): void {
     this.playerInstance?.setPlaybackRate(rate);
   }
@@ -651,7 +676,13 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.playerInstance?.setStagePalette(id);
   }
 
+  setBestScore(score: number): void {
+    this.pendingBestScore = score;
+    this.playerInstance?.setBestScore(score);
+  }
+
   setFieldInfoMode(mode: FieldInfoMode): void {
+    this.pendingFieldInfo = mode;
     this.playerInstance?.setFieldInfoMode(mode);
   }
 
@@ -666,6 +697,15 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   getAssetPack(): GameAssetPack | null {
     return this.playerInstance ? this.playerInstance.getAssetPack() : this.pendingAssetPack;
+  }
+
+  setTouchAirOptions(options: Partial<TouchAirOptions>): void {
+    this.touchAirOptions = normalizeTouchAirOptions({ ...this.getTouchAirOptions(), ...options });
+    this.playerInstance?.setTouchAirOptions(this.touchAirOptions);
+  }
+
+  getTouchAirOptions(): TouchAirOptions {
+    return this.playerInstance?.getTouchAirOptions() ?? this.touchAirOptions;
   }
 
   setArcadeHudVisible(visible: boolean): void {
@@ -747,6 +787,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   private buildInitialOptions(): MuniPlayerOptions {
     const playOptions: Partial<PlayOptions> = {};
+    if (this.pendingBestScore !== undefined) playOptions.trackSkipBestScore = this.pendingBestScore;
     const speed = parseSpeedAttr(this.getAttribute('speed'));
     if (speed !== undefined) playOptions.speed = speed;
     if (this.hasAttribute('mirror')) {
@@ -771,7 +812,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     const mode: SimulationMode = VALID_MODES.has(modeAttr) ? modeAttr : 'play';
 
     const fiAttr = (this.getAttribute('field-info') ?? '').trim().toUpperCase() as FieldInfoMode;
-    const fieldInfoMode: FieldInfoMode = VALID_FIELD_INFO.has(fiAttr) ? fiAttr : 'COMBO';
+    const fieldInfoMode: FieldInfoMode = this.pendingFieldInfo ?? (VALID_FIELD_INFO.has(fiAttr) ? fiAttr : 'COMBO');
 
     const noteThickness = parseNumberAttr(this.getAttribute('note-thickness'));
     const playbackRate = parseNumberAttr(this.getAttribute('playback-rate'));
@@ -780,9 +821,15 @@ export class MuniPlayerElement extends BaseHTMLElement {
       mode,
       playOptions,
       fieldInfoMode,
+      quality: this.quality,
       noteThickness,
       playbackRate,
       hudCanvas: this.hudCanvasEl,
+      snapCanvasToDevicePixels: true,
+      fixedFrame: this.hasAttribute('fixed-frame'),
+      canvasTouchSurface: this.canvasTouchSurface,
+      canvasTouchTestSurface: this.canvasTouchTestSurface,
+      touchAirOptions: this.touchAirOptions,
       assetPack: this.pendingAssetPack,
       arcadeHudVisible: this.pendingArcadeHudVisible,
       hudSongInfo: this.pendingHudSongInfo,
@@ -850,6 +897,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     forward('judge');
     forward('snapshot');
     forward('optionschange');
+    forward('touchcontactschange');
     forward('modechange');
     forward('contextlost');
     forward('contextrestored');

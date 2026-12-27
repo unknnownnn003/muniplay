@@ -266,7 +266,7 @@ export function createCameraMatrices(aspect: number = CAMERA_MOTION_0.aspect): C
   return cam;
 }
 
-export function updateCameraMatrices(cam: CameraMatrices, aspect: number): void {
+export function updateCameraMatrices(cam: CameraMatrices, aspect: number, pixels?: Pick<OpticalViewport, 'width' | 'height'>): void {
   const safeAspect = Number.isFinite(aspect) && aspect > 0.1 ? aspect : CAMERA_MOTION_0.aspect;
   cam.aspect = safeAspect;
   mat4LookAtRH(CAMERA_MOTION_0.eye, CAMERA_MOTION_0.target, CAMERA_MOTION_0.up, cam.view);
@@ -277,8 +277,34 @@ export function updateCameraMatrices(cam: CameraMatrices, aspect: number): void 
     CAMERA_MOTION_0.far,
     cam.proj,
   );
+  if (pixels) offsetHalfPixel(cam.proj, pixels.width, pixels.height);
   mat4Multiply(cam.proj, cam.view, cam.viewProj);
   mat4Invert(cam.viewProj, cam.invViewProj);
+}
+
+/**
+ * The arcade projects (0, 0, z) and intersects the rays five pixels above
+ * and below it with Y=0 (0xd661d0..0xd663e9). On this plane NDC y is a
+ * ratio of two linear functions of Z, so we can invert it directly.
+ */
+export function barlineDepthScale(z: number, viewProj: Float32Array): number {
+  const y = (viewProj[9] * z + viewProj[13]) / (viewProj[11] * z + viewProj[15]);
+  const above = y + 10 / 1080;
+  const below = y - 10 / 1080;
+  const farZ = (viewProj[13] - above * viewProj[15]) / (above * viewProj[11] - viewProj[9]);
+  const nearZ = (viewProj[13] - below * viewProj[15]) / (below * viewProj[11] - viewProj[9]);
+  return (nearZ - farZ) / 2.9;
+}
+
+/**
+ * Moves a projection half a pixel right and down. Direct3D 9 samples pixels at their corner, so
+ * everything the game draws in 3D sits there, and vertical lines at x = 0 fall on one pixel column.
+ */
+export function offsetHalfPixel(viewProj: Float32Array, width: number, height: number): void {
+  for (let c = 0; c < 16; c += 4) {
+    viewProj[c] += viewProj[c + 3] / width;
+    viewProj[c + 1] -= viewProj[c + 3] / height;
+  }
 }
 
 /**

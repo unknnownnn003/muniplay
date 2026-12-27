@@ -3,6 +3,7 @@ import {
   DEFAULT_PLAY_OPTIONS,
   type FastLateDisplayMode,
   type JudgeDisplayMode,
+  type JudgeDetailMatrix,
   type MusicMetadata,
   type PlayOptions,
   type SimulationMode,
@@ -10,27 +11,22 @@ import {
 } from '@muniplay/core';
 import {
   DEFAULT_KEYBOARD_BINDINGS,
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  normalizeTouchAirOptions,
+  type TouchAirOptions,
   type FieldInfoMode,
   type KeyboardBindingConfig,
   type PitchMode,
+  type PlayerQuality,
+  isPlayerQuality,
   type SePresetId,
 } from '@muniplay/player';
-import type { ArcadeHudFrameTheme, FieldWallId } from '@muniplay/renderer';
+import { DEFAULT_PLAYER_NAME, normalizePlayerName, type ArcadeHudFrameTheme, type FieldWallId } from '@muniplay/renderer';
 import type { StudioLocale } from './i18n/index.js';
 
 export type DrawerTab = 'options' | 'charts' | 'analytics' | 'input';
 
-/**
- * CHUNITHM authentic Judge Detail per-tier display choice (`Judge | All | FastLate | OFF`).
- * Stored alongside PlayOptions so the JCR / JUS / ATK matrix drives `judgeDisplayMode` & `fastLateMode`.
- */
-export type JudgeTierDetail = 'ALL' | 'JUDGE' | 'FASTLATE' | 'OFF';
-
-export interface JudgeDetailMatrix {
-  readonly jcr: JudgeTierDetail;
-  readonly jus: JudgeTierDetail;
-  readonly atk: JudgeTierDetail;
-}
+export type { JudgeTierDetail, JudgeDetailMatrix } from '@muniplay/core';
 
 export interface ActiveChartMetadata {
   readonly id: string;
@@ -58,6 +54,7 @@ export interface ActiveChartMetadata {
 
 export interface StudioState {
   readonly locale: StudioLocale;
+  readonly quality: PlayerQuality;
   readonly arcadeHudVisible: boolean;
   readonly arcadeHudWingVisible: boolean;
   readonly stageIdOverride: string | 'auto';
@@ -75,6 +72,7 @@ export interface StudioState {
   readonly playbackRate: number; // 0.25 .. 2.00
   readonly pitchMode: PitchMode;
   readonly touchDeckVisible: boolean;
+  readonly touchAirOptions: TouchAirOptions;
   readonly keyboardBindings: KeyboardBindingConfig;
   readonly brokenithmUrl: string;
   readonly activeDrawerTab: DrawerTab | null;
@@ -90,6 +88,7 @@ export interface StudioState {
   readonly characterImageId: string | null;
   /** Chuni Penguin costume selections: avatar accessory category (1..7) -> accessory id. */
   readonly avatarSelections: Readonly<Record<number, string>>;
+  readonly playerName: string;
   readonly nameplateId: string;
   readonly titleId: string;
   readonly systemVoiceId: string;
@@ -97,6 +96,7 @@ export interface StudioState {
 
 interface PersistedPreferences {
   locale?: StudioLocale;
+  quality?: PlayerQuality;
   arcadeHudVisible?: boolean;
   arcadeHudWingVisible?: boolean;
   stageIdOverride?: string | 'auto';
@@ -111,6 +111,7 @@ interface PersistedPreferences {
   masterSeVolume?: number;
   sePreset?: SePresetId;
   touchDeckVisible?: boolean;
+  touchAirOptions?: Partial<TouchAirOptions>;
   keyboardBindings?: KeyboardBindingConfig;
   brokenithmUrl?: string;
   skillId?: string;
@@ -118,6 +119,7 @@ interface PersistedPreferences {
   characterId?: string;
   characterImageId?: string | null;
   avatarSelections?: Record<number, string>;
+  playerName?: string;
   nameplateId?: string;
   titleId?: string;
   systemVoiceId?: string;
@@ -140,6 +142,7 @@ const VALID_FIELD_INFO = new Set<FieldInfoMode>([
   'BORDER_SS_PLUS',
   'BORDER_SSS',
   'BORDER_SSS_PLUS',
+  'BORDER_BEST',
   'FAST_LATE',
 ]);
 
@@ -151,13 +154,12 @@ export function noteThicknessStepToMultiplier(step: number): number {
 }
 
 /**
- * Translates the authentic CHUNITHM JCR/JUS/ATK Judge Detail matrix into
- * `@muniplay/core` `judgeDisplayMode` + `fastLateMode`.
+ * Preserve the matrix and project it onto the legacy filters for older clients.
  * Note: JHV unconditionally suppresses FAST/LATE in the renderer & engine.
  */
 export function resolveJudgeDetailToPlayOptions(
   matrix: JudgeDetailMatrix,
-): Pick<PlayOptions, 'judgeDisplayMode' | 'fastLateMode'> {
+): Pick<PlayOptions, 'judgeDetail' | 'judgeDisplayMode' | 'fastLateMode'> {
   const anyJudge =
     matrix.jcr === 'ALL' ||
     matrix.jcr === 'JUDGE' ||
@@ -169,7 +171,8 @@ export function resolveJudgeDetailToPlayOptions(
   let judgeDisplayMode: JudgeDisplayMode = 'ALL';
   if (!anyJudge && matrix.jcr === 'OFF' && matrix.jus === 'OFF' && matrix.atk === 'OFF') {
     judgeDisplayMode = 'OFF';
-  } else if (matrix.jcr === 'OFF' && (matrix.jus !== 'OFF' || matrix.atk !== 'OFF')) {
+  } else if (matrix.jcr === 'OFF' || matrix.jcr === 'FASTLATE') {
+    // Critical options 2 and 3 hide the main label. JHV has no timing side (0xc406bf).
     judgeDisplayMode = 'ERROR_ONLY';
   } else {
     judgeDisplayMode = 'ALL';
@@ -184,7 +187,7 @@ export function resolveJudgeDetailToPlayOptions(
     fastLateMode = 'ATTACK_BELOW';
   }
 
-  return { judgeDisplayMode, fastLateMode };
+  return { judgeDetail: matrix, judgeDisplayMode, fastLateMode };
 }
 
 function cloneBindings(src: KeyboardBindingConfig): KeyboardBindingConfig {
@@ -199,11 +202,13 @@ function cloneBindings(src: KeyboardBindingConfig): KeyboardBindingConfig {
 }
 
 function loadPersisted(): PersistedPreferences {
-  if (typeof window === 'undefined' || !window.localStorage) return {};
+  if (typeof window === 'undefined') return {};
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as PersistedPreferences;
+    // A record belongs to a chart, never to global preferences.
+    if (parsed?.playOptions) delete parsed.playOptions.trackSkipBestScore;
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
@@ -211,17 +216,18 @@ function loadPersisted(): PersistedPreferences {
 }
 
 function savePersisted(state: StudioState): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  if (typeof window === 'undefined') return;
   try {
     const payload: PersistedPreferences = {
       locale: state.locale,
+      quality: state.quality,
       arcadeHudVisible: state.arcadeHudVisible,
       arcadeHudWingVisible: state.arcadeHudWingVisible,
       stageIdOverride: state.stageIdOverride,
       fieldWallTheme: state.fieldWallTheme,
       hudFrameTheme: state.hudFrameTheme,
       playOptions: state.playOptions,
-      judgeDetail: state.judgeDetail,
+      judgeDetail: state.playOptions.judgeDetail,
       stagePalette: state.stagePalette,
       fieldInfoMode: state.fieldInfoMode,
       noteThicknessStep: state.noteThicknessStep,
@@ -229,6 +235,7 @@ function savePersisted(state: StudioState): void {
       masterSeVolume: state.masterSeVolume,
       sePreset: state.sePreset,
       touchDeckVisible: state.touchDeckVisible,
+      touchAirOptions: state.touchAirOptions,
       keyboardBindings: state.keyboardBindings,
       brokenithmUrl: state.brokenithmUrl,
       skillId: state.skillId,
@@ -236,15 +243,20 @@ function savePersisted(state: StudioState): void {
       characterId: state.characterId,
       characterImageId: state.characterImageId,
       avatarSelections: { ...state.avatarSelections },
+      playerName: state.playerName,
       nameplateId: state.nameplateId,
       titleId: state.titleId,
       systemVoiceId: state.systemVoiceId,
     };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload, (key, value) =>
+      key === 'trackSkipBestScore' ? undefined : value));
   } catch {
     // Storage quota or private browsing mode
   }
 }
+
+/** The arcade shows the grade alone unless the player asks for FAST / LATE. */
+const ARCADE_JUDGE_DETAIL: JudgeDetailMatrix = { jcr: 'JUDGE', jus: 'JUDGE', atk: 'JUDGE' };
 
 type StoreListener = (state: StudioState, prev: StudioState) => void;
 
@@ -254,16 +266,16 @@ export class StudioStore {
 
   constructor() {
     const saved = loadPersisted();
-    const judgeDetail: JudgeDetailMatrix = {
-      jcr: saved.judgeDetail?.jcr ?? 'ALL',
-      jus: saved.judgeDetail?.jus ?? 'ALL',
-      atk: saved.judgeDetail?.atk ?? 'ALL',
-    };
+    const detail = saved.judgeDetail ?? saved.playOptions?.judgeDetail;
+    const defaults: JudgeDetailMatrix = { jcr: 'ALL', jus: 'ALL', atk: 'ALL' };
 
     const playOptions = normalizePlayOptions({
       ...DEFAULT_PLAY_OPTIONS,
       ...(saved.playOptions ?? {}),
+      // v1 saved the full matrix separately from its lossy global projection.
+      judgeDetail: detail ? { ...defaults, ...detail } : saved.playOptions ? undefined : ARCADE_JUDGE_DETAIL,
     });
+    const judgeDetail = playOptions.judgeDetail ?? defaults;
 
     const stagePalette =
       typeof saved.stagePalette === 'number' && Number.isFinite(saved.stagePalette)
@@ -308,6 +320,7 @@ export class StudioStore {
 
     this.state = {
       locale,
+      quality: isPlayerQuality(saved.quality) ? saved.quality : 'auto',
       arcadeHudVisible: saved.arcadeHudVisible ?? true,
       arcadeHudWingVisible: saved.arcadeHudWingVisible ?? true,
       stageIdOverride,
@@ -329,6 +342,7 @@ export class StudioStore {
       playbackRate: 1.0,
       pitchMode: 'varispeed',
       touchDeckVisible: saved.touchDeckVisible ?? true,
+      touchAirOptions: normalizeTouchAirOptions(saved.touchAirOptions),
       keyboardBindings,
       brokenithmUrl: saved.brokenithmUrl || 'ws://localhost:1606',
       activeDrawerTab: null,
@@ -351,6 +365,7 @@ export class StudioStore {
               ),
             )
           : {},
+      playerName: normalizePlayerName(saved.playerName),
       nameplateId:
         typeof saved.nameplateId === 'string' && saved.nameplateId
           ? saved.nameplateId
@@ -399,7 +414,7 @@ export class StudioStore {
 
   setPlayOptions(partial: Partial<PlayOptions>): void {
     const playOptions = normalizePlayOptions({ ...this.state.playOptions, ...partial });
-    this.commit({ ...this.state, playOptions }, true);
+    this.commit({ ...this.state, playOptions, judgeDetail: playOptions.judgeDetail ?? this.state.judgeDetail }, true);
   }
 
   setJudgeDetail(partial: Partial<JudgeDetailMatrix>): void {
@@ -410,16 +425,17 @@ export class StudioStore {
   }
 
   resetPlayOptions(): void {
-    const judgeDetail: JudgeDetailMatrix = { jcr: 'ALL', jus: 'ALL', atk: 'ALL' };
+    const judgeDetail = ARCADE_JUDGE_DETAIL;
     this.commit(
       {
         ...this.state,
+        quality: 'auto',
         arcadeHudVisible: true,
         arcadeHudWingVisible: true,
         stageIdOverride: 'auto',
         fieldWallTheme: '0001',
         hudFrameTheme: 'mate',
-        playOptions: normalizePlayOptions(DEFAULT_PLAY_OPTIONS),
+        playOptions: normalizePlayOptions({ ...DEFAULT_PLAY_OPTIONS, ...resolveJudgeDetailToPlayOptions(judgeDetail) }),
         judgeDetail,
         stagePalette: 0,
         fieldInfoMode: 'COMBO',
@@ -427,17 +443,24 @@ export class StudioStore {
         bgmVolume: 0.85,
         masterSeVolume: 0.85,
         sePreset: 'A',
+        touchAirOptions: DEFAULT_TOUCH_AIR_OPTIONS,
         skillId: '000000',
         skillGrade: 1,
         characterId: '000000',
         characterImageId: null,
         avatarSelections: {},
+        playerName: DEFAULT_PLAYER_NAME,
         nameplateId: '00000001',
         titleId: '000000',
         systemVoiceId: '0001',
       },
       true,
     );
+  }
+
+  setQuality(quality: PlayerQuality): void {
+    if (!isPlayerQuality(quality) || quality === this.state.quality) return;
+    this.commit({ ...this.state, quality }, true);
   }
 
   setLocale(locale: StudioLocale): void {
@@ -505,6 +528,11 @@ export class StudioStore {
 
   setPitchMode(pitchMode: PitchMode): void {
     this.commit({ ...this.state, pitchMode }, false);
+  }
+
+  setTouchAirOptions(options: Partial<TouchAirOptions>): void {
+    const touchAirOptions = normalizeTouchAirOptions({ ...this.state.touchAirOptions, ...options });
+    this.commit({ ...this.state, touchAirOptions }, true);
   }
 
   setTouchDeckVisible(touchDeckVisible: boolean): void {
@@ -575,6 +603,10 @@ export class StudioStore {
     if (accessoryId) next[category] = accessoryId;
     else delete next[category];
     this.commit({ ...this.state, avatarSelections: next }, true);
+  }
+
+  setPlayerName(value: string): void {
+    this.commit({ ...this.state, playerName: normalizePlayerName(value) }, true);
   }
 
   setNameplateId(nameplateId: string): void {

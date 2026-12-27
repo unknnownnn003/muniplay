@@ -1,4 +1,4 @@
-import { type ChartData, parseC2s } from '@muniplay/core';
+import { detectAndParseChart, type ChartData, parseC2s } from '@muniplay/core';
 import type { AudioSourceInput, MuniPlayer } from '@muniplay/player';
 import {
   type GameAssetManifest,
@@ -6,16 +6,17 @@ import {
   type OfficialChartDifficultyMeta,
   type OfficialChartMeta,
   loadStageBackdropImage,
+  resolveStageId,
 } from '@muniplay/renderer';
 import {
   type DemoAudioPcm,
   synthesizeChartGuideAudio,
   synthesizeChartGuidePcm,
 } from './demos/dsp.js';
-import { formatOfficialLevel } from './i18n/index.js';
+import { formatChartLevel } from './i18n/index.js';
 import { applyPlayerHudSongInfo, applyPlayerStageId } from './player-bridge.js';
 
-export { formatOfficialLevel };
+export { formatChartLevel };
 
 export const DEFAULT_GAME_ASSETS_BASE_URL = '/game-assets';
 
@@ -67,6 +68,23 @@ export function encodePcmToWavBlob(pcm: DemoAudioPcm): Blob {
 }
 
 /**
+ * Points songs without music in the asset pack at the local song folder, when the server has one
+ * (`MUNIPLAY_SONGS_DIR`). Its index knows which songs share a file.
+ */
+export async function fillLocalSongFiles(baseUrl: string, songs: OfficialChartMeta[]): Promise<void> {
+  try {
+    const resp = await fetch(resolveGameAssetUrl(baseUrl, 'songs/index.json'));
+    if (!resp.ok) return;
+    const { musicCatalog = [] } = (await resp.json()) as { musicCatalog?: { musicId: string; file?: string | null }[] };
+    // The server answers to the pack's `.audio.json` names, which download managers leave alone.
+    const files = new Map(musicCatalog.map((s) => [s.musicId, s.file?.replace(/\.mp3$/, '.audio.json')]));
+    for (const song of songs) song.bgmFile ||= files.get(song.musicId) ?? null;
+  } catch {
+    // No local songs: the guide track plays instead.
+  }
+}
+
+/**
  * Loads the official CHUNITHM MATE Showcase Gallery catalog from `/game-assets/manifest.json`
  * and each song's `charts/<musicId>/meta.json`. Gracefully returns `[]` if `/game-assets/` is absent.
  */
@@ -102,6 +120,7 @@ export async function loadOfficialChartCatalog(
               const i = featured.indexOf(id);
               return i < 0 ? featured.length : i;
             };
+            if (!manifest?.fallbackStageId) await fillLocalSongFiles(baseUrl, songs);
             songs.sort((a, b) => rank(a.musicId) - rank(b.musicId) || a.musicId.localeCompare(b.musicId));
             return songs;
           }
@@ -137,11 +156,11 @@ export async function loadOfficialChartCatalog(
   }
 }
 
-export function loadJacketImage(url: string): Promise<HTMLImageElement | null> {
+export function loadJacketImage(url: string, cache = true): Promise<HTMLImageElement | null> {
   if (!url || typeof Image !== 'function') {
     return Promise.resolve(null);
   }
-  const cached = jacketImageCache.get(url);
+  const cached = cache ? jacketImageCache.get(url) : undefined;
   if (cached) return cached;
 
   const promise = new Promise<HTMLImageElement | null>((resolve) => {
@@ -155,7 +174,7 @@ export function loadJacketImage(url: string): Promise<HTMLImageElement | null> {
     };
     img.src = url;
   });
-  jacketImageCache.set(url, promise);
+  if (cache) jacketImageCache.set(url, promise);
   return promise;
 }
 
@@ -165,6 +184,11 @@ export interface LoadOfficialChartOptions {
   readonly stageIdOverride: string | 'auto';
   readonly attachedBgmFile?: File | null;
   readonly baseUrl?: string;
+  readonly source?: {
+    chart(index: number): Promise<{ text: string; filename: string }>;
+    jacket(): Promise<Blob | undefined>;
+    audio(): Promise<Blob | undefined>;
+  };
 }
 
 export interface LoadOfficialChartResult {
@@ -196,94 +220,85 @@ export async function loadOfficialChart(
     throw new Error(`No difficulty found for official song ${songMeta.musicId}`);
   }
 
-  const c2sUrl = resolveGameAssetUrl(baseUrl, diff.file);
-  const jacketUrl = songMeta.jacket ? resolveGameAssetUrl(baseUrl, songMeta.jacket) : null;
-  const targetStageId =
-    options.stageIdOverride !== 'auto' ? options.stageIdOverride : songMeta.stageId || '000012';
+  const source = options.source;
+  let jacketUrl = songMeta.jacket ? resolveGameAssetUrl(baseUrl, songMeta.jacket) : null;
+  let ownedJacket: string | null = null;
+  const targetStageId = resolveStageId(
+    options.assetPack, options.stageIdOverride !== 'auto' ? options.stageIdOverride : songMeta.stageId,
+  );
 
-  // Fetch .c2s, decode 300x300 jacket, and preload stage backdrop concurrently
-  const [c2sText, jacketImage] = await Promise.all([
-    (async () => {
-      const cached = c2sTextCache.get(c2sUrl);
-      if (cached !== undefined) return cached;
-      const resp = await fetch(c2sUrl);
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} fetching ${c2sUrl}`);
+  try {
+    const [input, officialJacket] = await Promise.all([
+      source ? source.chart(songMeta.difficulties.indexOf(diff)) : (async () => {
+        const url = resolveGameAssetUrl(baseUrl, diff.file);
+        let text = c2sTextCache.get(url);
+        if (text === undefined) {
+          const resp = await fetch(url);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+          text = await resp.text();
+          c2sTextCache.set(url, text);
+        }
+        return { text, filename: `${songMeta.musicId}_0${diff.id}.c2s`, format: 'c2s' as const };
+      })(),
+      jacketUrl ? loadJacketImage(jacketUrl) : null,
+      options.assetPack ? loadStageBackdropImage(options.assetPack, targetStageId) : null,
+    ]);
+
+    const parsed = source ? detectAndParseChart(input.text, {
+      filename: input.filename, difficulty: diff.id,
+      susAirDownDirMode: options.player.getPlayOptions().susAirDownDirMode,
+    }) : null;
+    let jacketImage = officialJacket;
+    const jacket = await source?.jacket();
+    if (jacket) {
+      ownedJacket = URL.createObjectURL(jacket);
+      jacketImage = await loadJacketImage(ownedJacket, false);
+      if (jacketImage) jacketUrl = ownedJacket;
+      else URL.revokeObjectURL(ownedJacket);
+    }
+
+    applyPlayerStageId(options.player, targetStageId);
+    const bgm = options.attachedBgmFile ?? (source
+      ? await source.audio()
+      : songMeta.bgmFile ? resolveGameAssetUrl(baseUrl, songMeta.bgmFile) : undefined);
+    let chart: ChartData | undefined;
+    if (bgm) {
+      try {
+        chart = await options.player.load(parsed ?? input, bgm);
+      } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') throw error;
       }
-      const txt = await resp.text();
-      c2sTextCache.set(c2sUrl, txt);
-      return txt;
-    })(),
-    jacketUrl ? loadJacketImage(jacketUrl) : Promise.resolve(null),
-    options.assetPack ? loadStageBackdropImage(options.assetPack, targetStageId) : Promise.resolve(null),
-  ]);
-
-  // Apply official stage backdrop before loading chart so initial frame uses the target stage
-  applyPlayerStageId(options.player, targetStageId);
-
-  // Audio source priority: 1) User-attached local BGM, 2) Extracted song.bgmFile, 3) BPM-locked Stereo DSP Guide Track
-  let audioSource: AudioSourceInput;
-  let usedGuideAudio = false;
-  let chart: ChartData;
-
-  const loadWithAudio = async (source: AudioSourceInput): Promise<ChartData> =>
-    options.player.load(
-      { text: c2sText, format: 'c2s', filename: `${songMeta.musicId}_0${diff.id}.c2s` },
-      source,
-    );
-
-  let loadedViaAudio: ChartData | null = null;
-  if (options.attachedBgmFile) {
-    try {
-      loadedViaAudio = await loadWithAudio(options.attachedBgmFile);
-    } catch {
-      loadedViaAudio = null;
     }
-  } else if (songMeta.bgmFile) {
-    try {
-      loadedViaAudio = await loadWithAudio(resolveGameAssetUrl(baseUrl, songMeta.bgmFile));
-    } catch {
-      loadedViaAudio = null;
+
+    const usedGuideAudio = !chart;
+    if (!chart) {
+      const guideChart = parsed ?? parseC2s(input.text, { difficulty: diff.id });
+      const cacheKey = `${songMeta.musicId}:${diff.id}`;
+      let guide = source ? undefined : guideAudioCache.get(cacheKey);
+      if (!guide) {
+        guide = synthesizeChartGuideAudio(guideChart) ?? encodePcmToWavBlob(synthesizeChartGuidePcm(guideChart));
+        if (!source) guideAudioCache.set(cacheKey, guide);
+      }
+      chart = await options.player.load(guideChart, guide);
     }
+
+    applyPlayerHudSongInfo(options.player, {
+      musicId: songMeta.musicId,
+      title: songMeta.title,
+      artist: songMeta.artist,
+      difficultyId: diff.id,
+      difficultyName: diff.type,
+      level: diff.level,
+      levelDecimal: diff.levelDecimal,
+      levelDisplay: formatChartLevel(songMeta, diff),
+      worldsEnd: diff.id === 5 ? songMeta.worldsEnd ?? null : null,
+      stageId: targetStageId,
+      jacketImage,
+      jacketUrl,
+    });
+    return { chart, difficulty: diff, stageId: targetStageId, jacketUrl, jacketImage, usedGuideAudio };
+  } catch (error) {
+    if (ownedJacket) URL.revokeObjectURL(ownedJacket);
+    throw error;
   }
-
-  if (loadedViaAudio) {
-    chart = loadedViaAudio;
-  } else {
-    // Fallback: BPM-timeline-locked Stereo DSP guide track (always decodable, < 60 ms).
-    usedGuideAudio = true;
-    const parsed = parseC2s(c2sText);
-    const cacheKey = `${songMeta.musicId}:${diff.id}`;
-    let guide = guideAudioCache.get(cacheKey);
-    if (!guide) {
-      const buf = synthesizeChartGuideAudio(parsed);
-      guide = buf ?? encodePcmToWavBlob(synthesizeChartGuidePcm(parsed));
-      guideAudioCache.set(cacheKey, guide);
-    }
-    chart = await options.player.load(parsed, guide);
-  }
-
-  // Apply Surfboard HUD song metadata AFTER player.load() (which resets defaults from ChartData.header)
-  applyPlayerHudSongInfo(options.player, {
-    musicId: songMeta.musicId,
-    title: songMeta.title,
-    artist: songMeta.artist,
-    difficultyId: diff.id,
-    difficultyName: diff.type,
-    level: diff.level,
-    levelDecimal: diff.levelDecimal,
-    levelDisplay: formatOfficialLevel(diff.level, diff.levelDecimal),
-    stageId: targetStageId,
-    jacketImage,
-    jacketUrl,
-  });
-
-  return {
-    chart,
-    difficulty: diff,
-    stageId: targetStageId,
-    jacketUrl,
-    jacketImage,
-    usedGuideAudio,
-  };
 }

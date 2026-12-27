@@ -83,7 +83,6 @@ export class InputHub {
   // Merged state (zero-GC pre-allocated buffers)
   private mergedGroundMask = 0;
   private mergedLanesMask = 0;
-  private prevMergedLanesMask = 0;
   private mergedAirMask = 0;
   private readonly mergedPressure = new Float32Array(32);
   private readonly mergedPointers: PointerTouchSample[] = [];
@@ -91,11 +90,13 @@ export class InputHub {
 
   // Rising-edge latch between frame polls (ensures sub-frame tap+release is never missed)
   private latchedPressMask = 0;
-  private latchedLanesMask = 0;
+  private latchedGroundMask = 0;
   private latchedAirMask = 0;
 
   // Timestamped event queue
   private readonly eventQueue: FrameInputEvent[] = [];
+  // Live masks may already include samples newer than the rAF timestamp.
+  private lastConsumed: FrameInputEvent | undefined;
 
   constructor(options?: InputHubOptions) {
     this.perfTimeToFrameFn = options?.perfTimeToFrame ?? ((ts) => ts / (1000 / 60));
@@ -140,6 +141,21 @@ export class InputHub {
 
   getAdapterIds(): string[] {
     return Array.from(this.slots.keys());
+  }
+
+  /** Sweep across the lower beams when a virtual pointer skips them in one event.
+   * Physical controllers already report sampled beams and must retain their raw masks. */
+  setPointerState(
+    slotId: string, groundMask: number, airMask: number,
+    timestampPerfMs: number, pointers: readonly PointerTouchSample[],
+  ): void {
+    const prev = this.slots.get(slotId)?.airMask ?? 0;
+    // Cumulative masks 0/1 and 15/31/63 can be over 50 units apart.
+    // Cross height 110 in both directions, including on a top-edge release.
+    if ((prev <= 1 && airMask >= 15) || (prev >= 15 && airMask <= 1)) {
+      this.setSlotState(slotId, groundMask, 0b000111, undefined, timestampPerfMs, pointers);
+    }
+    this.setSlotState(slotId, groundMask, airMask, undefined, timestampPerfMs, pointers);
   }
 
   /**
@@ -211,9 +227,10 @@ export class InputHub {
       slot.pointers.length = 0;
     }
     this.latchedPressMask = 0;
-    this.latchedLanesMask = 0;
+    this.latchedGroundMask = 0;
     this.latchedAirMask = 0;
     this.eventQueue.length = 0;
+    this.lastConsumed = undefined;
     this.recomputeMerged(timestampPerfMs, false);
   }
 
@@ -251,9 +268,10 @@ export class InputHub {
     if (this.eventQueue.length === 0) return [];
     if (upToFrame === undefined) {
       const drained = this.eventQueue.slice();
+      this.lastConsumed = drained[drained.length - 1];
       this.eventQueue.length = 0;
       this.latchedPressMask = 0;
-      this.latchedLanesMask = 0;
+      this.latchedGroundMask = 0;
       this.latchedAirMask = 0;
       return drained;
     }
@@ -269,18 +287,19 @@ export class InputHub {
       }
     }
     if (keepFrom > 0) {
+      this.lastConsumed = this.eventQueue[keepFrom - 1];
       this.eventQueue.splice(0, keepFrom);
       // Clear latched masks for drained events; preserve latches only for remaining future events
       let remPress = 0;
-      let remLanes = 0;
+      let remGround = 0;
       let remAir = 0;
       for (let i = 0; i < this.eventQueue.length; i++) {
         remPress |= this.eventQueue[i].touch.pressMask;
-        remLanes |= this.eventQueue[i].touch.lanesMask;
+        remGround |= this.eventQueue[i].touch.groundMask ?? 0;
         remAir |= this.eventQueue[i].air.irMask ?? 0;
       }
       this.latchedPressMask = remPress;
-      this.latchedLanesMask = remLanes;
+      this.latchedGroundMask = remGround;
       this.latchedAirMask = remAir & 0x3f;
     }
     return out;
@@ -291,9 +310,23 @@ export class InputHub {
    * without touching `eventQueue` or `latchedPressMask` (safe to call after `drainEvents(curFrame)`).
    */
   sampleCurrentState(curFrame: number): FrameInputEvent {
+    if (this.eventQueue.length && this.eventQueue[0].frame > curFrame) {
+      const held = this.lastConsumed;
+      return {
+        frame: curFrame,
+        touch: {
+          groundMask: held?.touch.groundMask ?? 0,
+          lanesMask: held?.touch.lanesMask ?? 0,
+          pressMask: 0,
+          pointers: held?.touch.pointers?.slice(),
+        },
+        air: { irMask: held?.air.irMask ?? 0 },
+      };
+    }
     return {
       frame: curFrame,
       touch: {
+        groundMask: this.mergedGroundMask,
         lanesMask: this.mergedLanesMask,
         pressMask: 0,
         pointers: this.mergedPointers.length > 0 ? this.mergedPointers.slice() : undefined,
@@ -310,7 +343,20 @@ export class InputHub {
    * Preserves any future-timestamped events (`ev.frame > curFrame`) in `eventQueue`.
    */
   sampleFrameInput(curFrame: number): FrameInputEvent {
-    const lanesMask = this.mergedLanesMask | this.latchedLanesMask;
+    const queue = this.eventQueue;
+    if (queue.length && queue[queue.length - 1].frame > curFrame) {
+      const due = this.drainEvents(curFrame);
+      const result = this.sampleCurrentState(curFrame);
+      for (const ev of due) {
+        result.touch.groundMask = ((result.touch.groundMask ?? 0) | (ev.touch.groundMask ?? 0)) >>> 0;
+        result.touch.lanesMask |= ev.touch.lanesMask;
+        result.touch.pressMask |= ev.touch.pressMask;
+        result.air.irMask = (result.air.irMask ?? 0) | (ev.air.irMask ?? 0);
+      }
+      return result;
+    }
+    const groundMask = (this.mergedGroundMask | this.latchedGroundMask) >>> 0;
+    const lanesMask = groundMaskToLanesMask(groundMask);
     const pressMask = this.latchedPressMask;
     const airMask = (this.mergedAirMask | this.latchedAirMask) & 0x3f;
 
@@ -324,30 +370,32 @@ export class InputHub {
       }
     }
     if (drop > 0) {
+      this.lastConsumed = this.eventQueue[drop - 1];
       this.eventQueue.splice(0, drop);
     }
 
     if (this.eventQueue.length === 0) {
       this.latchedPressMask = 0;
-      this.latchedLanesMask = 0;
+      this.latchedGroundMask = 0;
       this.latchedAirMask = 0;
     } else {
       let remPress = 0;
-      let remLanes = 0;
+      let remGround = 0;
       let remAir = 0;
       for (let i = 0; i < this.eventQueue.length; i++) {
         remPress |= this.eventQueue[i].touch.pressMask;
-        remLanes |= this.eventQueue[i].touch.lanesMask;
+        remGround |= this.eventQueue[i].touch.groundMask ?? 0;
         remAir |= this.eventQueue[i].air.irMask ?? 0;
       }
       this.latchedPressMask = remPress;
-      this.latchedLanesMask = remLanes;
+      this.latchedGroundMask = remGround;
       this.latchedAirMask = remAir & 0x3f;
     }
 
     return {
       frame: curFrame,
       touch: {
+        groundMask,
         lanesMask,
         pressMask,
         pointers: this.mergedPointers.length > 0 ? this.mergedPointers.slice() : undefined,
@@ -389,22 +437,23 @@ export class InputHub {
     }
 
     const lanesMask = groundMaskToLanesMask(groundMask);
-    const pressMask = lanesMask & ~this.prevMergedLanesMask;
+    // c52295..c524d6 detects rising edges before folding the two rows.
+    const pressMask = groundMaskToLanesMask(groundMask & ~this.mergedGroundMask);
 
     this.mergedGroundMask = groundMask;
     this.mergedLanesMask = lanesMask;
-    this.prevMergedLanesMask = lanesMask;
     this.mergedAirMask = airMask;
 
     if (enqueueEvent) {
       this.latchedPressMask |= pressMask;
-      this.latchedLanesMask |= lanesMask;
+      this.latchedGroundMask |= groundMask;
       this.latchedAirMask |= airMask;
 
       const frame = this.perfTimeToFrameFn(timestampPerfMs);
       this.eventQueue.push({
         frame,
         touch: {
+          groundMask,
           lanesMask,
           pressMask,
           pointers: this.mergedPointers.length > 0 ? this.mergedPointers.slice() : undefined,

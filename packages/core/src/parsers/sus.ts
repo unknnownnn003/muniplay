@@ -1153,7 +1153,7 @@ export function finalizeParsedChart(
     } else if (n.noteType === 11) {
       pushTick(n, 'MINE', 'MNE', n.resTick, n.lane, n.width, 0, n.timelineId, false, false, CLEAR_GAUGE_WEIGHTS.MINE);
     } else if (n.noteType === 1) {
-      pushTick(n, 'HOLD_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, CLEAR_GAUGE_WEIGHTS.HOLD);
+      pushTick(n, 'HOLD_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, n.isEx ? CLEAR_GAUGE_WEIGHTS.EXTAP : CLEAR_GAUGE_WEIGHTS.TAP);
       const hasAir = n.airType !== 0;
       const bodyTicks = generateProgJudgeTicks(
         bpmTable,
@@ -1183,7 +1183,7 @@ export function finalizeParsedChart(
         );
       }
     } else if (n.noteType === 2 && n.slideNodes) {
-      pushTick(n, 'SLIDE_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, CLEAR_GAUGE_WEIGHTS.SLIDE);
+      pushTick(n, 'SLIDE_HEAD', 'TAP', n.resTick, n.lane, n.width, 0, n.timelineId, n.isEx, false, n.isEx ? CLEAR_GAUGE_WEIGHTS.EXTAP : CLEAR_GAUGE_WEIGHTS.TAP);
       const nodes = n.slideNodes;
       const hasAir = n.airType !== 0;
       let segStartIdx = 0;

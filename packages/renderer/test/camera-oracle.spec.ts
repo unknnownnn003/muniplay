@@ -1,3 +1,4 @@
+import { barlineDepthScale } from '../src/math.js';
 import { describe, expect, it } from 'vitest';
 import {
   CAMERA_MOTION_0,
@@ -33,6 +34,7 @@ import {
   mat4PerspectiveFovRH,
   projectWorldToScreen,
   unprojectPointer,
+  updateCameraMatrices,
   type FieldInfoMode,
 } from '@muniplay/renderer';
 
@@ -40,6 +42,18 @@ describe('camera-oracle: 1920x1080 CAMERA_MOTION_0 golden landmarks & pointer un
   const W = 1920;
   const H = 1080;
   const cam = createCameraMatrices(CAMERA_MOTION_0.aspect);
+
+  it('scales the 2.9-unit barline by the span between the two ground intersections', () => {
+    // Independent ray intersections using the camera pitch and vertical FOV.
+    const pitch = Math.atan(54 / 190.5);
+    const focal = 540 / Math.tan(27.5 * Math.PI / 360);
+    for (const z of [-550, -400, -300, -100, -65]) {
+      const y = focal * Math.tan(Math.atan(57 / (44 - z)) - pitch);
+      const far = 44 - 57 / Math.tan(pitch + Math.atan((y - 5) / focal));
+      const near = 44 - 57 / Math.tan(pitch + Math.atan((y + 5) / focal));
+      expect(barlineDepthScale(z, cam.viewProj) * 2.9).toBeCloseTo(near - far, 4);
+    }
+  });
 
   it('matches all 7 golden 1920x1080 CAMERA_MOTION_0 pixel landmarks within <= 0.01 px', () => {
     // 1. Judge Center (0, 0, -65) -> (960.00, 1000.24)
@@ -81,6 +95,15 @@ describe('camera-oracle: 1920x1080 CAMERA_MOTION_0 golden landmarks & pointer un
     expect(Math.abs(wallLeft.y - 175.71)).toBeLessThanOrEqual(0.01);
     expect(Math.abs(wallRight.x - 1101.11)).toBeLessThanOrEqual(0.01);
     expect(Math.abs(wallRight.y - 175.71)).toBeLessThanOrEqual(0.01);
+  });
+
+  it.each([320, 1920, 3840])('inverts the raster offset at a %s px lane and row boundary', (width) => {
+    const height = width * 9 / 16;
+    const c = createCameraMatrices();
+    updateCameraMatrices(c, 16 / 9, { width, height });
+    const p = projectWorldToScreen(-0.006, 0, -65.012, width, height, c.viewProj);
+    expect(p.x).toBeGreaterThan(width / 2);
+    expect(unprojectPointer(p.x / width, p.y / height, c.invViewProj)).toMatchObject({ lane: 7, row: 0 });
   });
 
   it('verifies exact RH LookAt + PerspectiveFovRH matrix formulas (WebGL2 Z in [-1, 1])', () => {
@@ -376,6 +399,7 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
 
   it('falls back cleanly to Canvas2DFallbackRenderer via createFieldRenderer and renders a full chart frame', () => {
     const noop = () => {};
+    const labels = new Map<string, number>();
     const mockCtx = {
       fillStyle: '',
       strokeStyle: '',
@@ -394,7 +418,7 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
       lineTo: noop,
       fill: noop,
       stroke: noop,
-      fillText: noop,
+      fillText: (text: string, _x: number, y: number) => labels.set(text, y),
       createLinearGradient: () => ({ addColorStop: noop }),
     };
     const mockCanvas = {
@@ -461,6 +485,21 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
     expect(tel.backend).toBe('canvas2d');
     expect(tel.drawCalls).toBeGreaterThan(4);
     expect(tel.activeNotes).toBeGreaterThan(0);
+
+    const judge = { category: 'TAP', grade: GRADE_JUSTICE, timingSide: 'FAST', lane: 9, width: 3,
+      height: 0, tickId: 1, noteId: 1, frame: 120, deltaFrame: -3 } as const;
+    for (const curFrame of [120, 126]) {
+      renderer.render({
+        curFrame, curMs: curFrame * 1000 / 60,
+        options: { ...DEFAULT_PLAY_OPTIONS, judgePosIndex: 3 },
+        snapshot: { ...snap, ceilingScore: 1_009_982 },
+        input: { groundMask: 0, airMask: 0 }, recentJudges: [judge], fieldInfoMode: 'SCORE_MINUS',
+      });
+    }
+    expect(labels.get('SCORE 1,009,982')).toBeCloseTo(441, 0);
+    expect(labels.get('42')).toBeGreaterThan(labels.get('SCORE 1,009,982')!);
+    expect(labels.get('FAST')).toBeGreaterThan(labels.get('JUSTICE')!);
+    expect(labels.get('FAST')).toBeLessThan(410);
 
     // Center judge line unprojection via renderer matches exact lane 8 boundary
     const unproj = renderer.unprojectPointer(0.5, 1000.24 / 1080);

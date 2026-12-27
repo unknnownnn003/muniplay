@@ -1,4 +1,4 @@
-import { type PlayOptions, SE_VOLUME_GAIN } from '@muniplay/core';
+import { type PlayOptions, SE_VOLUME_GAIN, TAP_VOLUME_GAIN } from '@muniplay/core';
 
 export type SePresetId = 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J';
 
@@ -20,13 +20,16 @@ export type SeCueSlot =
   | 'airHoldLoop'
   | 'airCrush'
   | 'flickAttack'
-  | 'mineOk'
+  | 'flickJustice'
   | 'count'
   | 'holdHit'
   | 'slideHit'
+  | 'holdAttack'
+  | 'slideAttack'
   | 'damageHit'
   | 'tapJustice'
   | 'tapAttack'
+  | 'tapLoopAction'
   | 'resultFullCombo'
   | 'resultAllJustice'
   // Opening / skill / result UI cues (extracted from chu.acb; fall back silently when absent)
@@ -34,7 +37,12 @@ export type SeCueSlot =
   | 'skillStartDanger'
   | 'skillStartDefence'
   | 'skillStartSupport'
+  | 'trackSkip'
+  | 'skillIn'
+  | 'skillAfter'
+  | 'resultSuccess'
   | 'skillAction'
+  | 'skillActionDanger'
   | 'skillPenalty'
   | 'resultFailed'
   | 'resultScore'
@@ -85,6 +93,8 @@ export type CustomSePresetSources = Partial<Record<SePresetId, CustomSePackSourc
 
 export interface SeCueBufferEntry {
   readonly buffer: AudioBuffer;
+  /** Simultaneous wave tracks represented by an extracted cue. */
+  readonly tracks?: number;
   readonly loopStartSec?: number;
   readonly loopEndSec?: number;
   readonly gain?: number;
@@ -97,10 +107,12 @@ export const CUE_SLOT_FALLBACK: Readonly<Partial<Record<SeCueSlot, SeCueSlot>>> 
   airHoldLoop: 'holdLoop',
   airCrush: 'airAction',
   flickAttack: 'flick',
-  mineOk: 'tap',
+  flickJustice: 'flick',
   count: 'guideBar',
   holdHit: 'tap',
   slideHit: 'tap',
+  holdAttack: 'holdHit',
+  slideAttack: 'slideHit',
   damageHit: 'error',
   tapJustice: 'tap',
   tapAttack: 'tap',
@@ -277,6 +289,47 @@ function isStructuredSeCueSource(val: SeCueSourceEntry): val is StructuredSeCueS
   );
 }
 
+// The SDHD pack bakes cue 47 using WaveformTable[46]. Cue 57 has the same
+// filter and sends. Exchange the baked AISAC 1 for AISAC 10 before playback.
+function tapLoopAction(ctx: BaseAudioContext, hold: AudioBuffer, gain: number): SeCueBufferEntry {
+  const rate = hold.sampleRate;
+  const frames = Math.min(hold.length, Math.ceil(0.55 * rate));
+  const buffer = ctx.createBuffer(hold.numberOfChannels, frames, rate);
+  const times = [0, 33, 57, 83, 101];
+  const levels = [0.13, 0.14, 0.28, 0.51, 1];
+  for (let ch = 0; ch < hold.numberOfChannels; ch++) {
+    const input = hold.getChannelData(ch);
+    const output = buffer.getChannelData(ch);
+    let k = 1;
+    for (let i = 0; i < frames; i++) {
+      const ms = i * 1000 / rate;
+      while (k < times.length && ms >= times[k]) k++;
+      const baked = k === times.length ? 1 : levels[k - 1] +
+        (levels[k] - levels[k - 1]) * (ms - times[k - 1]) / (times[k] - times[k - 1]);
+      // Graph 11 curve 1, then ActionTrack stop at 50 ms and EG 40 curve 2.
+      const attack = 0.05 + 0.95 * Math.min(ms / 100, 1) ** 2;
+      const release = Math.min(1, (550 - ms) / 500) ** 2;
+      output[i] = input[i] * attack * release / baked;
+    }
+  }
+  return { buffer, gain: gain * (30 / 90), releaseSec: 0.5 };
+}
+
+// chu.acb parallel sequences. A selector (Tap A..J) and a Type 6
+// sequence (Hold/Slide/Air loops) each start only one waveform.
+export function cueTracks(raw: SeCueRawSource): number {
+  if (typeof raw !== 'string') return 1;
+  switch (raw.split(/[?#]/, 1)[0].split('/').pop()) {
+    case 'se_air_cut_up.audio.json': // 58, tracks 92..94
+    case 'se_touch_answer.audio.json': return 3; // 44, tracks 44..46
+    case 'se_touch_hold_jcritical.audio.json':
+    case 'se_touch_slide_jcritical.audio.json':
+    case 'se_air_cut_break.audio.json': return 2; // 578, tracks 537..538
+    case 'se_skill_action_danger.audio.json': return 5; // 482
+    default: return 1;
+  }
+}
+
 async function decodeSePack(
   pack: CustomSePackSource,
   ctx?: BaseAudioContext | null,
@@ -315,8 +368,13 @@ async function decodeSePack(
         }
         buffer = await pending;
       }
+      if (slot === 'holdLoop' && !pack.tapLoopAction && ctx && cue.gain !== undefined &&
+          typeof raw === 'string' && /(?:^|\/)se_touch_hold_loop\.audio\.json(?:[?#]|$)/.test(raw)) {
+        loaded.set('tapLoopAction', tapLoopAction(ctx, buffer, cue.gain));
+      }
       loaded.set(slot, {
         buffer,
+        tracks: cueTracks(raw),
         loopStartSec: cue.loopStartSec,
         loopEndSec: cue.loopEndSec,
         gain: cue.gain,
@@ -359,10 +417,13 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
       return resolveSeVolumeGain(options.guideSeVolume);
     case 'extap':
       return resolveSeVolumeGain(options.exTapSeVolume);
+    case 'tapLoopAction':
     case 'holdLoop':
     case 'slideLoop':
     case 'holdHit':
     case 'slideHit':
+    case 'holdAttack':
+    case 'slideAttack':
       return resolveSeVolumeGain(options.slideHoldSeVolume);
     case 'airUp':
     case 'airDown':
@@ -371,16 +432,19 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
     case 'airHoldLoop':
     case 'airCrush':
       return resolveSeVolumeGain(options.airSeVolume);
+    case 'skillAction':
+    case 'skillActionDanger':
+      return resolveSeVolumeGain(options.skillSeVolume ?? 5);
     case 'flick':
+    case 'flickJustice':
     case 'flickAttack':
       return resolveSeVolumeGain(options.flickSeVolume);
     case 'tap':
     case 'tapJustice':
     case 'tapAttack':
     case 'damageHit':
-    case 'mineOk':
     case 'error':
-      return resolveSeVolumeGain(options.tapSeVolume);
+      return TAP_VOLUME_GAIN[Math.max(0, Math.min(10, Math.round(options.tapSeVolume)))] ?? 0;
     default:
       return 1;
   }
@@ -410,6 +474,8 @@ export function getCueGainFromOptions(
       break;
     case 'holdHit':
     case 'slideHit':
+    case 'holdAttack':
+    case 'slideAttack':
       cueScale = 0.78;
       break;
     case 'holdLoop':
@@ -526,6 +592,7 @@ export class SynthSeBank {
     ctx?: BaseAudioContext | null,
   ): Promise<void> {
     const loaded = await decodeSePack(pack, ctx);
+    if (loaded.has('holdLoop')) this.customOverrides.delete('tapLoopAction');
     for (const [slot, entry] of loaded) this.customOverrides.set(slot, entry);
     if (loaded.size > 0) this.ready = true;
   }

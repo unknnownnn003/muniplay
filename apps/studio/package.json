@@ -1,11 +1,14 @@
 {
   "name": "@muniplay/studio",
-  "version": "0.1.0",
+  "version": "0.1.2",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:engine": "vite build --mode engine",
+    "build:release": "vite build --mode release",
     "preview": "vite preview"
   },
   "dependencies": {

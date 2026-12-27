@@ -1,4 +1,7 @@
+import type { HudClipAtlas } from './hud/clip-atlas.js';
 import type { ChartData, JudgeEvent, PlayOptions, SimulationSnapshot } from '@muniplay/core';
+import type { StageEmitterSpec } from './webgl2/stage-emitters.js';
+import type { StageTonemap } from './webgl2/stage-tonemap.js';
 
 /** Alias for `@muniplay/core`'s ChartData IR to match the shared renderer contract. */
 export type ChartIR = ChartData;
@@ -42,6 +45,16 @@ export interface NoteModelPartData {
   rect: [number, number, number, number];
   verts: number[];
   indices: number[];
+  /** r, g, b per vertex of models with coloured vertices. */
+  tint?: number[];
+  /** Drawn without blending and before the other parts; hides what lies behind it. */
+  opaque?: boolean;
+  /** Sampling of the texture as its material sets it: mip offset and number of mip levels. */
+  lodBias?: number;
+  levels?: number;
+  /** Second texture that multiplies the first one, with its own u, v per vertex. */
+  layerRect?: [number, number, number, number];
+  layerUv?: number[];
 }
 
 export interface NotesAtlasMetadata {
@@ -63,6 +76,10 @@ export interface RibbonLayerEntry {
   source: string;
   origWidth: number;
   origHeight: number;
+  /** One tile has origWidth by origHeight texels in the array. */
+  tiled?: boolean;
+  /** Centre of the nontransparent column of the eight-division guide, in array UV. */
+  guide8U?: number;
 }
 
 export interface AirLadderColorEntry {
@@ -83,6 +100,8 @@ export interface RibbonLayerMap {
 }
 
 export interface FlipbookSheetMeta {
+  /** First array layer of a vertical strip of native frames. Absent on legacy square sheets. */
+  firstLayer?: number;
   file: string;
   width: number;
   height: number;
@@ -126,6 +145,8 @@ export interface EffectEmitterData {
   max: number;
   interval: number;
   count: number;
+  /** Sheet of cells: columns, rows, cells played, frames per cell, 1 when a random cell comes first. */
+  cells?: [number, number, number, number, number] | null;
   /** Frames the emitter stays active, or -1. */
   emitFrames: number;
   /** Particle lifetime, or -1. */
@@ -225,6 +246,9 @@ export interface StageFieldLook {
   sideTint: [number, number, number];
   mainTint: [number, number, number];
   deck: string | null;
+  deckMipmaps?: boolean;
+  /** Six FieldColor states in a 3 by 2 grid of multiply/add pairs. */
+  deckStates?: boolean;
   /** The deck darkens the stage behind it instead of hiding it (all but a few stages; default true). */
   multiply?: boolean;
 }
@@ -254,6 +278,8 @@ export interface StageSceneRef {
 }
 
 export interface StageSceneBucket {
+  /** Defaults to opaque only for legacy scenes. Explicit AFNC overrides can write while blending. */
+  depthWrite?: boolean;
   blend: number; // 0 opaque, 1 alpha and additive (per vertex flag), 3 subtractive, 4 multiply
   twoSided: boolean;
   start: number;
@@ -263,13 +289,17 @@ export interface StageSceneBucket {
 /** Tracks run in one state of their node (`s`), or all the time when `s` is -1. */
 export interface StageTransformOp {
   s: number;
-  k: number; // 0 constant, 1 linear, 2 swing, 3 eased goals, 4 curves
+  k: number; // 0 constant, 1 linear, 2 swing, 3 eased goals, 4 curves, 5 fixed 3x4 matrix (row-major)
   p: number; // 0 translation, 1 rotation in degrees, 2 scale
   /** Constant [xyz]; linear [velocity, acceleration]; swing [end a, end b]; goals [xyz, frames, ease, power]*. */
   v: number[];
   period?: number;
   from?: number;
   to?: number;
+  /** Goals start over after the last one. */
+  loop?: boolean;
+  /** Track 106 +20 keeps the completed translation as the base of the next cycle. */
+  accumulate?: boolean;
   channels?: (number[] | null)[];
 }
 
@@ -278,14 +308,39 @@ export interface StageColorTrack {
   mask: number;
   /** [r, g, b, a, frames, pulse period] per key; every key fades from the colour before it. */
   keys: number[];
+  /** Second endpoint of a single mode-5 key. Omitted in older packs. */
+  pulseFrom?: number[];
+  /** Mode 6 holds the previous state's destination before the fade. */
+  hold?: boolean;
+  /** Second RGBA byte endpoint per random key, [] holds the previous value, null is fixed. */
+  roll?: (number[] | null)[];
   loop?: boolean;
   init?: number[];
 }
 
 export interface StageSceneNode {
   parent: number;
+  /** World joint of the parent model, optionally stripped of rotation and scale. */
+  locator?: { rig: number; joint: number; translate: boolean };
+  /** MomTurnCamera. Mode 0 rotates local Z to the eye. Mode 1 keeps camera up. */
+  turnCamera?: 0 | 1;
+  turnAt?: number;
+  /** Interleaved world Z and RGBA bytes, MomMaterialInterlocked. */
+  zColor?: { s: number; keys: number[] };
+  faceEye?: number;
+  /** Node this one is carried along by, with its rotation if `turns`; it comes earlier in the list. */
+  follow?: number;
+  turns?: boolean;
   /** [frame, state] pairs in time order. */
   states?: number[];
+  /** Track 750 multiplier and first frame back at normal speed, or null for a constant rate. */
+  rate?: [number, number | null];
+  /** First update on which this instance has been removed. */
+  stop?: number;
+  /** First update of a delayed or repeated generation in stage frames. */
+  birth?: number;
+  /** Track 105 clears basis (bit 0) and selected translation axes (bits 1..3). */
+  reset?: number;
   ops?: StageTransformOp[];
   color: number[];
   colors?: StageColorTrack[];
@@ -296,6 +351,11 @@ export interface StageTrackPlay {
   speed: number;
   from: number;
   to: number; // -1: the clip's end
+  /** Isolated AFNC stream for random motion entry and negative start frame. */
+  seed?: number[];
+  starts?: number[];
+  randomStart?: boolean;
+  fullLoop?: boolean;
   loop: boolean;
 }
 
@@ -322,11 +382,48 @@ export interface StageScenePose {
 
 export interface StageSceneSlot {
   node: number;
-  uv?: { s: number; k: number; layer?: number; v: number[] }[];
+  /** Light group, 0 when absent; see `masks`. */
+  group?: number;
+  uv?: {
+    s: number; k: number; layer?: number; v: number[];
+    pattern?: { first: number; last: number; roll: boolean; mode: number; start: number; loop: boolean };
+  }[];
+  /** Material 300 choices in texture-list order, for picture or quad track 401. */
+  patternTextures?: number[];
+  /** Layers 2 and 3 of `uv` scroll the highlight and normal map on their own. */
+  mapScroll?: boolean;
   clip?: {
     plays: StageTrackPlay[];
     length: number;
     layers: [(number[] | null)[] | null, (number[] | null)[] | null];
+  };
+  /** Material constants; the defaults are no highlight and full rim light. */
+  surface?: {
+    /** Highlight colour and exponent. */
+    specular?: number[];
+    /** Share of the rim lights. */
+    rim?: number;
+    /** Drawn regardless of the depth buffer. */
+    overlay?: boolean;
+    /** Factor of the lit colour. */
+    scale?: number;
+    /** Light of its own, added last. */
+    emissive?: number[];
+    /** Texture layer of a tangent space normal map. */
+    normal?: number;
+    /** Texture layer of a sphere map, added in proportion to the highlight colour or the alpha of its mask; below 0: minus the first of six cube faces, less one. */
+    environment?: number;
+    maskAlpha?: boolean;
+    /** Highlight mask of a surface that already uses both base textures. */
+    highlightMap?: number;
+    /** Texture layer of its own light plus one, negative on the second uv set. */
+    emissionMap?: number;
+    /** Alpha below which an alpha tested surface is cut away, of 255; default 25. */
+    alphaRef?: number;
+    /** Scale, bias and power of the transparency towards grazing angles. */
+    edge?: number[];
+    /** Moves in the wind; the red vertex colour is the share of it a vertex withstands. */
+    sways?: boolean;
   };
 }
 
@@ -335,10 +432,16 @@ export interface StageSceneSprite {
   slot: number;
   image: number;
   blend: number;
-  /** x, y, width, height on a 1920x1080 screen. */
+  /** Top left corner, width and height on a 1920x1080 screen. */
   rect: number[];
-  /** Drawn over the 3D scene instead of behind it. */
-  front: boolean;
+  /** Part of the image covered, e.g. one cell of a sheet. */
+  uv: number[];
+  /** Fills the screen whatever its node does. */
+  full?: boolean;
+  /** Particles, a trail or a solid in this place instead of a picture; `rect` is unused. */
+  emitter?: StageEmitterSpec;
+  /** Drawn before this mesh bucket; `buckets.length` puts it over the whole 3D scene. Ascending. */
+  bucket: number;
 }
 
 export interface StageSceneMetadata {
@@ -346,22 +449,64 @@ export interface StageSceneMetadata {
   vertexCount: number;
   indexCount: number;
   textures: { small: string[]; large: string[]; images: string[] };
+  /** Indexed by mesh layer, including the large array's offset of 128. */
+  sampling?: Record<number, {
+    width: number; height: number; levels: number; lodBias: number; wrapU: number; wrapV: number;
+  }>;
   /** Parents come before their children. */
   nodes: StageSceneNode[];
+  /** Optional continuation of AFNC timers, indexed in the original traversal order. */
+  timers?: {
+    through: number;
+    lo: number;
+    hi: number;
+    machines: Record<number, {
+      node: number; start: number; state: number; valid: number[]; fallback: number;
+      actions: [state: number, delay: number, low: number, high: number, targets: number[]][];
+    }>;
+    contacts?: [next: number, period: number, index: number, state: number, low: number, high: number, targets: number[]][];
+  };
   poses: StageScenePose[];
   rigs: StageSceneRig[];
   slots: StageSceneSlot[];
   sprites: StageSceneSprite[];
   buckets: StageSceneBucket[];
-  camera: { eye: number; target: number; fov: number };
+  /** With no camera node the scene keeps the last background view, including its clip planes. */
+  /** MomSendParam sine key [max, min, period, phase in degrees, end]. */
+  cameraRoll?: number[];
+  post?: { kind: 'mlaa'; threshold: number; size: number; beforeGlow: boolean }
+    | { kind: 'fxaa' }
+    | { kind: 'dof'; focus: number | null; nearRate: number; nearOffset: number;
+        farRate: number; farOffset: number; sky: number; divisor: number };
+  camera: { eye: number; target: number; fov: number; near?: number; far?: number; inherit?: boolean };
   ambient: number | null;
+  /** Parallel lights; `speculars` holds the highlight colour of each. */
   lights: number[];
+  speculars?: number[][];
+  /** Colour from below of each hemisphere light, null for a parallel one. */
+  grounds?: (number[] | null)[];
   rims: { node: number; power: number; intensity: number }[];
-  fog: { node: number; params: number[] } | null;
+  /** Point lights: full strength up to `near`, dark from `far`. */
+  points?: { node: number; near: number; far: number; specular?: number[] }[];
+  /** params: near, far, least and most fog; mode 1 ignores the last two. */
+  fog: { node: number; params: number[]; mode?: number } | null;
+  /** Groups that each light reaches, one bit per group; without it every light reaches everything. */
+  masks?: { ambient?: number; lights: number[]; rims: number[]; points: number[]; fog?: number };
   /** Saturation, brightness, contrast, gamma, power. */
   filter: number[];
-  /** Threshold and intensity of the glow. */
-  bloom: [number, number] | null;
+  /** Repeated groups of duration, five colour controls and monochrome RGB. */
+  filterTrack?: { keys: number[]; loop: boolean };
+  /** Glow; `last`: it follows the colour filter. Star angle in degrees, length in quarter-size texels. */
+  bloom: {
+    range: number;
+    intensity: number;
+    last: boolean;
+    star: { angle: number; range: number; intensity: number; length: number; sigma: number };
+  } | null;
+  /** Exposure, tone curve and glow of the few stages that have them; replaces `bloom`. */
+  tonemap?: StageTonemap;
+  /** Per axis: how far it moves models, the distance over which its phase changes, two frequencies in Hz. */
+  wind?: { reach: number[]; span: number[]; slow: number[]; fast: number[] };
 }
 
 /** Decoded live stage scene ready for GPU upload. */
@@ -410,6 +555,8 @@ export interface HudTextureMeta {
 
 /** One cast of a baked Surfride animation; children compose with their parent's transform. */
 export interface HudClipNode {
+  /** Camera-projected axes of an inclined effect plane. */
+  basis?: readonly number[];
   /** Parent index, always lower than the node's own, or -1. */
   p: number;
   x: number;
@@ -420,6 +567,8 @@ export interface HudClipNode {
   r?: number;
   /** Alpha; 1 when omitted. */
   a?: number;
+  /** Skip parent colour multiplication (NODE.48 bit 0x200 clear). */
+  localAlpha?: number;
   /** 1 when the parent's scale moves the cast without resizing it. */
   ns?: number;
   /** 0 when hidden by default. */
@@ -429,6 +578,12 @@ export interface HudClipNode {
   /** Pivot inside the image. */
   px?: number;
   py?: number;
+  /** Per-track loops, relative to the first key. */
+  periods?: Record<string, number>;
+  /** Frame-indexed atlas sprites with colour and crop baked together. */
+  frames?: number[];
+  /** Crop [left, top, right, bottom] on a replaceable costume texture. */
+  source?: number[];
   /** Atlas sprites selectable by crop index `c`. */
   s?: number[];
   c?: number;
@@ -457,12 +612,24 @@ export interface HudClipSheet {
 }
 
 export interface HudLayoutMetadata {
+  /** Rectangles in hud/avatar.png for the complete Playing_01 clips. */
+  avatarSprites?: number[][];
+  /** Per-track repeat period followed by flattened SurfRide keys. */
+  avatarMotions?: Record<string, {
+    clip?: HudClipData;
+    length: number;
+    x: number[]; y: number[]; roll: number[];
+    knee: number[]; kneeAngle: number[];
+    foot0: number[]; foot1: number[];
+    crest: number[]; arm0: number[]; arm1: number[];
+    faceX: number[]; faceY: number[];
+  }>;
   designResolution: {
     width: number;
     height: number;
   };
   textures: Record<string, HudTextureMeta>;
-  /** Game bitmap fonts keyed by point size (`14 | 18 | 24 | 32`). */
+  /** Game bitmap fonts keyed by point size (`14 | 18 | 24 | 32`, `60` with the WORLD'S END tags only). */
   fonts?: Record<string, HudBitmapFontData>;
   /** Song start / end animations; absent in packs extracted before they existed. */
   clips?: HudClipSheet;
@@ -500,6 +667,8 @@ export interface OfficialChartMeta {
   stageName: string;
   jacket: string;
   bgmFile: string | null;
+  /** WORLD'S END attribute character and `starDifType`. */
+  worldsEnd?: { tag: string; stars: number } | null;
   difficulties: OfficialChartDifficultyMeta[];
 }
 
@@ -544,12 +713,16 @@ export interface GameAssetManifest {
   };
   fieldWalls: Record<FieldWallId, FieldWallManifestEntry>;
   stages: Record<string, StageManifestEntry>;
+  /** Preferred fallback when the requested stage is outside this pack. */
+  fallbackStageId?: string;
   hud: {
     metadata: string;
     textures: Record<string, string>;
   };
+  result?: { metadata: string; image?: string; pages?: string[] };
   officialCharts: OfficialChartManifestEntry[];
   seManifest: string | null;
+  voiceManifest?: string;
   catalog?: {
     songs?: { file: string; count?: number };
     stages?: { file: string; count?: number };
@@ -584,6 +757,8 @@ export interface GameAssetPack {
   readonly fieldWallImages: Record<FieldWallId, AssetImageSource>;
   readonly hudLayout: HudLayoutMetadata | null;
   readonly hudTextures: Record<string, CanvasImageSource>;
+  /** Small playback pages prepared from the legacy clip sheet during loading. */
+  readonly hudClipAtlas?: HudClipAtlas;
   readonly stages: Record<string, StageManifestEntry>;
   /** Cache of loaded stage backdrop images keyed by stageId (default `'000012'` pre-loaded). */
   readonly stageImages: Record<string, AssetImageSource>;
@@ -606,11 +781,13 @@ export type FieldInfoMode =
   | 'BORDER_SS_PLUS'
   | 'BORDER_SSS'
   | 'BORDER_SSS_PLUS'
+  | 'BORDER_BEST'
   | 'FAST_LATE';
 
 export interface FieldRendererOptions {
   canvas: HTMLCanvasElement | OffscreenCanvas;
   backend?: RendererBackendType;
+  quality?: RenderQuality | 'auto';
   maxDpr?: number;
   stagePalette?: number; // 0..9
   aspectMode?: AspectMode;
@@ -625,7 +802,16 @@ export interface RenderInputVisualState {
   airMask: number;
 }
 
+/** Resolved rendering preset. Presentation only. */
+export type RenderQuality = 'high' | 'medium' | 'low';
+
 export interface RenderFrameState {
+  /** Defaults to high for standalone renderers. */
+  quality?: RenderQuality;
+  /** Wall-clock time for background cadence during the display loop. */
+  presentationMs?: number;
+  /** Sample this exact stage time for manual rendering or after a seek. */
+  forceStageRefresh?: boolean;
   curFrame: number;
   curMs: number;
   options: PlayOptions;
@@ -633,6 +819,8 @@ export interface RenderFrameState {
   recentJudges: readonly JudgeEvent[];
   input: RenderInputVisualState;
   stagePalette?: number;
+  /** Whether GameSetup includes the opening skill window on this timeline. */
+  openingSkillWindow?: boolean;
   /** Optional Layer 14 on-track FieldInfo mode (defaults to 'COMBO'). */
   fieldInfoMode?: FieldInfoMode;
   /** Optional note Z-thickness multiplier (defaults to 1.0). */
@@ -645,6 +833,20 @@ export interface RendererTelemetry {
   activeNotes: number;
   activeRibbonQuads: number;
   resourceAllocCount: number;
+  gpuFrameMs?: number | null;
+  gpuSamples?: number;
+  renderId?: number;
+  /** IDs associate asynchronously completed queries with the frame that submitted them. */
+  gpuRenderId?: number | null;
+  /** CPU submission time and bytes for the last frame's arcade triangle stream. */
+  arcadeUploadMs?: number;
+  arcadeUploadBytes?: number;
+  /** Optical size before presentation scaling. */
+  renderWidth?: number;
+  renderHeight?: number;
+  msaaSamples?: number;
+  stageWidth?: number;
+  stageHeight?: number;
 }
 
 export interface PointerUnprojection {
@@ -680,12 +882,25 @@ export interface OpticalViewport {
 export interface IFieldRenderer {
   readonly backend: 'webgl2' | 'canvas2d';
   setChart(chart: ChartIR | null): void;
+  /** Explicit seek or restart, including sub-100 ms practice loops. */
+  resetTimeline?(): void;
+  /** Transfer CPU camera state when recreating a lost WebGL context. */
+  restoreStageCamera?(previous: IFieldRenderer): void;
   setAssetPack?(pack: GameAssetPack | null): void;
   setStageId?(stageId: string | null): void;
   setFieldWallId?(wallId: FieldWallId): void;
   resize(widthCssPx: number, heightCssPx: number, dpr?: number): void;
+  /** Optical rectangle in canvas buffer pixels, measured from the top left. */
+  getViewportPixels?(): Readonly<OpticalViewport>;
   render(state: RenderFrameState): void;
   unprojectPointer(normX: number, normY: number): PointerUnprojection;
   getTelemetry(): RendererTelemetry;
+  getGpuFrameMs?(): number | null;
+  /** Device hint for the auto controller's initial preset. */
+  getInitialQuality?(): RenderQuality;
+  /** Prepare targets at a layout or transport boundary. */
+  prepareQuality?(quality: RenderQuality | 'auto'): void;
+  supportsQuality?(quality: RenderQuality): boolean;
+  whenStageReady?(): Promise<void> | undefined;
   dispose(): void;
 }

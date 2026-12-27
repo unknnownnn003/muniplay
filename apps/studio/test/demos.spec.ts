@@ -1,4 +1,4 @@
-import { performance } from 'node:perf_hooks';
+import { measureWork, workBudget } from './cpu-budget.js';
 import { describe, expect, it } from 'vitest';
 import {
   AIR_COLOR_PALETTE,
@@ -33,7 +33,7 @@ function runFullAutoplay(chart: ChartData) {
   return engine.getSnapshot();
 }
 
-describe('Demo Catalog & Parse Performance (< 5 ms)', () => {
+describe('Demo Catalog & Parse Performance', () => {
   it('exposes all 3 showcase demos in DEMO_CATALOG with complete metadata', () => {
     expect(DEMO_CATALOG).toHaveLength(3);
     expect(getDemoById('prism-calibration')).toBe(PRISM_CALIBRATION_DEMO);
@@ -51,7 +51,7 @@ describe('Demo Catalog & Parse Performance (< 5 ms)', () => {
     }
   });
 
-  it('parses all 3 demos cleanly with 0 errors in < 5 ms each', () => {
+  it('parses all 3 demos cleanly within the parse budget', () => {
     // Warm up V8 JIT across parser paths before measuring steady parse latency
     for (let w = 0; w < 5; w++) {
       for (const demo of DEMO_CATALOG) {
@@ -60,18 +60,11 @@ describe('Demo Catalog & Parse Performance (< 5 ms)', () => {
     }
 
     for (const demo of DEMO_CATALOG) {
-      const samples: number[] = [];
-      let chart!: ChartData;
-      for (let r = 0; r < 5; r++) {
-        const t0 = performance.now();
-        chart = parseC2s(demo.sources.c2s);
-        samples.push(performance.now() - t0);
-      }
-      const bestMs = Math.min(...samples); // the least disturbed run measures the parser, not the machine
-
+      // Batch short parses to avoid rounding a single sample down to zero CPU ticks.
+      const { value: chart, passes } = measureWork(() => parseC2s(demo.sources.c2s), 5, 32);
       expect(chart.notes.length).toBeGreaterThan(0);
       expect(chart.judgeCounts.all).toBeGreaterThan(0);
-      expect(bestMs).toBeLessThan(5.0);
+      expect(passes).toBeLessThan(workBudget(5));
     }
   });
 });
@@ -317,16 +310,12 @@ describe('Demo 3 — Hyperion 120 (Exact 3,000 Judges & High-Density Benchmark)'
 describe('Deterministic Stereo DSP Music Synthesizer', () => {
   it('synthesizes finite, peak-normalized [-0.99, +0.99] stereo PCM with non-zero RMS for all 3 demos', () => {
     for (const demo of DEMO_CATALOG) {
-      const t0 = performance.now();
-      const pcm = demo.synthesizePcm(44100);
-      const synthMs = performance.now() - t0;
-
+      const { value: pcm, passes } = measureWork(() => demo.synthesizePcm(44100));
+      expect(passes, demo.id).toBeLessThan(workBudget(400));
       expect(pcm.sampleRate).toBe(44100);
       expect(pcm.left.length).toBe(pcm.right.length);
       expect(pcm.left.length).toBeGreaterThan(44100 * 40);
       expect(pcm.durationMs).toBeGreaterThan(40_000);
-      // Fast synthesis budget (< 250ms even on busy CI, targeting < 120ms)
-      expect(synthMs).toBeLessThan(400);
 
       let maxAbs = 0;
       let sumSqL = 0;

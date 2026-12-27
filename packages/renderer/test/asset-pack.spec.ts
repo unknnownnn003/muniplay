@@ -81,6 +81,7 @@ function loadMockAssetPack(): GameAssetPack {
       },
     },
     stageImages: {},
+    stageScenes: {},
     officialCharts: [],
   };
 }
@@ -237,6 +238,25 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       else expect(batcher.quadCount).toBeGreaterThan(0);
     }
 
+    for (const [combo, shown] of [[4, false], [5, true]] as const) {
+      batcher.reset();
+      batcher.emitArcadeFieldInfo(pack, 'COMBO', { ...snap, combo }, 125, 120);
+      expect(batcher.quadCount > 0).toBe(shown);
+    }
+
+    // The Mine passes JHV to the common text path with no timing side.
+    batcher.ingestJudges([{
+      tickId: 10, noteId: 10, category: 'MINE', grade: GRADE_JHV, timingSide: 'NONE',
+      deltaFrame: 0, frame: 100, lane: 4, width: 2, height: 0,
+    }], 1000, { ...DEFAULT_PLAY_OPTIONS, judgePosIndex: 0 });
+    for (const judgeDisplayMode of ['ALL', 'NO_JHV', 'ERROR_ONLY', 'OFF'] as const) {
+      batcher.reset();
+      batcher.emitArcadeJudgePopups(pack, 1100, { ...DEFAULT_PLAY_OPTIONS, judgeDisplayMode, judgePosIndex: 0 });
+      expect(batcher.quadCount).toBe(judgeDisplayMode === 'ALL' ? 1 : 0);
+      if (judgeDisplayMode === 'ALL') expect(batcher.vertices[2]).toBe(-105);
+    }
+    batcher.clearPopups();
+
     // Arcade judge popups: rainbow JHV (suppressing FAST), ground JUS_LATE, and bracketed AIR
     batcher.ingestJudges(
       [
@@ -297,6 +317,12 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
     let createTextureCalls = 0;
     let createBufferCalls = 0;
     let flipYValues: boolean[] = [];
+    const fieldDraws: number[][] = [];
+    const lines: number[][] = [];
+    const deckStates: number[] = [];
+    const atlas = { width: 3072, height: 4096 } as GameAssetPack['notesAtlasImage'];
+    const uploads: number[][] = [];
+    let skipX = 0, skipY = 0;
     let texSubImage3DCalls = 0;
 
     const noop = () => {};
@@ -341,8 +367,16 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       TRIANGLES: 4,
       TRIANGLE_STRIP: 5,
       FRAMEBUFFER: 36160,
+      FRAMEBUFFER_COMPLETE: 36053,
       getContextAttributes: () => ({ antialias: false, alpha: true }),
       getParameter: () => 0,
+      getExtension: () => null,
+      getInternalformatParameter: () => null,
+      createRenderbuffer: () => ({}),
+      bindRenderbuffer: noop,
+      renderbufferStorageMultisample: noop,
+      framebufferRenderbuffer: noop,
+      deleteRenderbuffer: noop,
       createShader: () => ({}),
       shaderSource: noop,
       compileShader: noop,
@@ -355,7 +389,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       getProgramParameter: () => true,
       getProgramInfoLog: () => '',
       deleteProgram: noop,
-      getUniformLocation: () => ({}),
+      getUniformLocation: (_program: unknown, name: string) => ({ name }),
       createVertexArray: () => ({}),
       deleteVertexArray: noop,
       bindVertexArray: noop,
@@ -377,32 +411,47 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       deleteTexture: noop,
       activeTexture: noop,
       bindTexture: noop,
+      createSampler: () => ({}),
+      samplerParameteri: noop, bindSampler: noop, deleteSampler: noop,
       texParameteri: noop,
-      texImage2D: noop,
+      UNPACK_SKIP_PIXELS: 3316,
+      UNPACK_SKIP_ROWS: 3315,
+      texImage2D: (...args: unknown[]) => {
+        if (args.at(-1) === atlas) uploads.push([skipX, skipY, Number(args[3]), Number(args[4])]);
+      },
       texImage3D: noop,
       texSubImage3D: () => {
         texSubImage3DCalls++;
       },
       generateMipmap: noop,
       pixelStorei: (pname: number, param: boolean) => {
+        if (pname === 3316) skipX = Number(param);
+        if (pname === 3315) skipY = Number(param);
         if (pname === 37440) flipYValues.push(Boolean(param));
       },
       bindFramebuffer: noop,
       createFramebuffer: () => ({}),
       framebufferTexture2D: noop, texStorage2D: noop, deleteFramebuffer: noop,
+      checkFramebufferStatus: () => 36053,
+      blitFramebuffer: noop,
       vertexAttribIPointer: noop,
       disable: noop,
       enable: noop,
       viewport: noop,
       scissor: noop,
       clearColor: noop,
+      colorMask: noop,
       clear: noop,
       useProgram: noop,
-      uniform1i: noop,
+      uniform1i: (location: { name: string }, value: number) => {
+        if (location.name === 'uDeckState') deckStates.push(value);
+      },
       uniform1f: noop,
       uniform1fv: noop,
       uniform2f: noop,
-      uniform3f: noop,
+      uniform3f: (location: { name: string }, x: number, y: number, z: number) => {
+        if (location.name === 'uLineGeometry') lines.push([x, y, z]);
+      },
       uniform3fv: noop,
       uniform4fv: noop,
       uniformMatrix4fv: noop,
@@ -411,7 +460,9 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       depthMask: noop,
       cullFace: noop,
       frontFace: noop,
-      drawArrays: noop,
+      drawArrays: (mode: number, first: number, count: number) => {
+        if (mode === 4 && count >= 6) fieldDraws.push([first, count]);
+      },
       drawArraysInstanced: noop,
       drawElements: noop,
       drawElementsInstanced: noop,
@@ -423,7 +474,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       getContext: () => mockGl,
     } as unknown as HTMLCanvasElement;
 
-    const renderer = new WebGL2FieldRenderer({ canvas: mockCanvas }, mockGl);
+    const renderer = new WebGL2FieldRenderer({ canvas: mockCanvas, quality: 'auto' }, mockGl);
     const texAfterInit = createTextureCalls;
     const bufAfterInit = createBufferCalls;
     const allocAfterInit = renderer.getTelemetry().resourceAllocCount;
@@ -433,7 +484,15 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       ...pack,
       ribbonImages: Array.from({ length: 39 }, () => ({} as GameAssetPack['notesAtlasImage'])),
       flipbookImages: Array.from({ length: 6 }, () => ({} as GameAssetPack['notesAtlasImage'])),
+      stages: {
+        ...pack.stages,
+        '000012': {
+          ...pack.stages['000012'],
+          field: { sideTint: [1, 1, 1], mainTint: [1, 1, 1], deck: 'deck.png', deckStates: true },
+        },
+      },
       stageImages: {
+        'deck.png': atlas,
         '000012': {} as GameAssetPack['notesAtlasImage'],
         '000011': {} as GameAssetPack['notesAtlasImage'],
       },
@@ -492,10 +551,10 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       finished: false,
     };
 
-    renderer.render({
+    const frame: Parameters<typeof renderer.render>[0] = {
       curFrame: 120,
       curMs: 2000,
-      options: { ...DEFAULT_PLAY_OPTIONS, fieldWallLevel: 6, guideLineDivision: 8, showJusticeHeaven: true },
+      options: { ...DEFAULT_PLAY_OPTIONS, fieldWallLevel: 6, fieldColorLevel: -4, guideLineDivision: 8, showJusticeHeaven: true },
       snapshot: snap,
       recentJudges: [
         { tickId: 1, noteId: 0, category: 'TAP', grade: GRADE_JHV, timingSide: 'NONE', deltaFrame: 0, frame: 120, lane: 0, width: 2, height: 0 },
@@ -505,12 +564,45 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       ],
       input: { groundMask: 0x00ff00ff, airMask: 0b111111 },
       fieldInfoMode: 'COMBO',
-    });
+    };
+    renderer.render(frame);
 
+    expect(deckStates).toEqual([4]);
+    // The second floor draw includes all 72 guide triangles.
+    expect(fieldDraws).toContainEqual([0, 6]);
+    expect(fieldDraws).toContainEqual([210, 222]);
+    // AVTS vertices of chu_barline_* and chu_goalline_v10 share the program only.
+    expect(lines).toContainEqual([1.45, 0.03, 0]);
+    expect(lines).toContainEqual([2.682875633239746, 0.0001, 0.011315584182739258]);
     const tel = renderer.getTelemetry();
+    expect(tel.arcadeUploadBytes).toBeGreaterThan(0);
     expect(tel.drawCalls).toBeGreaterThan(8);
     expect(tel.drawCalls).toBeLessThanOrEqual(19);
     expect(tel.resourceAllocCount - allocAfterInit).toBe(0);
+    expect(createTextureCalls).toBe(texAfterInit);
+    expect(createBufferCalls).toBe(bufAfterInit);
+
+    for (const quality of ['medium', 'low', 'high'] as const) {
+      renderer.render({ ...frame, quality });
+      const reduced = renderer.getTelemetry();
+      expect(reduced.activeNotes).toBe(tel.activeNotes);
+      expect(reduced.activeRibbonQuads).toBe(tel.activeRibbonQuads);
+      expect(reduced.drawCalls).toBeLessThanOrEqual(19);
+      expect(reduced.resourceAllocCount).toBe(tel.resourceAllocCount);
+    }
+    expect(uploads).toEqual([[1024, 2048, 1024, 2048]]);
+    for (const fieldColorLevel of [0, -1, -2, -3, -4, -5]) {
+      renderer.render({ ...frame, options: { ...frame.options, fieldColorLevel } });
+      expect([skipX, skipY]).toEqual([0, 0]);
+    }
+    expect(uploads.slice(1)).toEqual([
+      [0, 0, 1024, 2048], [1024, 0, 1024, 2048], [2048, 0, 1024, 2048],
+      [0, 2048, 1024, 2048], [1024, 2048, 1024, 2048], [2048, 2048, 1024, 2048],
+    ]);
+    renderer.setStageId('000011');
+    renderer.setStageId('000012');
+    renderer.render(frame);
+    expect(uploads).toHaveLength(8);
     expect(createTextureCalls).toBe(texAfterInit);
     expect(createBufferCalls).toBe(bufAfterInit);
 

@@ -1,3 +1,4 @@
+import { ResultScreen, type ResultLabels } from '@muniplay/renderer';
 import {
   type ChartData,
   type ChartFormat,
@@ -21,8 +22,13 @@ import {
   detectAndParseChart,
   detectChartFormat,
   normalizePlayOptions,
+  resolveMapGaugeConfig,
+  summarizeResultJudgements,
 } from '@muniplay/core';
-import { ArcadeHudRenderer } from '@muniplay/renderer';
+import {
+  ArcadeHudRenderer, loadHudClipPages, reloadUploadedFieldImages, INTERRUPT_END_FRAME, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
+  gaugeDelay, resultDelay, resolveStageId,
+} from '@muniplay/renderer';
 import {
   AudioEngine,
   type AudioSourceInput,
@@ -36,6 +42,7 @@ import {
   InputHub,
   KeyboardAdapter,
   type KeyboardBindingConfig,
+  type TouchContactStats,
 } from './input/index.js';
 import {
   type ArcadeHudFrameState,
@@ -50,11 +57,20 @@ import {
   type IArcadeHudRenderer,
   type IFieldRenderer,
   type RenderFrameState,
+  type RenderQuality,
   type RendererBackendType,
   type RendererTelemetry,
+  type TouchAirOptions,
+  type TouchUnprojection,
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  normalizeTouchAirOptions,
+  unprojectCameraRay,
   computeOpticalViewport,
   createFieldRendererSync,
 } from './renderer-bridge.js';
+import { isPlayerQuality, QualityController, type PlayerQuality } from './quality.js';
+
+export { isPlayerQuality, type PlayerQuality } from './quality.js';
 
 export type PlayerLocale = 'zh-CN' | 'en';
 
@@ -85,6 +101,14 @@ export interface PlayerTelemetry {
   readonly state: PlayerPlaybackState;
   readonly mode: SimulationMode;
   readonly fps: number;
+  readonly quality: PlayerQuality;
+  readonly activeQuality: RenderQuality;
+  /** CPU wall time of the last playback callback, or the last explicit frame while idle. */
+  readonly cpuFrameMs: number;
+  /** CPU time submitting the HUD, zero when the picture is reused. */
+  readonly hudCpuMs: number;
+  readonly hudWidth: number;
+  readonly hudHeight: number;
   readonly playbackRate: number;
   readonly pitchMode: PitchMode;
   readonly renderer: RendererTelemetry;
@@ -94,11 +118,21 @@ export interface PlayerTelemetry {
 export interface MuniPlayerOptions {
   backend?: RendererBackendType;
   maxDpr?: number;
+  /** Rendering preset. Defaults to high. */
+  quality?: PlayerQuality;
+  /** Size the field canvas in whole device pixels inside its container. */
+  snapCanvasToDevicePixels?: boolean;
+  /** The container already fits a 16:9 frame. Keep its backing rasters exactly 16:9. */
+  fixedFrame?: boolean;
   stagePalette?: number; // 0..9
   aspectMode?: AspectMode;
   mode?: SimulationMode;
   playOptions?: Partial<PlayOptions>;
   fieldInfoMode?: FieldInfoMode;
+  /** Map.xml area gaugeName.id. Defaults to the core's set 34 when no map is selected. */
+  gaugeSetId?: 31 | 32 | 34;
+  /** Gauge update rate of the emulated cabinet. Defaults to 120 Hz. */
+  gaugeUpdateHz?: 60 | 120;
   noteThickness?: number;
   sePreset?: SePresetId;
   playbackRate?: number;
@@ -108,6 +142,10 @@ export interface MuniPlayerOptions {
   enableKeyboard?: boolean;
   keyboardBindings?: Partial<KeyboardBindingConfig>;
   enableCanvasPointer?: boolean;
+  canvasTouchSurface?: HTMLElement;
+  /** Optional surface for touch diagnostics, with no gameplay output. */
+  canvasTouchTestSurface?: HTMLElement;
+  touchAirOptions?: Partial<TouchAirOptions>;
   /** Optional 2D overlay canvas locked to the 16:9 optical viewport for `ArcadeHudRenderer`. */
   hudCanvas?: HTMLCanvasElement;
   /** Optional pre-created 2D HUD renderer instance (useful for custom overlays or testing). */
@@ -120,6 +158,8 @@ export interface MuniPlayerOptions {
   hudSongInfo?: Partial<ArcadeHudSongInfo>;
   /** Play the arcade HUD's song start sequence ahead of the song (default `true`). */
   songIntro?: boolean;
+  /** Show the result on the HUD canvas after eligible playback (default false). */
+  autoResult?: boolean;
   /** Optional initial HUD player profile. */
   hudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
   /** Optional SDHD stage backdrop ID (e.g. `'000012'`). */
@@ -141,10 +181,14 @@ export interface MuniPlayerEventMap {
   pause: { curMs: number };
   stop: undefined;
   seek: { curMs: number };
+  /** Manual stepping, or enabling a loop or nonstandard rate during a run. */
+  practice: undefined;
   ended: { snapshot: SimulationSnapshot };
+  resultchange: { visible: boolean };
   judge: JudgeHistoryEntry;
   snapshot: SimulationSnapshot;
   optionschange: PlayOptions;
+  touchcontactschange: TouchContactStats;
   modechange: { mode: SimulationMode };
   contextlost: undefined;
   contextrestored: { backend: 'webgl2' | 'canvas2d' };
@@ -153,10 +197,12 @@ export interface MuniPlayerEventMap {
 
 type EventHandler<T> = (payload: T) => void;
 
-/** The ALL JUSTICE / FULL COMBO animation lasts 190 frames after the last note. */
+/** SDK music tail. The award and skill timers impose their own lower bound. */
 const END_SEQUENCE_MS = 3300;
 const MAX_RECENT_JUDGES = 24;
 const RECENT_JUDGE_TTL_FRAMES = 32;
+const EMPTY_TOUCH_CONTACT_STATS: TouchContactStats = Object.freeze({ current: 0, peak: 0, interruptions: 0 });
+
 const RESULT_VOICE_DELAY_SEC = 0.05;
 
 const DIFFICULTY_NAMES: Readonly<Record<number, string>> = Object.freeze({
@@ -177,6 +223,7 @@ function createDefaultHudSongInfo(): ArcadeHudSongInfo {
     level: 0,
     levelDecimal: 0,
     levelDisplay: '',
+    worldsEnd: null,
     trackNumber: 1,
     jacketImage: null,
     jacketUrl: null,
@@ -200,6 +247,7 @@ function buildSongInfoFromChart(chart: ChartData): ArcadeHudSongInfo {
     level: levelInt,
     levelDecimal,
     levelDisplay,
+    worldsEnd: null,
     trackNumber: 1,
     jacketImage: null,
     jacketUrl: h.jacketFile ?? null,
@@ -271,15 +319,23 @@ export class MuniPlayer {
   private readonly audio: AudioEngine;
   private readonly inputHub: InputHub;
   private readonly pointerAdapter: CanvasPointerAdapter | null;
+  private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
+  private touchViewport = computeOpticalViewport(1, 1);
+  private readonly touchHit: TouchUnprojection = { rawLane: 0, lane: -1, row: 0, airZone: 0 };
   private readonly keyboardAdapter: KeyboardAdapter | null;
 
+  private readonly snapCanvasToDevicePixels: boolean;
+  private readonly fixedFrame: boolean;
+  private resolutionQuery: MediaQueryList | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private sim: SimulationEngine | null = null;
+  private chartLoadId = 0;
   private baseChart: ChartData | null = null;
   private mode: SimulationMode;
   private playOptions: PlayOptions;
   private skillInput: SkillEngineInput = null;
   private skillGrade = 1;
+  private readonly gaugeSetId: 31 | 32 | 34;
   private stagePalette: number;
   private fieldInfoMode: FieldInfoMode;
   private noteThickness: number;
@@ -295,6 +351,25 @@ export class MuniPlayer {
   private fieldWallId: FieldWallId = '0001';
   private locale: PlayerLocale = 'en';
 
+  private readonly quality: QualityController;
+  private cpuFrameMs = 0;
+  private hudCpuMs = 0;
+  private hudDirty = true;
+  private hudOpticalWidth = 1;
+  private hudOpticalHeight = 1;
+  private hudDeviceScale = 1;
+  private hudQuality: RenderQuality | null = null;
+  private pendingQuality?: PlayerQuality;
+  private qualityLayoutPending = false;
+  private hudBucket = NaN;
+  private hudScore = -1;
+  private hudMaxCombo = -1;
+  private hudJudgedCount = -1;
+  private hudGauge = -1;
+  private hudGaugePoints?: number;
+  private hudCleared = false;
+  private hudSkillRemaining?: number;
+  private firstRaf = true;
   private rafId: number | null = null;
   private lastRafPerfMs = 0;
   private smoothedFps = 60;
@@ -302,6 +377,21 @@ export class MuniPlayer {
   private playGeneration = 0;
   private lastSteppedFrame = -120;
   private wasFinished = false;
+  // Negative outside a solo interruption. The music clock remains paused through the out clip.
+  private interruptMs = -1;
+  private startCuePending = false;
+  private afterCuePending = false;
+  private resultAt = Infinity;
+  private autoResult = false;
+  private resultPractice = false;
+  private resultScreen: ResultScreen | null = null;
+  private resultLabels?: ResultLabels;
+  private bestScore?: number;
+  private previousResultBest?: number;
+  private openingSkillWindow?: boolean;
+  private resultPlayed = false;
+
+  private interruptSnapshot: SimulationSnapshot | null = null;
   private contextLost = false;
   private destroyed = false;
 
@@ -337,7 +427,10 @@ export class MuniPlayer {
     }
 
     this.hudCanvas = options?.hudCanvas ?? null;
+    this.snapCanvasToDevicePixels = options?.snapCanvasToDevicePixels ?? false;
+    this.fixedFrame = options?.fixedFrame ?? false;
     this.mode = options?.mode ?? 'play';
+    this.gaugeSetId = options?.gaugeSetId ?? 34;
     this.playOptions = normalizePlayOptions(options?.playOptions ?? DEFAULT_PLAY_OPTIONS);
     this.stagePalette = Math.max(0, Math.min(9, Math.round(options?.stagePalette ?? 0)));
     this.fieldInfoMode = options?.fieldInfoMode ?? 'COMBO';
@@ -359,13 +452,15 @@ export class MuniPlayer {
     this.stageId = options?.stageId ?? null;
     this.fieldWallId = options?.fieldWallId ?? '0001';
     this.locale = options?.locale ?? 'en';
+    this.autoResult = options?.autoResult ?? false;
 
     this.rendererFactory = options?.createRenderer;
     this.rendererOptions = {
       backend: options?.backend ?? 'auto',
       maxDpr: options?.maxDpr ?? 2,
       stagePalette: this.stagePalette,
-      aspectMode: options?.aspectMode ?? 'locked-16-9',
+      quality: options?.quality,
+      aspectMode: this.fixedFrame ? 'locked-16-9' : options?.aspectMode ?? 'locked-16-9',
     };
 
     this.renderer =
@@ -374,13 +469,14 @@ export class MuniPlayer {
         { canvas: this.canvas, ...this.rendererOptions },
         this.rendererFactory,
       );
+    const quality = options?.quality;
+    this.quality = new QualityController('high');
+    this.quality.set(isPlayerQuality(quality) ? quality : 'high', this.renderer.getInitialQuality?.() ?? 'high');
 
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);
     }
-    if (this.stageId !== null) {
-      this.renderer.setStageId?.(this.stageId);
-    }
+    this.applyRendererStage();
     if (options?.fieldWallId !== undefined) {
       this.renderer.setFieldWallId?.(this.fieldWallId);
     }
@@ -408,9 +504,11 @@ export class MuniPlayer {
       try {
         this.hudRenderer = new ArcadeHudRenderer(
           this.hudCanvas,
-          this.arcadeHudUserToggled
-            ? { assetPack: this.assetPack, visible: this.arcadeHudVisible }
-            : { assetPack: this.assetPack },
+          {
+            assetPack: this.assetPack,
+            visible: this.arcadeHudUserToggled ? this.arcadeHudVisible : undefined,
+            gaugeUpdateHz: options?.gaugeUpdateHz,
+          },
         );
       } catch {
         this.hudRenderer = null;
@@ -429,13 +527,19 @@ export class MuniPlayer {
       masterSeVolume: options?.masterSeVolume,
       onLoopWrap: (loopStartMs) => {
         if (this.sim) {
-          this.sim.seek(loopStartMs / MS_PER_FRAME);
+          this.inputHub.drainEvents();
+          this.lastSteppedFrame = loopStartMs / MS_PER_FRAME;
+          this.sim.seek(this.lastSteppedFrame);
+          this.renderer.resetTimeline?.();
+          this.hudDirty = true;
           this.wasFinished = this.sim.getSnapshot().finished;
+          this.sim.seedHeldLanes(this.inputHub.getLanesMask(), this.inputHub.getGroundMask());
           this.recentJudges.length = 0;
         }
       },
     });
 
+    this.setTouchAirOptions(options?.touchAirOptions ?? {});
     this.inputHub = new InputHub({
       perfTimeToFrame: (ts) => this.audio.perfTimeToFrame(ts),
     });
@@ -443,6 +547,15 @@ export class MuniPlayer {
     if (options?.enableCanvasPointer !== false) {
       this.pointerAdapter = new CanvasPointerAdapter(this.canvas, this.inputHub, {
         unprojectPointer: (nx, ny) => this.renderer.unprojectPointer(nx, ny),
+        touchSurface: options?.canvasTouchSurface,
+        touchTestSurface: options?.canvasTouchTestSurface,
+        onTouchContactsChange: stats => this.emit('touchcontactschange', stats),
+        unprojectTouch: (nx, ny) => {
+          const vp = this.touchViewport;
+          const x = (nx * this.canvas.width - vp.x) / vp.width;
+          const y = Math.max(0, Math.min(1, (ny * this.canvas.height - vp.y) / vp.height));
+          return unprojectCameraRay(x, y, vp.aspect, true, this.touchHit, this.touchAirOptions);
+        },
       });
       this.pointerAdapter.attach();
     } else {
@@ -484,6 +597,7 @@ export class MuniPlayer {
     this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
 
     this.setupResizeObserver();
+    this.watchResolution();
     this.resize();
     this.emit('ready', { backend: this.renderer.backend });
   }
@@ -494,7 +608,12 @@ export class MuniPlayer {
     bgm?: AudioSourceInput | null,
   ): Promise<ChartData> {
     this.assertNotDestroyed();
+    this.hideResult();
     this.pause();
+    const id = ++this.chartLoadId;
+    const checkCurrent = () => {
+      if (this.destroyed || id !== this.chartLoadId) throw new DOMException('Load superseded', 'AbortError');
+    };
 
     try {
       let chart: ChartData;
@@ -524,21 +643,30 @@ export class MuniPlayer {
         });
       }
 
+      checkCurrent();
       if (bgm !== undefined) {
         await this.audio.loadBgm(bgm);
+        checkCurrent();
       }
 
+      this.releaseInput();
+      this.openingSkillWindow = undefined;
       this.baseChart = chart;
       this.sim = new SimulationEngine(chart, {
         mode: this.mode,
         playOptions: this.playOptions,
+        gaugeConfig: resolveMapGaugeConfig(this.gaugeSetId, chart.header.difficulty),
         skill: this.skillInput,
         skillGrade: this.skillGrade,
       });
+      this.sim.reserveRecording(this.audio.getPlaybackRate());
+      this.hudRenderer?.setSkill?.(this.sim.getSkill());
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
       this.lastSteppedFrame = -120;
       this.wasFinished = false;
+      this.interruptMs = -1;
+      this.resetSequence();
       this.playGeneration++;
 
       // Auto-populate HUD song info defaults from the loaded ChartData.header
@@ -553,6 +681,8 @@ export class MuniPlayer {
       this.audio.setMusicOffsetMs(chart.header.waveOffsetMs ?? 0);
       this.audio.stop();
       this.state = 'ready';
+      this.resultPractice = false;
+      this.bestScore = this.previousResultBest = undefined;
       this.renderCurrentFrame(0);
       this.emit('load', { chart: this.sim.getChart() });
       this.emit('snapshot', this.sim.getSnapshot());
@@ -568,26 +698,62 @@ export class MuniPlayer {
     this.assertNotDestroyed();
     if (!this.sim) return;
 
+    this.hideResult();
     const gen = ++this.playGeneration;
+    const pack = this.assetPack;
+    const needsClips = pack && this.arcadeHudVisible && !pack.hudClipAtlas && !pack.hudTextures.clips &&
+      !!pack.manifest?.hud?.textures.clips;
+    const stage = this.renderer.whenStageReady?.();
+    // Preserve the browser user gesture while deferred assets are being prepared.
+    if (needsClips || stage) void this.audio.unlock();
+    if (needsClips) {
+      const loaded = await loadHudClipPages(pack);
+      if (this.destroyed || gen !== this.playGeneration) return;
+      if (loaded && this.assetPack === pack) this.hudRenderer?.setAssetPack(pack);
+    }
+    if (stage) {
+      await stage;
+      if (this.destroyed || gen !== this.playGeneration) return;
+    }
     if (this.state === 'ended') {
+      this.resultPractice = false;
+      this.interruptMs = -1;
+      this.releaseInput();
       this.sim.reset();
+      this.renderer.resetTimeline?.();
       this.judgeHistory.length = 0;
       this.recentJudges.length = 0;
       this.lastSteppedFrame = -120;
       this.wasFinished = false;
       this.hudRenderer?.reset();
-      await this.audio.play(-this.introLeadMs());
+      await this.startSong();
     } else if (this.state === 'ready' && this.audio.getMediaMs() === 0) {
-      await this.audio.play(-this.introLeadMs());
-    } else {
+      await this.startSong();
+    } else if (this.interruptMs < 0) {
       await this.audio.play();
     }
 
     if (this.destroyed || gen !== this.playGeneration) return;
 
+    this.resultPractice ||= this.audio.getPlaybackRate() !== 1 || !!this.audio.getLoopRange();
     this.state = 'playing';
     this.startLoop();
     this.emit('play', { curMs: this.audio.getMediaMs() });
+  }
+
+  private resetSequence(): void {
+    this.startCuePending = this.afterCuePending = this.resultPlayed = false;
+    this.resultAt = Infinity;
+    this.interruptSnapshot = null;
+  }
+
+  private startSong(): Promise<void> {
+    this.resetSequence();
+    const lead = this.introLeadMs();
+    this.startCuePending = lead > 0 && !!this.hudRenderer?.hasSkillIntro;
+    this.openingSkillWindow = this.startCuePending;
+    this.lastSteppedFrame = -lead / MS_PER_FRAME;
+    return this.audio.play(-lead);
   }
 
   private introLeadMs(): number {
@@ -603,20 +769,27 @@ export class MuniPlayer {
     if (this.state !== 'playing') return;
     const curMs = this.audio.pause();
     this.stopLoop();
-    this.inputHub.releaseAll();
+    this.releaseInput();
     this.state = 'paused';
+    if (this.pendingQuality || this.qualityLayoutPending) this.prepareSelectedQuality();
     this.renderCurrentFrame(curMs);
     this.emit('pause', { curMs });
   }
 
   stop(): void {
     if (this.destroyed) return;
+    this.hideResult();
+    this.resultPractice = false;
+    this.previousResultBest = undefined;
     this.playGeneration++;
     this.stopLoop();
+    this.openingSkillWindow = undefined;
+    this.resetSequence();
     this.audio.stop();
-    this.inputHub.releaseAll();
+    this.releaseInput();
     if (this.sim) {
       this.sim.reset();
+      this.renderer.resetTimeline?.();
       this.state = 'ready';
     } else {
       this.state = 'idle';
@@ -625,23 +798,41 @@ export class MuniPlayer {
     this.recentJudges.length = 0;
     this.lastSteppedFrame = -120;
     this.wasFinished = false;
+    this.interruptMs = -1;
     this.hudRenderer?.reset();
     this.renderCurrentFrame(0);
     if (this.sim) {
       this.emit('snapshot', this.sim.getSnapshot());
     }
+    if (this.pendingQuality || this.qualityLayoutPending) this.prepareSelectedQuality();
     this.emit('stop', undefined);
   }
 
   seek(ms: number): void {
     this.assertNotDestroyed();
+    this.hideResult();
+    this.resultPractice = true;
     const targetMs = Number.isFinite(ms) ? ms : 0;
+    this.inputHub.drainEvents();
+    const resume = this.interruptMs >= 0 && this.state === 'playing';
+    this.interruptMs = -1;
+    this.hudRenderer?.reset();
+    this.resetSequence();
     this.audio.seek(targetMs);
+    if (resume) void this.audio.play(targetMs);
     if (this.sim) {
       const targetFrame = targetMs / MS_PER_FRAME;
       this.sim.seek(targetFrame);
+      this.renderer.resetTimeline?.();
       this.lastSteppedFrame = targetFrame;
-      this.wasFinished = this.sim.getSnapshot().finished;
+      this.sim.seedHeldLanes(this.inputHub.getLanesMask(), this.inputHub.getGroundMask());
+      const snapshot = this.sim.getSnapshot();
+      this.wasFinished = snapshot.finished;
+      this.startCuePending = !!this.hudRenderer?.hasSkillIntro && targetFrame < SKILL_IN_FRAME;
+      if (snapshot.finished && !snapshot.skillFailed && !this.audio.getLoopRange()) {
+        this.prepareResult(snapshot, targetFrame);
+        this.resultPlayed = targetFrame >= this.resultAt;
+      }
       this.recentJudges.length = 0;
       if (this.state === 'ended') {
         this.state = 'paused';
@@ -661,10 +852,16 @@ export class MuniPlayer {
    */
   setSkill(skill: SkillEngineInput, grade = 1): void {
     this.assertNotDestroyed();
+    const level = Math.max(1, Math.floor(Number.isFinite(grade) ? grade : 1));
+    if (this.skillInput === (skill ?? null) && this.skillGrade === level) return;
     this.skillInput = skill ?? null;
-    this.skillGrade = Math.max(1, Math.floor(Number.isFinite(grade) ? grade : 1));
+    this.skillGrade = level;
     if (this.sim) {
+      if (this.interruptMs >= 0) this.seek(this.audio.getMediaMs());
+      this.resetSequence();
+      this.wasFinished = false;
       this.sim.setSkill(this.skillInput, this.skillGrade);
+      this.hudRenderer?.setSkill?.(this.sim.getSkill());
       if (this.state !== 'playing') this.renderCurrentFrame(this.audio.getMediaMs());
     }
   }
@@ -675,11 +872,18 @@ export class MuniPlayer {
 
   setMode(mode: SimulationMode, replay?: ReplayData): void {
     this.assertNotDestroyed();
+    this.hideResult();
+    if (this.state === 'playing' || this.state === 'paused') this.resultPractice = true;
+    if (this.interruptMs >= 0) this.seek(this.audio.getMediaMs());
+    this.resetSequence();
+    // Discard edges from the previous simulation while retaining live sensors.
+    this.inputHub.drainEvents();
     this.mode = mode;
     if (this.sim) {
       this.sim.setMode(mode, replay);
+      this.hudRenderer?.setSkill?.(this.sim.getSkill());
       if (mode === 'replay' && replay) {
-        this.playOptions = normalizePlayOptions(replay.options);
+        this.playOptions = this.sim.getOptions();
       }
       this.renderer.setChart(this.sim.getChart());
       this.judgeHistory.length = 0;
@@ -687,11 +891,13 @@ export class MuniPlayer {
       this.wasFinished = false;
       if (this.state === 'playing' || this.state === 'paused') {
         const curMs = this.audio.getMediaMs();
-        this.sim.seek(curMs / MS_PER_FRAME);
+        this.lastSteppedFrame = curMs / MS_PER_FRAME;
+        this.sim.seek(this.lastSteppedFrame);
         this.wasFinished = this.sim.getSnapshot().finished;
       }
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+    this.sim?.seedHeldLanes(this.inputHub.getLanesMask(), this.inputHub.getGroundMask());
     this.emit('modechange', { mode });
   }
 
@@ -719,6 +925,11 @@ export class MuniPlayer {
   setPlaybackRate(rate: number): void {
     this.assertNotDestroyed();
     this.audio.setPlaybackRate(rate);
+    this.sim?.reserveRecording(this.audio.getPlaybackRate());
+    if (this.audio.getPlaybackRate() !== 1 && (this.state === 'playing' || this.state === 'paused')) {
+      this.resultPractice = true;
+      this.emit('practice', undefined);
+    }
   }
 
   setPitchMode(mode: PitchMode): void {
@@ -729,6 +940,12 @@ export class MuniPlayer {
   setLoopRange(startMs: number | null, endMs: number | null): void {
     this.assertNotDestroyed();
     this.audio.setLoopRange(startMs, endMs);
+    if (this.audio.getLoopRange()) this.resetSequence();
+    if (this.interruptMs >= 0 && this.audio.getLoopRange()) this.seek(this.audio.getMediaMs());
+    if (this.audio.getLoopRange() && (this.state === 'playing' || this.state === 'paused')) {
+      this.resultPractice = true;
+      this.emit('practice', undefined);
+    }
   }
 
   setStagePalette(id: number): void {
@@ -738,6 +955,12 @@ export class MuniPlayer {
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  /** Supply the current chart and difficulty's record for BORDER BEST and TRACK SKIP. */
+  setBestScore(score: number | null): void {
+    this.bestScore = score ?? undefined;
+    this.setPlayOptions({ trackSkipBestScore: score ?? 0 });
   }
 
   setFieldInfoMode(mode: FieldInfoMode): void {
@@ -768,6 +991,8 @@ export class MuniPlayer {
     this.assertNotDestroyed();
     this.assetPack = pack;
     this.renderer.setAssetPack?.(pack);
+    if (pack?.manifest?.fallbackStageId) this.applyRendererStage();
+    this.hudDirty = true;
     this.hudRenderer?.setAssetPack(pack);
 
     if (!this.arcadeHudUserToggled) {
@@ -788,6 +1013,7 @@ export class MuniPlayer {
     this.assertNotDestroyed();
     this.arcadeHudUserToggled = true;
     this.arcadeHudVisible = Boolean(visible);
+    this.hudDirty = true;
     this.hudRenderer?.setVisible(this.arcadeHudVisible);
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
@@ -825,10 +1051,16 @@ export class MuniPlayer {
   setStageId(stageId: string | null): void {
     this.assertNotDestroyed();
     this.stageId = stageId;
-    this.renderer.setStageId?.(stageId);
+    this.applyRendererStage(true);
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  private applyRendererStage(force = false): void {
+    const fallback = this.assetPack?.manifest?.fallbackStageId;
+    if (!force && this.stageId === null && !fallback) return;
+    this.renderer.setStageId?.(fallback ? resolveStageId(this.assetPack, this.stageId) : this.stageId);
   }
 
   getStageId(): string | null {
@@ -890,11 +1122,111 @@ export class MuniPlayer {
     return this.sim ? this.sim.getSnapshot() : null;
   }
 
+  setQuality(quality: PlayerQuality): void {
+    this.assertNotDestroyed();
+    if (!isPlayerQuality(quality) || quality === this.getQuality()) return;
+    const initial = this.renderer.getInitialQuality?.() ?? 'high';
+    const requested = quality === 'auto' ? initial : quality;
+    if (this.state === 'playing' && this.renderer.supportsQuality?.(requested) === false) {
+      this.pendingQuality = quality;
+      return;
+    }
+    this.pendingQuality = undefined;
+    this.quality.set(quality, initial);
+    this.hudDirty = true;
+    if (this.state !== 'playing') this.prepareSelectedQuality();
+    else this.qualityLayoutPending = true;
+  }
+
+  /** Selected preference. Telemetry reports the resolved preset separately. */
+  getQuality(): PlayerQuality {
+    return this.pendingQuality ?? this.quality.preference;
+  }
+
+  private prepareSelectedQuality(): void {
+    this.qualityLayoutPending = false;
+    const pending = this.pendingQuality;
+    if (pending) {
+      this.pendingQuality = undefined;
+      this.quality.set(pending, this.renderer.getInitialQuality?.() ?? 'high');
+    }
+    this.renderer.prepareQuality?.(this.quality.preference);
+    this.resize();
+  }
+
+  setAutoResult(enabled: boolean): void {
+    this.autoResult = enabled;
+  }
+
+  setResultLabels(labels: ResultLabels): void {
+    this.resultLabels = labels;
+    this.resultScreen?.setLabels(labels);
+  }
+
+  isResultVisible(): boolean {
+    return this.resultScreen?.visible ?? false;
+  }
+
+  setResultDetails(visible: boolean): void {
+    this.resultScreen?.setDetails(visible);
+  }
+
+  showResult(): boolean {
+    if (this.destroyed || this.state === 'playing' || !this.hudCanvas ||
+        !this.sim || typeof requestAnimationFrame !== 'function') return false;
+    const snapshot = this.sim.getSnapshot();
+    if (!snapshot.finished && !snapshot.skillFailed) return false;
+    if (!this.resultScreen) {
+      try {
+        this.resultScreen = new ResultScreen(this.hudCanvas, cue => this.audio.playCue(cue, this.playOptions));
+      } catch {
+        return false;
+      }
+    }
+    if (this.resultScreen.visible) return true;
+    const chart = this.sim.getChart();
+    const skill = this.sim.getSkill();
+    this.resultScreen.show({
+      snapshot,
+      hud: this.hudRenderer ? {
+        renderer: this.hudRenderer,
+        state: {
+          curFrame: snapshot.curFrame, curMs: snapshot.curMs,
+          options: this.playOptions, snapshot, song: this.hudSongInfo, profile: this.hudPlayerProfile,
+        },
+      } : undefined,
+      previousBest: this.state === 'ended' ? this.previousResultBest : this.bestScore,
+      recordEligible: this.state === 'ended' && this.mode === 'play' && !this.resultPractice &&
+        !snapshot.skillFailed && !snapshot.trackSkipped && snapshot.totalCount > 0 &&
+        snapshot.judgedCount === snapshot.totalCount,
+      song: this.hudSongInfo,
+      character: this.hudPlayerProfile.characterArt,
+      skill: skill?.hudSkill,
+      skillLimit: skill?.useLimit ? Math.min(999, Math.max(0, skill.useNum)) : undefined,
+      detail: summarizeResultJudgements(chart.judgeTicks, this.judgeHistory),
+    }, this.assetPack, this.resultLabels);
+    this.emit('resultchange', { visible: true });
+    return true;
+  }
+
+  hideResult(): void {
+    if (!this.resultScreen?.visible) return;
+    this.resultScreen.hide();
+    this.renderCurrentFrame(this.audio.getMediaMs());
+    this.emit('resultchange', { visible: false });
+  }
+
   getTelemetry(): PlayerTelemetry {
     return {
       state: this.state,
       mode: this.mode,
       fps: this.smoothedFps,
+      quality: this.getQuality(),
+      activeQuality: this.quality.active,
+      cpuFrameMs: this.cpuFrameMs,
+      hudCpuMs: this.hudCpuMs,
+      hudWidth: this.arcadeHudVisible ? this.hudCanvas?.width ?? 0 : 0,
+      hudHeight: this.arcadeHudVisible ? this.hudCanvas?.height ?? 0 : 0,
       playbackRate: this.audio.getPlaybackRate(),
       pitchMode: this.audio.getPitchMode(),
       renderer: this.renderer.getTelemetry(),
@@ -916,6 +1248,19 @@ export class MuniPlayer {
 
   getChart(): ChartData | null {
     return this.sim ? this.sim.getChart() : this.baseChart;
+  }
+
+  setTouchAirOptions(options: Partial<TouchAirOptions>): void {
+    this.touchAirOptions = normalizeTouchAirOptions({ ...this.touchAirOptions, ...options });
+  }
+
+  getTouchAirOptions(): TouchAirOptions {
+    return this.touchAirOptions;
+  }
+
+  /** Live touch totals for the lifetime of this player. */
+  getTouchContactStats(): TouchContactStats {
+    return this.pointerAdapter?.getTouchContactStats() ?? EMPTY_TOUCH_CONTACT_STATS;
   }
 
   getInputHub(): InputHub {
@@ -969,8 +1314,15 @@ export class MuniPlayer {
   stepFrame(curFrame: number, input?: FrameInputEvent, render = true): StepResult | null {
     this.assertNotDestroyed();
     if (!this.sim) return null;
+    this.hideResult();
+    this.resultPractice = true;
+    this.emit('practice', undefined);
     const res = this.sim.step(curFrame, input);
     this.lastSteppedFrame = curFrame;
+    // Manual frame exports must observe the same music-tail gate as playback.
+    if (res.snapshot.finished && !res.snapshot.skillFailed && !this.audio.getLoopRange() && this.resultAt === Infinity) {
+      this.prepareResult(res.snapshot, curFrame);
+    }
     this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
     this.pruneRecentJudges(curFrame);
     const curMs = curFrame * MS_PER_FRAME;
@@ -978,7 +1330,7 @@ export class MuniPlayer {
       this.audio.seek(Math.max(0, curMs));
     }
     if (render) {
-      this.renderCurrentFrame(curMs);
+      this.renderCurrentFrame(curMs, res.snapshot);
     }
     this.emit('snapshot', res.snapshot);
     return res;
@@ -997,13 +1349,12 @@ export class MuniPlayer {
     if (this.destroyed) return;
     const prev = this.renderer;
     this.renderer = nextRenderer;
+    this.renderer.prepareQuality?.(this.quality.preference);
     this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);
     }
-    if (this.stageId !== null) {
-      this.renderer.setStageId?.(this.stageId);
-    }
+    this.applyRendererStage();
     this.renderer.setFieldWallId?.(this.fieldWallId);
     if (this.sim) {
       this.renderer.setChart(this.sim.getChart());
@@ -1019,25 +1370,80 @@ export class MuniPlayer {
     if (this.destroyed || this.contextLost) return;
     const target = this.container ?? this.canvas;
     const rect = target.getBoundingClientRect?.();
-    const w = widthCssPx ?? (rect && rect.width > 0 ? rect.width : this.canvas.clientWidth || 640);
-    const h = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight || 360);
-    const ratio =
-      dpr ?? (typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1);
+    let w = widthCssPx ?? (rect && rect.width > 0 ? rect.width : this.canvas.clientWidth || 640);
+    let h = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight || 360);
+    const requested = dpr ?? (typeof window !== 'undefined' ? window.devicePixelRatio : 1);
+    const ratio = Number.isFinite(requested) && requested > 0 ? requested : 1;
+    if (this.fixedFrame) {
+      // Match the prepared compositor limits before the renderer rounds each dimension.
+      const maxUnits = this.renderer.supportsQuality?.('high') !== false ? 240
+        : this.renderer.supportsQuality?.('medium') !== false ? 120 : 80;
+      const scale = Math.min(this.rendererOptions.maxDpr ?? 2, Math.max(1, ratio));
+      const units = Math.max(1, Math.min(maxUnits, Math.floor(Math.min(w / 16, h / 9) * scale + 0.0001)));
+      this.renderer.resize(units * 16, units * 9, 1);
+      this.updateTouchViewport();
+      if (this.hudCanvas) {
+        this.hudCanvas.style.left = '0';
+        this.hudCanvas.style.top = '0';
+        this.hudCanvas.style.width = '100%';
+        this.hudCanvas.style.height = '100%';
+        this.hudOpticalWidth = units * 16;
+        this.hudOpticalHeight = units * 9;
+        this.hudDeviceScale = 1;
+        this.hudDirty = true;
+        this.resizeHud(this.quality.active);
+      }
+      if (this.state !== 'playing') this.renderCurrentFrame(this.audio.getMediaMs());
+      return;
+    }
+    if (this.snapCanvasToDevicePixels && this.container) {
+      w = Math.max(1, Math.floor(w * ratio + 0.01)) / ratio;
+      h = Math.max(1, Math.floor(h * ratio + 0.01)) / ratio;
+      this.canvas.style.width = `${w}px`;
+      this.canvas.style.height = `${h}px`;
+    }
     this.renderer.resize(w, h, ratio);
+    const actual = this.updateTouchViewport();
 
     if (this.hudCanvas) {
-      const vp = computeOpticalViewport(w, h, this.rendererOptions.aspectMode ?? 'locked-16-9');
-      this.hudCanvas.style.left = `${vp.x}px`;
-      this.hudCanvas.style.top = `${vp.y}px`;
-      this.hudCanvas.style.width = `${vp.width}px`;
-      this.hudCanvas.style.height = `${vp.height}px`;
-      const clampedDpr = Math.max(1, Math.min(this.rendererOptions.maxDpr ?? 2, ratio));
-      this.hudRenderer?.resize(vp.width, vp.height, clampedDpr);
+      this.hudDirty = true;
+      const scale = Math.max(1, Math.min(this.rendererOptions.maxDpr ?? 2, ratio));
+      const bw = Math.max(1, actual ? this.canvas.width : Math.round(w * scale));
+      const bh = Math.max(1, actual ? this.canvas.height : Math.round(h * scale));
+      const vp = actual ?? computeOpticalViewport(bw, bh, this.rendererOptions.aspectMode ?? 'locked-16-9');
+      const top = !actual && this.renderer.backend === 'webgl2' ? bh - vp.y - vp.height : vp.y;
+      // The device ratio and the rounded backing buffer's CSS scale can differ.
+      this.hudCanvas.style.left = `${vp.x * w / bw}px`;
+      this.hudCanvas.style.top = `${top * h / bh}px`;
+      this.hudCanvas.style.width = `${vp.width * w / bw}px`;
+      this.hudCanvas.style.height = `${vp.height * h / bh}px`;
+      // Use CSS device pixels for the HUD even if the field's backing canvas is capped.
+      this.hudOpticalWidth = vp.width * w * scale / bw;
+      this.hudOpticalHeight = vp.height * h * scale / bh;
+      if (this.quality.active === 'high') {
+        this.hudOpticalWidth = vp.width;
+        this.hudOpticalHeight = vp.height;
+      }
+      this.hudDeviceScale = scale;
+      this.resizeHud(this.quality.active);
     }
 
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  private updateTouchViewport(): Readonly<ReturnType<typeof computeOpticalViewport>> | undefined {
+    const actual = this.renderer.getViewportPixels?.();
+    this.touchViewport = actual ?? computeOpticalViewport(
+      this.canvas.width, this.canvas.height, this.rendererOptions.aspectMode,
+    );
+    return actual;
+  }
+
+  private releaseInput(): void {
+    this.pointerAdapter?.clearTouches();
+    this.inputHub.releaseAll();
   }
 
   on<K extends keyof MuniPlayerEventMap>(
@@ -1062,6 +1468,7 @@ export class MuniPlayer {
 
   destroy(): void {
     if (this.destroyed) return;
+    this.resultScreen?.hide();
     this.destroyed = true;
     this.stopLoop();
 
@@ -1070,6 +1477,8 @@ export class MuniPlayer {
       this.resizeObserver = null;
     }
 
+    this.resolutionQuery?.removeEventListener?.('change', this.onResolutionChange);
+    this.resolutionQuery = null;
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
 
@@ -1087,6 +1496,7 @@ export class MuniPlayer {
 
     this.listeners.clear();
     this.sim = null;
+    this.interruptSnapshot = null;
     this.baseChart = null;
   }
 
@@ -1096,6 +1506,8 @@ export class MuniPlayer {
 
   private startLoop(): void {
     if (this.rafId !== null || typeof requestAnimationFrame !== 'function') return;
+    this.quality.resetCadence();
+    this.firstRaf = true;
     this.lastRafPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this.rafId = requestAnimationFrame(this.tickFrame);
   }
@@ -1111,18 +1523,46 @@ export class MuniPlayer {
     this.rafId = null;
     if (this.destroyed || this.state !== 'playing') return;
 
+    const started = performance.now();
     const dt = nowPerfMs - this.lastRafPerfMs;
+    if (!this.firstRaf && this.quality.preference === 'auto' && !this.contextLost &&
+        (typeof document === 'undefined' || !document.hidden)) {
+      const before = this.quality.active;
+      this.quality.sample(nowPerfMs, dt, this.cpuFrameMs, this.renderer.getGpuFrameMs?.() ?? null,
+        this.renderer.supportsQuality?.('high') === false ? 1 : 2);
+      this.hudDirty ||= before !== this.quality.active;
+    }
+    this.firstRaf = false;
+    this.advanceFrame(nowPerfMs, dt);
+    this.cpuFrameMs = performance.now() - started;
+  };
+
+  private advanceFrame(nowPerfMs: number, dt: number): void {
     this.lastRafPerfMs = nowPerfMs;
     if (dt > 0.5 && dt < 250) {
       const instFps = 1000 / dt;
       this.smoothedFps = this.smoothedFps * 0.9 + instFps * 0.1;
     }
 
+    if (this.interruptMs >= 0 && this.interruptSnapshot && this.sim) {
+      this.interruptMs += Math.max(0, dt);
+      this.inputHub.drainEvents();
+      if (!this.resultPlayed && this.interruptMs / MS_PER_FRAME >= resultDelay(this.interruptSnapshot)) {
+        this.resultPlayed = true;
+        this.audio.playCue('resultFailed', this.playOptions);
+      }
+      const snap = this.interruptSnapshot;
+      this.renderCurrentFrame(snap.curMs, snap, nowPerfMs);
+      if (this.interruptMs / MS_PER_FRAME >= INTERRUPT_END_FRAME) this.endPlayback();
+      else this.startLoopAfterFrame();
+      return;
+    }
     const curMs = this.audio.update(nowPerfMs);
     const curFrame = curMs / MS_PER_FRAME;
 
     if (this.sim) {
       const prevFinished = this.wasFinished;
+      let snap: SimulationSnapshot;
 
       // Drain sub-frame timestamped events in play mode, then step steady-state curFrame
       if (this.mode === 'play') {
@@ -1138,53 +1578,102 @@ export class MuniPlayer {
         const res = this.sim.step(curFrame, frameInput);
         this.lastSteppedFrame = curFrame;
         this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
-        this.audio.updateLoopVoices(res.snapshot, this.playOptions);
+        snap = res.snapshot;
       } else {
         const res = this.sim.step(curFrame);
         this.lastSteppedFrame = curFrame;
         this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);
-        this.audio.updateLoopVoices(res.snapshot, this.playOptions);
+        snap = res.snapshot;
       }
 
-      const snap = this.sim.getSnapshot();
+      this.audio.updateLoopVoices(snap, this.playOptions);
+      if (this.startCuePending && curFrame >= SKILL_IN_FRAME) {
+        this.startCuePending = false;
+        if (snap.startSkillCount && curFrame < SKILL_IN_FRAME + SKILL_WINDOW && !snap.skillFailed) {
+          this.audio.playCue('skillIn', this.playOptions);
+        }
+      }
       // FC / AJ system voice, 3 frames after the final judgement
       if (!prevFinished && snap.finished) {
         this.wasFinished = true;
-        if (snap.lamp === 'AJC' || snap.lamp === 'AJ') {
+        if (!snap.skillFailed && (snap.lamp === 'AJC' || snap.lamp === 'AJ')) {
           this.audio.playCue('resultAllJustice', this.playOptions, RESULT_VOICE_DELAY_SEC);
-        } else if (snap.lamp === 'FC') {
+        } else if (!snap.skillFailed && snap.lamp === 'FC') {
           this.audio.playCue('resultFullCombo', this.playOptions, RESULT_VOICE_DELAY_SEC);
         }
       }
 
+      if (snap.skillFailed && !this.audio.getLoopRange()) {
+        this.audio.pause(); // dd29fd stops both music slots, leaving the penalty one-shot alone
+        if (snap.trackSkipped) this.audio.playCue('trackSkip', this.playOptions);
+        this.resultPlayed = false;
+        this.interruptSnapshot = snap;
+        this.interruptMs = 0;
+        this.releaseInput();
+      }
+
+      if (snap.finished && !snap.skillFailed && !this.audio.getLoopRange()) {
+        if (this.resultAt === Infinity) this.prepareResult(snap, curFrame);
+        const skillAge = curFrame - (snap.finishFrame ?? curFrame) - gaugeDelay(snap) - SKILL_WAIT;
+        if (this.afterCuePending && skillAge >= 0) {
+          this.afterCuePending = false;
+          if (skillAge < SKILL_WINDOW) this.audio.playCue('skillAfter', this.playOptions);
+        }
+        if (!this.resultPlayed && curFrame >= this.resultAt) {
+          this.resultPlayed = true;
+          // The SDK enters its result phase here (ceb880), separately from the award voice.
+          this.audio.playCue(snap.cleared ? 'resultSuccess' : 'resultFailed', this.playOptions);
+        }
+      }
       // Prune expired recent judge popups
       this.pruneRecentJudges(curFrame);
-      this.renderCurrentFrame(curMs);
+      this.renderCurrentFrame(curMs, snap, nowPerfMs);
 
-      if (nowPerfMs - this.lastSnapshotEmitPerfMs >= 50) {
-        this.lastSnapshotEmitPerfMs = nowPerfMs;
-        this.emit('snapshot', snap);
-      }
-
-      const chartEndMs = Math.max(
-        this.sim.getChart().finalMsec + END_SEQUENCE_MS,
-        this.audio.getDurationMs(),
-      );
-      if (snap.finished && !this.audio.getLoopRange() && curMs >= chartEndMs) {
+      if (!snap.skillFailed && !this.audio.getLoopRange() && this.resultPlayed && curFrame >= this.resultAt + (snap.cleared ? 65 : 20)) {
         this.audio.pause();
-        this.state = 'ended';
-        this.emit('snapshot', snap);
-        this.emit('ended', { snapshot: snap });
+        this.endPlayback();
         return;
       }
+
+      // Renderer consumes the pooled step state. Only listeners need a durable copy.
+      if (nowPerfMs - this.lastSnapshotEmitPerfMs >= 50 && this.listeners.get('snapshot')?.size) {
+        this.lastSnapshotEmitPerfMs = nowPerfMs;
+        this.emit('snapshot', this.sim.getSnapshot());
+      }
     } else {
-      this.renderCurrentFrame(curMs);
+      this.renderCurrentFrame(curMs, undefined, nowPerfMs);
     }
 
+    this.startLoopAfterFrame();
+  }
+
+  private startLoopAfterFrame(): void {
     if (this.state === 'playing' && !this.destroyed) {
       this.rafId = requestAnimationFrame(this.tickFrame);
     }
-  };
+  }
+
+  private prepareResult(snapshot: SimulationSnapshot, frame: number): void {
+    const finish = snapshot.finishFrame ?? frame;
+    this.afterCuePending = !!snapshot.afterSkillCount && frame < finish + gaugeDelay(snapshot) + SKILL_WAIT;
+    // Keep the SDK's existing music tail as a lower bound. A short file cannot truncate a group.
+    this.resultAt = Math.max(
+      (this.sim!.getChart().finalMsec + END_SEQUENCE_MS) / MS_PER_FRAME,
+      this.audio.getDurationMs() / MS_PER_FRAME,
+      finish + resultDelay(snapshot),
+    );
+  }
+
+  private endPlayback(): void {
+    this.state = 'ended';
+    if (this.pendingQuality || this.qualityLayoutPending) this.prepareSelectedQuality();
+    const final = this.sim!.getSnapshot();
+    this.previousResultBest = this.bestScore;
+    this.emit('snapshot', final);
+    this.emit('ended', { snapshot: final });
+    if (this.state === 'ended' && this.autoResult && !this.resultPractice && this.mode !== 'replay' &&
+        !this.audio.getLoopRange()) this.showResult();
+  }
 
   private handleStepResult(
     judgeEvents: readonly JudgeEvent[],
@@ -1234,30 +1723,107 @@ export class MuniPlayer {
     }
   }
 
-  private renderCurrentFrame(curMs: number): void {
+  private resizeHud(quality: RenderQuality): void {
+    this.hudQuality = quality;
+    const w = this.hudOpticalWidth, h = this.hudOpticalHeight, dpr = this.hudDeviceScale;
+    const limit = quality === 'high' ? 1 : quality === 'medium'
+      ? Math.min(1, 1920 / w, 1080 / h) : Math.min(1, 1280 / w, 720 / h);
+    if (this.hudRenderer instanceof ArcadeHudRenderer && limit < 1) {
+      this.hudRenderer.resize(w * limit, h * limit, 1);
+    } else if (this.hudRenderer) {
+      this.hudRenderer.resize(w / dpr, h / dpr, dpr);
+    } else if (this.hudCanvas) {
+      // The result screen draws here without an arcade HUD.
+      const width = Math.round(w * limit), height = Math.round(h * limit);
+      if (this.hudCanvas.width !== width) this.hudCanvas.width = width;
+      if (this.hudCanvas.height !== height) this.hudCanvas.height = height;
+    }
+  }
+
+  private renderCurrentFrame(curMs: number, snapshot?: SimulationSnapshot, nowPerfMs?: number): void {
+    if (this.resultScreen?.visible) {
+      this.resultScreen.redraw();
+      return;
+    }
     if (this.contextLost || this.destroyed) return;
+    const started = performance.now();
+    this.hudCpuMs = 0;
     const f = this.renderFrameScratch;
+    f.quality = this.quality.active;
+    f.presentationMs = nowPerfMs;
+    f.forceStageRefresh = nowPerfMs === undefined;
     f.curMs = curMs;
     f.curFrame = curMs / MS_PER_FRAME;
     f.options = this.playOptions;
-    f.snapshot = this.sim ? this.sim.getSnapshot() : createEmptySnapshot(this.mode);
+    f.snapshot = snapshot ?? (this.sim ? this.sim.getSnapshot() : createEmptySnapshot(this.mode));
     f.input = this.inputHub.getVisualState();
     f.stagePalette = this.stagePalette;
+    // Keep the stage phase when the HUD is toggled during playback.
+    // Manual exports may seek without ever calling startSong().
+    f.openingSkillWindow = this.openingSkillWindow ??
+      (!!f.snapshot.startSkillCount && !!this.hudRenderer?.hasSkillIntro && this.introLeadMs() > 0);
     f.fieldInfoMode = this.fieldInfoMode;
     f.noteThickness = this.noteThickness;
+    if (this.interruptMs >= 0 && f.snapshot.finishFrame !== undefined) {
+      // PlayFinish advances the chart presentation time (dda772, dd7760..dd77b8).
+      f.curFrame = f.snapshot.finishFrame + this.interruptMs / MS_PER_FRAME;
+      f.curMs = f.curFrame * MS_PER_FRAME;
+    }
     this.renderer.render(f);
 
     if (this.hudRenderer && this.arcadeHudVisible) {
+      const hudStarted = performance.now();
+      if (this.hudQuality !== f.quality) this.resizeHud(f.quality);
       const hf = this.hudFrameScratch;
-      hf.curFrame = f.curFrame;
-      hf.curMs = f.curMs;
-      hf.options = f.options;
-      hf.snapshot = f.snapshot;
-      hf.song = this.hudSongInfo;
-      hf.profile = this.hudPlayerProfile;
-      this.hudRenderer.render(hf);
+      const snap = f.snapshot;
+      const hz = f.quality === 'medium' ? 60 : 30;
+      const bucket = nowPerfMs === undefined ? NaN : Math.floor(nowPerfMs * hz / 1000);
+      // Rate limit decorative motion. Keep live scores, counters and the
+      // opening and result timelines on their normal frames.
+      const reuse = this.hudRenderer instanceof ArcadeHudRenderer && f.quality !== 'high' &&
+        nowPerfMs !== undefined && curMs >= 0 && f.curFrame >= hf.curFrame && hf.curFrame >= 0 &&
+        !snap.finished && !snap.skillFailed && this.interruptMs < 0 && !this.hudDirty &&
+        bucket === this.hudBucket && f.options === hf.options && this.hudSongInfo === hf.song &&
+        this.hudPlayerProfile === hf.profile && this.hudScore === snap.score &&
+        this.hudMaxCombo === snap.maxCombo && this.hudJudgedCount === snap.judgedCount &&
+        this.hudGauge === snap.gauge && this.hudGaugePoints === snap.gaugePoints &&
+        this.hudCleared === snap.cleared && this.hudSkillRemaining === snap.skillRemaining;
+      if (!reuse) {
+        hf.practice = !!this.audio.getLoopRange();
+        hf.resultAt = this.state === 'playing' || this.resultAt < Infinity ? this.resultAt : undefined;
+        hf.curFrame = f.curFrame;
+        hf.curMs = hf.curFrame * MS_PER_FRAME;
+        hf.options = f.options;
+        hf.snapshot = snap;
+        hf.song = this.hudSongInfo;
+        hf.profile = this.hudPlayerProfile;
+        this.hudRenderer.render(hf);
+        this.hudCpuMs = performance.now() - hudStarted;
+        this.hudDirty = false;
+        this.hudBucket = bucket;
+        this.hudScore = snap.score;
+        this.hudMaxCombo = snap.maxCombo;
+        this.hudJudgedCount = snap.judgedCount;
+        this.hudGauge = snap.gauge;
+        this.hudGaugePoints = snap.gaugePoints;
+        this.hudCleared = snap.cleared;
+        this.hudSkillRemaining = snap.skillRemaining;
+      }
     }
+    if (nowPerfMs === undefined) this.cpuFrameMs = performance.now() - started;
   }
+
+  private watchResolution(): void {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    this.resolutionQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    this.resolutionQuery.addEventListener?.('change', this.onResolutionChange, { once: true });
+  }
+
+  private readonly onResolutionChange = (): void => {
+    if (this.destroyed) return;
+    this.watchResolution();
+    this.resize();
+  };
 
   private setupResizeObserver(): void {
     if (typeof ResizeObserver === 'undefined') return;
@@ -1282,23 +1848,35 @@ export class MuniPlayer {
 
   private readonly onContextRestored = (): void => {
     if (this.destroyed) return;
+    const pack = this.assetPack;
+    const pending = pack && reloadUploadedFieldImages(pack);
+    if (pending) {
+      void pending.then(() => {
+        if (!this.destroyed && pack === this.assetPack) this.restoreRenderer();
+      }, error => this.emit('error', error instanceof Error ? error : new Error(String(error))));
+    } else {
+      this.restoreRenderer();
+    }
+  };
+
+  private restoreRenderer(): void {
     this.contextLost = false;
+    const previous = this.renderer;
     try {
       this.renderer.dispose();
     } catch {
       // ignore
     }
     this.renderer = createFieldRendererSync(
-      { canvas: this.canvas, ...this.rendererOptions },
+      { canvas: this.canvas, ...this.rendererOptions, quality: this.quality.preference },
       this.rendererFactory,
     );
+    this.renderer.restoreStageCamera?.(previous);
     this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);
     }
-    if (this.stageId !== null) {
-      this.renderer.setStageId?.(this.stageId);
-    }
+    this.applyRendererStage();
     this.renderer.setFieldWallId?.(this.fieldWallId);
     if (this.sim) {
       this.renderer.setChart(this.sim.getChart());
@@ -1306,7 +1884,7 @@ export class MuniPlayer {
     this.resize();
     this.renderCurrentFrame(this.audio.getMediaMs());
     this.emit('contextrestored', { backend: this.renderer.backend });
-  };
+  }
 
   private emit<K extends keyof MuniPlayerEventMap>(
     event: K,

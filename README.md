@@ -17,6 +17,32 @@ MuniPlay is a TypeScript implementation targeting 1:1 arcade reproduction, verif
 
 ---
 
+## Local Studio release pack
+
+Generate the pack from a complete extracted `game-assets` directory and build Studio with it.
+
+```sh
+npm run pack:release -- --out ./release-game-assets
+MUNIPLAY_RELEASE_PACK_DIR=./release-game-assets npm --workspace @muniplay/studio run build:release
+```
+
+The generator reads `apps/studio/public/game-assets` by default. Pass `--source <directory>` to use another local copy and choose a new output directory. It writes `release-files.json` with the asset paths and sizes. Studio copies that pack into `apps/studio/dist-release/game-assets`. The usual Studio build still uses `public/`.
+
+The pack includes the playfield, note and judgement graphics, fonts, HUD, opening and result/skill assets, and all gameplay SE and TAP presets. It includes one fallback stage, penguin profile, normal outfit, nameplate, title, and voice. Songs, charts, jackets, and BGM are excluded by default. Add `--songs 3030,2999` to include selected songs, all their charts and jackets, and any BGM already present in the source pack.
+
+The source assets come from a commercial game. Generate the release pack locally. The repository owner decides whether to publish it and is responsible for confirming the applicable permissions.
+
+## Shareable builds without game assets
+
+These contain only this repository's code, its procedural graphics and the built-in demo songs. Players can import their own songs from a ZIP, see [`docs/SONG_PACK.md`](./docs/SONG_PACK.md).
+
+```sh
+npm --workspace @muniplay/studio run build:engine
+node scripts/build-standalone.mjs ./MuniPlay.html          # one file, opens with a double click
+node scripts/build-standalone.mjs ./personal.html <pack>    # same, with a local asset pack inside; not for sharing
+android/build.sh apps/studio/dist-engine ./MuniPlay.apk    # needs the Android SDK, see the script
+```
+
 ## Quick Start
 
 ```bash
@@ -51,7 +77,7 @@ node scripts/verify-hdd-corpus.mjs \
 
 ### Optional: Local Game Assets
 
-The player and Studio run without game assets, using procedural geometry and synthesized audio. If a prepared asset pack exists in the git-ignored `apps/studio/public/game-assets/` directory, Studio loads it automatically. This repository ships neither game assets nor extraction tools. You can also attach your own audio per song in the Charts panel. See `docs/SPECIFICATION.md` section 6.
+The player and Studio run without game assets, using procedural geometry and synthesized audio. If a prepared asset pack exists in the git-ignored `apps/studio/public/game-assets/` directory, Studio loads it automatically. This repository ships neither game assets nor extraction tools. You can also attach your own audio per song in the Charts panel, or set `MUNIPLAY_SONGS_DIR` (for example in the git-ignored `apps/studio/.env.local`) to a folder with `<musicId>.mp3` files and their `index.json`; the dev and preview servers then load the music of every song by default. See `docs/SPECIFICATION.md` section 6.
 
 ---
 
@@ -123,3 +149,9 @@ console.log(finalSnap.score); // 1010000
 ## Ground-Truth Mechanics Specification
 
 See [`docs/SPECIFICATION.md`](./docs/SPECIFICATION.md) for the complete mathematical and binary-verified specification of `.c2s` / `.sus` / `.ugc` parsing, 3D camera projection, scroll kinematics, `JudgeTiming` windows, `ProgJudge` tick generation, scoring, Clear Gauge weights, and Play Options.
+
+---
+
+## License
+
+The code in this repository is released under the [MIT License](./LICENSE). It does not cover CHUNITHM or any other game's assets, music or charts, which belong to their owners and are not included here. This is an unofficial project, not affiliated with or endorsed by SEGA.

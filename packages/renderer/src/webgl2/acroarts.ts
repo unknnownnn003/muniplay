@@ -1,3 +1,4 @@
+import { EffectSlots } from '../geometry/effect-slots.js';
 import type { ExTapDirection } from '@muniplay/core';
 import type {
   EffectEmitterData,
@@ -12,12 +13,21 @@ export const EFFECT_VERTEX_FLOATS = 12;
 /** Matrix 3x4, uv offset, colour per frame of a baked leaf. */
 const RECORD_FLOATS = 17;
 const LEAF_VERTEX_FLOATS = 5;
-const MAX_EFFECTS = 128;
-const MAX_FLIPBOOKS = 96;
+// Separate FIFO lists (0x190f078, stride 12). Keep auxiliary effects outside the Bomb list.
+const BOMB = 0;
+const CHARA = 1;
+const CHARA_BG = 2;
+const MINE = 3;
+const AIR_RING = 4;
+const SONIC_BOOM = 5;
+const STARTS = [0, 24, 40, 44, 92, 108] as const;
+const LIMITS = [24, 16, 4, 48, 16, 16] as const;
+const MAX_EFFECTS = STARTS[SONIC_BOOM] + LIMITS[SONIC_BOOM];
+const MAX_FLIPBOOKS = 24;
 const AIR_BOMB_WIDTHS = [1, 2, 3, 4, 6, 8, 16] as const;
 /** X scale of `chu_ef_airhold_section_XX` by note width. */
 const AIR_SECTION_SCALES = [
-  1, 1, 1, 1, 0.8333, 1, 0.875, 1, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375, 1,
+  1, 1, 1, 1, Math.fround(5 / 6), 1, 0.875, 1, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375, 1,
 ] as const;
 
 function airWidthBucket(width: number): number {
@@ -49,6 +59,7 @@ interface EffectLeaf {
 }
 
 export interface CompiledEffect {
+  readonly pool?: number;
   readonly frames: number;
   readonly variants: readonly (readonly EffectLeaf[])[];
 }
@@ -81,8 +92,8 @@ function range(a: number, b: number): number {
   return a + (b - a) * random();
 }
 
-/** x, y, z, half width, half height, rotation, r, g, b, a of the particle evaluated last. */
-const particle = new Float64Array(10);
+/** x, y, z, half width, half height, rotation, r, g, b, a, sheet column, sheet row of the particle evaluated last. */
+const particle = new Float64Array(12);
 
 /**
  * Evaluates particle `p` of an emitter at `age` frames into `particle`. `o` is the record of the
@@ -143,6 +154,16 @@ function evalParticle(e: EffectEmitter, r: Float32Array, o: number, seed: number
 
   const mix = random();
   for (let c = 0; c < 4; c++) out[6 + c] = particleColor(e.colors, c, age, mix);
+
+  out[10] = 0;
+  out[11] = 0;
+  if (e.cells) {
+    const [cols, , count, step, shuffled] = e.cells;
+    const first = shuffled ? Math.floor(random() * count) : 0;
+    const cell = (first + Math.floor(age / step)) % count;
+    out[10] = cell % cols;
+    out[11] = Math.floor(cell / cols);
+  }
 }
 
 function compileEmitter(data: EffectEmitterData, frames: number): EffectEmitter {
@@ -195,7 +216,10 @@ export class EffectLibrary {
       if (!variants || variants.length === 0) return null;
       let frames = 0;
       for (const leaves of variants) for (const l of leaves) frames = Math.max(frames, l.start + l.frames);
-      return { frames, variants };
+      const pool = key === 'extap' ? CHARA : key.startsWith('exbg_') ? CHARA_BG :
+        key === 'mine' ? MINE : key === 'air_keybeam' ? SONIC_BOOM :
+        key.startsWith('air_section_') ? AIR_RING : BOMB;
+      return { frames, variants, pool };
     };
     const grades = ['critical', 'justice', 'attack'];
     const byWidth = (prefix: string) =>
@@ -382,6 +406,8 @@ export class EffectBatcher {
       const pg = cg * alpha * particle[7];
       const pb = cb * alpha * particle[8];
 
+      const cellW = e.cells ? 1 / e.cells[0] : 1;
+      const cellH = e.cells ? 1 / e.cells[1] : 1;
       const out = this.vertices;
       let w = this.vertexCount * EFFECT_VERTEX_FLOATS;
       for (let c = 0; c < 4; c++) {
@@ -390,8 +416,8 @@ export class EffectBatcher {
         out[w++] = wx + ax * sx + bx * sy;
         out[w++] = wy + ay * sx + by * sy;
         out[w++] = wz + az * sx + bz * sy;
-        out[w++] = c & 1;
-        out[w++] = c >> 1;
+        out[w++] = (particle[10] + (c & 1)) * cellW;
+        out[w++] = (particle[11] + (c >> 1)) * cellH;
         w = this.writeStyle(w, leaf.rect, pr, pg, pb);
       }
       const base = this.vertexCount;
@@ -415,11 +441,11 @@ export class EffectPool {
   private readonly data = new Float32Array(MAX_EFFECTS * 4);
   private readonly seeds = new Int32Array(MAX_EFFECTS);
   private readonly scales = new Float32Array(MAX_EFFECTS);
-  private cursor = 0;
+  private readonly slots = new EffectSlots(MAX_EFFECTS);
 
   reset(): void {
     this.effects.fill(null);
-    this.cursor = 0;
+    this.slots.reset();
   }
 
   spawn(
@@ -433,8 +459,8 @@ export class EffectPool {
     scaleX = 1,
   ): void {
     if (!effect) return;
-    const i = this.cursor;
-    this.cursor = (i + 1) % MAX_EFFECTS;
+    const group = effect.pool ?? BOMB;
+    const i = this.slots.acquire(startFrame, effect.frames, STARTS[group], LIMITS[group]);
     this.effects[i] = effect;
     this.layers[i] = layer;
     this.seeds[i] = seed;
@@ -467,18 +493,17 @@ export class FlipbookPool {
   /** start frame, x, y, z */
   private readonly data = new Float32Array(MAX_FLIPBOOKS * 4);
   private readonly mirrored = new Uint8Array(MAX_FLIPBOOKS);
-  private cursor = 0;
+  private readonly slots = new EffectSlots(MAX_FLIPBOOKS);
 
   constructor(private readonly sheets: readonly FlipbookSheetMeta[]) {}
 
   reset(): void {
     this.sheetIndex.fill(-1);
-    this.cursor = 0;
+    this.slots.reset();
   }
 
   spawn(sheet: number, startFrame: number, x: number, y: number, z: number, mirrored = false): void {
-    const i = this.cursor;
-    this.cursor = (i + 1) % MAX_FLIPBOOKS;
+    const i = this.slots.acquire(startFrame, this.sheets[sheet].sequence.length);
     this.sheetIndex[i] = sheet;
     this.mirrored[i] = mirrored ? 1 : 0;
     this.data[i * 4] = startFrame;
@@ -509,9 +534,11 @@ export class FlipbookPool {
       dst[w++] = this.data[o + 2] + sheet.yOffset;
       dst[w++] = this.data[o + 3];
       dst[w++] = sheet.worldSize;
-      dst[w++] = layer;
-      dst[w++] = cell % sheet.cols;
-      dst[w++] = Math.floor(cell / sheet.cols);
+      const first = sheet.firstLayer;
+      const separate = first !== undefined;
+      dst[w++] = separate ? first + cell : layer;
+      dst[w++] = separate ? 0 : cell % sheet.cols;
+      dst[w++] = separate ? 0 : Math.floor(cell / sheet.cols);
       dst[w] = this.mirrored[i];
     }
     return live;
@@ -568,7 +595,7 @@ export class StageParticles {
     });
   }
 
-  /** Follows a moving stage camera (column-major view-projection matrix). */
+  /** Legacy live scenes animate the strip through the current stage camera. */
   setCamera(viewProjection: Float32Array): void {
     this.viewProjection.set(viewProjection);
   }
@@ -600,10 +627,12 @@ export class StageParticles {
         dst[o++] = particle[5];
         dst[o++] = additive;
         o += 2;
-        dst[o++] = rect[0];
-        dst[o++] = rect[1];
-        dst[o++] = rect[2];
-        dst[o++] = rect[3];
+        const cellW = (rect[2] - rect[0]) / (e.cells ? e.cells[0] : 1);
+        const cellH = (rect[3] - rect[1]) / (e.cells ? e.cells[1] : 1);
+        dst[o++] = rect[0] + particle[10] * cellW;
+        dst[o++] = rect[1] + particle[11] * cellH;
+        dst[o++] = rect[0] + (particle[10] + 1) * cellW;
+        dst[o++] = rect[1] + (particle[11] + 1) * cellH;
         dst[o++] = record[14] * particle[6];
         dst[o++] = record[15] * particle[7];
         dst[o++] = record[16] * particle[8];

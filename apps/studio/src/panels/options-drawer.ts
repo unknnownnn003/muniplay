@@ -14,14 +14,23 @@ import {
   type TrackSkipMode,
   resolveSpeedValue,
 } from '@muniplay/core';
-import { type FieldInfoMode, SE_PRESETS, type SePresetId } from '@muniplay/player';
+import {
+  DEFAULT_TOUCH_AIR_OPTIONS,
+  TOUCH_AIR_LIMITS,
+  type FieldInfoMode,
+  type PlayerQuality,
+  SE_PRESETS,
+  type SePresetId,
+} from '@muniplay/player';
 import {
   type ArcadeHudFrameTheme,
   type FieldWallId,
   STAGE_PALETTES,
+  DEFAULT_PLAYER_NAME,
+  PLAYER_NAME_MAX_LENGTH,
 } from '@muniplay/renderer';
 import { OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
-import { EMPTY_CATALOG, type StudioCatalog } from '../catalog.js';
+import { EMPTY_CATALOG, resolveCatalogProfile, type StudioCatalog } from '../catalog.js';
 import {
   type JudgeTierDetail,
   type StudioState,
@@ -44,20 +53,23 @@ import {
 
 export interface OptionsPanelCallbacks {
   onPreviewSe: (preset: SePresetId) => void;
+  onTouchAirPreview?: (mode: 'show' | 'hide' | 'flash') => void;
 }
 
-type NoteSeKey = 'exTapSeVolume' | 'slideHoldSeVolume' | 'airSeVolume' | 'flickSeVolume';
+type NoteSeKey = 'exTapSeVolume' | 'slideHoldSeVolume' | 'airSeVolume' | 'flickSeVolume' | 'skillSeVolume';
 type NoteSeLabel =
   | 'optExTapSeLabel'
   | 'optSlideHoldSeLabel'
   | 'optAirSeLabel'
-  | 'optFlickSeLabel';
+  | 'optFlickSeLabel'
+  | 'optSkillSeLabel';
 
 const NOTE_SE_OPTIONS: ReadonlyArray<{ key: NoteSeKey; label: NoteSeLabel; testId: string }> = [
   { key: 'exTapSeVolume', label: 'optExTapSeLabel', testId: 'opt-extap-se' },
   { key: 'slideHoldSeVolume', label: 'optSlideHoldSeLabel', testId: 'opt-slidehold-se' },
   { key: 'airSeVolume', label: 'optAirSeLabel', testId: 'opt-air-se' },
   { key: 'flickSeVolume', label: 'optFlickSeLabel', testId: 'opt-flick-se' },
+  { key: 'skillSeVolume', label: 'optSkillSeLabel', testId: 'opt-skill-se' },
 ];
 
 function speedToTableIndex(speed: SpeedOption): number {
@@ -72,9 +84,19 @@ function rgbTupleCss(rgb: readonly [number, number, number]): string {
   return `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
 }
 
+function getQualityOptions(locale: StudioLocale): ReadonlyArray<{ value: PlayerQuality; label: string }> {
+  return [
+    { value: 'auto', label: t(locale, 'optQualityAuto') },
+    { value: 'high', label: t(locale, 'optQualityHigh') },
+    { value: 'medium', label: t(locale, 'optQualityMedium') },
+    { value: 'low', label: t(locale, 'optQualityLow') },
+  ];
+}
+
 function getTrackSkipOptions(locale: StudioLocale): ReadonlyArray<{ value: TrackSkipMode; label: string }> {
   return [
     { value: 'OFF', label: t(locale, 'trackSkipOff') },
+    { value: 'BEST', label: t(locale, 'trackSkipBest') },
     { value: 'BORDER', label: t(locale, 'trackSkipBorder') },
     { value: 'S', label: t(locale, 'trackSkipS') },
     { value: 'S+', label: t(locale, 'trackSkipSPlus') },
@@ -139,6 +161,7 @@ function getFieldInfoOptions(locale: StudioLocale): ReadonlyArray<{ value: Field
     { value: 'BORDER_SS_PLUS', label: t(locale, 'fieldInfoBorderSSPlus') },
     { value: 'BORDER_SSS', label: t(locale, 'fieldInfoBorderSSS') },
     { value: 'BORDER_SSS_PLUS', label: t(locale, 'fieldInfoBorderSSSPlus') },
+    { value: 'BORDER_BEST', label: t(locale, 'fieldInfoBest') },
     { value: 'FAST_LATE', label: t(locale, 'fieldInfoFastLate') },
   ];
 }
@@ -147,6 +170,7 @@ function getJudgeAppendSeOptions(
   locale: StudioLocale,
 ): ReadonlyArray<{ value: JudgeAppendSeMode; label: string }> {
   return [
+    { value: 'SKILL', label: t(locale, 'appendSeSkill') },
     { value: 'OFF', label: t(locale, 'appendSeOff') },
     { value: 'MISS', label: t(locale, 'appendSeMiss') },
     { value: 'ATTACK', label: t(locale, 'appendSeAttack') },
@@ -159,8 +183,8 @@ function getJudgeTierOptions(
   locale: StudioLocale,
 ): ReadonlyArray<{ value: JudgeTierDetail; label: string }> {
   return [
-    { value: 'ALL', label: t(locale, 'judgeTierAll') },
     { value: 'JUDGE', label: t(locale, 'judgeTierJudge') },
+    { value: 'ALL', label: t(locale, 'judgeTierAll') },
     { value: 'FASTLATE', label: t(locale, 'judgeTierFastLate') },
     { value: 'OFF', label: t(locale, 'judgeTierOff') },
   ];
@@ -191,6 +215,7 @@ export class OptionsPanel {
   private readonly windowTableBody: HTMLTableSectionElement;
 
   // Arcade Visual Controls
+  private readonly qualitySelect: SelectControl<PlayerQuality>;
   private readonly arcadeHudSwitch: SwitchControl;
   private readonly arcadeWingSwitch: SwitchControl;
   private readonly hudFrameThemeSelect: SelectControl<ArcadeHudFrameTheme>;
@@ -229,11 +254,16 @@ export class OptionsPanel {
   private readonly sePresetSelect: SelectControl<SePresetId>;
   private readonly previewSeBtn: HTMLButtonElement;
   private readonly resetAllBtn: HTMLButtonElement;
+  private readonly touchAirTitle: HTMLHeadingElement;
+  private readonly touchAirStart: SliderControl;
+  private readonly touchAirRange: SliderControl;
+  private readonly touchAirReset: HTMLButtonElement;
 
   // Catalog-driven profile / skill / appearance controls (populated by setCatalog).
   private catalog: StudioCatalog = EMPTY_CATALOG;
   private profileSection: HTMLElement | null = null;
   private profileControls: {
+    playerName: HTMLInputElement;
     character: SelectControl<string>;
     characterImage: SelectControl<string>;
     skill: SelectControl<string>;
@@ -410,6 +440,14 @@ export class OptionsPanel {
     );
     this.fieldSecHead = fieldSec;
 
+    this.qualitySelect = createSelect<PlayerQuality>({
+      label: t(this.locale, 'optQualityLabel'),
+      description: t(this.locale, 'optQualityDesc'),
+      options: getQualityOptions(this.locale),
+      value: s.quality,
+      testId: 'opt-quality',
+      onChange: (value) => this.store.setQuality(value),
+    });
     this.arcadeHudSwitch = createSwitch({
       label: t(this.locale, 'optArcadeHudLabel'),
       description: t(this.locale, 'optArcadeHudDesc'),
@@ -549,6 +587,7 @@ export class OptionsPanel {
       palGrid.appendChild(btn);
     }
 
+    fieldSec.section.appendChild(this.qualitySelect.element);
     fieldSec.section.appendChild(this.arcadeHudSwitch.element);
     fieldSec.section.appendChild(this.arcadeWingSwitch.element);
     fieldSec.section.appendChild(this.hudFrameThemeSelect.element);
@@ -734,8 +773,8 @@ export class OptionsPanel {
         min: 0,
         max: 10,
         step: 1,
-        value: s.playOptions[key],
-        defaultValue: DEFAULT_PLAY_OPTIONS[key],
+        value: s.playOptions[key] ?? 5,
+        defaultValue: DEFAULT_PLAY_OPTIONS[key] ?? 5,
         testId,
         formatValue: (v) => `${Math.round(v)}`,
         formatSub: (v) =>
@@ -773,6 +812,54 @@ export class OptionsPanel {
     presetRow.appendChild(this.sePresetSelect.element);
     this.sePresetSelect.element.style.width = '100%';
 
+    const touchAir = createSection(t(this.locale, 'optTouchAirTitle'));
+    this.touchAirTitle = touchAir.titleEl;
+    let dragId: number | null = null;
+    const endDrag = (ev: PointerEvent) => {
+      if (ev.pointerId !== dragId) return;
+      dragId = null;
+      window.removeEventListener('pointerup', endDrag, true);
+      window.removeEventListener('pointercancel', endDrag, true);
+      this.callbacks.onTouchAirPreview?.('hide');
+    };
+    const setUpAirSlider = (key: 'startPercent' | 'rangePercent', label: 'optTouchAirStart' | 'optTouchAirRange',
+      testId: string, min: number, max: number): SliderControl => {
+      const slider = createSlider({
+        label: t(this.locale, label),
+        min, max, step: 0.1,
+        value: s.touchAirOptions[key],
+        defaultValue: DEFAULT_TOUCH_AIR_OPTIONS[key],
+        formatValue: v => `${v.toFixed(1)}%`,
+        onChange: v => {
+          this.store.setTouchAirOptions({ [key]: v });
+          this.callbacks.onTouchAirPreview?.(dragId === null ? 'flash' : 'show');
+        },
+        testId,
+      });
+      slider.element.querySelector('input')!.addEventListener('pointerdown', ev => {
+        if (ev.button !== 0 || dragId !== null) return;
+        dragId = ev.pointerId;
+        window.addEventListener('pointerup', endDrag, true);
+        window.addEventListener('pointercancel', endDrag, true);
+        this.callbacks.onTouchAirPreview?.('show');
+      });
+      return slider;
+    };
+    this.touchAirStart = setUpAirSlider('startPercent', 'optTouchAirStart', 'opt-touch-air-start',
+      TOUCH_AIR_LIMITS.minStartPercent, TOUCH_AIR_LIMITS.maxStartPercent);
+    this.touchAirRange = setUpAirSlider('rangePercent', 'optTouchAirRange', 'opt-touch-air-range',
+      TOUCH_AIR_LIMITS.minRangePercent, TOUCH_AIR_LIMITS.maxRangePercent);
+    this.touchAirReset = createButton({
+      label: t(this.locale, 'optTouchAirReset'),
+      variant: 'ghost',
+      testId: 'opt-touch-air-reset',
+      onClick: () => {
+        this.store.setTouchAirOptions(DEFAULT_TOUCH_AIR_OPTIONS);
+        this.callbacks.onTouchAirPreview?.('flash');
+      },
+    });
+    touchAir.section.append(this.touchAirStart.element, this.touchAirRange.element, this.touchAirReset);
+
     const resetRow = document.createElement('div');
     resetRow.style.display = 'flex';
     resetRow.style.justifyContent = 'flex-end';
@@ -791,8 +878,9 @@ export class OptionsPanel {
     for (const { slider } of this.noteSeSliders) audioSec.section.appendChild(slider.element);
     audioSec.section.appendChild(this.appendSeSelect.element);
     audioSec.section.appendChild(presetRow);
-    this.element.appendChild(audioSec.section);
+    this.element.append(touchAir.section, audioSec.section);
     this.element.appendChild(resetRow);
+    this.renderProfileSection();
 
     this.applyLocale();
     this.syncState(s);
@@ -820,6 +908,8 @@ export class OptionsPanel {
 
     this.fieldSecHead.titleEl.textContent = t(loc, 'optSecFieldTitle');
     if (this.fieldSecHead.tagEl) this.fieldSecHead.tagEl.textContent = t(loc, 'optSecFieldTag');
+    this.qualitySelect.setCopy(t(loc, 'optQualityLabel'), t(loc, 'optQualityDesc'));
+    this.qualitySelect.setOptions(getQualityOptions(loc));
     this.arcadeHudSwitch.setCopy(t(loc, 'optArcadeHudLabel'), t(loc, 'optArcadeHudDesc'));
     this.arcadeWingSwitch.setCopy(t(loc, 'optArcadeWingLabel'), t(loc, 'optArcadeWingDesc'));
     this.hudFrameThemeSelect.setCopy(
@@ -888,6 +978,10 @@ export class OptionsPanel {
     this.sePresetSelect.setCopy(t(loc, 'optSePresetLabel'));
     setButtonLabel(this.previewSeBtn, t(loc, 'optSeTestBtn'));
     setButtonLabel(this.resetAllBtn, t(loc, 'optResetAllBtn'));
+    this.touchAirTitle.textContent = t(loc, 'optTouchAirTitle');
+    this.touchAirStart.setLabel(t(loc, 'optTouchAirStart'), resetTitle);
+    this.touchAirRange.setLabel(t(loc, 'optTouchAirRange'), resetTitle);
+    setButtonLabel(this.touchAirReset, t(loc, 'optTouchAirReset'));
   }
 
   syncState(state: StudioState): void {
@@ -896,6 +990,8 @@ export class OptionsPanel {
       this.applyLocale();
     }
 
+    this.touchAirStart.setValue(state.touchAirOptions.startPercent);
+    this.touchAirRange.setValue(state.touchAirOptions.rangePercent);
     const o = state.playOptions;
     this.speedSlider.setValue(speedToTableIndex(o.speed));
     this.speedSonicBtn.dataset.active = String(o.speed === 'SONIC');
@@ -907,10 +1003,15 @@ export class OptionsPanel {
     this.presetSelect.setValue(o.judgePreset);
     this.renderWindowTable(o.judgePreset);
 
+    this.qualitySelect.setValue(state.quality);
     this.arcadeHudSwitch.setChecked(state.arcadeHudVisible);
     this.arcadeWingSwitch.setChecked(state.arcadeHudWingVisible);
     this.hudFrameThemeSelect.setValue(state.hudFrameTheme);
-    this.officialStageSelect.setValue(state.stageIdOverride);
+    const stageId = this.catalog.stages.length > 0 && state.stageIdOverride !== 'auto' &&
+      !this.catalog.stages.some((stage) => stage.stageId === state.stageIdOverride.padStart(6, '0'))
+      ? 'auto'
+      : state.stageIdOverride;
+    this.officialStageSelect.setValue(stageId === 'auto' ? stageId : stageId.padStart(6, '0'));
     this.fieldWallSlider.setValue(o.fieldWallLevel);
     this.fieldWallSkinSelect.setValue(state.fieldWallTheme);
     this.fieldColorSlider.setValue(o.fieldColorLevel);
@@ -936,7 +1037,7 @@ export class OptionsPanel {
     this.masterSeSlider.setValue(Math.round(state.masterSeVolume * 100));
     this.guideSeSlider.setValue(o.guideSeVolume);
     this.tapSeSlider.setValue(o.tapSeVolume);
-    for (const { slider, key } of this.noteSeSliders) slider.setValue(o[key]);
+    for (const { slider, key } of this.noteSeSliders) slider.setValue(o[key] ?? 5);
     this.appendSeSelect.setValue(o.judgeAppendSe);
     this.sePresetSelect.setValue(state.sePreset);
 
@@ -1002,6 +1103,37 @@ export class OptionsPanel {
     const loc = this.locale;
     const s = this.store.getState();
     const sec = createSection(t(loc, 'optSecProfileTitle'), t(loc, 'optSecProfileTag'));
+
+    const nameRow = document.createElement('div');
+    nameRow.className = 'ctrl-row';
+    const nameLabelWrap = document.createElement('div');
+    nameLabelWrap.className = 'ctrl-label-wrap';
+    const nameLabel = document.createElement('label');
+    nameLabel.className = 'ctrl-label';
+    nameLabel.htmlFor = 'opt-player-name';
+    nameLabel.textContent = t(loc, 'optPlayerNameLabel');
+    const nameHelp = document.createElement('span');
+    nameHelp.id = 'opt-player-name-help';
+    nameHelp.className = 'ctrl-desc';
+    nameHelp.textContent = t(loc, 'optPlayerNameDesc', { max: PLAYER_NAME_MAX_LENGTH, name: DEFAULT_PLAYER_NAME });
+    nameLabelWrap.append(nameLabel, nameHelp);
+    const playerName = document.createElement('input');
+    playerName.type = 'text';
+    playerName.className = 'text-input';
+    playerName.id = 'opt-player-name';
+    playerName.dataset.testid = 'opt-player-name';
+    playerName.setAttribute('aria-describedby', nameHelp.id);
+    playerName.value = s.playerName;
+    playerName.placeholder = DEFAULT_PLAYER_NAME;
+    playerName.addEventListener('change', () => {
+      this.store.setPlayerName(playerName.value);
+      playerName.value = this.store.getState().playerName;
+    });
+    playerName.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) playerName.blur();
+    });
+    nameRow.append(nameLabelWrap, playerName);
+    sec.section.append(nameRow);
 
     const characterOptions: Array<{ value: string; label: string }> =
       this.catalog.characters.length > 0
@@ -1143,6 +1275,7 @@ export class OptionsPanel {
     this.element.appendChild(sec.section);
     this.profileSection = sec.section;
     this.profileControls = {
+      playerName,
       character,
       characterImage,
       skill,
@@ -1158,24 +1291,30 @@ export class OptionsPanel {
   private syncProfileControls(state: StudioState): void {
     const pc = this.profileControls;
     if (!pc) return;
+    if (document.activeElement !== pc.playerName) pc.playerName.value = state.playerName;
+    const profile = resolveCatalogProfile(this.catalog, state);
+    const characterId = profile.character?.id ?? '000000';
     const prevChar = pc.character.selectEl.value;
-    pc.character.setValue(state.characterId);
-    if (prevChar !== state.characterId || pc.characterImage.selectEl.options.length === 0) {
-      pc.characterImage.setOptions(this.characterImageOptions(state.characterId));
+    pc.character.setValue(characterId);
+    if (prevChar !== characterId || pc.characterImage.selectEl.options.length === 0) {
+      pc.characterImage.setOptions(this.characterImageOptions(characterId));
     }
-    pc.characterImage.setValue(state.characterImageId ?? '');
+    pc.characterImage.setValue(profile.imageId === profile.character?.defaultImageId ? '' : profile.imageId ?? '');
     pc.skill.setValue(state.skillId);
     pc.skillGrade.setValue(state.skillGrade);
     let ai = 0;
     for (let category = 1; category <= 7; category++) {
       if (this.catalog.avatars.some((a) => a.category === category)) {
         const ctrl = pc.avatars[ai++];
-        if (ctrl) ctrl.setValue(state.avatarSelections[category] ?? '');
+        if (ctrl) {
+          const id = state.avatarSelections[category];
+          ctrl.setValue(this.catalog.avatars.some((item) => item.category === category && item.id === id) ? id : '');
+        }
       }
     }
-    pc.nameplate.setValue(state.nameplateId);
-    pc.title.setValue(state.titleId);
-    pc.voice.setValue(state.systemVoiceId);
+    pc.nameplate.setValue(profile.nameplate?.id ?? '00000001');
+    pc.title.setValue(profile.trophy?.id ?? '000000');
+    pc.voice.setValue(profile.voice?.id ?? '0001');
   }
 
   private renderWindowTable(presetName: JudgePresetName): void {

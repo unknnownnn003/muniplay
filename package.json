@@ -1,6 +1,7 @@
 {
   "name": "muniplay-monorepo",
-  "version": "0.1.0",
+  "version": "0.1.2",
+  "license": "MIT",
   "private": true,
   "description": "MuniPlay — High-precision CHUNITHM chart rendering and gameplay simulation engine & SDK",
   "type": "module",
@@ -12,6 +13,7 @@
     "dev": "npm --workspace @muniplay/studio run dev",
     "build": "tsc -b && npm run build --workspaces --if-present",
     "typecheck": "tsc -b",
+    "pack:release": "node scripts/build-release-pack.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "bench": "vitest bench --run && node --expose-gc scripts/bench-zero-alloc.mjs",

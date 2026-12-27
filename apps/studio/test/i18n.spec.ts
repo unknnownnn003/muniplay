@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { measureWork, workBudget } from './cpu-budget.js';
 import { describe, expect, it } from 'vitest';
 import { parseC2s } from '@muniplay/core';
 import {
@@ -78,21 +78,13 @@ describe('Showcase Demo Contract & Official Chart Helpers', () => {
     expect(formatOfficialLevel(0, 0)).toBe('—');
   });
 
-  it('synthesizes BPM-timeline-locked Stereo DSP Guide PCM in < 60ms with finite stereo samples', () => {
+  it('synthesizes BPM-timeline-locked Stereo DSP Guide PCM within budget with finite stereo samples', () => {
     const chart = parseC2s(PRISM_CALIBRATION_DEMO.sources.c2s);
 
-    // Warm up voice bank once
-    synthesizeChartGuidePcm(chart, 22050);
-
-    let pcm = synthesizeChartGuidePcm(chart, 22050);
-    let bestMs = Number.POSITIVE_INFINITY;
-    for (let run = 0; run < 5; run++) {
-      const t0 = performance.now();
-      pcm = synthesizeChartGuidePcm(chart, 22050);
-      bestMs = Math.min(bestMs, performance.now() - t0);
-    }
-
-    expect(bestMs).toBeLessThan(60);
+    // Build the voice bank and warm the cached path.
+    for (let i = 0; i < 2; i++) synthesizeChartGuidePcm(chart, 22050);
+    const { value: pcm, passes } = measureWork(() => synthesizeChartGuidePcm(chart, 22050), 5);
+    expect(passes).toBeLessThan(workBudget(60));
     expect(pcm.sampleRate).toBe(22050);
     expect(pcm.left.length).toBe(pcm.right.length);
     expect(pcm.left.length).toBeGreaterThan(22050 * 40);
@@ -119,16 +111,11 @@ describe('Showcase Demo Contract & Official Chart Helpers', () => {
     const officialPath = resolve('apps/studio/public/game-assets/charts/2999/2999_04.c2s');
     if (existsSync(officialPath)) {
       const officialChart = parseC2s(readFileSync(officialPath, 'utf-8'));
-      // Warm up this chart's key voice bank once (matching production cache behavior)
-      synthesizeChartGuidePcm(officialChart, 22050);
-      let officialPcm = synthesizeChartGuidePcm(officialChart, 22050);
-      let officialMs = Number.POSITIVE_INFINITY;
-      for (let run = 0; run < 3; run++) {
-        const t1 = performance.now();
-        officialPcm = synthesizeChartGuidePcm(officialChart, 22050);
-        officialMs = Math.min(officialMs, performance.now() - t1);
-      }
-      expect(officialMs).toBeLessThan(100);
+      for (let i = 0; i < 2; i++) synthesizeChartGuidePcm(officialChart, 22050);
+      const { value: officialPcm, passes: officialPasses } = measureWork(
+        () => synthesizeChartGuidePcm(officialChart, 22050), 3,
+      );
+      expect(officialPasses).toBeLessThan(workBudget(100));
       expect(officialPcm.left.length).toBeGreaterThan(22050 * 90);
     }
   });

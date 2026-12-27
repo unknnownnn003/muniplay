@@ -41,6 +41,17 @@ export function calcAirHeightTaper(worldY: number): number {
   return 0.65 + (1.0 - worldY / 15.574) * 0.1;
 }
 
+/** Timeline 0 after Offset A (0xb4430c..0xb44371). The shift preserves whole UV periods. */
+export function noteAnimationFrame(chart: ChartData, visualMs: number): number {
+  const frame = getEffectiveDeltaFrame(chart, 0, 0, visualMs, true);
+  return Math.fround(216000 + Math.fround(frame));
+}
+
+/** JointHold 0xc2e328 and JointSlide 0xc2ed92 use the fractional part of frame / 20. */
+export function holdGlowPhase(animationFrame: number): number {
+  return Math.fround(animationFrame * Math.fround(0.05)) % 1;
+}
+
 /**
  * Exact active-held sinusoidal glow pulse: `1.5 + 0.25 * sin(2 * PI * phase)`.
  */
@@ -269,7 +280,7 @@ export class RibbonBatcher {
   /**
    * Emits a Ground Hold (`HLD`/`HXD`) ribbon with consumed-head clipping at `Z_JUDGE`.
    * Exact non-tiling V mapping for `hold_joint`: `V_head = 1.0` (violet) -> `V_mid = 0.5` (gold) -> `V_tail = 0.0` (magenta),
-   * proportionally interpolated when clipped at `Z_JUDGE` or `[-600, +50]`.
+   * interpolated by time where the body starts at `Z_JUDGE` and by position at the `[-600, +50]` clip.
    */
   emitGroundHold(
     chart: ChartData,
@@ -285,16 +296,23 @@ export class RibbonBatcher {
     zClipMin: number = SPACE.RIBBON_CLIP_Z_MIN,
     dropped = clipAtJudge && !isHeld,
   ): void {
-    const df0 = getEffectiveDeltaFrame(chart, note.timelineId, curMs, note.msec, true);
-    const df1 = getEffectiveDeltaFrame(chart, note.endTimelineId, curMs, note.endMsec, true);
+    if (clipAtJudge && curMs >= note.endMsec) return;
+    const df0 = getEffectiveDeltaFrame(chart, note.timelineId, curMs, note.msec);
+    const df1 = getEffectiveDeltaFrame(chart, note.endTimelineId, curMs, note.endMsec);
     const dcm0 = getDcmMultiplier(chart, curFrame, df0, applyOffset, applyDcm);
     const dcm1 = getDcmMultiplier(chart, curFrame, df1, applyOffset, applyDcm);
-    const z0 = calcPosZ(df0, speedValue, dcm0);
+    let z0 = calcPosZ(df0, speedValue, dcm0);
     const z1 = calcPosZ(df1, speedValue, dcm1);
+    let v0 = 1.0;
+    // A held body, or one whose tail has scrolled past the line, starts at the line; V then follows time.
+    const crossing = curMs > note.msec && curMs < note.endMsec;
+    if (crossing && (clipAtJudge || z1 > SPACE.Z_JUDGE + 1e-3)) {
+      z0 = SPACE.Z_JUDGE;
+      v0 = (note.endMsec - curMs) / (note.endMsec - note.msec);
+    }
 
     const xL = calcPosXEdge(note.lane);
     const xR = calcPosXEdge(note.lane + note.width);
-    const zMax = clipAtJudge ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
     const glow = isHeld ? calcActiveHoldGlow(glowPhase) : dropped ? DROPPED_BODY_GLOW : 1.0;
 
     // Warm golden-amber Hold body (brighter gold for HXD; dimmed if passing unheld)
@@ -305,13 +323,12 @@ export class RibbonBatcher {
 
     // Non-tiling V: head (z0) = 1.0 (violet) -> mid = 0.5 (gold) -> tail (z1) = 0.0 (magenta)
     this.emitClippedQuad(
-      xL, xR, 0.08, z0, 1.0,
+      xL, xR, 0.08, z0, v0,
       xL, xR, 0.08, z1, 0.0,
       r, g, b, a,
       RIBBON_FLAG.HOLD,
       glow,
       zClipMin,
-      zMax,
     );
   }
 
@@ -323,7 +340,8 @@ export class RibbonBatcher {
    * - `SLC`/`SXC` (`isRelay === false` on interior nodes): omits interior joint markers and
    *   stretches `uv.v` continuously across the entire chain.
    * - `slideMode === 1` (`NCL`): uses `RIBBON_FLAG.SLIDE_NO_GUIDE` hiding the `halfWidth=2.0` guide line.
-   * - Consumed geometry clips cleanly at `Z_JUDGE`.
+   * - The segment being played is split at `Z_JUDGE`, with lane and V at the split interpolated by time,
+   *   held or not; `clipAtJudge` hides everything before the split.
    */
   emitGroundSlide(
     chart: ChartData,
@@ -343,7 +361,6 @@ export class RibbonBatcher {
     const nodes = note.slideNodes;
     if (!nodes || nodes.length < 2) return;
 
-    const zMax = clipAtJudge ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX;
     const glow = isHeld ? calcActiveHoldGlow(glowPhase) : dropped ? DROPPED_BODY_GLOW : 1.0;
     const flags: RibbonFlagCode =
       note.slideMode === 1 ? RIBBON_FLAG.SLIDE_NO_GUIDE : RIBBON_FLAG.SLIDE_WITH_GUIDE;
@@ -368,7 +385,7 @@ export class RibbonBatcher {
       const spanDuration = Math.max(1e-3, nodes[spanEnd].msec - spanStartMs);
 
       let prevNode = nodes[spanStart];
-      let prevDf = getEffectiveDeltaFrame(chart, prevNode.timelineId, curMs, prevNode.msec, true);
+      let prevDf = getEffectiveDeltaFrame(chart, prevNode.timelineId, curMs, prevNode.msec);
       let prevZ = calcPosZ(
         prevDf,
         speedValue,
@@ -378,7 +395,7 @@ export class RibbonBatcher {
 
       for (let i = spanStart + 1; i <= spanEnd; i++) {
         const curNode = nodes[i];
-        const curDf = getEffectiveDeltaFrame(chart, curNode.timelineId, curMs, curNode.msec, true);
+        const curDf = getEffectiveDeltaFrame(chart, curNode.timelineId, curMs, curNode.msec);
         const curZ = calcPosZ(
           curDf,
           speedValue,
@@ -392,15 +409,30 @@ export class RibbonBatcher {
         const xL1 = calcPosXEdge(curNode.lane);
         const xR1 = calcPosXEdge(curNode.lane + curNode.width);
 
-        this.emitClippedQuad(
-          xL0, xR0, 0.09, prevZ, prevV,
-          xL1, xR1, 0.09, curZ, curV,
-          r, g, b, a,
-          flags,
-          glow,
-          zClipMin,
-          zMax,
-        );
+        if (curMs > prevNode.msec && curMs < curNode.msec) {
+          const t = (curMs - prevNode.msec) / (curNode.msec - prevNode.msec);
+          const xLs = xL0 + (xL1 - xL0) * t;
+          const xRs = xR0 + (xR1 - xR0) * t;
+          const vs = prevV + (curV - prevV) * t;
+          if (!clipAtJudge) {
+            this.emitClippedQuad(
+              xL0, xR0, 0.09, prevZ, prevV,
+              xLs, xRs, 0.09, SPACE.Z_JUDGE, vs,
+              r, g, b, a, flags, glow, zClipMin,
+            );
+          }
+          this.emitClippedQuad(
+            xLs, xRs, 0.09, SPACE.Z_JUDGE, vs,
+            xL1, xR1, 0.09, curZ, curV,
+            r, g, b, a, flags, glow, zClipMin,
+          );
+        } else if (!clipAtJudge || curMs < curNode.msec) {
+          this.emitClippedQuad(
+            xL0, xR0, 0.09, prevZ, prevV,
+            xL1, xR1, 0.09, curZ, curV,
+            r, g, b, a, flags, glow, zClipMin,
+          );
+        }
 
         // Emit procedural interior joint marker ONLY when requested & node isRelay (SLD/SXD)
         if (emitInteriorJointQuad && i < count - 1 && curNode.isRelay) {
@@ -413,7 +445,7 @@ export class RibbonBatcher {
               RIBBON_FLAG.SLIDE_JOINT,
               glow,
               zClipMin,
-              zMax,
+              clipAtJudge ? SPACE.Z_JUDGE : SPACE.RIBBON_CLIP_Z_MAX,
             )
           ) {
             this.jointCount++;
@@ -449,8 +481,8 @@ export class RibbonBatcher {
     zClipMin: number = SPACE.RIBBON_CLIP_Z_MIN,
   ): void {
     if (note.airType !== 5 || note.airEndMsec === undefined) return;
-    const df0 = getEffectiveDeltaFrame(chart, note.endTimelineId, curMs, note.endMsec, true);
-    const df1 = getEffectiveDeltaFrame(chart, note.endTimelineId, curMs, note.airEndMsec, true);
+    const df0 = getEffectiveDeltaFrame(chart, note.endTimelineId, curMs, note.endMsec);
+    const df1 = getEffectiveDeltaFrame(chart, note.endTimelineId, curMs, note.airEndMsec);
     const z0 = calcPosZ(df0, speedValue, getDcmMultiplier(chart, curFrame, df0, applyOffset, applyDcm));
     const z1 = calcPosZ(df1, speedValue, getDcmMultiplier(chart, curFrame, df1, applyOffset, applyDcm));
 
@@ -527,20 +559,29 @@ export class RibbonBatcher {
     const cb = this.colorScratch[2];
 
     let prev = nodes[0];
-    let prevDf = getEffectiveDeltaFrame(chart, prev.timelineId, curMs, prev.msec, true);
+    let prevDf = getEffectiveDeltaFrame(chart, prev.timelineId, curMs, prev.msec);
     let prevZ = calcPosZ(prevDf, speedValue, getDcmMultiplier(chart, curFrame, prevDf, applyOffset, applyDcm));
     let prevY = airHeightToWorldY(prev.height);
     let prevV = 0.0;
 
     for (let i = 1; i < nodes.length; i++) {
       const cur = nodes[i];
-      const curDf = getEffectiveDeltaFrame(chart, cur.timelineId, curMs, cur.msec, true);
+      const curDf = getEffectiveDeltaFrame(chart, cur.timelineId, curMs, cur.msec);
       const curZ = calcPosZ(curDf, speedValue, getDcmMultiplier(chart, curFrame, curDf, applyOffset, applyDcm));
       const curY = airHeightToWorldY(cur.height);
       const curV = (cur.msec - firstMs) / totalSpan;
 
-      const c0 = calcPosXCenter(prev.lane, prev.width);
-      const rawHalf0 = prev.width * SPACE.LANE_WIDTH * 0.5;
+      let c0 = calcPosXCenter(prev.lane, prev.width);
+      let rawHalf0 = prev.width * SPACE.LANE_WIDTH * 0.5;
+      if (clipAtJudge && prev.msec < curMs && cur.msec > curMs) {
+        // The segment being played starts at the judge line, with the shape it has at this time.
+        const t = (curMs - prev.msec) / (cur.msec - prev.msec);
+        c0 += (calcPosXCenter(cur.lane, cur.width) - c0) * t;
+        rawHalf0 += (cur.width - prev.width) * SPACE.LANE_WIDTH * 0.5 * t;
+        prevY += (curY - prevY) * t;
+        prevV += (curV - prevV) * t;
+        prevZ = SPACE.Z_JUDGE;
+      }
       const tapHalf0 = rawHalf0 * calcAirHeightTaper(prevY);
 
       const c1 = calcPosXCenter(cur.lane, cur.width);
@@ -614,14 +655,14 @@ export class RibbonBatcher {
     const railHalfW = 0.55;
 
     let prev = nodes[0];
-    let prevDf = getEffectiveDeltaFrame(chart, prev.timelineId, curMs, prev.msec, true);
+    let prevDf = getEffectiveDeltaFrame(chart, prev.timelineId, curMs, prev.msec);
     let prevZ = calcPosZ(prevDf, speedValue, getDcmMultiplier(chart, curFrame, prevDf, applyOffset, applyDcm));
     let prevY = airHeightToWorldY(prev.height);
     let prevV = 0.0;
 
     for (let i = 1; i < nodes.length; i++) {
       const cur = nodes[i];
-      const curDf = getEffectiveDeltaFrame(chart, cur.timelineId, curMs, cur.msec, true);
+      const curDf = getEffectiveDeltaFrame(chart, cur.timelineId, curMs, cur.msec);
       const curZ = calcPosZ(curDf, speedValue, getDcmMultiplier(chart, curFrame, curDf, applyOffset, applyDcm));
       const curY = airHeightToWorldY(cur.height);
       const curV = (cur.msec - firstMs) / totalSpan;

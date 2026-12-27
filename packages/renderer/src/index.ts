@@ -5,7 +5,10 @@ import { WebGL2FieldRenderer } from './webgl2/renderer.js';
 export * from './types.js';
 export * from './assets/asset-pack.js';
 export * from './hud/types.js';
-export { ArcadeHudRenderer, type ArcadeHudRendererOptions } from './hud/arcade-hud.js';
+export { DEFAULT_PLAYER_NAME, PLAYER_NAME_MAX_LENGTH, normalizePlayerName } from './hud/player-name.js';
+export * from './hud/flow.js';
+export * from './hud/result-screen.js';
+export { ArcadeHudRenderer, INTERRUPT_END_FRAME, type ArcadeHudRendererOptions } from './hud/arcade-hud.js';
 export * from './math.js';
 export * from './geometry/note-mesh.js';
 export * from './geometry/ribbon-batcher.js';
@@ -39,3 +42,5 @@ export function createFieldRenderer(options: FieldRendererOptions): IFieldRender
     return new Canvas2DFallbackRenderer(options);
   }
 }
+
+export { paginateHudAtlas, warmHudClipAtlas, type HudClipAtlas } from './hud/clip-atlas.js';

@@ -178,6 +178,12 @@ export const SE_VOLUME_GAIN: readonly number[] = Object.freeze([
   0.0, 0.4, 0.55, 0.7, 0.85, 1.0, 1.1, 1.2, 1.35, 1.45, 1.55,
 ]);
 
+// chu.acf GraphTable[8]. TapVolume differs from other SE at controls 0.3 and 0.4.
+// As with SE_VOLUME_GAIN, interpolate linearly at half steps.
+export const TAP_VOLUME_GAIN: readonly number[] = Object.freeze([
+  0, 0.4, 0.55, 0.7, 0.848, 0.996, 1.0975, 1.199, 1.35, 1.45, 1.55,
+]);
+
 export interface TapJudgeWindow {
   readonly CUT: number;
   readonly MINIMALIZE: number;
@@ -977,9 +983,9 @@ export const AIR_COLOR_PALETTE: Readonly<Record<string, number>> = Object.freeze
 /**
  * Note-type Clear Gauge weights (`NotesSkillTypeTableRecord`, SDHD 2.50.00).
  *
- * Every judged tick is weighted by its chart note type (`chunithm::NotesSkillTypeTableRecord`
+ * Every judged tick is weighted by its skill type (`chunithm::NotesSkillTypeTableRecord`
  * id 2 = Hold and id 3 = Slide weigh 50; every other type weighs 100). In `.c2s`/`.sus` terms:
- * - `HOLD` / `SLIDE` (50): every tick of a Hold/Slide note, including its head tick.
+ * - `HOLD` / `SLIDE` (50): body ticks only. Heads use Tap/Chara (0xdd1f3e, 0xdd1fae).
  * - Every other tick (100): Tap/ExTap, Flick, Mine, Air, AirHold, AirAction, AirCrush.
  *
  * The static weight table in `chusanApp.exe` (`0x1c269d4`) is `[100, 50, 50, 100, 100, 100,

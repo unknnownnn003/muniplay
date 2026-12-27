@@ -24,6 +24,7 @@ import {
   type PlayerTelemetry,
   SYSTEM_VOICE_GAIN,
   defineMuniPlayer,
+  getTouchAirBeamY,
 } from '@muniplay/player';
 import {
   DEFAULT_STAGE_ID,
@@ -35,6 +36,7 @@ import {
   createCameraMatrices,
   loadGameAssetPack,
   loadStageBackdropImage,
+  resolveStageId,
   projectWorldToScreen,
 } from '@muniplay/renderer';
 import {
@@ -47,7 +49,7 @@ import { type StudioLocale, t } from './i18n/index.js';
 import {
   DEFAULT_GAME_ASSETS_BASE_URL,
   encodePcmToWavBlob,
-  formatOfficialLevel,
+  formatChartLevel,
   loadOfficialChart,
   loadOfficialChartCatalog,
   resolveGameAssetUrl,
@@ -59,12 +61,17 @@ import {
   loadStudioCatalog,
   mapSkillHudIcon,
   mapTrophyRarity,
+  resolveCatalogProfile,
+  loadSystemVoiceSource,
 } from './catalog.js';
+import { BestScores, localChartKey } from './best-scores.js';
 import { AnalyticsPanel } from './panels/analytics-panel.js';
 import { BottomDock } from './panels/bottom-dock.js';
 import { ControllerPanel } from './panels/controller-panel.js';
 import { HeaderBar } from './panels/header-bar.js';
 import { LoaderPanel, extractDroppedFiles } from './panels/loader-panel.js';
+import { SongPackControls } from './song-pack/controls.js';
+import { isPackSong, libraryChartId } from './song-pack/indexer.js';
 import { OptionsPanel } from './panels/options-drawer.js';
 import {
   applyPlayerAssetPack,
@@ -111,7 +118,7 @@ export interface MuniPlayStudioHandle {
   readonly store: StudioStore;
   readonly readyPromise: Promise<void>;
   loadDemo(id: DemoEntry['id'], format?: ChartFormat): Promise<ChartData>;
-  loadOfficial(musicId: string, diffId?: number): Promise<ChartData>;
+  loadOfficial(musicId: string, diffId?: number): Promise<ChartData | null>;
   getOfficialCatalog(): readonly OfficialChartMeta[];
   getAssetPack(): GameAssetPack | null;
   setMode(mode: SimulationMode, replay?: ReplayData): void;
@@ -229,9 +236,13 @@ function bootstrapStudio(): void {
 
   const store = new StudioStore();
   const initialState = store.getState();
+  const compactTouch = window.matchMedia?.('(pointer: coarse) and (max-height: 600px)');
+  const portraitTouch = window.matchMedia?.('(pointer: coarse) and (orientation: portrait)');
 
   let assetPack: GameAssetPack | null = null;
   let officialCatalog: OfficialChartMeta[] = [];
+  const songPacks = new SongPackControls();
+  let packJacketUrl: string | null = null;
   let appliedStageId: string | null = null;
   let studioCatalog: StudioCatalog = EMPTY_CATALOG;
   let profileApplyGen = 0;
@@ -259,14 +270,14 @@ function bootstrapStudio(): void {
     }
     toastEl.dataset.visible = 'false';
   };
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, duration = 1800) => {
     toastEl.textContent = msg;
     toastEl.dataset.visible = 'true';
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toastEl.dataset.visible = 'false';
       toastTimer = null;
-    }, 1800);
+    }, duration);
   };
 
   // --- Mount `<muni-player>` inside Central Stage ---
@@ -277,8 +288,17 @@ function bootstrapStudio(): void {
   stageViewport.className = 'stage-viewport';
   stageViewport.dataset.testid = 'stage-viewport';
 
+  const stageFrame = document.createElement('div');
+  stageFrame.className = 'stage-frame';
+  stageFrame.dataset.testid = 'stage-frame';
+  stageViewport.append(stageFrame);
+
   const playerEl = document.createElement('muni-player') as MuniPlayerElement;
+  if (window.matchMedia?.('(pointer: coarse)').matches) playerEl.setAttribute('fixed-frame', '');
+  playerEl.canvasTouchSurface = stageViewport;
+  playerEl.setTouchAirOptions(initialState.touchAirOptions);
   playerEl.setAttribute('mode', initialState.mode);
+  playerEl.setQuality(initialState.quality);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
   playerEl.setAttribute('lang', initialState.locale);
 
@@ -308,17 +328,29 @@ function bootstrapStudio(): void {
           <span class="opening-stage"></span>
         </div>
       </div>
-      <div class="opening-chara">
-        <img class="opening-chara-art" alt="" />
-        <div class="opening-chara-meta">
-          <div class="opening-chara-name"></div>
-          <div class="opening-skill-name mono"></div>
-          <div class="opening-skill-desc"></div>
-        </div>
-      </div>
     </div>`;
-  stageViewport.appendChild(playerEl);
-  stageViewport.appendChild(openingOverlay);
+  const airPreview = document.createElement('div');
+  airPreview.className = 'stage-air-preview';
+  airPreview.dataset.testid = 'stage-air-preview';
+  airPreview.setAttribute('aria-hidden', 'true');
+  const airBands = Array.from({ length: 6 }, () => document.createElement('div'));
+  airPreview.append(...airBands);
+  let airPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  const previewTouchAir = (mode: 'show' | 'hide' | 'flash') => {
+    clearTimeout(airPreviewTimer);
+    if (mode !== 'hide') {
+      const options = store.getState().touchAirOptions;
+      for (let i = 0; i < airBands.length; i++) {
+        const top = i === 5 ? 0 : getTouchAirBeamY(options, i + 2);
+        const bottom = getTouchAirBeamY(options, i + 1);
+        airBands[i].style.top = `${top * 100}%`;
+        airBands[i].style.height = `${(bottom - top) * 100}%`;
+      }
+    }
+    airPreview.dataset.visible = String(mode !== 'hide');
+    if (mode === 'flash') airPreviewTimer = setTimeout(() => previewTouchAir('hide'), 900);
+  };
+  stageFrame.append(playerEl, openingOverlay, airPreview);
   stageViewport.appendChild(dropOverlay);
   stageViewport.appendChild(toastEl);
 
@@ -327,6 +359,20 @@ function bootstrapStudio(): void {
   theaterExitBtn.type = 'button';
   theaterExitBtn.className = 'theater-exit-pill';
   theaterExitBtn.addEventListener('click', () => store.setTheaterMode(false));
+
+  const touchPause = document.createElement('button');
+  touchPause.type = 'button';
+  touchPause.className = 'stage-touch-pause';
+  touchPause.dataset.testid = 'touch-pause';
+  touchPause.textContent = 'Ⅱ';
+  touchPause.addEventListener('click', () => {
+    player.pause();
+    store.setTheaterMode(false);
+  });
+  stageViewport.append(touchPause);
+
+  const rotatePrompt = document.createElement('p');
+  rotatePrompt.className = 'stage-rotate-prompt';
 
   // --- Right Slide-Over Drawer (380px, 4 Tabs) ---
   const drawerEl = document.createElement('aside');
@@ -377,12 +423,15 @@ function bootstrapStudio(): void {
   // --- Header & Bottom Dock ---
   let player!: MuniPlayer;
 
+  let wantedStageId: string | null = null;
   async function syncStageForChart(chartStageId?: string): Promise<void> {
     const override = store.getState().stageIdOverride;
-    const targetStageId = override !== 'auto' ? override : chartStageId || DEFAULT_STAGE_ID;
+    const targetStageId = resolveStageId(assetPack, override !== 'auto' ? override : chartStageId);
+    wantedStageId = targetStageId;
     if (targetStageId === appliedStageId) return;
     if (assetPack) {
       await loadStageBackdropImage(assetPack, targetStageId);
+      if (wantedStageId !== targetStageId) return; // a later choice took over while loading
     }
     appliedStageId = targetStageId;
     applyPlayerStageId(player, targetStageId);
@@ -391,12 +440,43 @@ function bootstrapStudio(): void {
     }
   }
 
-  async function loadOfficialSong(
+  // One song at a time: music decodes slowly enough for two loads to mix chart and sound.
+  let songLoad: Promise<unknown> = Promise.resolve();
+  let songLoadToken = 0;
+
+  /** Resolves to null when another song was chosen before this one began to load. */
+  function loadOfficialSong(
+    song: OfficialChartMeta,
+    difficultyIndex: number,
+    attachedBgm?: File | null,
+    fromPicker = false,
+  ): Promise<ChartData | null> {
+    return queueSongLoad(() => loadOfficialSongNow(song, difficultyIndex, attachedBgm), fromPicker);
+  }
+
+  function queueSongLoad(loadChart: () => Promise<ChartData>, fromPicker: boolean): Promise<ChartData | null> {
+    const autoStart = fromPicker && compactTouch?.matches;
+    if (autoStart) void player.getAudioEngine().unlock();
+    const token = ++songLoadToken;
+    const load = songLoad.then(async () => {
+      if (token !== songLoadToken) return null;
+      const chart = await loadChart();
+      if (autoStart && token === songLoadToken && compactTouch?.matches && !portraitTouch?.matches) {
+        await player.play();
+      }
+      return chart;
+    });
+    songLoad = load.catch(() => undefined);
+    return load;
+  }
+
+  async function loadOfficialSongNow(
     song: OfficialChartMeta,
     difficultyIndex: number,
     attachedBgm?: File | null,
   ): Promise<ChartData> {
     try {
+      const pack = isPackSong(song) ? song : null;
       const bgmFile = attachedBgm ?? loaderPanel.getAttachedOfficialBgm(song.musicId);
       const res = await loadOfficialChart(song, difficultyIndex, {
         player,
@@ -404,14 +484,21 @@ function bootstrapStudio(): void {
         stageIdOverride: store.getState().stageIdOverride,
         attachedBgmFile: bgmFile,
         baseUrl: DEFAULT_GAME_ASSETS_BASE_URL,
+        source: pack ? songPacks.library.source(pack) : undefined,
       });
       appliedStageId = res.stageId;
       const diff = res.difficulty;
-      const levelDisplay = formatOfficialLevel(diff.level, diff.levelDecimal);
+      const chartId = libraryChartId(song, song.difficulties.indexOf(diff));
+      best.select(res.chart, pack ? chartId : `official.${song.musicId}.${diff.id}`);
+      const bpm = pack ? res.chart.bpmTable[0]?.bpm ?? res.chart.header.bpmDef[0] : diff.bpmDef;
+      const levelDisplay = formatChartLevel(song, diff);
+      if (packJacketUrl) URL.revokeObjectURL(packJacketUrl);
+      packJacketUrl = pack ? res.jacketUrl : null;
+      const locale = store.getState().locale;
       store.setActiveChart({
-        id: `${song.musicId}_${diff.id}`,
+        id: chartId,
         title: song.title,
-        subtitle: song.stageName || `Stage ${song.stageId}`,
+        subtitle: pack ? pack.packName : song.stageName || `Stage ${song.stageId}`,
         artist: song.artist,
         designer: diff.creator,
         difficulty: diff.id,
@@ -419,34 +506,30 @@ function bootstrapStudio(): void {
         level: diff.constant,
         levelDecimal: diff.levelDecimal,
         levelDisplay,
-        bpmDisplay: diff.bpmDef > 0 ? String(Math.round(diff.bpmDef)) : '—',
-        format: 'c2s',
+        bpmDisplay: bpm > 0 ? String(Math.round(bpm)) : '—',
+        format: res.chart.header.format,
         isDemo: false,
-        isOfficial: true,
+        isOfficial: !pack,
         musicId: song.musicId,
         officialDiffId: diff.id,
-        stageId: song.stageId,
-        stageName: song.stageName,
+        stageId: pack ? DEFAULT_STAGE_ID : song.stageId,
+        stageName: pack ? '' : song.stageName,
         jacketUrl: res.jacketUrl,
       });
       bottomDock.setChart(res.chart, player.getAudioEngine().getDurationMs());
       loaderPanel.updateChartTelemetry(res.chart);
       headerBar.updateSnapshot(player.getSnapshot());
       analyticsPanel.update(player.getSnapshot());
-      showToast(
-        t(store.getState().locale, 'toastLoadedOfficial', {
-          title: song.title,
-          diff: getDifficultyCode(diff.id),
-          lv: levelDisplay,
-        }),
-      );
+      const loaded = t(locale, pack ? 'packsLoaded' : 'toastLoadedOfficial', {
+        title: song.title, diff: getDifficultyCode(diff.id), lv: levelDisplay,
+      });
+      showToast(pack && res.usedGuideAudio ? `${loaded} ${t(locale, 'packsGuide')}` : loaded);
       return res.chart;
     } catch (err) {
-      showToast(
-        t(store.getState().locale, 'toastOfficialLoadError', {
-          msg: (err as Error).message,
-        }),
-      );
+      const locale = store.getState().locale;
+      showToast(isPackSong(song)
+        ? t(locale, 'packsLoadError')
+        : t(locale, 'toastOfficialLoadError', { msg: (err as Error).message }));
       throw err;
     }
   }
@@ -462,9 +545,9 @@ function bootstrapStudio(): void {
       store.setLocale(next);
     },
     onSelectOfficialChart: (song, diffIdx) => {
-      void loadOfficialSong(song, diffIdx);
+      void loadOfficialSong(song, diffIdx, undefined, true).catch(() => undefined);
     },
-  });
+  }, songPacks);
 
   const bottomDock = new BottomDock(initialState, {
     onTogglePlay: () => {
@@ -532,6 +615,7 @@ function bootstrapStudio(): void {
 
   // --- Drawer Panels ---
   const optionsPanel = new OptionsPanel(store, {
+    onTouchAirPreview: previewTouchAir,
     onPreviewSe: (preset) => {
       void player
         .getAudioEngine()
@@ -563,6 +647,7 @@ function bootstrapStudio(): void {
       bgm,
     );
 
+    best.select(chart, `demo.${demo.id}.${actualFormat}.${demo.difficulty}`);
     const activeStageId =
       store.getState().stageIdOverride !== 'auto'
         ? store.getState().stageIdOverride
@@ -612,18 +697,22 @@ function bootstrapStudio(): void {
 
   const loaderPanel = new LoaderPanel(initialState, {
     onLoadOfficialChart: async (song, diffIdx, attachedBgm) => {
-      await loadOfficialSong(song, diffIdx, attachedBgm);
+      await loadOfficialSong(song, diffIdx, attachedBgm, true).catch(() => undefined);
     },
     onAttachOfficialBgm: async (song, audioFile) => {
       const active = store.getState().activeChart;
-      if (active.isOfficial && active.musicId === song.musicId) {
+      if (active.musicId === song.musicId) {
         await player.getAudioEngine().loadBgm(audioFile);
         bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
       }
       showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
     },
     onLoadDemo: async (demo, format) => {
-      await loadDemoByEntry(demo, format);
+      if (compactTouch?.matches) {
+        await queueSongLoad(() => loadDemoByEntry(demo, format), true);
+      } else {
+        await loadDemoByEntry(demo, format);
+      }
     },
     onLoadLocalChart: async (text, filename, metaOverride, audioFile) => {
       const detected = detectChartFormat(text, filename);
@@ -634,6 +723,7 @@ function bootstrapStudio(): void {
       );
       const bpm0 = chart.bpmTable[0]?.bpm ?? chart.header.bpmDef[0] ?? 120;
       const diff = metaOverride?.difficulty ?? chart.header.difficulty ?? 3;
+      best.select(chart, localChartKey(text, format, diff));
       const title =
         metaOverride?.title ?? chart.header.title ?? filename.replace(/\.(c2s|sus|ugc)$/i, '');
       const artist =
@@ -683,7 +773,18 @@ function bootstrapStudio(): void {
       bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
       showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
     },
-  });
+    onImportSongPacks: async (files) => {
+      store.setDrawerTab('charts');
+      await songPacks.importFiles(files);
+    },
+  }, songPacks);
+
+  function publishSongLibrary() {
+    const songs = [...songPacks.songs, ...officialCatalog];
+    loaderPanel.setOfficialCatalog(songs);
+    headerBar.setOfficialCatalog(songs);
+  }
+  songPacks.onCatalogChange(publishSongLibrary);
 
   const analyticsPanel = new AnalyticsPanel(initialState.locale, {
     getChart: () => player.getChart(),
@@ -694,7 +795,12 @@ function bootstrapStudio(): void {
       const formatted = `${nextOffsetB >= 0 ? '+' : ''}${nextOffsetB.toFixed(1)}`;
       showToast(t(store.getState().locale, 'toastAppliedOffsetB', { val: formatted }));
     },
-    onExportReplay: () => player.exportReplay(),
+    onExportReplay: () => {
+      const replay = player.exportReplay();
+      // Only a BEST skip needs the target to reproduce the run.
+      if (replay && replay.options.trackSkip !== 'BEST') delete replay.options.trackSkipBestScore;
+      return replay;
+    },
     onImportReplay: (replay) => {
       player.setMode('replay', replay);
       store.setMode('replay');
@@ -704,6 +810,7 @@ function bootstrapStudio(): void {
   });
 
   const controllerPanel = new ControllerPanel(store);
+  playerEl.canvasTouchTestSurface = controllerPanel.touchTestSurface;
 
   drawerBody.appendChild(optionsPanel.element);
   drawerBody.appendChild(loaderPanel.element);
@@ -715,9 +822,48 @@ function bootstrapStudio(): void {
   root.appendChild(workspace);
   root.appendChild(bottomDock.element);
   root.appendChild(theaterExitBtn);
+  root.appendChild(rotatePrompt);
 
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
   player = playerEl.player!;
+
+  const best = new BestScores(player);
+  player.setAutoResult(true);
+  const resultActions = document.createElement('div');
+  resultActions.className = 'stage-result-actions';
+  resultActions.hidden = true;
+  resultActions.setAttribute('role', 'group');
+  const resultDetails = document.createElement('button');
+  const resultRetry = document.createElement('button');
+  const resultBack = document.createElement('button');
+  for (const button of [resultDetails, resultRetry, resultBack]) {
+    button.type = 'button';
+    resultActions.append(button);
+  }
+  stageFrame.append(resultActions);
+
+  let showResultDetails = false;
+  let previousResultFocus: HTMLElement | null = null;
+  const updateResultControls = (locale: StudioLocale) => {
+    resultActions.setAttribute('aria-label', t(locale, 'resultActions'));
+    resultDetails.textContent = t(locale, showResultDetails ? 'resultSummary' : 'resultNotes');
+    resultDetails.setAttribute('aria-pressed', String(showResultDetails));
+    resultRetry.textContent = t(locale, 'resultRetry');
+    resultBack.textContent = t(locale, 'resultBack');
+  };
+  const toggleResultDetails = () => {
+    showResultDetails = !showResultDetails;
+    player.setResultDetails(showResultDetails);
+    updateResultControls(store.getState().locale);
+  };
+  const exitResult = () => {
+    player.stop();
+    if (store.getState().theaterMode) store.setTheaterMode(false);
+    store.setDrawerTab('charts');
+  };
+  resultDetails.addEventListener('click', toggleResultDetails);
+  resultRetry.addEventListener('click', () => { void player.play(); });
+  resultBack.addEventListener('click', exitResult);
 
   // Apply persisted preferences onto the live player
   player.setPlayOptions(initialState.playOptions);
@@ -733,25 +879,25 @@ function bootstrapStudio(): void {
   applyPlayerHudProfile(player, {
     frameTheme: initialState.hudFrameTheme,
     showCharacterWing: initialState.arcadeHudWingVisible,
+    playerName: initialState.playerName,
   });
 
   async function buildHudProfileFromState(): Promise<Partial<ArcadeHudPlayerProfile>> {
     const st = store.getState();
     const assetUrl = (rel: string | null | undefined) =>
       rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : null;
-    const ch =
-      studioCatalog.characters.find((c) => c.id === st.characterId) ??
-      studioCatalog.characters.find((c) => c.defaultHave) ??
-      null;
-    const imageId = st.characterImageId ?? ch?.defaultImageId ?? null;
-    const trophyEntry = studioCatalog.trophies.find((x) => x.id === st.titleId) ?? null;
-    const [bust, icon, nameplate, trophyImage] = await Promise.all([
+    const { character: ch, imageId, nameplate: plate, trophy: trophyEntry } = resolveCatalogProfile(studioCatalog, st);
+    const hudTextures = player.getAssetPack()?.hudTextures;
+    const mainArt = imageId === '000000' ? hudTextures?.chara_main
+      : imageId === '026600' ? hudTextures?.chara_mate_main : undefined;
+    const [bust, icon, nameplate, trophyImage, art] = await Promise.all([
       imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_bust.png`)) : Promise.resolve(null),
       imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_icon.png`)) : Promise.resolve(null),
-      st.nameplateId
-        ? loadCatalogImage(assetUrl(`catalog/nameplate/${st.nameplateId}.png`))
-        : Promise.resolve(null),
+      loadCatalogImage(assetUrl(plate?.image)),
       trophyEntry?.image ? loadCatalogImage(assetUrl(trophyEntry.image)) : Promise.resolve(null),
+      mainArt ?? (imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_main.png`), false)
+        .then((full) => full ?? (imageId === ch?.defaultImageId
+          ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_art.png`)) : null)) : null),
     ]);
 
     const avatar: ArcadeHudAvatarTextures = {};
@@ -767,7 +913,7 @@ function bootstrapStudio(): void {
     await Promise.all(
       Object.entries(st.avatarSelections).map(async ([catKey, accessoryId]) => {
         const key = keyByCategory[Number(catKey)];
-        const acc = studioCatalog.avatars.find((a) => a.id === accessoryId);
+        const acc = studioCatalog.avatars.find((a) => a.category === Number(catKey) && a.id === accessoryId);
         if (!key || !acc?.texture) return;
         const img = await loadCatalogImage(assetUrl(acc.texture));
         if (img) avatar[key] = img;
@@ -779,12 +925,12 @@ function bootstrapStudio(): void {
       frameTheme: st.hudFrameTheme,
       showCharacterWing: st.arcadeHudWingVisible,
       characterBust: bust,
+      characterArt: imageId ? art : undefined,
       characterIcon: icon,
       nameplateImage: nameplate,
       trophyImage,
-      ...(studioCatalog.trophies.length > 0
-        ? { trophyText: trophyEntry?.name ?? '', trophyRarity: mapTrophyRarity(trophyEntry?.rareType ?? 0) }
-        : {}),
+      trophyText: trophyEntry?.name,
+      trophyRarity: trophyEntry ? mapTrophyRarity(trophyEntry.rareType) : undefined,
       avatarTextures: avatar,
       skill: mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never)),
     };
@@ -811,26 +957,17 @@ function bootstrapStudio(): void {
     const meta = st.activeChart;
     const assetUrl = (rel: string | null | undefined) =>
       rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : '';
-    const ch =
-      studioCatalog.characters.find((c) => c.id === st.characterId) ??
-      studioCatalog.characters.find((c) => c.defaultHave) ??
-      null;
-    const imageId = st.characterImageId ?? ch?.defaultImageId ?? null;
     const skillDef = studioCatalog.skills.find((sk) => sk.id === st.skillId);
     const hudSkill = mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never));
     const q = <T extends Element>(sel: string) => openingOverlay.querySelector<T>(sel);
     const jacketEl = q<HTMLImageElement>('.opening-jacket');
-    const artEl = q<HTMLImageElement>('.opening-chara-art');
     const kicker = q<HTMLDivElement>('.opening-kicker');
     const title = q<HTMLDivElement>('.opening-title');
     const artist = q<HTMLDivElement>('.opening-artist');
     const diff = q<HTMLSpanElement>('.opening-diff');
     const level = q<HTMLSpanElement>('.opening-level');
     const stage = q<HTMLSpanElement>('.opening-stage');
-    const charaName = q<HTMLDivElement>('.opening-chara-name');
-    const skillName = q<HTMLDivElement>('.opening-skill-name');
-    const skillDesc = q<HTMLDivElement>('.opening-skill-desc');
-    if (!jacketEl || !artEl || !kicker || !title || !artist || !diff || !level || !stage || !charaName || !skillName || !skillDesc) return;
+    if (!jacketEl || !kicker || !title || !artist || !diff || !level || !stage) return;
 
     const loc = st.locale;
     kicker.textContent = `${t(loc, 'openingTrackStart')} · TRACK ${meta.officialDiffId ?? 1}`;
@@ -839,17 +976,9 @@ function bootstrapStudio(): void {
     diff.textContent = meta.difficultyLabel;
     level.textContent = meta.levelDisplay ?? (meta.level > 0 ? meta.level.toFixed(1) : '—');
     stage.textContent = meta.stageName ?? meta.subtitle ?? '';
-    jacketEl.src = meta.jacketUrl ?? assetUrl(`charts/${meta.musicId ?? ''}/jacket.png`);
-    jacketEl.style.visibility = meta.jacketUrl || meta.isOfficial ? 'visible' : 'hidden';
-    artEl.src = imageId ? assetUrl(`catalog/chara/${imageId}_art.png`) : '';
-    artEl.style.visibility = imageId ? 'visible' : 'hidden';
-    charaName.textContent = ch?.name ?? '';
-    skillName.textContent =
-      st.skillId === '000000'
-        ? ''
-        : `${t(loc, 'openingSkillReady')} · ${skillDef?.name ?? st.skillId}${st.skillGrade > 1 ? ` G${st.skillGrade}` : ''}`;
-    skillDesc.textContent = skillDef?.description ?? '';
-
+    if (meta.jacketUrl) jacketEl.src = meta.jacketUrl;
+    else jacketEl.removeAttribute('src');
+    jacketEl.style.visibility = meta.jacketUrl ? 'visible' : 'hidden';
     openingOverlay.dataset.visible = 'true';
     if (openingTimer !== null) window.clearTimeout(openingTimer);
     openingTimer = window.setTimeout(() => {
@@ -868,31 +997,35 @@ function bootstrapStudio(): void {
             : hudSkill === 'brave' || hudSkill === 'absolute' || hudSkill === 'catastrophy'
               ? 'skillStartDanger'
               : 'skillStart';
-    audio.playUiCue(cue, 0.85);
+    audio.playUiCue(cue);
   }
 
   let voiceLoad: Promise<void> = Promise.resolve();
+  let voicePreviewGen = 0;
 
   /** Loads the FULL COMBO / ALL JUSTICE lines of the selected system voice. */
   async function applySystemVoice(preview: boolean): Promise<void> {
-    const voice = studioCatalog.voices.find((v) => v.id === store.getState().systemVoiceId);
-    if (!voice) return;
+    const id = store.getState().systemVoiceId;
     const audio = player.getAudioEngine();
-    const previewUrl = studioCatalog.voiceAudio[voice.cue];
-    if (preview && previewUrl) void audio.playSystemVoice(previewUrl);
-    // A voice without its own lines uses those of the first system voice.
-    const lines = studioCatalog.voiceLines[voice.cue] ?? studioCatalog.voiceLines[studioCatalog.voices[0].cue];
-    const pack: CustomSePackSource = {};
-    if (lines?.fullCombo) pack.resultFullCombo = { source: lines.fullCombo, gain: SYSTEM_VOICE_GAIN };
-    if (lines?.allJustice) pack.resultAllJustice = { source: lines.allJustice, gain: SYSTEM_VOICE_GAIN };
-    // Loads run in order so that a quick second selection wins.
-    voiceLoad = voiceLoad.then(() => audio.loadCustomSePack(pack));
-    try {
-      await voiceLoad;
-    } catch {
-      voiceLoad = Promise.resolve();
-      // Missing lines keep the default voice of the SE pack.
+    if (preview) {
+      const gen = ++voicePreviewGen;
+      void loadSystemVoiceSource(studioCatalog, id, 'preview').then((source) => {
+        if (source && gen === voicePreviewGen) return audio.playSystemVoice(source);
+      });
     }
+    // Loads run in order so that a quick second selection wins.
+    voiceLoad = voiceLoad.then(async () => {
+      const [fullCombo, allJustice] = await Promise.all([
+        loadSystemVoiceSource(studioCatalog, id, 'fullCombo'),
+        loadSystemVoiceSource(studioCatalog, id, 'allJustice'),
+      ]);
+      if (!fullCombo && !allJustice) return;
+      const pack: CustomSePackSource = {};
+      if (fullCombo) pack.resultFullCombo = { source: fullCombo, gain: SYSTEM_VOICE_GAIN };
+      if (allJustice) pack.resultAllJustice = { source: allJustice, gain: SYSTEM_VOICE_GAIN };
+      await audio.loadCustomSePack(pack);
+    }).catch(() => undefined);
+    await voiceLoad;
   }
 
   const applyShellLocale = (locale: StudioLocale) => {
@@ -902,6 +1035,8 @@ function bootstrapStudio(): void {
     closeDrawerBtn.title = t(locale, 'closeDrawerTitle');
     closeDrawerBtn.setAttribute('aria-label', t(locale, 'closeDrawerAria'));
     theaterExitBtn.innerHTML = `${t(locale, 'exitTheater')} <span class="kbd-hint">F</span>`;
+    touchPause.setAttribute('aria-label', t(locale, 'touchPause'));
+    rotatePrompt.textContent = t(locale, 'rotatePrompt');
     dropTitleEl.textContent = t(locale, 'dropOverlayTitle');
     dropSubEl.textContent = t(locale, 'dropOverlaySub');
 
@@ -915,6 +1050,13 @@ function bootstrapStudio(): void {
       btn.textContent = t(locale, tabKeys[id]);
     }
     analyticsPanel.setLocale(locale);
+    updateResultControls(locale);
+    player.setResultLabels({
+      score: t(locale, 'resultScore'), best: t(locale, 'resultBest'),
+      newRecord: t(locale, 'resultNewRecord'), combo: t(locale, 'resultCombo'),
+      skill: t(locale, 'resultSkill'), clear: t(locale, 'resultClear'),
+      failed: t(locale, 'resultFailed'), notes: t(locale, 'resultNotes'),
+    });
     applyPlayerLocale(player, playerEl, locale);
   };
 
@@ -923,11 +1065,19 @@ function bootstrapStudio(): void {
   // Wire optical touch deck & hardware controllers into MuniPlayer's InputHub
   bottomDock.attachInputHub(player.getInputHub());
   controllerPanel.attachInputHub(player.getInputHub());
+  player.on('touchcontactschange', stats => controllerPanel.updateTouchStats(stats));
 
   // Sync optical 16x2 deck width to match the 16:9 playfield width cleanly
   const syncOpticalDeckSize = () => {
     const rect = stageViewport.getBoundingClientRect();
     bottomDock.syncOpticalWidth(rect.width, rect.height);
+    if (!compactTouch?.matches || !store.getState().theaterMode) return;
+    const frame = stageFrame.getBoundingClientRect();
+    const style = getComputedStyle(touchPause);
+    const width = touchPause.offsetWidth + 8;
+    const left = frame.left - rect.left - parseFloat(style.marginLeft);
+    const right = rect.right - frame.right - parseFloat(style.marginRight);
+    touchPause.dataset.side = right < width && left >= width ? 'left' : 'right';
   };
   if (typeof ResizeObserver !== 'undefined') {
     const stageRo = new ResizeObserver(() => syncOpticalDeckSize());
@@ -938,7 +1088,7 @@ function bootstrapStudio(): void {
   // --- Subscribe Store Changes -> Player & Panels ---
   const syncKeyboardEnabled = () => {
     const s = store.getState();
-    const shouldCapture = s.mode === 'play' || s.activeDrawerTab === 'input';
+    const shouldCapture = !player.isResultVisible() && (s.mode === 'play' || s.activeDrawerTab === 'input');
     player.getKeyboardAdapter()?.setEnabled(shouldCapture);
   };
 
@@ -955,21 +1105,29 @@ function bootstrapStudio(): void {
     controllerPanel.element.dataset.active = String(tab === 'input');
   };
 
+  root.dataset.theater = String(initialState.theaterMode);
   syncDrawerDom(initialState.activeDrawerTab);
   syncKeyboardEnabled();
 
   store.subscribe((next, prev) => {
     root.dataset.theater = String(next.theaterMode);
-    syncDrawerDom(next.activeDrawerTab);
+    if (next.activeDrawerTab !== prev.activeDrawerTab) {
+      syncDrawerDom(next.activeDrawerTab);
+      if (next.activeDrawerTab === 'analytics') analyticsPanel.update(player.getSnapshot());
+    }
+    if (next.quality !== prev.quality) playerEl.setQuality(next.quality);
+    if (next.touchAirOptions !== prev.touchAirOptions) playerEl.setTouchAirOptions(next.touchAirOptions);
 
     if (next.locale !== prev.locale) {
       applyShellLocale(next.locale);
     }
-    if (next.playOptions !== prev.playOptions) {
-      player.setPlayOptions(next.playOptions);
-    }
-    if (next.mode !== prev.mode) {
+    if (next.mode !== prev.mode && player.getMode() !== next.mode) {
       player.setMode(next.mode);
+    }
+    if (next.playOptions !== prev.playOptions || (next.mode !== prev.mode && next.mode !== 'replay')) {
+      // A replay owns its recorded skip target. Restore this chart's local target on exit.
+      const target = next.mode === 'replay' ? player.getPlayOptions().trackSkipBestScore : best.score;
+      player.setPlayOptions({ ...next.playOptions, trackSkipBestScore: target });
     }
     if (next.mode !== prev.mode || next.activeDrawerTab !== prev.activeDrawerTab) {
       syncKeyboardEnabled();
@@ -988,12 +1146,14 @@ function bootstrapStudio(): void {
       if (player.getState() !== 'playing') player.renderNow();
     }
     if (
+      next.playerName !== prev.playerName ||
       next.arcadeHudWingVisible !== prev.arcadeHudWingVisible ||
       next.hudFrameTheme !== prev.hudFrameTheme
     ) {
       applyPlayerHudProfile(player, {
         frameTheme: next.hudFrameTheme,
         showCharacterWing: next.arcadeHudWingVisible,
+        playerName: next.playerName,
       });
       if (player.getState() !== 'playing') player.renderNow();
     }
@@ -1054,6 +1214,10 @@ function bootstrapStudio(): void {
       void applyProfileFromState();
     }
 
+    if (packJacketUrl && next.activeChart.jacketUrl !== packJacketUrl) {
+      URL.revokeObjectURL(packJacketUrl);
+      packJacketUrl = null;
+    }
     headerBar.syncState(next);
     bottomDock.syncState(next);
     optionsPanel.syncState(next);
@@ -1065,15 +1229,60 @@ function bootstrapStudio(): void {
   const activeAutoHits: Array<{ lane: number; width: number; isAir: boolean; expirePerfMs: number }> =
     [];
   let batchStepping = false;
+  let touchHintShown = false;
+  const showTouchInterruptionHint = () => {
+    if (touchHintShown || player.getTouchContactStats().interruptions === 0) return;
+    touchHintShown = true;
+    showToast(t(store.getState().locale, 'touchInterrupted'), 6500);
+  };
 
   player.on('play', () => {
+    if (portraitTouch?.matches) {
+      player.pause();
+      return;
+    }
+    if (compactTouch?.matches) {
+      headerBar.setPopoverOpen(false);
+      store.setDrawerTab(null);
+      store.setTheaterMode(true);
+    }
+    root.dataset.playing = 'true';
     bottomDock.setPlaying(true);
     hideToast();
     const mediaMs = player.getAudioEngine().getMediaMs();
-    if (mediaMs < 120) showOpeningSequence();
+    // Negative media time already belongs to the native READY or skill sequence.
+    if (mediaMs < 0) {
+      if (openingTimer !== null) window.clearTimeout(openingTimer);
+      openingTimer = null;
+      openingOverlay.dataset.visible = 'false';
+    } else if (mediaMs < 120) {
+      showOpeningSequence();
+    }
   });
-  player.on('pause', () => bottomDock.setPlaying(false));
+  player.on('resultchange', ({ visible }) => {
+    resultActions.hidden = !visible;
+    showResultDetails = false;
+    updateResultControls(store.getState().locale);
+    syncKeyboardEnabled();
+    if (visible) {
+      previousResultFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      resultRetry.focus();
+    } else {
+      previousResultFocus?.focus();
+      previousResultFocus = null;
+    }
+  });
+  portraitTouch?.addEventListener?.('change', () => {
+    if (portraitTouch.matches) player.pause();
+  });
+  player.on('pause', () => {
+    showTouchInterruptionHint();
+    root.dataset.playing = 'false';
+    bottomDock.setPlaying(false);
+    if (compactTouch?.matches || portraitTouch?.matches) store.setTheaterMode(false);
+  });
   player.on('stop', () => {
+    root.dataset.playing = 'false';
     bottomDock.setPlaying(false);
     activeAutoHits.length = 0;
     bottomDock.updatePlaybackTime(0);
@@ -1081,6 +1290,13 @@ function bootstrapStudio(): void {
     analyticsPanel.update(player.getSnapshot());
   });
   player.on('ended', ({ snapshot }) => {
+    showTouchInterruptionHint();
+    root.dataset.playing = 'false';
+    if (compactTouch?.matches) {
+      queueMicrotask(() => {
+        if (player.getState() === 'ended' && !player.isResultVisible()) store.setTheaterMode(false);
+      });
+    }
     bottomDock.setPlaying(false);
     bottomDock.updatePlaybackTime(snapshot.curMs);
     headerBar.updateSnapshot(snapshot);
@@ -1093,9 +1309,7 @@ function bootstrapStudio(): void {
     analyticsPanel.update(player.getSnapshot());
   });
   player.on('snapshot', (snap) => {
-    if (!batchStepping) {
-      bottomDock.updatePlaybackTime(snap.curMs);
-    }
+    if (!batchStepping && player.getState() !== 'playing') bottomDock.updatePlaybackTime(snap.curMs);
     headerBar.updateSnapshot(snap);
     if (!batchStepping && store.getState().activeDrawerTab === 'analytics') {
       analyticsPanel.update(snap);
@@ -1125,18 +1339,26 @@ function bootstrapStudio(): void {
     }
   });
 
-  // --- 60fps UI Telemetry & Touch-Deck Sensor Sync Loop ---
-  let lastAnalyticsSync = 0;
+  // The minimap and sensor lights have their own UI cadence.
+  let lastUiBucket = -1;
+  let lastTimeBucket = -1;
   const uiLoop = (nowPerfMs: number) => {
-    const curMs = player.getAudioEngine().getMediaMs(nowPerfMs);
-    if (player.getState() === 'playing') {
+    requestAnimationFrame(uiLoop);
+    const bucket = Math.floor(nowPerfMs * 60 / 1000);
+    if (bucket === lastUiBucket) return;
+    lastUiBucket = bucket;
+    const playing = player.getState() === 'playing';
+    const curMs = playing ? player.getAudioEngine().getMediaMs(nowPerfMs) : 0;
+    const timeBucket = Math.floor(bucket / 2);
+    if (playing && timeBucket !== lastTimeBucket) {
+      lastTimeBucket = timeBucket;
       bottomDock.updatePlaybackTime(curMs);
     }
 
     const vis = player.getInputHub().getVisualState();
     let autoGround = 0;
     let autoAir = 0;
-    if (player.getMode() !== 'play' && player.getState() === 'playing') {
+    if (player.getMode() !== 'play' && playing) {
       const autoMasks = computeAutoplayVisualMasks(
         player.getChart(),
         curMs,
@@ -1151,12 +1373,7 @@ function bootstrapStudio(): void {
     const activeTab = store.getState().activeDrawerTab;
     if (activeTab === 'input') {
       controllerPanel.updateLiveMonitor(vis.groundMask, vis.airMask);
-    } else if (activeTab === 'analytics' && nowPerfMs - lastAnalyticsSync > 120) {
-      lastAnalyticsSync = nowPerfMs;
-      analyticsPanel.update(player.getSnapshot());
     }
-
-    requestAnimationFrame(uiLoop);
   };
   requestAnimationFrame(uiLoop);
 
@@ -1190,6 +1407,19 @@ function bootstrapStudio(): void {
     if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (controllerPanel.isListeningForKey()) return;
     const target = ev.target as HTMLElement | null;
+    if (player.isResultVisible()) {
+      if (ev.code === 'Escape') {
+        ev.preventDefault();
+        exitResult();
+      } else if (!ev.repeat && ev.code === 'KeyD') {
+        ev.preventDefault();
+        toggleResultDetails();
+      } else if (!ev.repeat && ev.code === 'KeyR') {
+        ev.preventDefault();
+        void player.play();
+      }
+      return;
+    }
     if (
       target &&
       (target.tagName === 'INPUT' ||
@@ -1306,16 +1536,22 @@ function bootstrapStudio(): void {
   // --- Boot: Load Real Game-Asset Pack + Official Catalog + Prism Calibration BEFORE readyPromise resolves ---
   // All WebGL2 textures are uploaded BEFORE frame 0 telemetry baselines are recorded (resourceAllocDelta === 0).
   const readyPromise = (async () => {
-    const pack = await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL);
+    const renderer = player.getRenderer();
+    const pack = location.protocol === 'file:' && !('muniplayAssets' in window) ? null : await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL, {
+      preloadHudClips: store.getState().arcadeHudVisible,
+      streamWebGL: renderer.backend === 'webgl2',
+      loadStageScenes: renderer.supportsQuality?.('medium') !== false || renderer.supportsQuality?.('high') !== false,
+    });
     assetPack = pack;
     if (pack) {
-      const initialStageId =
-        initialState.stageIdOverride !== 'auto' ? initialState.stageIdOverride : DEFAULT_STAGE_ID;
+      const initialStageId = resolveStageId(
+        pack, initialState.stageIdOverride !== 'auto' ? initialState.stageIdOverride : null,
+      );
       await loadStageBackdropImage(pack, initialStageId);
+      applyPlayerStageId(player, initialStageId);
       applyPlayerAssetPack(player, pack);
       applyPlayerFieldWallId(player, initialState.fieldWallTheme);
       appliedStageId = initialStageId;
-      applyPlayerStageId(player, initialStageId);
       applyPlayerHudVisible(player, initialState.arcadeHudVisible);
       applyPlayerHudProfile(player, {
         frameTheme: initialState.hudFrameTheme,
@@ -1323,38 +1559,36 @@ function bootstrapStudio(): void {
       });
     }
 
-    const catalog = await loadOfficialChartCatalog(DEFAULT_GAME_ASSETS_BASE_URL, pack);
+    const catalog = pack ? await loadOfficialChartCatalog(DEFAULT_GAME_ASSETS_BASE_URL, pack) : [];
     officialCatalog = catalog;
 
-    // Load the full extracted catalog (all songs, stages, characters, avatars, nameplates,
-    // trophies, system voices, Skill.xml definitions) and decoded SE / voice manifests.
-    studioCatalog = await loadStudioCatalog(DEFAULT_GAME_ASSETS_BASE_URL, catalog);
+    studioCatalog = pack
+      ? await loadStudioCatalog(DEFAULT_GAME_ASSETS_BASE_URL, catalog, pack.manifest)
+      : EMPTY_CATALOG;
     optionsPanel.setCatalog(studioCatalog);
-    loaderPanel.setOfficialCatalog(catalog);
-    headerBar.setOfficialCatalog(catalog);
+    publishSongLibrary();
 
-    if (pack) {
+    if (pack?.manifest.seManifest) {
       try {
-        await player
-          .getAudioEngine()
-          .loadSePackManifest(
-            resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, 'audio/se-manifest.json'),
-          );
+        await player.getAudioEngine().loadSePackManifest(resolveGameAssetUrl(pack.baseUrl, pack.manifest.seManifest));
       } catch {
-        // No SE manifest: procedural SynthSeBank fallback remains active.
+        // The procedural SynthSeBank stays active.
       }
-      await applySystemVoice(false);
     }
+    if (pack) await applySystemVoice(false);
     await applyProfileFromState();
 
-    if (catalog.length > 0) {
+    if (songLoadToken === 0 && catalog.length > 0) {
       try {
         await loadOfficialSong(catalog[0], catalog[0].difficulties.length - 1);
       } catch {
         await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
       }
-    } else {
+    } else if (songLoadToken === 0) {
       await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
+    } else {
+      await songLoad;
+      if (!player.getChart()) await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
     }
 
     // Synchronous baseline render ensures all GPU textures & VAOs are uploaded before readyPromise resolves

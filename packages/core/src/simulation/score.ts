@@ -48,9 +48,14 @@ export type ResolvedGaugeConfig = Readonly<Required<GaugeConfig>>;
  * `maxGauge 1100` for BASIC/ADVANCED/EXPERT and `1200` from MASTER.
  */
 export function resolveDefaultGaugeConfig(difficulty = 3): ResolvedGaugeConfig {
+  return resolveMapGaugeConfig(34, difficulty);
+}
+
+/** MapDataAreaInfo.gaugeName.id selects a Gauge.xml. Its fumen row depends on difficulty. */
+export function resolveMapGaugeConfig(id: 31 | 32 | 34, difficulty: number): ResolvedGaugeConfig {
   return {
-    normGauge: 400,
-    maxGauge: difficulty >= 3 ? 1200 : 1100,
+    normGauge: id === 31 ? 200 : id === 32 ? 300 : 400,
+    maxGauge: (id === 34 ? 1100 : 900) + (difficulty >= 3 ? 100 : 0),
     recoveryGauge: 400,
   };
 }
@@ -113,13 +118,10 @@ export function gaugeThresholdPoints(fumenValue: number): number {
   return sum;
 }
 
-/** Float-sum tolerance used for exact boundary comparisons (e.g. AJC summing to 59,999.9999999999). */
-const GAUGE_BOUNDARY_TOLERANCE = 1e-6;
-
 /** Completed gauge boxes for `points` (`0x40672b`): max `k` with `cumulative[k] <= floor(points)`. */
 export function gaugeStockBoxes(points: number): number {
   const p = Number.isFinite(points)
-    ? Math.floor(Math.max(0, points) + GAUGE_BOUNDARY_TOLERANCE)
+    ? Math.floor(Math.max(0, points))
     : 0;
   let k = 0;
   while (k < GAUGE_BOX_COUNT && p >= GAUGE_BOX_CUMULATIVE[k + 1]) k++;
@@ -175,6 +177,7 @@ export class ScoreTracker {
   private totalCount = 0;
   private totalGaugeWeight = 0;
   private judgedCount = 0;
+  private consumedGaugeWeight = 0;
   private weightedSum = 0;
   private weightedSumBig = 0n;
   private useBigInt = false;
@@ -192,6 +195,17 @@ export class ScoreTracker {
   private skill: SkillRuntime | null = null;
   private skillFailed = false;
   private finishedBonusApplied = false;
+  private deferred = new Float64Array(0);
+  private afterCount = 0;
+  private beforeAfterPoints = 0;
+  private remaining: number | undefined;
+  private actions = 0;
+
+  getSkillActionCount(): number { return this.actions; }
+
+  getAfterSkillCount(): number { return this.skillFailed ? 0 : this.afterCount; }
+  getBeforeAfterPoints(): number { return this.beforeAfterPoints; }
+  getSkillRemaining(): number | undefined { return this.remaining; }
 
   private gaugeConfig: ResolvedGaugeConfig = DEFAULT_GAUGE_CONFIG;
   /** Base pool (`recoveryGauge` threshold, 60,000 for set 34). */
@@ -246,6 +260,7 @@ export class ScoreTracker {
   private allocateRuleState(): void {
     const n = this.skill ? this.skill.rules.length : 0;
     if (this.comboLast.length !== n) {
+      this.deferred = new Float64Array(n);
       this.comboLast = new Int32Array(n);
       this.jhComboLast = new Int32Array(n);
       this.missLast = new Int32Array(n);
@@ -276,6 +291,7 @@ export class ScoreTracker {
 
   reset(): void {
     this.judgedCount = 0;
+    this.consumedGaugeWeight = 0;
     this.weightedSum = 0;
     this.weightedSumBig = 0n;
     this.cachedScore = 0;
@@ -291,6 +307,11 @@ export class ScoreTracker {
     this.rawZeroFlag = false;
     this.skillFailed = false;
     this.finishedBonusApplied = false;
+    this.actions = this.afterCount = this.beforeAfterPoints = 0;
+    this.deferred.fill(0);
+    const skill = this.skill;
+    this.remaining = skill?.useLimit && skill.counterType === 2
+      ? Math.min(999, Math.max(0, skill.useNum)) : undefined;
     this.comboLast.fill(0);
     this.jhComboLast.fill(0);
     this.missLast.fill(0);
@@ -301,6 +322,25 @@ export class ScoreTracker {
     this.mis = 0;
     this.fast = 0;
     this.late = 0;
+    // db663d: only scene 1 contributes points on entry, even though all types 0..3 enqueue.
+    if (skill) {
+      let hundredths = 0;
+      for (let i = 0; i < skill.rules.length; i++) {
+        const rule = skill.rules[i];
+        if (rule.scene === 1 && this.evaluatePreconditions(rule)) hundredths += rule.valueAddRaw;
+      }
+      if (hundredths) this.applySkillGroup(hundredths);
+    }
+  }
+
+  // d02a64 / d03665 sum signed hundredths. 7f1660 converts once, then
+  // bb8390 applies the same zero crossing and cap as ordinary judgements.
+  private applySkillGroup(hundredths: number): void {
+    let out = this.gaugePoints + (hundredths | 0) * 0.01;
+    if (this.gaugePoints === 0 && out > 0) out += GAUGE_ZERO_EPSILON;
+    this.gaugePoints = Math.max(0, Math.min(this.maxGaugePoints, out));
+    this.skillZeroFlag = this.gaugePoints === 0;
+    if (this.gaugePoints > this.maxSkillGaugePoints) this.maxSkillGaugePoints = this.gaugePoints;
   }
 
   private recomputeCachedScores(): void {
@@ -403,7 +443,7 @@ export class ScoreTracker {
     if (jhEvery > 0) {
       const cnt = this.jhCombo;
       let prev = this.jhComboLast[idx];
-      if (prev > cnt) prev = 0;
+      if (prev > cnt) this.jhComboLast[idx] = prev = 0;
       if (Math.floor(cnt / jhEvery) > Math.floor(prev / jhEvery)) {
         this.jhComboLast[idx] = cnt;
         triggered = true;
@@ -413,7 +453,7 @@ export class ScoreTracker {
     if (comboEvery > 0) {
       const cnt = this.combo;
       let prev = this.comboLast[idx];
-      if (prev > cnt) prev = 0;
+      if (prev > cnt) this.comboLast[idx] = prev = 0;
       if (Math.floor(cnt / comboEvery) > Math.floor(prev / comboEvery)) {
         this.comboLast[idx] = cnt;
         triggered = true;
@@ -447,10 +487,10 @@ export class ScoreTracker {
     return false;
   }
 
-  private deathPenaltyTriggered(dp: SkillDeathPenaltyRule, outGauge: number): boolean {
-    if (dp.count > 0 && dp.resultId >= 0 && dp.resultId <= 4) {
-      if (this.countAtMost(dp.resultId) >= dp.count) return true;
-    }
+  private deathPenaltyTriggered(dp: SkillDeathPenaltyRule, eligible: boolean, outGauge: number): boolean {
+    if (eligible && this.countAtMost(dp.resultId) >= dp.count) return true;
+    // bb5c92..bb5cb5 also tests exhaustion independently of the grade gate.
+    if (dp.enableSkillCounterZero && this.remaining === 0) return true;
     if (dp.enableGaugeNum) {
       const thr = gaugeThresholdPoints(dp.gaugeNum);
       // Wrapper box count is floor(gaugeNum/100); 0 boxes compares against <= 0.
@@ -461,16 +501,19 @@ export class ScoreTracker {
         return true;
       }
     }
-    if (dp.enableLostScoreNum && dp.lostScoreNum > 0) {
-      if (this.cachedScore >= dp.lostScoreNum) return true;
+    // bb5c19..bb5c4c uses the best streak still attainable and the score lost.
+    if (dp.enablePossibleMaxComboNum && this.mis > 0) {
+      const possible = Math.max(this.maxCombo, this.combo + this.totalCount - this.judgedCount);
+      if (possible < dp.possibleMaxComboNum) return true;
     }
+    if (dp.enableLostScoreNum && this.getCeilingDeduction() >= dp.lostScoreNum) return true;
     return false;
   }
 
   /**
    * Applies one counted judgement to score, combo, raw gauge and skill-modified final gauge.
    *
-   * `gaugeWeight` is the 50/100 note-type weight from the chart parser (Hold/Slide ticks weigh
+   * `gaugeWeight` is the 50/100 note-type weight from the chart parser (Hold/Slide body ticks weigh
    * 50, all others 100).
    */
   record(
@@ -481,6 +524,7 @@ export class ScoreTracker {
   ): void {
     if (this.skillFailed) return;
     this.judgedCount++;
+    this.consumedGaugeWeight += gaugeWeight;
     const w = GRADE_WEIGHTS_NUM[grade] ?? 0;
     if (!this.useBigInt) {
       this.weightedSum += w;
@@ -489,23 +533,21 @@ export class ScoreTracker {
     }
     this.recomputeCachedScores();
 
+    // bb0f90 / bb0fe0 saturate both streaks, independently of grade totals.
+    if (grade !== JudgeGrade.GUILTY && this.combo < 99_999) this.combo++;
     switch (grade) {
       case JudgeGrade.JUSTICE_HEAVEN:
         this.jhv++;
-        this.combo++;
-        this.jhCombo++;
+        if (this.jhCombo < 99_999) this.jhCombo++;
         break;
       case JudgeGrade.JUSTICE_CRITICAL:
         this.jcr++;
-        this.combo++;
         break;
       case JudgeGrade.JUSTICE:
         this.jus++;
-        this.combo++;
         break;
       case JudgeGrade.ATTACK:
         this.atk++;
-        this.combo++;
         break;
       case JudgeGrade.GUILTY:
         this.mis++;
@@ -526,19 +568,23 @@ export class ScoreTracker {
     const weightFrac = gaugeWeight / 100;
     let baseDelta: number;
     if (grade === JudgeGrade.GUILTY) {
-      // 0xbb8920: min(boxInc(activeBox), boxInc(0)) * (-3) / 100 * (noteWeight / 100)
+      // bb89e3 takes the smaller signed damage of the current box and box 1.
       baseDelta =
         gaugeBlockIncrement(prevFinal) * (GAUGE_GUILTY_DAMAGE_PERMILLE / 100) * weightFrac;
     } else {
       const jw = GAUGE_JUDGE_WEIGHTS[grade] ?? 0;
       baseDelta =
         this.totalGaugeWeight > 0
-          ? ((this.basePoolPoints * gaugeWeight) / this.totalGaugeWeight) * (jw / 100)
+          ? ((this.basePoolPoints / (this.totalGaugeWeight * 0.01)) * weightFrac * jw) * 0.01
           : 0;
     }
 
     // ---- Raw gauge (`+0xd8`, no skills).
-    let raw = this.rawGaugePoints + baseDelta;
+    // bb84a7 repeats bb8920 with +d8. The skill path uses +c8 (bb88d0).
+    const rawDelta = baseDelta < 0
+      ? gaugeBlockIncrement(this.rawGaugePoints) * (GAUGE_GUILTY_DAMAGE_PERMILLE / 100) * weightFrac
+      : baseDelta;
+    let raw = this.rawGaugePoints + rawDelta;
     if (this.rawZeroFlag && raw > 0) {
       raw += GAUGE_ZERO_EPSILON;
       this.rawZeroFlag = false;
@@ -547,6 +593,8 @@ export class ScoreTracker {
     else if (raw > this.maxGaugePoints) raw = this.maxGaugePoints;
     this.rawGaugePoints = raw;
     if (raw <= 0) this.rawZeroFlag = true;
+    // bb84eb clamps both accumulators before bb96fd computes the final one.
+    if (prevFinal <= 0) this.skillZeroFlag = true;
 
     // ---- Final gauge (`+0xc8`, SkillPlaying.update 0xbb51e0).
     const skill = this.skill;
@@ -560,11 +608,16 @@ export class ScoreTracker {
       for (let i = 0; i < rules.length; i++) {
         const rule = rules[i];
         if (rule.endOfSong) continue;
-        if (rule.scene !== 0) continue;
+        if (rule.scene !== 0 && rule.scene !== 2) continue;
         if (!this.evaluatePreconditions(rule)) continue;
         if (!this.isRuleTriggered(rule, i, grade)) continue;
+        this.actions++; // bb5348
         let ruleVal = rule.valueAdd;
-        if (rule.hasRate) ruleVal += (rule.rate - 1) * baseDelta;
+        if (rule.hasRate) ruleVal += rule.rate * baseDelta - baseDelta;
+        if (rule.scene === 2) {
+          this.deferred[i] += ruleVal; // bb642f -> bb4eff
+          continue;
+        }
         sum += ruleVal;
         if (rule.notesGaugeNoAdd) noAdd = true;
       }
@@ -578,6 +631,7 @@ export class ScoreTracker {
           const g = guards[i];
           if (g.precondition && !this.evaluateOnePrecondition(g.precondition)) continue;
           if (g.notesTypes.length > 0 && !g.notesTypes.includes(8)) continue;
+          this.actions++; // bb5486
           const guarded = g.damageRate * baseDelta;
           if (guarded > dmg) dmg = guarded;
         }
@@ -591,16 +645,24 @@ export class ScoreTracker {
         const keep = keeps[i];
         if (keep.gaugeNum <= 0) continue;
         const thr = gaugeThresholdPoints(keep.gaugeNum);
-        if (this.maxSkillGaugePoints >= thr && out < thr) out = thr;
+        if (this.maxSkillGaugePoints >= thr && out < thr) {
+          this.actions++; // bb5571
+          out = thr;
+        }
       }
 
       // deathPenalty (`+0x144`): forces the final gauge to 0 and ends the song.
       const penalties = skill.deathPenalties;
       for (let i = 0; i < penalties.length; i++) {
-        if (this.deathPenaltyTriggered(penalties[i], out)) {
+        const penalty = penalties[i];
+        const eligible = grade <= penalty.resultId && penalty.resultId <= 4;
+        if (eligible && this.remaining) this.remaining--; // bb5c64..bb5c87
+        const failed = this.deathPenaltyTriggered(penalty, eligible, out);
+        if (eligible || failed) this.actions++; // bb5c6f, bb55eb
+        if (failed) {
           out = 0;
           this.skillFailed = true;
-          break;
+          // bb55f4 continues through the remaining penalty records on this judgement.
         }
       }
     }
@@ -625,23 +687,27 @@ export class ScoreTracker {
   private applyEndOfSongBonuses(): void {
     if (this.finishedBonusApplied) return;
     this.finishedBonusApplied = true;
+    this.beforeAfterPoints = this.gaugePoints;
     const skill = this.skill;
     if (!skill || this.skillFailed) return;
     const rules = skill.rules;
-    let bonus = 0;
+    let hundredths = 0;
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i];
-      if (!rule.endOfSong || rule.valueAdd === 0) continue;
+      if (rule.scene !== 2 && !rule.endOfSong) continue;
       if (!this.evaluatePreconditions(rule)) continue;
-      bonus += rule.valueAdd;
+      // db755a..db762c: an award adds the flat value to the accumulated hundredths.
+      // Scene 3 always includes it once. Award 2 needs a multiplayer chain (bbaf70).
+      const award = rule.award;
+      const earned = this.totalCount > 0 && this.mis === 0 &&
+        (award === 1 || (this.atk === 0 && (award === 3 || (award === 4 && this.jus === 0))));
+      let value = Math.trunc(this.deferred[i] * 100);
+      if (rule.endOfSong || earned) value += Math.trunc(rule.valueAddRaw);
+      if (!value) continue;
+      this.afterCount++;
+      hundredths += value;
     }
-    if (bonus !== 0) {
-      let out = this.gaugePoints + bonus;
-      if (out < 0) out = 0;
-      else if (out > this.maxGaugePoints) out = this.maxGaugePoints;
-      this.gaugePoints = out;
-      if (out > this.maxSkillGaugePoints) this.maxSkillGaugePoints = out;
-    }
+    if (this.afterCount) this.applySkillGroup(hundredths);
   }
 
   /** Applies end-of-song bonuses when the chart ends (no-op when already applied). */
@@ -717,7 +783,7 @@ export class ScoreTracker {
   isCleared(): boolean {
     if (this.skillFailed) return false;
     return (
-      Math.trunc((this.gaugePoints + GAUGE_BOUNDARY_TOLERANCE) * 100) >=
+      Math.trunc(this.gaugePoints * 100) >=
       Math.trunc(this.clearGaugePoints * 100)
     );
   }
@@ -735,12 +801,10 @@ export class ScoreTracker {
   }
 
   getLamp(): ClearLamp {
-    if (this.totalCount === 0) return 'NONE';
-    if (this.mis === 0 && this.atk === 0 && this.jus === 0 && this.jcr === 0 && this.judgedCount === this.totalCount) {
-      return 'AJC';
-    }
+    if (this.skillFailed || this.totalCount === 0) return 'NONE';
     if (this.mis === 0 && this.atk === 0 && this.judgedCount === this.totalCount) {
-      return 'AJ';
+      // 0xbb2865..0xbb2929 counts both grade 3 (Critical) and 4 (Heaven).
+      return this.jus === 0 ? 'AJC' : 'AJ';
     }
     if (this.mis === 0 && this.judgedCount === this.totalCount) {
       return 'FC';
@@ -751,10 +815,21 @@ export class ScoreTracker {
     return 'NONE';
   }
 
-  isTrackSkipped(mode: TrackSkipMode): boolean {
+  /** bb571d clears the final gauge and marks failure on an arcade skip. */
+  checkArcadeSkip(mode: TrackSkipMode, bestScore = 0): boolean {
+    if (mode === 'OFF' || mode === 'BORDER' || mode === 'FC' || mode === 'AJ' || mode === 'AJC') return false;
+    if (this.skillFailed || !this.isTrackSkipped(mode, bestScore)) return false;
+    this.gaugePoints = 0;
+    this.skillFailed = true;
+    return true;
+  }
+
+  isTrackSkipped(mode: TrackSkipMode, bestScore = 0): boolean {
     if (mode === 'OFF') return false;
     const ceil = this.getCeilingScore();
     switch (mode) {
+      case 'BEST':
+        return ceil < bestScore;
       case 'SSS+':
         return ceil < 1_009_000;
       case 'SSS':
@@ -772,12 +847,12 @@ export class ScoreTracker {
       case 'AJ':
         return this.mis > 0 || this.atk > 0;
       case 'AJC':
-        return this.mis > 0 || this.atk > 0 || this.jus > 0 || this.jcr > 0;
+        return this.mis > 0 || this.atk > 0 || this.jus > 0;
       case 'BORDER': {
         // Unreachable clear threshold even with all remaining ticks at JCR.
         const remainingWeight =
           this.totalGaugeWeight > 0
-            ? Math.max(0, this.totalGaugeWeight - this.judgedGaugeWeight()) / this.totalGaugeWeight
+            ? Math.max(0, this.totalGaugeWeight - this.consumedGaugeWeight) / this.totalGaugeWeight
             : 0;
         const rate = this.skillEffectiveRate();
         return (
@@ -788,11 +863,6 @@ export class ScoreTracker {
       default:
         return false;
     }
-  }
-
-  private judgedGaugeWeight(): number {
-    // Approximate weight already consumed: proportional to judged count fraction.
-    return this.totalCount > 0 ? (this.totalGaugeWeight * this.judgedCount) / this.totalCount : 0;
   }
 
   private skillEffectiveRate(): number {

@@ -1,5 +1,6 @@
 import type { SkillDefinition } from '@muniplay/core';
-import type { OfficialChartMeta } from '@muniplay/renderer';
+import type { GameAssetManifest, OfficialChartMeta } from '@muniplay/renderer';
+import type { StudioState } from './store.js';
 import { resolveGameAssetUrl } from './official-charts.js';
 
 export interface StageCatalogEntry {
@@ -117,22 +118,19 @@ async function fetchJsonOrNull<T>(url: string): Promise<T | null> {
 const catalogImageCache = new Map<string, Promise<HTMLImageElement | null>>();
 
 /** Loads and caches a catalog PNG/JPG image (returns null cleanly on failure). */
-export function loadCatalogImage(url: string | null | undefined): Promise<HTMLImageElement | null> {
+export function loadCatalogImage(url: string | null | undefined, cache = true): Promise<HTMLImageElement | null> {
   if (!url || typeof Image !== 'function') return Promise.resolve(null);
-  const cached = catalogImageCache.get(url);
+  const cached = cache ? catalogImageCache.get(url) : undefined;
   if (cached) return cached;
   const promise = new Promise<HTMLImageElement | null>((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.decoding = 'async';
     img.onload = () => resolve(img);
-    img.onerror = () => {
-      catalogImageCache.delete(url);
-      resolve(null);
-    };
+    img.onerror = () => resolve(null);
     img.src = url;
   });
-  catalogImageCache.set(url, promise);
+  if (cache) catalogImageCache.set(url, promise);
   return promise;
 }
 
@@ -144,30 +142,33 @@ export function loadCatalogImage(url: string | null | undefined): Promise<HTMLIm
 export async function loadStudioCatalog(
   baseUrl = '/game-assets',
   existingSongs?: readonly OfficialChartMeta[],
+  manifest?: GameAssetManifest,
 ): Promise<StudioCatalog> {
   const url = (rel: string) => resolveGameAssetUrl(baseUrl, rel);
+  const catalogUrl = (key: keyof NonNullable<GameAssetManifest['catalog']>, fallback: string) =>
+    url(manifest?.catalog?.[key]?.file ?? fallback);
   const [songsIdx, stages, characters, avatars, nameplates, trophies, voices, skills, voiceAudio] =
     await Promise.all([
-      existingSongs && existingSongs.length > 0
+      existingSongs !== undefined
         ? Promise.resolve(null)
-        : fetchJsonOrNull<{ songs?: OfficialChartMeta[] }>(url('charts/index.json')),
-      fetchJsonOrNull<{ stages?: StageCatalogEntry[] }>(url('catalog/stages.json')),
-      fetchJsonOrNull<{ characters?: CharacterCatalogEntry[] }>(url('catalog/characters.json')),
-      fetchJsonOrNull<{ items?: AvatarCatalogEntry[] }>(url('catalog/avatars.json')),
-      fetchJsonOrNull<{ items?: NameplateCatalogEntry[] }>(url('catalog/nameplates.json')),
+        : fetchJsonOrNull<{ songs?: OfficialChartMeta[] }>(catalogUrl('songs', 'charts/index.json')),
+      fetchJsonOrNull<{ stages?: StageCatalogEntry[] }>(catalogUrl('stages', 'catalog/stages.json')),
+      fetchJsonOrNull<{ characters?: CharacterCatalogEntry[] }>(catalogUrl('characters', 'catalog/characters.json')),
+      fetchJsonOrNull<{ items?: AvatarCatalogEntry[] }>(catalogUrl('avatars', 'catalog/avatars.json')),
+      fetchJsonOrNull<{ items?: NameplateCatalogEntry[] }>(catalogUrl('nameplates', 'catalog/nameplates.json')),
       fetchJsonOrNull<{
         items?: TrophyCatalogEntry[];
         bases?: Array<{ rareType: number; image: string }>;
-      }>(url('catalog/trophies.json')),
-      fetchJsonOrNull<{ items?: VoiceCatalogEntry[] }>(url('catalog/voices.json')),
-      fetchJsonOrNull<{ skills?: StudioSkillEntry[] }>(url('skills.json')),
+      }>(catalogUrl('trophies', 'catalog/trophies.json')),
+      fetchJsonOrNull<{ items?: VoiceCatalogEntry[] }>(catalogUrl('voices', 'catalog/voices.json')),
+      fetchJsonOrNull<{ skills?: StudioSkillEntry[] }>(url(manifest?.skills?.catalog ?? 'skills.json')),
       fetchJsonOrNull<{
         files?: Record<string, string>;
         lines?: Record<string, SystemVoiceLines>;
-      }>(url('audio/voice-manifest.json')),
+      }>(url(manifest?.voiceManifest ?? 'audio/voice-manifest.json')),
     ]);
 
-  const songs = existingSongs && existingSongs.length > 0 ? existingSongs : (songsIdx?.songs ?? []);
+  const songs = existingSongs ?? songsIdx?.songs ?? [];
   const voiceFiles: Record<string, string> = {};
   for (const [cue, rel] of Object.entries(voiceAudio?.files ?? {})) {
     voiceFiles[cue] = url(rel);
@@ -193,6 +194,64 @@ export async function loadStudioCatalog(
     voiceAudio: voiceFiles,
     voiceLines,
   };
+}
+
+function availableEntry<T extends { id: string; defaultHave: boolean }>(items: readonly T[], id: string): T | undefined {
+  return items.find((item) => item.id === id) ?? items.find((item) => item.defaultHave) ?? items[0];
+}
+
+/** Resolve stale profile selections against the current catalog without changing the saved choices. */
+export function resolveCatalogProfile(
+  catalog: StudioCatalog,
+  selection: Pick<StudioState, 'characterId' | 'characterImageId' | 'nameplateId' | 'titleId' | 'systemVoiceId'>,
+) {
+  const character = availableEntry(catalog.characters, selection.characterId);
+  const imageId = character?.id === selection.characterId &&
+    character.addImages.some((image) => image.imageId === selection.characterImageId)
+    ? selection.characterImageId
+    : character?.defaultImageId ?? null;
+  return {
+    character,
+    imageId,
+    nameplate: availableEntry(catalog.nameplates, selection.nameplateId),
+    trophy: availableEntry(catalog.trophies, selection.titleId),
+    voice: availableEntry(catalog.voices, selection.systemVoiceId),
+  };
+}
+
+export function resolveSystemVoice(catalog: StudioCatalog, id: string) {
+  const voice = availableEntry(catalog.voices, id);
+  const fallback = catalog.voices.find((entry) => entry.defaultHave) ?? catalog.voices[0];
+  const lines = voice && catalog.voiceLines[voice.cue];
+  const defaultLines = fallback && catalog.voiceLines[fallback.cue];
+  return {
+    preview: (voice && catalog.voiceAudio[voice.cue]) ?? (fallback && catalog.voiceAudio[fallback.cue]),
+    fullCombo: lines?.fullCombo ?? defaultLines?.fullCombo,
+    allJustice: lines?.allJustice ?? defaultLines?.allJustice,
+  };
+}
+
+const voiceSourceCache = new Map<string, Promise<ArrayBuffer | null>>();
+
+async function loadVoiceSource(url: string | undefined): Promise<ArrayBuffer | null> {
+  if (!url) return null;
+  let source = voiceSourceCache.get(url);
+  if (!source) {
+    source = fetch(url).then((response) => response.ok ? response.arrayBuffer() : null).catch(() => null);
+    voiceSourceCache.set(url, source);
+  }
+  return source;
+}
+
+/** Fall back per line if a catalog entry or the published file is missing. */
+export async function loadSystemVoiceSource(
+  catalog: StudioCatalog,
+  id: string,
+  line: keyof ReturnType<typeof resolveSystemVoice>,
+): Promise<ArrayBuffer | null> {
+  const selected = resolveSystemVoice(catalog, id)[line];
+  const fallback = resolveSystemVoice(catalog, '')[line];
+  return (await loadVoiceSource(selected)) ?? loadVoiceSource(fallback);
 }
 
 /** Maps a `rareType` id (0..22) to the HUD rarity base plate family. */

@@ -1,9 +1,10 @@
 import type {
+  AirLadderJudgeWindow,
   AirMotionJudgeWindow,
   JudgeTimingPreset,
   TapJudgeWindow,
 } from '../constants.js';
-import { JudgeGrade, type JudgeTimingSide } from '../types.js';
+import { JudgeGrade, type JudgeTimingSide, type SdhdNoteType } from '../types.js';
 
 export interface GradeEvaluation {
   grade: JudgeGrade;
@@ -29,42 +30,46 @@ export function selectTapWindow(
  * Evaluates a signed `deltaFrame = judgeFrame - targetFrame` against a `TapJudgeWindow`.
  * - Negative `deltaFrame` = FAST, Positive `deltaFrame` = LATE.
  * - `JudgeGrade.JUSTICE_HEAVEN (4)` unconditionally suppresses FAST/LATE (`timingSide = 'NONE'`).
- * - Returns `null` if `deltaFrame < window.FAST_MIS` (too early to judge).
+ * - Returns `false` if `deltaFrame < window.FAST_MIS` (too early to judge).
  */
 export function evaluateTapWindow(
   deltaFrame: number,
-  win: TapJudgeWindow,
+  win: TapJudgeWindow | AirLadderJudgeWindow,
   out: GradeEvaluation,
+  offset = 0,
 ): boolean {
-  if (deltaFrame < win.FAST_MIS) return false;
+  // c3c510 compares binary32 deltas with separately rounded, shifted bounds.
+  if (deltaFrame < Math.fround(offset + win.FAST_MIS)) return false;
 
-  if (deltaFrame >= win.FAST_JHV && deltaFrame <= win.LATE_JHV) {
+  const side: JudgeTimingSide = deltaFrame < offset ? 'FAST' : 'LATE';
+  if (deltaFrame >= Math.fround(offset + win.FAST_JHV) && deltaFrame < Math.fround(offset + win.LATE_JHV)) {
     out.grade = JudgeGrade.JUSTICE_HEAVEN;
-    out.timingSide = 'NONE'; // JHV unconditionally suppresses FAST/LATE
+    out.timingSide = 'NONE';
     return true;
   }
-
-  const side: JudgeTimingSide = deltaFrame < 0 ? 'FAST' : deltaFrame > 0 ? 'LATE' : 'NONE';
-
-  if (deltaFrame >= win.FAST_JCR && deltaFrame <= win.LATE_JCR) {
-    out.grade = JudgeGrade.JUSTICE_CRITICAL;
-    out.timingSide = side;
-    return true;
-  }
-  if (deltaFrame >= win.FAST_JUS && deltaFrame <= win.LATE_JUS) {
-    out.grade = JudgeGrade.JUSTICE;
-    out.timingSide = side;
-    return true;
-  }
-  if (deltaFrame >= win.FAST_ATK && deltaFrame <= win.LATE_ATK) {
-    out.grade = JudgeGrade.ATTACK;
-    out.timingSide = side;
-    return true;
-  }
-
-  out.grade = JudgeGrade.GUILTY;
   out.timingSide = side;
+  if (deltaFrame >= Math.fround(offset + win.FAST_JCR) && deltaFrame < Math.fround(offset + win.LATE_JCR)) {
+    out.grade = JudgeGrade.JUSTICE_CRITICAL;
+  } else if (deltaFrame >= Math.fround(offset + win.FAST_JUS) && deltaFrame < Math.fround(offset + win.LATE_JUS)) {
+    out.grade = JudgeGrade.JUSTICE;
+  } else if (deltaFrame >= Math.fround(offset + win.FAST_ATK) && deltaFrame < Math.fround(offset + win.LATE_ATK)) {
+    out.grade = JudgeGrade.ATTACK;
+  } else {
+    out.grade = JudgeGrade.GUILTY;
+  }
   return true;
+}
+
+/** Picks the Air window by the note the AIR is attached to: Hold / Slide, Flick, or Tap / ExTap. */
+export function selectAirWindow(
+  preset: JudgeTimingPreset,
+  parentType: SdhdNoteType | undefined,
+  isDown: boolean,
+): AirMotionJudgeWindow {
+  const air = preset.AIR;
+  if (parentType === 1 || parentType === 2) return isDown ? air.KEEPDOWN : air.KEEPUP;
+  if (parentType === 4) return isDown ? air.FLICKDOWN : air.FLICKUP;
+  return isDown ? air.TAPDOWN : air.TAPUP;
 }
 
 /**
@@ -72,38 +77,12 @@ export function evaluateTapWindow(
  */
 export function evaluateAirWindow(
   deltaFrame: number,
-  win: AirMotionJudgeWindow,
+  win: AirLadderJudgeWindow,
   out: GradeEvaluation,
+  offset = 0,
 ): boolean {
-  if (deltaFrame < win.FAST_MIS) return false;
-
-  if (deltaFrame >= win.FAST_JHV && deltaFrame <= win.LATE_JHV) {
-    out.grade = JudgeGrade.JUSTICE_HEAVEN;
-    out.timingSide = 'NONE';
-    return true;
-  }
-
-  const side: JudgeTimingSide = deltaFrame < 0 ? 'FAST' : deltaFrame > 0 ? 'LATE' : 'NONE';
-
-  if (deltaFrame >= win.FAST_JCR && deltaFrame <= win.LATE_JCR) {
-    out.grade = JudgeGrade.JUSTICE_CRITICAL;
-    out.timingSide = side;
-    return true;
-  }
-  if (deltaFrame >= win.FAST_JUS && deltaFrame <= win.LATE_JUS) {
-    out.grade = JudgeGrade.JUSTICE;
-    out.timingSide = side;
-    return true;
-  }
-  if (deltaFrame >= win.FAST_ATK && deltaFrame <= win.LATE_ATK) {
-    out.grade = JudgeGrade.ATTACK;
-    out.timingSide = side;
-    return true;
-  }
-
-  out.grade = JudgeGrade.GUILTY;
-  out.timingSide = side;
-  return true;
+  if (deltaFrame <= Math.fround(offset + win.FAST_MIS)) return false;
+  return evaluateTapWindow(deltaFrame, win, out, offset);
 }
 
 export interface ExpandedSlideBounds {
@@ -183,48 +162,27 @@ export function isRangeTouched(lanesMask: number, left: number, right: number): 
 }
 
 /**
- * Computes touch centroid over `[left, right]` with outer-edge `-0.5` / `16.5` snap
- * for Flick edge forgiveness. Returns `NaN` if no lanes in range are touched.
+ * Returns the current centroid. An edge release requires the previous edge
+ * contact bit and the original note span, which the engine tracks separately.
  */
 export function computeFlickCentroid(
   lanesMask: number,
   left: number,
   right: number,
-  prevCentroid: number,
+  _prevCentroid: number,
 ): number {
   const lo = Math.max(0, Math.floor(left));
   const hi = Math.min(15, Math.ceil(right) - 1);
   let sum = 0;
   let count = 0;
-  let touchesLeftEdge = false;
-  let touchesRightEdge = false;
 
   for (let l = lo; l <= hi; l++) {
     if ((lanesMask & (1 << l)) !== 0) {
       sum += l + 0.5;
       count++;
-      if (l === 0) touchesLeftEdge = true;
-      if (l === 15) touchesRightEdge = true;
     }
   }
-
-  if (count === 0) {
-    // Outer-edge snap when sliding off the left/right boundary from lane 0 or lane 15
-    if (!Number.isNaN(prevCentroid)) {
-      if (prevCentroid <= 1.0 && lo === 0) return -0.5;
-      if (prevCentroid >= 15.0 && hi === 15) return 16.5;
-    }
-    return Number.NaN;
-  }
-
-  let centroid = sum / count;
-  // Snap to outer edge if only edge lane is held while moving outward
-  if (count === 1 && touchesLeftEdge && !Number.isNaN(prevCentroid) && prevCentroid > centroid) {
-    centroid = -0.5;
-  } else if (count === 1 && touchesRightEdge && !Number.isNaN(prevCentroid) && prevCentroid < centroid) {
-    centroid = 16.5;
-  }
-  return centroid;
+  return count === 0 ? Number.NaN : Math.fround(sum / count);
 }
 
 /**
@@ -260,20 +218,16 @@ export function evaluateAirKeepGrade(
   return JudgeGrade.GUILTY;
 }
 
-/**
- * 6-IR Air Sensor Processor (zero-GC ring buffer).
- * - Maps 6-IR bitmask (`bits 0..5`) into height range `[65..215]` (0 when no beam broken).
- * - Clamps single-step `|dh| > 50` (scaled by `60 / inputRateHz` for 120Hz substep parity).
- * - Computes cumulative `absMotion = sum(|dh|)` and signed `netDelta = sum(dh)` over `LOG` frames.
- */
+/** Air input history (c521c0). The first sample follows height 65. */
 export class AirInputProcessor {
   private readonly maxLog = 32;
   private readonly dhRing = new Float32Array(32);
-  private readonly heightRing = new Float32Array(32);
+  private readonly rawMasks = new Uint8Array(32);
+  private disabled = 0;
+  private checked = false;
   private writeIdx = 0;
   private sampleCount = 0;
-  private lastRawHeight = 0;
-  private currentHeight = 0;
+  private currentHeight = 65;
   private inputRateHz: 60 | 120 = 60;
 
   constructor(inputRateHz: 60 | 120 = 60) {
@@ -286,53 +240,63 @@ export class AirInputProcessor {
 
   reset(): void {
     this.dhRing.fill(0);
-    this.heightRing.fill(0);
+    this.rawMasks.fill(0);
+    this.checked = false;
+    this.disabled = 0;
     this.writeIdx = 0;
     this.sampleCount = 0;
-    this.lastRawHeight = 0;
-    this.currentHeight = 0;
+    this.currentHeight = 65;
   }
 
-  /**
-   * Converts 6-IR bitmask (bit 0 = bottom 65 .. bit 5 = top 215) to hand height.
-   */
-  static irMaskToHeight(irMask: number): number {
-    if (irMask === 0) return 0;
-    let highest = -1;
-    for (let i = 5; i >= 0; i--) {
-      if ((irMask & (1 << i)) !== 0) {
-        highest = i;
-        break;
+  // c53420 marks the sample so a held beam is not newly disabled next time.
+  markChecked(): void {
+    this.checked = true;
+  }
+
+  static irMaskToHeight(irMask: number, previous = 65): number {
+    const mask = irMask & 63;
+    switch (mask) {
+      case 0: return previous >= 140 ? 215 : 65;
+      case 1: return 75;
+      case 3: return 95;
+      case 32: return 205;
+      case 48: return 185;
+    }
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < 6; i++) {
+      if (mask & (1 << i)) {
+        sum += i;
+        count++;
       }
     }
-    if (highest < 0) return 0;
-    return 65 + highest * 30; // 65, 95, 125, 155, 185, 215
+    return 90 + Math.floor(Math.fround(Math.fround(sum / count) * 20));
   }
 
-  /**
-   * Pushes one air sensor reading (`irMask` or explicit `height`).
-   */
-  push(irMask?: number, explicitHeight?: number): number {
-    let rawHeight = 0;
-    if (explicitHeight !== undefined && Number.isFinite(explicitHeight)) {
-      rawHeight = explicitHeight < 0 ? 0 : explicitHeight > 255 ? 255 : explicitHeight;
-    } else if (irMask !== undefined) {
-      rawHeight = AirInputProcessor.irMaskToHeight(irMask);
+  push(irMask = 0, explicitHeight?: number, disLog = 15, disLimit = 14): number {
+    const scale = this.inputRateHz / 60;
+    const limit = (disLimit + 1) * scale - 1;
+    const steps = Math.min(this.sampleCount, disLog * scale);
+    // c52555..c527a6 counts raw contacts from preceding samples.
+    let bits = (irMask | this.disabled) & 63;
+    while (bits) {
+      const bit = bits & -bits;
+      bits ^= bit;
+      let held = 0;
+      for (let i = 1; i <= steps; i++) {
+        if (this.rawMasks[(this.writeIdx - i) & 31] & bit) held++;
+      }
+      if (held < limit) this.disabled &= ~bit;
+      else if (!this.checked) this.disabled |= bit;
     }
-
-    const scale = 60 / this.inputRateHz;
-    const maxStepDh = 50 * scale;
-
-    let dh = this.sampleCount === 0 ? 0 : rawHeight - this.lastRawHeight;
-    // Clamp glitch spikes |dh| > 50 (scaled for 120Hz)
-    if (dh > maxStepDh) dh = maxStepDh;
-    else if (dh < -maxStepDh) dh = -maxStepDh;
-
-    this.lastRawHeight = rawHeight;
+    this.checked = false;
+    this.rawMasks[this.writeIdx] = irMask;
+    const rawHeight = explicitHeight !== undefined && Number.isFinite(explicitHeight)
+      ? Math.max(0, Math.min(255, explicitHeight))
+      : AirInputProcessor.irMaskToHeight(irMask & ~this.disabled, this.currentHeight);
+    const dh = rawHeight - this.currentHeight;
     this.currentHeight = rawHeight;
-
-    this.dhRing[this.writeIdx] = dh;
-    this.heightRing[this.writeIdx] = rawHeight;
+    this.dhRing[this.writeIdx] = Math.abs(dh) > 50 ? 0 : dh;
     this.writeIdx = (this.writeIdx + 1) & (this.maxLog - 1);
     if (this.sampleCount < this.maxLog) this.sampleCount++;
 
@@ -362,7 +326,7 @@ export class AirInputProcessor {
     return {
       absSum,
       netDelta,
-      isInAir: this.currentHeight >= 65 && this.currentHeight <= 215,
+      isInAir: this.currentHeight >= 75 && this.currentHeight <= 205,
     };
   }
 
@@ -370,13 +334,17 @@ export class AirInputProcessor {
    * Checks whether an UP, DOWN, or ACTION air motion has been triggered.
    */
   hasTriggeredMotion(
-    direction: 'UP' | 'DOWN' | 'ANY',
+    _direction: 'UP' | 'DOWN' | 'ANY',
     win: AirMotionJudgeWindow,
   ): boolean {
-    const { absSum, netDelta } = this.queryMotion(win.LOG);
-    if (absSum < win.HEIGHT_ABS) return false;
-    if (direction === 'UP') return netDelta > 0;
-    if (direction === 'DOWN') return netDelta < 0;
-    return true;
+    const steps = Math.min(this.sampleCount, win.LOG * (this.inputRateHz / 60));
+    let up = 0;
+    let down = 0;
+    for (let i = 1; i <= steps; i++) {
+      const d = this.dhRing[(this.writeIdx - i) & 31];
+      if (d >= 0) up += d;
+      else down -= d;
+    }
+    return up + down >= win.HEIGHT_ABS || up >= win.HEIGHT_UP || down >= win.HEIGHT_DOWN;
   }
 }

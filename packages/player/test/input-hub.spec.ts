@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { AirInputProcessor, JUDGE_TIMING_PRESETS } from '@muniplay/core';
+import { AirInputProcessor, JUDGE_TIMING_PRESETS, JudgeGrade, SimulationEngine, parseC2s } from '@muniplay/core';
 import { describe, expect, it, vi } from 'vitest';
 import {
   BrokenithmWebSocketAdapter,
@@ -120,7 +120,7 @@ describe('CanvasPointerAdapter', () => {
     adapter.attach();
 
     // Pointer down at lane 2 (x = 25), y = 85
-    canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 7, clientX: 25, clientY: 85 }));
+    canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 7, clientX: 25, clientY: 85, pointerType: 'mouse' }));
     expect(hub.getLanesMask()).toBe(1 << 2);
 
     // Fast swipe across lanes 2 -> 8 in one coalesced move while dragging upward (y = 85 -> 55)
@@ -129,6 +129,7 @@ describe('CanvasPointerAdapter', () => {
     canvas.dispatchEvent(
       makePointerEvent('pointermove', {
         pointerId: 7,
+        pointerType: 'mouse',
         clientX: 85,
         clientY: 55,
         coalesced: [c1, c2],
@@ -265,6 +266,25 @@ describe('KeyboardAdapter', () => {
     kb.dispose();
   });
 
+  it('separates live lights from future presses and releases across a reset', () => {
+    const hub = new InputHub({ perfTimeToFrame: (ts) => ts });
+    const points = [{ id: 1, lane: 0.5, pressed: true }];
+    hub.setSlotState('p', 1, 4, undefined, 2, points);
+    expect(hub.drainEvents(1)).toHaveLength(0);
+    expect(hub.sampleCurrentState(1).touch.lanesMask).toBe(0);
+    expect(hub.getGroundMask()).toBe(1);
+    expect(hub.drainEvents(2)[0].touch.pressMask).toBe(1);
+    hub.clearSlot('p', 4);
+    expect(hub.drainEvents(3)).toHaveLength(0);
+    expect(hub.sampleCurrentState(3).touch.pointers).toEqual(points);
+    expect(hub.sampleCurrentState(3).air.irMask).toBe(4);
+    expect(hub.getGroundMask()).toBe(0);
+    hub.releaseAll();
+    hub.setSlotState('p', 2, 8, undefined, 8);
+    expect(hub.sampleCurrentState(7).air.irMask).toBe(0);
+    expect(hub.sampleCurrentState(7).touch.lanesMask).toBe(0);
+  });
+
   it('preserves future queued events in InputHub and merges airMask with bitwise OR', () => {
     let curFrame = 10.0;
     const hub = new InputHub({ perfTimeToFrame: (ts) => ts });
@@ -283,6 +303,8 @@ describe('KeyboardAdapter', () => {
     // sampleCurrentState must NOT wipe future events or double-fire pressMask
     const steady = hub.sampleCurrentState(curFrame);
     expect(steady.touch.pressMask).toBe(0);
+    expect(steady.touch.lanesMask).toBe(1);
+    expect(steady.air.irMask).toBe(0b001000);
     expect(hub.getQueuedEventCount()).toBe(1);
 
     // Next frame drains the future event cleanly
@@ -435,4 +457,72 @@ describe('Hardware Controller Protocol Parsers', () => {
     expect(oframes[0].airMask).toBe(0b010101);
     expect(oframes[0].groundMask).toBe(1 << 7);
   });
+});
+
+describe('AIR input through the timestamped player path', () => {
+  it.each(['keyboard', 'deck', 'canvas', 'controller'])('raises, sustains and accents with %s', source => {
+    const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t4\nAHD\t1\t0\t4\t4\tTAP\t192\tDEF');
+    const sim = new SimulationEngine(chart, { mode: 'play' });
+    let frame = 100;
+    const hub = new InputHub({ perfTimeToFrame: () => frame });
+    const pad = document.createElement('div');
+    pad.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 120 }) as DOMRect;
+    const adapter = source === 'keyboard' ? new KeyboardAdapter(hub, { target: pad })
+      : source === 'deck' ? new VirtualTouchDeckAdapter(pad, hub, { airElement: pad })
+      : source === 'canvas' ? new CanvasPointerAdapter(pad, hub, {
+          unprojectPointer: () => ({ rawLane: 4, lane: 4, row: 1, airZone: 6 }),
+        }) : null;
+    adapter?.attach();
+    const grades: Array<[string, number]> = [];
+    const sample = (input: ReturnType<InputHub['sampleCurrentState']>) => {
+      for (const e of sim.step(frame, input).judgeEvents) {
+        if (e.category !== 'TAP') grades.push([e.category, e.grade]);
+      }
+    };
+    for (; frame <= 205; frame++) {
+      if (frame === 120 || frame === 180) {
+        const up = frame === 120;
+        if (source === 'keyboard') {
+          pad.dispatchEvent(new KeyboardEvent('keydown', { code: up ? 'Space' : 'ShiftLeft' }));
+        } else if (source === 'controller') {
+          const raw = new Uint8Array(36);
+          raw[3] = up ? 2 : 8;
+          const report = parseTasollerUsbPacket(new DataView(raw.buffer));
+          hub.setSlotState('usb', report.groundMask, report.airMask, report.pressure);
+        } else {
+          pad.dispatchEvent(makePointerEvent(up ? 'pointerdown' : 'pointerup', { clientY: 5 }));
+        }
+      }
+      for (const input of hub.drainEvents(frame)) sample(input);
+      sample(hub.sampleCurrentState(frame));
+    }
+    adapter?.dispose();
+    expect(grades).toEqual(['AIR', 'AIR_HOLD_TICK', 'AIR_HOLD_TICK', 'AIR_ACTION']
+      .map(kind => [kind, JudgeGrade.JUSTICE_HEAVEN]));
+  });
+});
+
+it('reports a fractional-frame press only once and never early', () => {
+  const hub = new InputHub({ perfTimeToFrame: t => t });
+  hub.setSlotState('keys', 1, 3, undefined, 10.25);
+  expect([10, 10.5, 11].map(frame => {
+    const { touch, air } = hub.sampleFrameInput(frame);
+    return [touch.pressMask, air.irMask];
+  })).toEqual([[0, 0], [1, 3], [0, 3]]);
+});
+
+it('detects presses per sensor before folding rows, including lane 15', () => {
+  const h = new InputHub({ perfTimeToFrame: x => x });
+  h.setSlotState('a', 0x40000000, 0, undefined, 1);
+  h.setSlotState('b', 0x80000000, 0, undefined, 2);
+  h.setSlotState('b', 0x80000000, 0, undefined, 3);
+  expect(h.drainEvents(1)[0].touch.pressMask).toBe(0x8000);
+  expect(h.sampleCurrentState(1).touch.groundMask).toBe(0x40000000);
+  expect(h.sampleFrameInput(2).touch).toMatchObject({ groundMask: 0xc0000000, pressMask: 0x8000 });
+  expect(h.sampleFrameInput(3).touch.pressMask).toBe(0);
+  const e = new SimulationEngine(parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t15\t1'), { mode: 'play' });
+  e.step(100, h.sampleCurrentState(100));
+  h.setSlotState('b', 0, 0, undefined, 119);
+  h.setSlotState('b', 0x80000000, 0, undefined, 120);
+  expect(e.step(120, h.sampleFrameInput(120)).judgeEvents[0]?.grade).toBe(4);
 });

@@ -78,8 +78,10 @@ export class HudBitmapFont {
 
 export interface HudTextStyle {
   /** Point size of the bitmap font. */
-  size: 14 | 18 | 24 | 32;
+  size: 14 | 18 | 24 | 32 | 60;
   color: string;
+  /** Vertex colours of the text box, RGB in the order TL, BL, TR, BR. */
+  corners?: readonly number[];
   /** Draws a one-pixel black outline behind the text. */
   outline?: boolean;
   /** Extra pixels after each glyph. */
@@ -163,6 +165,11 @@ export class HudTextField {
     if (!mask || !maskCtx) return null;
     const image = maskCtx.createImageData(w, h);
     font.rasterize(text, this.spacing, w, h, image.data);
+    if (this.style.corners) {
+      shade(image.data, this.style.corners, w, h, this.style.size);
+      maskCtx.putImageData(image, 0, 0);
+      return mask;
+    }
     maskCtx.putImageData(image, 0, 0);
     if (!this.style.outline) {
       tint(maskCtx, this.style.color, w, h);
@@ -178,6 +185,17 @@ export class HudTextField {
     tint(maskCtx, this.style.color, w, h);
     outCtx.drawImage(mask, 0, 0);
     return out;
+  }
+}
+
+/** Bilinear vertex colours across the `size` x `size` cell. Alpha is kept. */
+export function shade(px: Uint8ClampedArray, c: readonly number[], w: number, h: number, size: number): void {
+  for (let i = 0; i < w * h; i++) {
+    const u = Math.max(0, Math.min(1, ((i % w) + 0.5 - PAD) / size));
+    const v = Math.max(0, Math.min(1, (((i / w) | 0) + 0.5 - PAD) / size));
+    for (let k = 0; k < 3; k++) {
+      px[i * 4 + k] = (c[k] * (1 - v) + c[k + 3] * v) * (1 - u) + (c[k + 6] * (1 - v) + c[k + 9] * v) * u;
+    }
   }
 }
 

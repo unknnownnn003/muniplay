@@ -129,6 +129,10 @@ export interface SkillSubstanceData {
 export interface SkillDefinition {
   readonly id: string;
   readonly dataName?: string;
+  readonly description?: string;
+  readonly descriptions?: readonly string[];
+  readonly categoryId?: number;
+  readonly skillVersion?: number;
   readonly name: string;
   readonly category: string;
   readonly maxLv: number;
@@ -176,6 +180,8 @@ export interface SkillGaugeRule {
   readonly useNumChgValue: number;
   /** `timing.scene` (`0` per judgement, `3` end of song). */
   readonly scene: number;
+  /** Optional scene 2 award. Older replays omit this field. */
+  readonly award?: number;
   readonly endOfSong: boolean;
   /** Legacy aliases kept for callers written against the earlier runtime shape. */
   readonly threshold: SkillJudgementThreshold;
@@ -225,6 +231,9 @@ export interface SkillRuntime {
   readonly name: string;
   readonly category: string;
   readonly grade: number;
+  readonly description?: string;
+  readonly categoryId?: number;
+  readonly skillVersion?: number;
   readonly rules: readonly SkillGaugeRule[];
   readonly guards: readonly SkillDamageGuardRule[];
   readonly keeps: readonly SkillGaugeKeepRule[];
@@ -465,6 +474,7 @@ export function buildSkillRuntime(
         useNumNoAccess: Boolean(ga.useNumNoAccess),
         useNumChgValue: ga.useNumChgValue ?? 1,
         scene,
+        award: timing.award ?? 0,
         endOfSong: isEnd,
         threshold:
           hasRate || isEnd
@@ -542,6 +552,9 @@ export function buildSkillRuntime(
     name: def.name,
     category: def.category,
     grade: safeGrade,
+    description: def.descriptions?.[safeGrade - 1] ?? (safeGrade === 1 ? def.description : undefined),
+    categoryId: def.categoryId,
+    skillVersion: def.skillVersion,
     rules,
     guards,
     keeps,
@@ -555,6 +568,13 @@ export function buildSkillRuntime(
   };
 }
 
+// A000/skill/skill*/Skill.xml, category/id
+const BUILTIN_CATEGORIES: Record<string, number> = {
+  '000000': 0, '100010': 11, '100011': 12, '100012': 13, '100013': 14,
+  '104000': 3, '104001': 4, '104002': 6, '104003': 6, '104004': 6,
+  '104005': 16, '104006': 9, '104007': 10,
+};
+
 function skill(
   id: string,
   name: string,
@@ -563,7 +583,12 @@ function skill(
   growthExLv: readonly number[],
   maxLv = 500,
 ): SkillDefinition {
-  return { id, dataName: `skill${id}`, name, category, maxLv, growthExLv, substances };
+  // All built-in countdown skills use counterType=2 and useNum=countNum in Skill.xml.
+  const limit = substances.find(sub => sub.type === 3)?.deathPenalty?.countNum ?? 0;
+  const categoryId = BUILTIN_CATEGORIES[id];
+  return { id, dataName: `skill${id}`, name, category, categoryId, maxLv, growthExLv, substances,
+    skillVersion: id.startsWith('104') ? 5 : 0,
+    useLimit: limit > 0, counterType: limit ? 2 : 0, useNum: limit };
 }
 
 /**
@@ -849,12 +874,7 @@ export function resolveSkillDefinition(
 
 /** Gauge ticks whose note type weighs 50 when distributing the recovery pool (Hold / Slide). */
 export function isHalfGaugeWeightCategory(category: JudgeTickCategory): boolean {
-  return (
-    category === 'HOLD_HEAD' ||
-    category === 'HOLD_TICK' ||
-    category === 'SLIDE_HEAD' ||
-    category === 'SLIDE_TICK'
-  );
+  return category === 'HOLD_TICK' || category === 'SLIDE_TICK';
 }
 
 export type { JudgeTickCategory };

@@ -177,6 +177,37 @@ describe('ribbon-geometry: Z-clipping, reverse-scroll winding flip, SLC/NCL, tap
     expect(batcher.vertices[9]).toBe(RIBBON_FLAG.SLIDE_NO_GUIDE);
   });
 
+  it('splits the Slide segment being played at the judge line by time, even while scrolling is stopped', () => {
+    // 120 BPM: one bar is 2000 ms; scrolling stops for the second half of the bar.
+    const chart = parseC2s(
+      ['BPM\t0\t0\t120', 'SFL\t0\t192\t96\t0.0', 'SLD\t0\t0\t0\t4\t384\t8\t4\tSLD', 'HLD\t0\t0\t0\t4\t384'].join('\n'),
+    );
+    const slide = chart.notes.find((n) => n.slideNodes)!;
+    const hold = chart.notes.find((n) => n.noteType === 1)!;
+    const batcher = new RibbonBatcher(64);
+    const vAt = (vertex: number): number => batcher.vertices[vertex * RIBBON_VERTEX_FLOATS + 4];
+    const zAt = (vertex: number): number => batcher.vertices[vertex * RIBBON_VERTEX_FLOATS + 2];
+
+    for (const ms of [1100, 1300]) {
+      batcher.reset();
+      batcher.emitGroundSlide(chart, slide, ms * 0.06, ms, 1.5, true, true, true, 0);
+      expect(batcher.quadCount).toBe(1);
+      expect(zAt(0)).toBeCloseTo(SPACE.Z_JUDGE, 4);
+      expect(vAt(0)).toBeCloseTo(ms / 2000, 4);
+
+      batcher.reset();
+      batcher.emitGroundSlide(chart, slide, ms * 0.06, ms, 1.5, true, true, false, 0);
+      const last = batcher.quadCount - 1;
+      expect(zAt(last * 4)).toBeCloseTo(SPACE.Z_JUDGE, 4);
+      expect(vAt(last * 4)).toBeCloseTo(ms / 2000, 4);
+
+      batcher.reset();
+      batcher.emitGroundHold(chart, hold, ms * 0.06, ms, 1.5, true, true, true, 0);
+      expect(zAt(0)).toBeCloseTo(SPACE.Z_JUDGE, 4);
+      expect(vAt(0)).toBeCloseTo(1 - ms / 2000, 4);
+    }
+  });
+
   it('verifies Air height taper, Layer 28 drop-shadows, and Air-Crush NON rail suppression', () => {
     expect(calcAirHeightTaper(-5)).toBe(0.75);
     expect(calcAirHeightTaper(0)).toBe(0.75);

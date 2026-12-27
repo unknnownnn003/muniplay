@@ -1,115 +1,158 @@
-import type { JudgeTimingPreset } from '../constants.js';
+import type { JudgeTimingPreset, TapJudgeWindow } from '../constants.js';
 import type { JudgeTick } from '../types.js';
-import { getExpandedFlickBounds, selectTapWindow } from './judge.js';
+import { selectTapWindow } from './judge.js';
 
-/**
- * Per-lane FIFO + `CUT` / `MINIMALIZE` / `FIX` overlap lockout arbiter.
- * Zero heap allocations in the hot path!
- */
-export class LaneArbiter {
-  /** Last frame on which each lane (0..15) resolved a ground tap hit (for FIX lockout). */
-  private readonly lastHitFrame = new Float64Array(16);
-  /** Last target note frame resolved on each lane (0..15). */
-  private readonly lastHitTargetFrame = new Float64Array(16);
-
-  constructor() {
-    this.reset();
+function headWindow(t: JudgeTick, difficulty: number, preset: JudgeTimingPreset): TapJudgeWindow | null {
+  switch (t.category) {
+    case 'FLICK': return preset.FLICK.TAP;
+    case 'TAP':
+    case 'EXTAP':
+    case 'HOLD_HEAD':
+    case 'SLIDE_HEAD': return selectTapWindow(preset, difficulty, t.isEx);
+    default: return null;
   }
+}
+
+/** Static per-lane cuts, followed by a fresh priority pass before each update. */
+export class LaneArbiter {
+  private ticks?: readonly JudgeTick[];
+  private difficulty = -1;
+  private preset?: JudgeTimingPreset;
+  private offset = 0;
+  private fast = new Float32Array(0);
+  private late = new Float32Array(0);
+  private frames = new Float32Array(0);
+  private readonly earliest = new Int32Array(16);
 
   reset(): void {
-    this.lastHitFrame.fill(-1e9);
-    this.lastHitTargetFrame.fill(-1e9);
+    this.earliest.fill(-1);
   }
 
-  recordHit(lane: number, width: number, judgeFrame: number, targetFrame: number): void {
-    const lo = Math.max(0, Math.floor(lane));
-    const hi = Math.min(15, Math.ceil(lane + width) - 1);
-    for (let l = lo; l <= hi; l++) {
-      this.lastHitFrame[l] = judgeFrame;
-      this.lastHitTargetFrame[l] = targetFrame;
+  /** @deprecated A hit has no effect on the precomputed cuts. */
+  recordHit(_lane: number, _width: number, _judgeFrame: number, _targetFrame: number): void {}
+
+  configure(ticks: readonly JudgeTick[], difficulty: number, preset: JudgeTimingPreset, offset = 0): void {
+    if (ticks === this.ticks && difficulty === this.difficulty && preset === this.preset && offset === this.offset) return;
+    this.ticks = ticks;
+    this.difficulty = difficulty;
+    this.preset = preset;
+    this.offset = offset;
+    const fast = this.fast = new Float32Array(16 * ticks.length);
+    const late = this.late = new Float32Array(16 * ticks.length);
+    const frames = this.frames = Float32Array.from(ticks, t => Math.fround(t.msec) * Math.fround(0.06));
+    let maxFast = 0;
+    for (let i = 0; i < ticks.length; i++) {
+      const w = headWindow(ticks[i], difficulty, preset);
+      if (!w) continue;
+      fast.fill(w.FAST_MIS, i * 16, i * 16 + 16);
+      late.fill(w.LATE_MIS, i * 16, i * 16 + 16);
+      if (w.CUT) maxFast = Math.max(maxFast, -w.FAST_MIS);
     }
-  }
 
-  /**
-   * Selects the best ground tap-family candidate tick index for a rising-edge press on `pressLane`
-   * using strict per-lane FIFO ordering and `CUT` / `MINIMALIZE` / `FIX` lockout rules.
-   *
-   * Returns tick index in `ticks`, or `-1` if no candidate can be judged on this press.
-   */
-  pickCandidateForLane(
-    pressLane: number,
-    judgeFrame: number,
-    ticks: readonly JudgeTick[],
-    tickState: Uint8Array,
-    scanStart: number,
-    scanEnd: number,
-    difficulty: number,
-    preset: JudgeTimingPreset,
-  ): number {
-    let bestIdx = -1;
-    let bestTargetFrame = Infinity;
-
-    for (let i = scanStart; i < scanEnd; i++) {
-      if (tickState[i] !== 0) continue; // already judged or locked
-
+    // 11f0f40..11f0fa3 uses target separation even when the first head was hit early.
+    for (let i = 0; i < ticks.length; i++) {
+      const a = ticks[i];
+      const aw = headWindow(a, difficulty, preset);
+      if (!aw?.CUT) continue;
+      for (let k = i + 1; k < ticks.length; k++) {
+        const gap = Math.fround(frames[k] - frames[i]);
+        if (gap >= aw.LATE_MIS + maxFast) break;
+        const b = ticks[k];
+        if (a.resTick === b.resTick) continue;
+        const bw = headWindow(b, difficulty, preset);
+        if (!bw?.CUT || gap >= aw.LATE_MIS - bw.FAST_MIS) continue;
+        const hi = Math.min(16, a.lane + a.width, b.lane + b.width);
+        for (let l = Math.max(0, a.lane, b.lane); l < hi; l++) {
+          const left = i * 16 + l;
+          const right = k * 16 + l;
+          late[left] = Math.min(late[left], Math.max(aw.LATE_FIX, gap * 0.5));
+          fast[right] = Math.max(fast[right], Math.min(bw.FAST_FIX, -gap * 0.5));
+        }
+      }
+    }
+    for (let i = 0; i < ticks.length; i++) {
       const t = ticks[i];
-      const cat = t.category;
-      if (
-        cat !== 'TAP' &&
-        cat !== 'EXTAP' &&
-        cat !== 'HOLD_HEAD' &&
-        cat !== 'SLIDE_HEAD' &&
-        cat !== 'FLICK'
-      ) {
-        continue;
+      if (!headWindow(t, difficulty, preset)?.MINIMALIZE) continue;
+      const lo = i * 16 + Math.max(0, t.lane);
+      const hi = i * 16 + Math.min(16, t.lane + t.width);
+      let f = -Infinity;
+      let h = Infinity;
+      for (let j = lo; j < hi; j++) {
+        f = Math.max(f, fast[j]);
+        h = Math.min(h, late[j]);
       }
-
-      // Check lane overlap (Flick uses expanded flick width!)
-      let left = t.lane;
-      let right = t.lane + t.width;
-      if (cat === 'FLICK') {
-        const fb = getExpandedFlickBounds(preset, t.lane, t.width);
-        left = fb.left;
-        right = fb.right;
-      }
-      if (pressLane + 1 <= left || pressLane >= right) continue;
-
-      const win =
-        cat === 'FLICK'
-          ? preset.FLICK.TAP
-          : selectTapWindow(preset, difficulty, t.isEx);
-      const delta = judgeFrame - t.frame;
-
-      // Must be within overall judge window
-      if (delta < win.FAST_MIS || delta > win.LATE_MIS) continue;
-
-      // CUT / MINIMALIZE / FIX overlap lockout against a recently judged earlier note on same lane
-      const prevTarget = this.lastHitTargetFrame[pressLane];
-      const prevHit = this.lastHitFrame[pressLane];
-      if (prevTarget > -1e8 && t.frame > prevTarget) {
-        // If CUT === 1: cannot trigger fast outer window before previous note's FIX window cleared
-        if (win.CUT === 1 && delta < win.FAST_FIX) {
-          const sincePrevHit = judgeFrame - prevHit;
-          if (sincePrevHit < Math.abs(win.FAST_FIX)) {
-            continue;
-          }
-        }
-        // If MINIMALIZE === 1: suppress early-miss/attack mash right after a preceding hit
-        if (win.MINIMALIZE === 1 && delta < win.FAST_JUS) {
-          const noteGap = t.frame - prevTarget;
-          if (noteGap <= Math.abs(win.FAST_MIS) && judgeFrame - prevHit < win.LATE_FIX) {
-            continue;
-          }
-        }
-      }
-
-      // Strict per-lane FIFO: earliest unjudged note always wins!
-      if (t.frame < bestTargetFrame) {
-        bestTargetFrame = t.frame;
-        bestIdx = i;
+      if (lo < hi) {
+        fast.fill(f, lo, hi);
+        late.fill(h, lo, hi);
       }
     }
+    for (let j = 0; j < fast.length; j++) {
+      fast[j] += offset;
+      late[j] += offset;
+    }
+  }
 
-    return bestIdx;
+  // b44510..b44564 freezes priorities across all rising edges in one sample.
+  prepare(playFrame: number, state: Uint8Array, start: number, end: number): void {
+    this.reset();
+    const ticks = this.ticks!;
+    for (let i = start; i < end; i++) {
+      if (state[i] !== 0) continue;
+      const t = ticks[i];
+      if (!headWindow(t, this.difficulty, this.preset!)) continue;
+      const d = Math.fround(playFrame - this.frames[i]);
+      const rank = Math.trunc(this.frames[i]);
+      if (rank < 0) continue;
+      for (let l = Math.max(0, t.lane); l < Math.min(16, t.lane + t.width); l++) {
+        const j = i * 16 + l;
+        if (d >= this.fast[j] && d < this.late[j] && (this.earliest[l] < 0 || rank < this.earliest[l])) {
+          this.earliest[l] = rank;
+        }
+      }
+    }
+  }
+
+  accepts(i: number, mask: number, delta: number): boolean {
+    const t = this.ticks![i];
+    for (let l = Math.max(0, t.lane); l < Math.min(16, t.lane + t.width); l++) {
+      const j = i * 16 + l;
+      if ((mask & (1 << l)) && delta >= this.fast[j] && delta < this.late[j] &&
+          (t.category === 'FLICK' || (this.earliest[l] >= 0 && this.earliest[l] === Math.trunc(this.frames[i])))) return true;
+    }
+    return false;
+  }
+
+  // c3c2a0: after CUT, a side with coincident Justice and Critical
+  // bounds gets the Critical bound for Heaven too. MINIMALIZE gives
+  // all lanes of an ordinary ground head the same pair of bounds.
+  promotesCritical(i: number, win: TapJudgeWindow, fast: boolean): boolean {
+    if (!win.MINIMALIZE) return false;
+    const j = i * 16 + Math.max(0, this.ticks![i].lane);
+    const critical = Math.fround(this.offset + (fast ? win.FAST_JCR : win.LATE_JCR));
+    const justice = Math.fround(this.offset + (fast ? win.FAST_JUS : win.LATE_JUS));
+    const gap = fast
+      ? Math.max(critical, this.fast[j]) - Math.max(justice, this.fast[j])
+      : Math.min(justice, this.late[j]) - Math.min(critical, this.late[j]);
+    return Math.fround(gap) < Math.fround(1e-5);
+  }
+
+  expired(i: number, delta: number): boolean {
+    const t = this.ticks![i];
+    for (let l = Math.max(0, t.lane); l < Math.min(16, t.lane + t.width); l++) {
+      if (delta < this.late[i * 16 + l]) return false;
+    }
+    return true;
+  }
+
+  pickCandidateForLane(
+    pressLane: number, judgeFrame: number, ticks: readonly JudgeTick[], tickState: Uint8Array,
+    scanStart: number, scanEnd: number, difficulty: number, preset: JudgeTimingPreset, offset = 0,
+  ): number {
+    this.configure(ticks, difficulty, preset, offset);
+    this.prepare(judgeFrame, tickState, scanStart, scanEnd);
+    for (let i = scanStart; i < scanEnd; i++) {
+      if (tickState[i] === 0 && this.accepts(i, 1 << pressLane, Math.fround(judgeFrame - this.frames[i]))) return i;
+    }
+    return -1;
   }
 }

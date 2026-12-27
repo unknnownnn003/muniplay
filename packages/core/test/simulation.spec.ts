@@ -21,6 +21,7 @@ function makeSimpleC2s(bodyLines: string[], difficulty = 3, bpm = 120): string {
     `DIFFICULT\t0${difficulty}`,
     `BPM_DEF\t${bpm}\t${bpm}\t${bpm}\t${bpm}`,
     'MET_DEF\t4\t4',
+    'CLK_DEF\t384',
     'RESOLUTION\t384',
     'PROGJUDGE_BPM\t240.000',
     'PROGJUDGE_AER\t0.999',
@@ -72,13 +73,29 @@ describe('SimulationEngine: Autoplay, Scoring, Gauge, & SE Cues', () => {
     expect(seen.get('AIR_HOLD_IN')).toHaveLength(1);
     expect(seen.has('AIR')).toBe(false);
     expect(seen.get('AIR_ACTION')).toHaveLength(1);
-    // Hold and Slide that start together share one loop voice
-    expect(maxLoops).toBe(1);
+    // Independent action targets 47 and 48, even at equal timestamps.
+    expect(maxLoops).toBe(2);
 
     // Seeking past the count-in does not replay it
     engine.seek(at(2.5));
     const after = engine.step(at(2.5) + 0.5);
     expect(after.seEvents).toHaveLength(0);
+  });
+
+  it('queues answer tones for Air Ladder steps even without a successful hit', () => {
+    const chart = parseC2s(makeSimpleC2s(['ALD\t3\t0\t0\t4\t48\t5.0\t96\t4\t4\t5.0\tCYN']));
+    const ticks = chart.judgeTicks.filter(t => t.category === 'AIR_CRUSH_TICK');
+    expect(ticks).toHaveLength(3);
+    for (const mode of ['play', 'autoplay'] as const) {
+      const eng = new SimulationEngine(chart, { mode });
+      for (const t of ticks) {
+        const sounds = eng.step(t.frame - 0.9).seEvents;
+        expect(sounds.filter(e => e.kind === 'GUIDE')).toHaveLength(1);
+        expect(sounds.some(e => e.kind === 'AIR_CRUSH')).toBe(false);
+        const hit = eng.step(t.frame).seEvents;
+        expect(hit.some(e => e.kind === 'AIR_CRUSH')).toBe(mode === 'autoplay');
+      }
+    }
   });
 
   it('autoplays full chart to 1,010,000 AJC SSS+ with guide cues at -1.0 frame and active loop flags', () => {
@@ -152,7 +169,7 @@ describe('SimulationEngine: Autoplay, Scoring, Gauge, & SE Cues', () => {
     // (boxes 1..2 = 12,000 each, box 3 = 18,000 -> 30,000 is inside box 3's 24,000..42,000 range).
     const t1 = new ScoreTracker(100, 10000);
     for (let i = 0; i < 50; i++) t1.record(JudgeGrade.JUSTICE_HEAVEN, 'NONE', 'TAP', 100);
-    expect(t1.getGaugePoints()).toBeCloseTo(30_000, 6);
+    expect(t1.getGaugePoints()).toBeCloseTo(30_000.0001, 6);
     const before = t1.getGaugePoints();
     t1.record(JudgeGrade.GUILTY, 'LATE', 'HOLD_TICK', 50);
     // 1.5% of the 18,000-point active box = 270 points.
@@ -204,16 +221,38 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     // Offset B shifts judge timing without changing chart ticks
     const offBEng = new SimulationEngine(hardChart, {
       mode: 'play',
-      playOptions: { offsetB: 1.5, offsetA: -2.0 },
+      playOptions: { offsetB: 1.5, offsetA: 0 },
     });
-    // Pressing at targetFrame - 1.5 with offsetB = +1.5 -> judgeFrame == targetFrame -> JHV!
-    const rOffB = offBEng.step(targetFrame - 1.5, {
-      frame: targetFrame - 1.5,
+    // Positive B delays the centre of the hit window.
+    const rOffB = offBEng.step(targetFrame + 1.5, {
+      frame: targetFrame + 1.5,
       touch: { lanesMask: 0b0001, pressMask: 0b0001 },
       air: {},
     });
     expect(rOffB.judgeEvents[0].grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
     expect(rOffB.judgeEvents[0].timingSide).toBe('NONE');
+  });
+
+  it('shifts guide with A and hit windows with A+B, preserving media timestamps on replay', () => {
+    const chart = parseC2s(makeSimpleC2s(['TAP\t1\t0\t0\t4']));
+    const target = chart.judgeTicks[0].frame;
+    for (const b of [-1.5, 1.5]) {
+      const playOptions = { offsetA: 1, offsetB: b };
+      const play = new SimulationEngine(chart, { mode: 'play', playOptions });
+      const frame = target + 1 + b;
+      const hit = play.step(frame, { frame, touch: { lanesMask: 1, pressMask: 1 }, air: {} });
+      expect(hit.judgeEvents[0].deltaFrame).toBeCloseTo(0);
+      expect(hit.judgeEvents[0].frame).toBe(frame);
+      const replay = new SimulationEngine(chart, { mode: 'replay', replay: play.exportReplay() });
+      expect(replay.step(frame).judgeEvents[0].deltaFrame).toBeCloseTo(0);
+      const auto = new SimulationEngine(chart, { mode: 'autoplay', playOptions });
+      auto.seek(frame - 0.75);
+      expect(auto.step(frame - 0.6).judgeEvents).toHaveLength(0);
+      expect(auto.step(frame - 0.5).judgeEvents).toHaveLength(1);
+      auto.seek(target - 2);
+      expect(auto.step(target - 0.1).seEvents.some(e => e.kind === 'GUIDE')).toBe(false);
+      expect(auto.step(target + 0.1).seEvents.some(e => e.kind === 'GUIDE')).toBe(true);
+    }
   });
 
   it('resolves Flick 2-stage tap+slash with outer-edge snap and unslashed Attack fallback', () => {
@@ -227,12 +266,16 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     const f2 = chart.judgeTicks[1].frame;
 
     const eng = new SimulationEngine(chart, { mode: 'play' });
+    const hitCues = (r: { seEvents: readonly { kind: string }[] }) =>
+      r.seEvents.map((s) => s.kind).filter((k) => k !== 'GUIDE' && k !== 'COUNT_IN');
 
     // Flick 1: tap lane 0 at f1, then release off left edge at f1+1 -> snaps centroid to -0.5!
-    eng.step(f1, { frame: f1, touch: { lanesMask: 1 << 0, pressMask: 1 << 0 }, air: {} });
+    const tapRes = eng.step(f1, { frame: f1, touch: { lanesMask: 1 << 0, pressMask: 1 << 0 }, air: {} });
+    expect(hitCues(tapRes)).toEqual(['TAP']);
     const slashRes = eng.step(f1 + 1, { frame: f1 + 1, touch: { lanesMask: 0, pressMask: 0 }, air: {} });
     expect(slashRes.judgeEvents).toHaveLength(1);
     expect(slashRes.judgeEvents[0].grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(hitCues(slashRes)).toEqual(['FLICK']);
 
     // Flick 2: tap lane 6 at f2 and hold still without moving until after SLASH LATE_MIS (+10)
     eng.step(f2, { frame: f2, touch: { lanesMask: 1 << 6, pressMask: 1 << 6 }, air: {} });
@@ -240,11 +283,78 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     for (let f = f2 + 1; f <= f2 + 12; f++) {
       const r = eng.step(f, { frame: f, touch: { lanesMask: 1 << 6, pressMask: 0 }, air: {} });
       if (r.judgeEvents.length > 0) flick2Grade = r.judgeEvents[0].grade;
+      expect(hitCues(r)).toEqual([]); // no slash, no flick cue
     }
     expect(flick2Grade).toBe(JudgeGrade.ATTACK);
   });
 
-  it('resolves Mines early as JHV at OUT (+1.0) when untouched and GUILTY when touched', () => {
+  it('grades the Hold end cue by how long the lane has been released', () => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t4\t4\t384']));
+    const start = chart.notes[0].msec / MS_PER_FRAME;
+    const end = chart.notes[0].endMsec / MS_PER_FRAME;
+    const endCue = (releasedFrames: number) => {
+      const eng = new SimulationEngine(chart, { mode: 'play' });
+      const cues: Array<JudgeGrade | undefined> = [];
+      for (let f = start; f <= end + 4; f += 0.5) {
+        const lanesMask = f < end - 2 - releasedFrames ? 1 << 4 : 0;
+        const pressMask = f === start ? 1 << 4 : 0;
+        const r = eng.step(f, { frame: f, touch: { lanesMask, pressMask }, air: {} });
+        for (const s of r.seEvents) if (s.kind === 'HOLD_END') cues.push(s.grade);
+      }
+      return cues;
+    };
+    expect(endCue(0)).toEqual([JudgeGrade.JUSTICE_HEAVEN]);
+    expect(endCue(7.5)).toEqual([JudgeGrade.ATTACK]);
+    expect(endCue(30)).toEqual([]);
+  });
+
+  it('misses every tick of a Hold that was never held, however short it is', () => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t4\t4\t24']));
+    const eng = new SimulationEngine(chart, { mode: 'play' });
+    const grades: JudgeGrade[] = [];
+    for (let f = 0; f < chart.notes[0].endMsec / MS_PER_FRAME + 20; f++) {
+      for (const e of eng.step(f).judgeEvents) grades.push(e.grade);
+    }
+    expect(grades.length).toBeGreaterThan(1);
+    expect(new Set(grades)).toEqual(new Set([JudgeGrade.GUILTY]));
+  });
+
+  it('awards nothing without input after seeking into a running Hold', () => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t4\t4\t768']));
+    const ticks = chart.judgeTicks.filter((t) => t.category === 'HOLD_TICK');
+    const middle = ticks[Math.floor(ticks.length / 2)].frame - 2;
+    const eng = new SimulationEngine(chart, { mode: 'play' });
+    const run = (lanesMask: number) => {
+      eng.seek(middle);
+      const grades = new Set<JudgeGrade>();
+      for (let f = middle; f < middle + 40; f++) {
+        const res = eng.step(f, { frame: f, touch: { lanesMask, pressMask: 0 }, air: {} });
+        for (const e of res.judgeEvents) if (e.category === 'HOLD_TICK') grades.add(e.grade);
+      }
+      return [...grades];
+    };
+    expect(run(0)).toEqual([JudgeGrade.GUILTY]);
+    expect(run(0b1111 << 4)).toEqual([JudgeGrade.JUSTICE_HEAVEN]);
+  });
+
+  it('plays one miss per ground head and none for an untouched Flick or body tick', () => {
+    for (const [line, expected] of [
+      ['TAP\t1\t0\t0\t4', 1],
+      ['CHR\t1\t0\t0\t4\tUP', 1],
+      ['HLD\t1\t0\t0\t4\t192', 1],
+      ['SLD\t1\t0\t0\t4\t192\t4\t4\tSLD', 1],
+      ['FLK\t1\t0\t0\t4', 0],
+    ] as const) {
+      const chart = parseC2s(makeSimpleC2s([line]));
+      expect(chart.judgeTicks.length).toBeGreaterThan(0);
+      const eng = new SimulationEngine(chart, { mode: 'play' });
+      const events = eng.step(chart.finalMsec / MS_PER_FRAME + 30).seEvents;
+      expect(events.filter((e) => e.kind === 'TAP_MISS')).toHaveLength(expected);
+      expect(events.some((e) => e.kind === 'EXTAP')).toBe(false);
+    }
+  });
+
+  it('resolves safe Mines after centre and plays MINE_HIT at the contact limit', () => {
     const chart = parseC2s(makeSimpleC2s(['MNE\t1\t0\t0\t4', 'MNE\t2\t0\t8\t4']));
     const f1 = chart.judgeTicks[0].frame;
     const f2 = chart.judgeTicks[1].frame;
@@ -254,26 +364,22 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     const r1 = eng.step(f1 + 1.05, emptyInput(f1 + 1.05));
     expect(r1.judgeEvents).toHaveLength(1);
     expect(r1.judgeEvents[0].grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(r1.seEvents.filter((e) => e.kind === 'TAP').map((e) => e.grade)).toEqual([4]);
 
-    // Mine 2: touched at f2 -> immediate GUILTY + MINE_HIT SE!
-    const r2 = eng.step(f2, { frame: f2, touch: { lanesMask: 1 << 8, pressMask: 0 }, air: {} });
+    // Mine 2: cover the full interval through the centre (including the INI bias).
+    const r2 = eng.step(f2 + 0.5, { frame: f2 + 0.5, touch: { lanesMask: 1 << 8, pressMask: 0 }, air: {} });
     expect(r2.judgeEvents).toHaveLength(1);
     expect(r2.judgeEvents[0].grade).toBe(JudgeGrade.GUILTY);
     expect(r2.seEvents.some((e) => e.kind === 'MINE_HIT')).toBe(true);
   });
 
-  it('enforces 6-IR AirInput glitch clamping, 120Hz substep scaling, and anti-camping AirHold latch', () => {
-    // AirInputProcessor glitch clamp |dh| > 50
-    const air60 = new AirInputProcessor(60);
-    air60.push(0b000001); // 65
-    air60.push(0b100000); // 215 (raw dh = +150, clamped to +50!)
-    const m60 = air60.queryMotion(6);
-    expect(m60.absSum).toBe(50);
-
-    const air120 = new AirInputProcessor(120);
-    air120.push(0b000001); // 65
-    air120.push(0b100000); // 215 (clamped to +25 per 120Hz substep)
-    expect(air120.queryMotion(6).absSum).toBe(25);
+  it('rejects oversized Air deltas at both polling rates and gates AirHold', () => {
+    for (const rate of [60, 120] as const) {
+      const sensor = new AirInputProcessor(rate);
+      sensor.push(1); // 65 -> 75
+      sensor.push(32); // 75 -> 205, ignored
+      expect(sensor.queryMotion(6).absSum).toBe(10);
+    }
 
     // Anti-camping AirHold latch test: holding statically at height 155 without lifting -> GUILTY!
     const chart = parseC2s(
@@ -299,9 +405,9 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     const lifter = new SimulationEngine(chart, { mode: 'play' });
     for (let f = tapFrame - 10; f <= endFrame; f++) {
       const press = f === tapFrame ? 1 << 4 : 0;
-      let height = 0;
+      let height = 65;
       if (f >= tapFrame && f < tapFrame + 2) height = 95;
-      else if (f >= tapFrame + 2) height = 155;
+      else if (f >= tapFrame + 2) height = 135;
       lifter.step(f, {
         frame: f,
         touch: { lanesMask: press, pressMask: press },
@@ -310,6 +416,25 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     }
     const lifterSnap = lifter.getSnapshot();
     expect(lifterSnap.counts.jhv).toBeGreaterThanOrEqual(4); // Tap + AIR + 2 AirHold keep ticks
+  });
+
+  it('emits the skill penalty once and suppresses further tap and append cues', () => {
+    const chart = parseC2s(makeSimpleC2s(
+      Array.from({ length: 12 }, (_, i) => 'TAP\t' + (i + 1) + '\t0\t0\t4'),
+    ));
+    const eng = new SimulationEngine(chart, {
+      mode: 'play', skill: '104003', playOptions: { judgeAppendSe: 'MISS' },
+    });
+    const heard: string[] = [];
+    for (const tick of chart.judgeTicks) {
+      for (const se of eng.step(tick.frame + 30).seEvents) {
+        if (se.kind !== 'GUIDE' && se.kind !== 'COUNT_IN') heard.push(se.kind);
+      }
+    }
+    expect(eng.getSnapshot().skillFailed).toBe(true);
+    expect(heard.filter(x => x === 'SKILL_PENALTY')).toHaveLength(1);
+    expect(heard.filter(x => x === 'ERROR_APPEND')).toHaveLength(9);
+    expect(heard[heard.length - 1]).toBe('SKILL_PENALTY');
   });
 
   it('enforces per-lane FIFO anti-mash, error append SE, seek, and deterministic Replay round-trip', () => {
@@ -458,8 +583,66 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
   });
 });
 
-describe('Shared hold loop voice', () => {
-  it('keeps its key when the first of two simultaneous holds ends', () => {
+describe('Long-note loop owners', () => {
+  it('starts at judgement, excludes short bodies and stops at the tail cue', () => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t0\t4\t384', 'HLD\t1\t0\t8\t4\t12']));
+    const eng = new SimulationEngine(chart, { mode: 'play' });
+    expect(eng.step(120).snapshot.holdLoopActive).toBe(false);
+    const down = { frame: 121, touch: { lanesMask: 257, pressMask: 257 }, air: {} };
+    const s = eng.step(121, down).snapshot;
+    expect(Array.from(s.holdLoopKeys!).filter(k => k >= 0)).toHaveLength(1);
+    expect(eng.step(126).snapshot.holdLoopLevels![0]).toBeCloseTo(0.1);
+    expect(eng.step(127, { ...down, frame: 127 }).snapshot.holdLoopLevels![0]).toBe(1);
+    expect(eng.step(238.1).snapshot.holdLoopActive).toBe(false);
+    const short = new SimulationEngine(parseC2s(makeSimpleC2s(['HLD\t1\t0\t8\t4\t12'])));
+    expect(short.step(120).snapshot.holdLoopActive).toBe(false);
+  });
+
+  it.each([true, false])('uses one clock for count, auto, tail and seek with applyOffsetA=%s', applyOffsetA => {
+    const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t0\t4\t384']));
+    const playOptions = { offsetA: 1, offsetB: 1.5, applyOffsetA };
+    const eng = new SimulationEngine(chart, { playOptions });
+    const a = applyOffsetA ? 1 : 0;
+    const head = 120 + a + 1.5 - 0.5;
+    const tail = 240 + a + 1.5 - 2;
+    const kinds = (f: number) => eng.step(f).seEvents.map(e => e.kind);
+    expect(kinds(a + 0.5)).toEqual([]);
+    expect(kinds(a + 1)).toEqual(['COUNT_IN']);
+    eng.seek(head - 0.25);
+    expect(kinds(head)).toEqual(['TAP']);
+    const held = eng.seek(tail - 0.25);
+    expect(held.holdLoopActive).toBe(true);
+    expect(kinds(tail)).toEqual(['HOLD_END']);
+    expect(eng.getSnapshot().holdLoopActive).toBe(false);
+    expect(held.holdLoopKeys![0]).toBe(0);
+    eng.seek(tail + 0.25);
+    expect(kinds(tail + 1)).toEqual([]);
+    eng.seek(0);
+    expect(eng.step(1).snapshot.holdLoopActive).toBe(false);
+    const play = new SimulationEngine(chart, { mode: 'play', playOptions });
+    // Missed and untouched: the voice goes on quietly, but nothing is held.
+    const missed = play.seek(180);
+    expect(missed.holdLoopKeys![0]).toBe(0);
+    expect(missed.holdLoopActive).toBe(false);
+    expect(play.step(181).snapshot.holdLoopLevels![0]).toBeCloseTo(0.1);
+  });
+
+  it('tracks staggered AirHold owners alongside ground voices', () => {
+    const chart = parseC2s(makeSimpleC2s([
+      'TAP\t1\t0\t0\t4', 'AHD\t1\t0\t0\t4\tTAP\t192\tDEF',
+      'TAP\t1\t48\t8\t4', 'AHD\t1\t48\t8\t4\tTAP\t384\tDEF',
+    ]));
+    const eng = new SimulationEngine(chart);
+    const keys = (f: number) => Array.from(eng.step(f).snapshot.airHoldLoopKeys!).filter(k => k >= 0);
+    // AIR is centre-gated, even when the attached Tap has already fired.
+    expect(keys(119.6)).toEqual([]);
+    expect(keys(120)).toEqual([0]);
+    expect(keys(130)).toEqual([0]);
+    expect(keys(150)).toEqual([0, 1]);
+    expect(keys(200)).toEqual([1]);
+  });
+
+  it('retires only the shorter simultaneous hold', () => {
     const chart = parseC2s(
       ['VERSION\t1.13.00\t1.13.00', 'BPM_DEF\t120.000\t120.000\t120.000\t120.000', 'RESOLUTION\t384',
         'PROGJUDGE_BPM\t240.000', 'PROGJUDGE_AER\t0.999', 'BPM\t0\t0\t120.000', 'MET\t0\t0\t4\t4',
@@ -470,10 +653,71 @@ describe('Shared hold loop voice', () => {
     let late = -1;
     for (let f = 0; f <= 320; f++) {
       const { snapshot } = engine.step(f);
-      if (f === 200) early = snapshot.holdLoopKeys[0];
-      if (f === 300) late = snapshot.holdLoopKeys[0];
+      if (f === 200) {
+        expect(snapshot.holdLoopKeys![0]).toBe(0);
+        early = snapshot.holdLoopKeys![1];
+      }
+      if (f === 300) late = snapshot.holdLoopKeys![0];
     }
     expect(early).toBeGreaterThanOrEqual(0);
     expect(late).toBe(early);
+  });
+
+  it('misses an AIR by the window of the note it is attached to', () => {
+    const missFrame = (parent: string, tag: string): number => {
+      const chart = parseC2s(['BPM\t0\t0\t120', parent, `${tag}\t1\t0\t0\t4\t${parent.slice(0, 3)}\tDEF`].join('\n'));
+      const engine = new SimulationEngine(chart, { mode: 'play' });
+      for (let frame = 110; frame < 170; frame++) {
+        for (const ev of engine.step(frame + 0.5).judgeEvents) if (ev.category === 'AIR') return frame - 120;
+      }
+      return -1;
+    };
+    expect(missFrame('TAP\t1\t0\t0\t4', 'AIR')).toBe(19);
+    expect(missFrame('TAP\t1\t0\t0\t4', 'ADL')).toBe(16);
+    expect(missFrame('FLK\t1\t0\t0\t4\tL', 'AIR')).toBe(22);
+    expect(missFrame('FLK\t1\t0\t0\t4\tL', 'ADL')).toBe(19);
+  });
+});
+
+describe('Ground keep state', () => {
+  const HOLD_WITH_AIR = (ticks: number) =>
+    `BPM\t0\t0\t120\nHLD\t1\t0\t4\t4\t${ticks}\nAIR\t1\t${ticks}\t4\t4\tHLD\tDEF`;
+  const play = (text: string, touched: (frame: number) => number) => {
+    const chart = parseC2s(text);
+    const engine = new SimulationEngine(chart, { mode: 'play' });
+    const cues: string[] = [];
+    const judged: { category: string; grade: number }[] = [];
+    for (let f = 0; f <= chart.finalMsec / MS_PER_FRAME + 30; f += 0.5) {
+      const mask = touched(f);
+      const res = engine.step(f, { frame: f, touch: { lanesMask: mask, pressMask: 0 }, air: {} });
+      for (const e of res.seEvents) cues.push(e.kind);
+      for (const e of res.judgeEvents) judged.push({ category: e.category, grade: e.grade });
+    }
+    return { cues, judged };
+  };
+
+  it('plays the end cue of a held body that carries an AIR, however short', () => {
+    expect(play(HOLD_WITH_AIR(24), (f) => f >= 118 ? 0xf0 : 0).cues).toContain('HOLD_END');
+    expect(play(HOLD_WITH_AIR(96), (f) => f >= 118 ? 0xf0 : 0).cues).toContain('HOLD_END');
+  });
+
+  it('does not play the end cue for a contact held continuously since song start', () => {
+    expect(play(HOLD_WITH_AIR(24), () => 0xf0).cues).not.toContain('HOLD_END');
+    expect(play(HOLD_WITH_AIR(96), () => 0xf0).cues).not.toContain('HOLD_END');
+  });
+
+  it('stays silent at the end when the body was let go before it', () => {
+    // 96 ticks at 120 BPM last 30 frames from frame 120 on.
+    expect(play(HOLD_WITH_AIR(96), (f) => (f >= 118 && f < 134 ? 0xf0 : 0)).cues).not.toContain('HOLD_END');
+  });
+
+  it('counts a touch on the tick span itself as holding', () => {
+    const { judged } = play(
+      'BPM\t0\t0\t120\nSLD\t1\t0\t0\t4\t4\t12\t4\tSLD\nSLD\t1\t4\t12\t4\t4\t12\t4\tSLD',
+      (f) => (f === 121 ? 0x8000 : 0),
+    );
+    const ticks = judged.filter((e) => e.category === 'SLIDE_TICK').map((e) => e.grade);
+    expect(ticks.length).toBeGreaterThan(1);
+    expect(ticks).not.toContain(JudgeGrade.GUILTY);
   });
 });
