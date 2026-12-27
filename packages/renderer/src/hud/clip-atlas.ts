@@ -1,0 +1,98 @@
+export interface HudClipAtlas {
+  readonly pages: readonly CanvasImageSource[];
+  readonly rects: ReadonlyArray<readonly number[]>;
+  readonly pageBySprite: Uint16Array;
+}
+
+const MAX_PAGE_SIDE = 1536;
+const GUTTER = 4;
+
+interface Region {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export function layoutHudAtlas(rects: ReadonlyArray<readonly number[]>, width: number, height: number) {
+  const pages: Region[] = [];
+  const pageBySprite = new Uint16Array(rects.length);
+  if (rects.length > 65535) return null;
+  for (const id of rects.keys()) {
+    const [x, y, w, h] = rects[id];
+    if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > width || y + h > height ||
+        w > MAX_PAGE_SIDE || h > MAX_PAGE_SIDE) return null;
+    const x0 = Math.max(0, x - GUTTER), y0 = Math.max(0, y - GUTTER);
+    const x1 = Math.min(width, x + w + GUTTER), y1 = Math.min(height, y + h + GUTTER);
+    let best = -1;
+    let growth = (x1 - x0) * (y1 - y0) * 1.5;
+    for (let p = 0; p < pages.length; p++) {
+      const page = pages[p];
+      const newW = Math.max(x1, page.right) - Math.min(x0, page.left);
+      const newH = Math.max(y1, page.bottom) - Math.min(y0, page.top);
+      if (newW > MAX_PAGE_SIDE || newH > MAX_PAGE_SIDE) continue;
+      const delta = newW * newH - (page.right - page.left) * (page.bottom - page.top);
+      if (delta <= growth) {
+        best = p;
+        growth = delta;
+      }
+    }
+    if (best < 0) {
+      best = pages.length;
+      pages.push({ left: x0, top: y0, right: x1, bottom: y1 });
+    } else {
+      const page = pages[best];
+      page.left = Math.min(page.left, x0);
+      page.top = Math.min(page.top, y0);
+      page.right = Math.max(page.right, x1);
+      page.bottom = Math.max(page.bottom, y1);
+    }
+    pageBySprite[id] = best;
+  }
+  const local = rects.map(([x, y, w, h], id) => {
+    const page = pages[pageBySprite[id]];
+    return [x - page.left, y - page.top, w, h];
+  });
+  return { pages, pageBySprite, rects: local };
+}
+
+/** Native 1:1 crops with source gutters. Usable by gameplay and result sheets alike. */
+export async function paginateHudAtlas(
+  rects: ReadonlyArray<readonly number[]>, image: ImageBitmap | HTMLImageElement,
+): Promise<HudClipAtlas | null> {
+  const width = 'naturalWidth' in image ? image.naturalWidth : image.width;
+  const height = 'naturalHeight' in image ? image.naturalHeight : image.height;
+  if (typeof createImageBitmap !== 'function' || (width <= MAX_PAGE_SIDE && height <= MAX_PAGE_SIDE)) return null;
+  const layout = layoutHudAtlas(rects, width, height);
+  if (!layout) return null;
+  const pages: ImageBitmap[] = [];
+  try {
+    // Decode/crop sequentially to bound temporary browser image storage.
+    for (const { left, top, right, bottom } of layout.pages) {
+      pages.push(await createImageBitmap(image, left, top, right - left, bottom - top, {
+        premultiplyAlpha: 'none',
+      }));
+    }
+  } catch {
+    for (const page of pages) page.close();
+    return null;
+  }
+  return { pages, rects: layout.rects, pageBySprite: layout.pageBySprite };
+}
+
+/** Submit source pages on the real HUD context during loading, with one flush. */
+export function warmHudClipAtlas(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, atlas: HudClipAtlas,
+): void {
+  ctx.save();
+  try {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    for (const page of atlas.pages) ctx.drawImage(page, 0, 0, 1, 1);
+    ctx.getImageData(0, 0, 1, 1);
+  } finally {
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.restore();
+  }
+}

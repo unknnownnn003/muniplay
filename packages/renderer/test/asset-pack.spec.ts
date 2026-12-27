@@ -367,6 +367,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       TRIANGLES: 4,
       TRIANGLE_STRIP: 5,
       FRAMEBUFFER: 36160,
+      FRAMEBUFFER_COMPLETE: 36053,
       getContextAttributes: () => ({ antialias: false, alpha: true }),
       getParameter: () => 0,
       getExtension: () => null,
@@ -431,6 +432,8 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       bindFramebuffer: noop,
       createFramebuffer: () => ({}),
       framebufferTexture2D: noop, texStorage2D: noop, deleteFramebuffer: noop,
+      checkFramebufferStatus: () => 36053,
+      blitFramebuffer: noop,
       vertexAttribIPointer: noop,
       disable: noop,
       enable: noop,
@@ -471,7 +474,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       getContext: () => mockGl,
     } as unknown as HTMLCanvasElement;
 
-    const renderer = new WebGL2FieldRenderer({ canvas: mockCanvas }, mockGl);
+    const renderer = new WebGL2FieldRenderer({ canvas: mockCanvas, quality: 'auto' }, mockGl);
     const texAfterInit = createTextureCalls;
     const bufAfterInit = createBufferCalls;
     const allocAfterInit = renderer.getTelemetry().resourceAllocCount;
@@ -572,13 +575,21 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
     expect(lines).toContainEqual([1.45, 0.03, 0]);
     expect(lines).toContainEqual([2.682875633239746, 0.0001, 0.011315584182739258]);
     const tel = renderer.getTelemetry();
+    expect(tel.arcadeUploadBytes).toBeGreaterThan(0);
     expect(tel.drawCalls).toBeGreaterThan(8);
     expect(tel.drawCalls).toBeLessThanOrEqual(19);
     expect(tel.resourceAllocCount - allocAfterInit).toBe(0);
     expect(createTextureCalls).toBe(texAfterInit);
     expect(createBufferCalls).toBe(bufAfterInit);
 
-    renderer.render(frame);
+    for (const quality of ['medium', 'low', 'high'] as const) {
+      renderer.render({ ...frame, quality });
+      const reduced = renderer.getTelemetry();
+      expect(reduced.activeNotes).toBe(tel.activeNotes);
+      expect(reduced.activeRibbonQuads).toBe(tel.activeRibbonQuads);
+      expect(reduced.drawCalls).toBeLessThanOrEqual(19);
+      expect(reduced.resourceAllocCount).toBe(tel.resourceAllocCount);
+    }
     expect(uploads).toEqual([[1024, 2048, 1024, 2048]]);
     for (const fieldColorLevel of [0, -1, -2, -3, -4, -5]) {
       renderer.render({ ...frame, options: { ...frame.options, fieldColorLevel } });

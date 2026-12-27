@@ -21,6 +21,8 @@ import {
   type MuniPlayerEventMap,
   type MuniPlayerOptions,
   type PlayerLocale,
+  type PlayerQuality,
+  isPlayerQuality,
   type PlayerTelemetry,
 } from './player.js';
 import type {
@@ -48,6 +50,7 @@ export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
   'note-thickness',
   'judge-pos',
   'field-info',
+  'quality',
   'best-score',
   'playback-rate',
   'controls',
@@ -292,6 +295,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private currentLocale: PlayerLocale = 'en';
   private pendingAssetPack: GameAssetPack | null = null;
   private pendingFieldInfo?: FieldInfoMode;
+  private quality: PlayerQuality = 'high';
   private pendingBestScore?: number;
   private pendingArcadeHudVisible?: boolean;
   private pendingHudSongInfo?: Partial<ArcadeHudSongInfo>;
@@ -505,6 +509,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
     newValue: string | null,
   ): void {
     if (oldValue === newValue) return;
+    if (name === 'quality') {
+      this.quality = isPlayerQuality(newValue) ? newValue : 'high';
+      this.playerInstance?.setQuality(this.quality);
+      return;
+    }
     if (name === 'best-score') {
       this.setBestScore(parseNumberAttr(newValue) ?? 0);
       return;
@@ -624,6 +633,16 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   setPlayOptions(partial: Partial<PlayOptions>): void {
     this.playerInstance?.setPlayOptions(partial);
+  }
+
+  setQuality(quality: PlayerQuality): void {
+    if (!isPlayerQuality(quality)) return;
+    if (this.getAttribute('quality') === quality) this.playerInstance?.setQuality(quality);
+    else this.setAttribute('quality', quality);
+  }
+
+  getQuality(): PlayerQuality {
+    return this.playerInstance?.getQuality() ?? this.quality;
   }
 
   setPlaybackRate(rate: number): void {
@@ -778,6 +797,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
       mode,
       playOptions,
       fieldInfoMode,
+      quality: this.quality,
       noteThickness,
       playbackRate,
       hudCanvas: this.hudCanvasEl,

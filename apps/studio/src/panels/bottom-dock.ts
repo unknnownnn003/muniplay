@@ -227,8 +227,8 @@ export class BottomDock {
 
     const sub = document.createElement('div');
     sub.className = 'transport-sub';
-    this.barTickEl = document.createElement('span');
-    this.barTickEl.innerHTML = '<strong>000:000</strong>';
+    this.barTickEl = document.createElement('strong');
+    this.barTickEl.textContent = '000:000';
     this.bpmSflEl = document.createElement('span');
     this.bpmSflEl.textContent = '120 BPM · 1.00x';
     sub.appendChild(this.barTickEl);
@@ -421,9 +421,13 @@ export class BottomDock {
     this.scrubber.setProgress(clamped);
     this.timeEl.textContent = `${formatTimeMs(clamped)} / ${formatTimeMs(this.durationMs)}`;
     const tel = sampleChartTelemetry(this.chart, clamped);
-    this.barTickEl.innerHTML = `<strong>${String(tel.bar).padStart(3, '0')}:${String(tel.tick).padStart(3, '0')}</strong>`;
+    this.barTickEl.textContent = `${String(tel.bar).padStart(3, '0')}:${String(tel.tick).padStart(3, '0')}`;
     this.bpmSflEl.textContent = `${Math.round(tel.bpm)} BPM · ${tel.sfl.toFixed(2)}x`;
   }
+
+  private lastManualGround = 0;
+  private lastAutoGround = 0;
+  private lastCombinedAir = 0;
 
   updateSensorLights(
     manualGroundMask: number,
@@ -433,18 +437,28 @@ export class BottomDock {
   ): void {
     const uManual = manualGroundMask >>> 0;
     const uAuto = autoGroundMask >>> 0;
-    for (let i = 0; i < 32; i++) {
+    const manualChanged = uManual ^ this.lastManualGround;
+    const autoChanged = uAuto ^ this.lastAutoGround;
+    this.lastManualGround = uManual;
+    this.lastAutoGround = uAuto;
+    if (manualChanged || autoChanged) for (let i = 0; i < 32; i++) {
+      const bit = 1 << i;
       const pad = this.padEls[i];
-      const active = ((uManual >>> i) & 1) !== 0;
-      const auto = ((uAuto >>> i) & 1) !== 0;
-      if (active) pad.dataset.active = 'true';
-      else delete pad.dataset.active;
-      if (auto) pad.dataset.auto = 'true';
-      else delete pad.dataset.auto;
+      if (manualChanged & bit) {
+        if (uManual & bit) pad.dataset.active = 'true';
+        else delete pad.dataset.active;
+      }
+      if (autoChanged & bit) {
+        if (uAuto & bit) pad.dataset.auto = 'true';
+        else delete pad.dataset.auto;
+      }
     }
 
     const combinedAir = (manualAirMask | autoAirMask) & 0x3f;
-    for (let b = 0; b < 6; b++) {
+    const airChanged = combinedAir ^ this.lastCombinedAir;
+    this.lastCombinedAir = combinedAir;
+    if (airChanged) for (let b = 0; b < 6; b++) {
+      if ((airChanged & (1 << b)) === 0) continue;
       const lit = ((combinedAir >>> b) & 1) !== 0;
       if (lit) {
         this.leftBeamEls[b].dataset.active = 'true';

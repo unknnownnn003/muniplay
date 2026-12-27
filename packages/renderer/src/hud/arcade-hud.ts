@@ -1,3 +1,4 @@
+import { warmHudClipAtlas, type HudClipAtlas } from './clip-atlas.js';
 import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, gaugeThresholdPoints, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
 import {
   AWARD_DELAY, READY_FRAMES, READY_OUT_FRAMES, setupFrames, playingHudStartFrame, gaugeDelay, resultDelay,
@@ -545,6 +546,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   /** Pre-allocated digit scratch buffer (zero per-frame heap allocation). */
   private readonly digitBuf = new Int8Array(16);
+  private warmedClipAtlas?: HudClipAtlas;
   private readonly gaugeScratch: ClearGaugeVisualState = {
     filledBoxes: 0,
     cellFrac: 0,
@@ -873,7 +875,16 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         if (pose.clip) this.avatarClips[name] = new HudClip(pose.clip, layout.avatarSprites, atlas, null);
       }
     }
-    this.clips = createHudClips(this.assetPack?.hudLayout?.clips, this.assetPack?.hudTextures.clips);
+    const clipAtlas = this.assetPack?.hudClipAtlas;
+    if (clipAtlas && clipAtlas !== this.warmedClipAtlas && this.ctx?.getImageData) {
+      try {
+        warmHudClipAtlas(this.ctx, clipAtlas);
+      } catch {
+        // A host canvas may be tainted. Its draws still use bounded source pages.
+      }
+    }
+    this.warmedClipAtlas = clipAtlas;
+    this.clips = createHudClips(this.assetPack?.hudLayout?.clips, this.assetPack?.hudTextures.clips, clipAtlas);
   }
 
   private clearCanvas(): void {

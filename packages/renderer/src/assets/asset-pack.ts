@@ -1,3 +1,4 @@
+import { paginateHudAtlas } from '../hud/clip-atlas.js';
 import type {
   ArcadeGlyphsMetadata,
   AssetImageSource,
@@ -217,8 +218,151 @@ function resolveNoteRectForWidth(
  * Returns `null` cleanly without throwing if `manifest.json` returns 404 or asset loading
  * fails in offline/headless environments.
  */
+type FieldImageMetadata = Pick<GameAssetPack, 'baseUrl' | 'manifest' | 'notesAtlas' | 'ribbons' |
+  'flipbooks' | 'fxSprites' | 'arcadeGlyphs'>;
+
+async function loadFieldImages(info: FieldImageMetadata) {
+  const { baseUrl: normalizedBase, manifest, notesAtlas, ribbons, flipbooks, fxSprites, arcadeGlyphs } = info;
+  const sortedRibbonLayers = [...ribbons.layers].sort((a, b) => a.layerIndex - b.layerIndex);
+
+  const [
+    notesAtlasImage,
+    ribbonLoadedPairs,
+    flipbookImages,
+    fxSpritesImage,
+    arcadeGlyphsImage,
+    fieldWallLoaded,
+  ] = await Promise.all([
+    loadAssetImage(resolveAssetUrl(normalizedBase, notesAtlas.image || manifest.atlases.notes.image)),
+    Promise.all(
+      sortedRibbonLayers.map(async (layer) => ({
+        layerIndex: layer.layerIndex,
+        image: await loadAssetImage(resolveAssetUrl(normalizedBase, layer.file)),
+      })),
+    ),
+    Promise.all(
+      FLIPBOOK_SHEET_ORDER.map((sheetName) => {
+        const sheet = flipbooks.sheets[sheetName];
+        if (!sheet) {
+          throw new Error(`Missing flipbook sheet metadata: ${sheetName}`);
+        }
+        return loadAssetImage(resolveAssetUrl(normalizedBase, sheet.file));
+      }),
+    ),
+    loadAssetImage(resolveAssetUrl(normalizedBase, fxSprites.image || manifest.fxSprites.image)),
+    loadAssetImage(
+      resolveAssetUrl(normalizedBase, arcadeGlyphs.image || manifest.arcadeGlyphs.image),
+    ),
+    Promise.all(
+      FIELD_WALL_IDS.map(async (wallId) => {
+        const wallEntry = manifest.fieldWalls[wallId];
+        if (!wallEntry) {
+          throw new Error(`Missing fieldWall metadata: ${wallId}`);
+        }
+        return [wallId, await loadAssetImage(resolveAssetUrl(normalizedBase, wallEntry.file))] as const;
+      }),
+    ),
+  ]);
+
+  const ribbonImages = new Array<AssetImageSource>(ribbons.layerCount);
+  for (let i = 0; i < ribbonLoadedPairs.length; i++) {
+    const pair = ribbonLoadedPairs[i];
+    ribbonImages[pair.layerIndex] = pair.image;
+  }
+
+  const fieldWallImages = {} as Record<FieldWallId, AssetImageSource>;
+  for (let i = 0; i < fieldWallLoaded.length; i++) {
+    const [wallId, img] = fieldWallLoaded[i];
+    fieldWallImages[wallId] = img;
+  }
+
+  return { notesAtlasImage, ribbonImages, flipbookImages, fxSpritesImage, arcadeGlyphsImage, fieldWallImages };
+}
+
+interface StreamingAssets {
+  sceneEnabled: boolean;
+  uploaded: boolean;
+  resident?: string;
+  decoded: Set<string>;
+  loading?: Promise<void>;
+}
+
+const streamingAssets = new WeakMap<GameAssetPack, StreamingAssets>();
+
+function releaseImage(image: AssetImageSource): void {
+  if ('close' in image) image.close();
+  else image.removeAttribute('src');
+}
+
+/** Opt-in packs have one GPU owner. Shared/custom packs keep their original source lifetime. */
+export function releaseUploadedFieldImages(pack: GameAssetPack): void {
+  const state = streamingAssets.get(pack);
+  if (!state || state.uploaded) return;
+  state.uploaded = true;
+  for (const image of [pack.notesAtlasImage, pack.fxSpritesImage, pack.arcadeGlyphsImage,
+    ...pack.ribbonImages, ...pack.flipbookImages]) releaseImage(image);
+}
+
+export function reloadUploadedFieldImages(pack: GameAssetPack): Promise<void> | undefined {
+  const state = streamingAssets.get(pack);
+  if (!state?.uploaded) return;
+  state.loading ??= loadFieldImages(pack).then(images => {
+    Object.assign(pack, images);
+    state.uploaded = false;
+    resetUploadedStage(pack);
+  }).finally(() => { state.loading = undefined; });
+  return state.loading;
+}
+
+export function setStreamingStageMode(pack: GameAssetPack, enabled: boolean): void {
+  const state = streamingAssets.get(pack);
+  if (!state || state.sceneEnabled === enabled) return;
+  state.sceneEnabled = enabled;
+  resetUploadedStage(pack);
+}
+
+export function resetUploadedStage(pack: GameAssetPack): void {
+  const state = streamingAssets.get(pack);
+  if (!state) return;
+  state.resident = undefined;
+  for (const id of state.decoded) stageLoadCache.get(pack)?.delete(id);
+  state.decoded.clear();
+}
+
+/** Once copied to GL, retain only the current deck sheet (colour variants use subrect uploads). */
+export function releaseUploadedStage(pack: GameAssetPack, stageId: string): void {
+  const state = streamingAssets.get(pack);
+  if (!state) return;
+  state.resident = stageId;
+  const deck = pack.stages[stageId]?.field?.deck;
+  const retained = deck ? pack.stageImages[deck] : undefined;
+  const released = new Set<AssetImageSource>();
+  for (const [key, image] of Object.entries(pack.stageImages)) {
+    if (image === retained) continue;
+    released.add(image);
+    delete pack.stageImages[key];
+  }
+  const scenes = new Set(Object.values(pack.stageScenes));
+  for (const scene of scenes) {
+    if (!scene) continue;
+    for (const image of [...scene.textures.small, ...scene.textures.large, ...scene.textures.images]) {
+      if (image !== retained) released.add(image);
+    }
+    // StageSceneRenderer retains only meta and its own uploaded graph after transfer.
+    Object.assign(scene, { bin: new ArrayBuffer(0), textures: { small: [], large: [], images: [] } });
+  }
+  for (const id of Object.keys(pack.stageScenes)) delete pack.stageScenes[id];
+  for (const image of released) releaseImage(image);
+  // Keep failures cached. Successful nonresident stages may be decoded again if selected.
+  for (const id of state.decoded) if (id !== stageId) {
+    stageLoadCache.get(pack)?.delete(id);
+    state.decoded.delete(id);
+  }
+}
+
 export async function loadGameAssetPack(
   baseUrl = '/game-assets',
+  options: { preloadHudClips?: boolean; streamWebGL?: boolean; loadStageScenes?: boolean } = {},
 ): Promise<GameAssetPack | null> {
   if (typeof fetch !== 'function') {
     return null;
@@ -253,67 +397,13 @@ export async function loadGameAssetPack(
         : Promise.resolve(null),
     ]);
 
-    const sortedRibbonLayers = [...ribbons.layers].sort((a, b) => a.layerIndex - b.layerIndex);
-
-    const hudEntries = Object.entries(manifest.hud?.textures ?? {});
-
-    const [
-      notesAtlasImage,
-      ribbonLoadedPairs,
-      flipbookImages,
-      fxSpritesImage,
-      arcadeGlyphsImage,
-      fieldWallLoaded,
-      hudSettled,
-    ] = await Promise.all([
-      loadAssetImage(resolveAssetUrl(normalizedBase, notesAtlas.image || manifest.atlases.notes.image)),
-      Promise.all(
-        sortedRibbonLayers.map(async (layer) => ({
-          layerIndex: layer.layerIndex,
-          image: await loadAssetImage(resolveAssetUrl(normalizedBase, layer.file)),
-        })),
-      ),
-      Promise.all(
-        FLIPBOOK_SHEET_ORDER.map((sheetName) => {
-          const sheet = flipbooks.sheets[sheetName];
-          if (!sheet) {
-            throw new Error(`Missing flipbook sheet metadata: ${sheetName}`);
-          }
-          return loadAssetImage(resolveAssetUrl(normalizedBase, sheet.file));
-        }),
-      ),
-      loadAssetImage(resolveAssetUrl(normalizedBase, fxSprites.image || manifest.fxSprites.image)),
-      loadAssetImage(
-        resolveAssetUrl(normalizedBase, arcadeGlyphs.image || manifest.arcadeGlyphs.image),
-      ),
-      Promise.all(
-        FIELD_WALL_IDS.map(async (wallId) => {
-          const wallEntry = manifest.fieldWalls[wallId];
-          if (!wallEntry) {
-            throw new Error(`Missing fieldWall metadata: ${wallId}`);
-          }
-          return [wallId, await loadAssetImage(resolveAssetUrl(normalizedBase, wallEntry.file))] as const;
-        }),
-      ),
-      Promise.allSettled(
-        hudEntries.map(async ([key, relPath]) => [
-          key,
-          await loadAssetImage(resolveAssetUrl(normalizedBase, relPath)),
-        ] as const),
-      ),
+    const hudEntries = Object.entries(manifest.hud?.textures ?? {}).filter(([key]) => key !== 'clips');
+    const [fieldImages, hudSettled] = await Promise.all([
+      loadFieldImages({ baseUrl: normalizedBase, manifest, notesAtlas, ribbons, flipbooks, fxSprites, arcadeGlyphs }),
+      Promise.allSettled(hudEntries.map(async ([key, relPath]) => [
+        key, await loadAssetImage(resolveAssetUrl(normalizedBase, relPath)),
+      ] as const)),
     ]);
-
-    const ribbonImages = new Array<AssetImageSource>(ribbons.layerCount);
-    for (let i = 0; i < ribbonLoadedPairs.length; i++) {
-      const pair = ribbonLoadedPairs[i];
-      ribbonImages[pair.layerIndex] = pair.image;
-    }
-
-    const fieldWallImages = {} as Record<FieldWallId, AssetImageSource>;
-    for (let i = 0; i < fieldWallLoaded.length; i++) {
-      const [wallId, img] = fieldWallLoaded[i];
-      fieldWallImages[wallId] = img;
-    }
 
     const hudTextures: Record<string, CanvasImageSource> = {};
     for (let i = 0; i < hudSettled.length; i++) {
@@ -328,18 +418,13 @@ export async function loadGameAssetPack(
       baseUrl: normalizedBase,
       manifest,
       notesAtlas,
-      notesAtlasImage,
       ribbons,
-      ribbonImages,
       flipbooks,
       flipbookOrder: FLIPBOOK_SHEET_ORDER,
-      flipbookImages,
       fxSprites,
-      fxSpritesImage,
       arcadeGlyphs,
-      arcadeGlyphsImage,
       uvcCurves,
-      fieldWallImages,
+      ...fieldImages,
       hudLayout,
       hudTextures,
       stages: manifest.stages ?? {},
@@ -348,12 +433,42 @@ export async function loadGameAssetPack(
       officialCharts: manifest.officialCharts ?? [],
     };
 
-    await loadStageBackdropImage(pack, resolveStageId(pack));
+    if (options.streamWebGL) streamingAssets.set(pack, {
+      sceneEnabled: options.loadStageScenes !== false, uploaded: false, decoded: new Set(),
+    });
+    if (options.preloadHudClips !== false) await loadHudClipPages(pack);
+    if (!options.streamWebGL) await loadStageBackdropImage(pack, resolveStageId(pack));
 
     return pack;
   } catch {
     return null;
   }
+}
+
+const hudClipLoads = new WeakMap<GameAssetPack, Promise<boolean>>();
+
+/** Load the animation sheet on demand before starting playback. */
+export function loadHudClipPages(pack: GameAssetPack): Promise<boolean> {
+  if (pack.hudClipAtlas || pack.hudTextures.clips) return Promise.resolve(true);
+  const pending = hudClipLoads.get(pack);
+  if (pending) return pending;
+  const path = pack.manifest?.hud?.textures.clips;
+  if (!path) return Promise.resolve(false);
+  const load = (async () => {
+    const image = await loadAssetImage(resolveAssetUrl(pack.baseUrl, path));
+    const sheet = pack.hudLayout?.clips;
+    const atlas = sheet ? await paginateHudAtlas(sheet.sprites, image) : null;
+    if (atlas) {
+      Object.assign(pack, { hudClipAtlas: atlas });
+      if ('close' in image) image.close();
+      else image.removeAttribute('src');
+    } else {
+      pack.hudTextures.clips = image;
+    }
+    return true;
+  })().catch(() => false);
+  hudClipLoads.set(pack, load);
+  return load;
 }
 
 /** Resolves saved or chart stage IDs using the stages actually published by the pack. */
@@ -386,6 +501,9 @@ export async function loadStageBackdropImage(
   }
 
   const canonicalId = pack.manifest?.fallbackStageId ? resolveStageId(pack, stageId) : paddedId;
+  const stream = streamingAssets.get(pack);
+  if (stream?.resident === canonicalId) return null;
+  const sceneEnabled = stream?.sceneEnabled ?? true;
   const stageEntry = Object.hasOwn(pack.stages, canonicalId) ? pack.stages[canonicalId] : undefined;
   if (!stageEntry || (!stageEntry.backdrop && !stageEntry.scene)) return null;
 
@@ -442,14 +560,15 @@ export async function loadStageBackdropImage(
   };
 
   const promise = Promise.all([
-    stageEntry.backdrop
+    sceneEnabled && stageEntry.backdrop
       ? loadAssetImage(resolveAssetUrl(pack.baseUrl, stageEntry.backdrop)).catch(() => null)
       : Promise.resolve(null),
     loadExtra(stageEntry.field?.deck),
-    loadExtra(stageEntry.particles?.image),
-    loadScene(),
+    sceneEnabled ? loadExtra(stageEntry.particles?.image) : Promise.resolve(),
+    sceneEnabled ? loadScene() : Promise.resolve(null),
   ])
     .then(([img, , , scene]) => {
+      if (img || scene || !sceneEnabled) stream?.decoded.add(canonicalId);
       if (img) {
         pack.stageImages[canonicalId] = img;
         if (paddedId === canonicalId && stageId !== canonicalId) {

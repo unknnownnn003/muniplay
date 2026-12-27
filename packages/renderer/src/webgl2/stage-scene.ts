@@ -1,3 +1,4 @@
+import { RenderTarget } from './render-target.js';
 import type { AssetImageSource, StageSceneAsset, StageSceneMetadata, StageSceneSprite } from '../types.js';
 import { SETUP_WAIT, setupFrames } from '../hud/flow.js';
 import { offsetHalfPixel } from '../math.js';
@@ -568,6 +569,7 @@ flat in vec4 vRect;
 in vec3 vColor;
 flat in int vBack;
 uniform int uGlowing; // 0 none, 1 before the colour filter, 2 after it
+uniform vec2 uStageScale;
 out vec4 fragColor;
 ${TONE}
 ${EFFECT_FRAGMENT}
@@ -576,7 +578,8 @@ void main() {
     effect(vColor);
     return;
   }
-  vec3 c = texelFetch(uImage, ivec2(gl_FragCoord.xy), 0).rgb;
+  vec3 c = uStageScale.x == 0.0 ? texelFetch(uImage, ivec2(gl_FragCoord.xy), 0).rgb
+    : texture(uImage, gl_FragCoord.xy * uStageScale / vec2(textureSize(uImage, 0))).rgb;
   vec3 glow = uGlowing == 0 ? vec3(0.0) : texture(uBloom, gl_FragCoord.xy / vec2(textureSize(uImage, 0))).rgb;
   if (uGlowing == 0) c = min(c, 1.0); // stages without a glow are drawn in 8 bits
   c = uGlowing == 3 ? c + glow : uGlowing == 1 ? tone(c + glow) : tone(c) + glow;
@@ -664,7 +667,7 @@ class StageMapPass {
     const div = map.kind === 'reflection' ? map.divisor : 0;
     const width = div > 0 ? Math.max(1, Math.floor(w / div)) : map.width;
     const height = div > 0 ? Math.max(1, Math.floor(h / div)) : map.height;
-    if (this.width === width && this.height === height) return;
+    if (this.width === width && this.height === height && this.textures.length) return;
     this.releaseTargets();
     this.width = width;
     this.height = height;
@@ -702,7 +705,7 @@ class StageMapPass {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
-  private releaseTargets(): void {
+  releaseTargets(): void {
     for (const tex of this.textures) this.gl.deleteTexture(tex);
     for (const fbo of this.fbos) this.gl.deleteFramebuffer(fbo);
     if (this.depth) this.gl.deleteRenderbuffer(this.depth);
@@ -769,6 +772,11 @@ export class StageSceneRenderer {
   private readonly emptyVao: WebGLVertexArrayObject;
   /** Colours beyond white survive until the filter, so dark overlays tint overlapping lights instead of greying them. */
   private readonly colorFormat: number;
+  private reducedTarget: RenderTarget | null = null;
+  private reducedBucket = NaN;
+  private reducedLastMs = -Infinity;
+  private reducedOpeningSkill = false;
+  updatedDrawCalls = 0;
   private sceneFbo: WebGLFramebuffer | null = null;
   private sceneColor: WebGLRenderbuffer | null = null;
   private sceneDepth: WebGLRenderbuffer | null = null;
@@ -786,6 +794,7 @@ export class StageSceneRenderer {
   private height = 0;
   private samples = 0;
   private smooth = true;
+  private fullTargets = true;
   private frame = 0;
 
   private scene: StageSceneAsset | null = null;
@@ -840,7 +849,7 @@ export class StageSceneRenderer {
     this.baseU = this.u = uniforms(gl, this.prog, STAGE_UNIFORMS);
     this.uSprite = uniforms(gl, this.spriteProg, ['uCorners[0]', 'uImage', 'uColor[0]', 'uLayer[0]']);
     this.uFilter = uniforms(gl, this.filterProg, [
-      'uImage', 'uBloom', 'uGlowing', 'uTone', 'uMono', 'uViewProj', 'uTexture', 'uGlowRect',
+      'uImage', 'uBloom', 'uGlowing', 'uStageScale', 'uTone', 'uMono', 'uViewProj', 'uTexture', 'uGlowRect',
     ]);
     this.uGlowPass = this.glowProgs.map((prog) =>
       uniforms(gl, prog, ['uImage', 'uWide', 'uSize', 'uToneFirst', 'uTone', 'uMono', 'uRange', 'uGlow', 'uStar', 'uStarWeight[0]']),
@@ -863,37 +872,64 @@ export class StageSceneRenderer {
   }
 
   setScene(scene: StageSceneAsset | null): void {
+    this.invalidateReducedFrame();
     if (!scene) {
+      if (this.uploaded) {
+        const gl = this.gl;
+        gl.bindVertexArray(this.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, 0, gl.STATIC_DRAW);
+        gl.bindVertexArray(null);
+      }
       this.scene = null;
       this.releaseScene();
-      this.tonemap?.dispose();
-      this.tonemap = null;
+      this.releaseFullTargets();
       return;
     }
     if (scene === this.uploaded) return;
-    // Compile before replacing the current scene. A failed pass must not mark
-    // this scene as uploaded or prevent a subsequent retry.
-    const post = scene.meta.post
-      ? new StagePost(this.gl, scene.meta.post, this.colorFormat, FILTER_VS, COMPOSITE_VS, TONE) : null;
     try {
       this.upload(scene);
+      this.scene = scene;
+      if (this.fullTargets && this.width > 0) this.allocateFullTargets();
     } catch (error) {
-      post?.dispose();
       this.scene = null;
       this.releaseScene();
+      this.releaseFullTargets();
       throw error;
     }
-    this.scene = scene;
-    this.post = post;
-    if (this.width > 0) this.allocateScene();
-    if (!scene.meta.tonemap) {
-      this.tonemap?.dispose();
-      this.tonemap = null;
-      return;
+  }
+
+  releaseReduced(): void {
+    this.reducedTarget?.dispose();
+    this.reducedTarget = null;
+    this.invalidateReducedFrame();
+  }
+
+  resizeReduced(width: number, height: number): void {
+    this.reducedTarget ??= new RenderTarget(this.gl, this.colorFormat);
+    this.reducedTarget.resize(width, height);
+    this.invalidateReducedFrame();
+  }
+
+  invalidateReducedFrame(): void {
+    this.reducedBucket = NaN;
+  }
+
+  /** Reuse the last stage picture between 30 Hz stage updates. */
+  drawReduced(curMs: number, aspect: number, pixels: Pixels, openingSkill: boolean, force: boolean, presentationMs = curMs): boolean {
+    this.updatedDrawCalls = 0;
+    if (!this.reducedTarget?.ready || !this.scene) return false;
+    const bucket = Math.floor(presentationMs * 30 / 1000);
+    if (force || bucket !== this.reducedBucket || curMs < this.reducedLastMs ||
+        openingSkill !== this.reducedOpeningSkill) {
+      this.updatedDrawCalls = this.draw(curMs, aspect, pixels, openingSkill, true);
+      this.reducedBucket = this.updatedDrawCalls > 0 ? bucket : NaN;
     }
-    this.tonemap ??= new StageTonemapPass(this.gl, this.colorFormat);
-    if (this.width > 0) this.tonemap.resize(this.width, this.height);
-    this.tonemap.reset();
+    this.reducedOpeningSkill = openingSkill;
+    this.reducedLastMs = curMs;
+    return this.reducedBucket === bucket;
   }
 
   hasScene(): boolean {
@@ -901,26 +937,58 @@ export class StageSceneRenderer {
   }
 
   /** Allocates the buffers of the stage picture; call with the size of the framebuffer drawn into. */
-  resize(width: number, height: number, samples: number): void {
-    if (width === this.width && height === this.height) return;
-    const gl = this.gl;
+  resize(width: number, height: number, samples: number, full = true): void {
+    if (width === this.width && height === this.height && samples === this.samples && full === this.fullTargets) return;
     this.width = width;
     this.height = height;
-    if (this.screenTex) gl.deleteTexture(this.screenTex);
-    for (const tex of this.glowTex) gl.deleteTexture(tex);
-    this.screenFbo ??= gl.createFramebuffer()!;
-    this.screenTex = this.target(this.screenFbo, width, height);
-    // Glow widths are texels of a 1080p picture, so its buffers keep that size on every canvas.
-    const wide = Math.max(8, Math.round((GLOW_HEIGHT * width) / Math.max(1, height)));
-    this.glowTex = [1, 4, 1].map((shrink, i) => {
-      this.glowFbo[i] ??= gl.createFramebuffer()!;
-      this.glowSize[i * 2] = Math.ceil(wide / shrink);
-      this.glowSize[i * 2 + 1] = Math.ceil(GLOW_HEIGHT / shrink);
-      return this.target(this.glowFbo[i], this.glowSize[i * 2], this.glowSize[i * 2 + 1]);
-    });
-    this.tonemap?.resize(width, height);
     this.samples = samples;
+    this.fullTargets = full;
+    if (full && this.scene) this.allocateFullTargets();
+    else if (!full) this.releaseFullTargets();
+  }
+
+  private allocateFullTargets(): void {
+    const gl = this.gl;
+    const meta = this.scene!.meta;
+    this.releaseFullTargets();
+    this.screenFbo = gl.createFramebuffer()!;
+    this.screenTex = this.target(this.screenFbo, this.width, this.height);
+    // Glow widths are texels of a 1080p picture.
+    if (!meta.tonemap && meta.bloom) {
+      const wide = Math.max(8, Math.round(GLOW_HEIGHT * this.width / Math.max(1, this.height)));
+      this.glowTex = [1, 4, 1].map((shrink, i) => {
+        this.glowFbo[i] = gl.createFramebuffer()!;
+        this.glowSize[i * 2] = Math.ceil(wide / shrink);
+        this.glowSize[i * 2 + 1] = Math.ceil(GLOW_HEIGHT / shrink);
+        return this.target(this.glowFbo[i], this.glowSize[i * 2], this.glowSize[i * 2 + 1]);
+      });
+    }
+    if (meta.tonemap) {
+      this.tonemap = new StageTonemapPass(gl, this.colorFormat);
+      this.tonemap.resize(this.width, this.height);
+      this.tonemap.reset();
+    } else if (meta.post) {
+      this.post = new StagePost(gl, meta.post, this.colorFormat, FILTER_VS, COMPOSITE_VS, TONE);
+    }
     this.allocateScene();
+  }
+
+  private releaseFullTargets(): void {
+    const gl = this.gl;
+    this.tonemap?.dispose();
+    this.tonemap = null;
+    this.post?.dispose();
+    this.post = null;
+    this.mapPass?.releaseTargets();
+    if (this.sceneFbo) gl.deleteFramebuffer(this.sceneFbo);
+    if (this.sceneColor) gl.deleteRenderbuffer(this.sceneColor);
+    if (this.sceneDepth) gl.deleteRenderbuffer(this.sceneDepth);
+    if (this.screenFbo) gl.deleteFramebuffer(this.screenFbo);
+    if (this.screenTex) gl.deleteTexture(this.screenTex);
+    this.sceneFbo = this.screenFbo = this.sceneColor = this.sceneDepth = this.screenTex = null;
+    for (const fbo of this.glowFbo) gl.deleteFramebuffer(fbo);
+    for (const tex of this.glowTex) gl.deleteTexture(tex);
+    this.glowFbo.length = this.glowTex.length = 0;
   }
 
   /** Pictures have no edges to smooth, so only stages with models pay for multisampling. */
@@ -997,8 +1065,12 @@ export class StageSceneRenderer {
       gl.useProgram(this.mapPass.caster);
       gl.uniform4fv(this.mapPass.depthUniforms!['uSampling[0]'], sampling);
     }
-    gl.useProgram(this.prog);
-    gl.uniform4fv(this.u['uSampling[0]'], sampling);
+    gl.useProgram(this.baseProg);
+    gl.uniform4fv(this.baseU['uSampling[0]'], sampling);
+    if (this.mapPass) {
+      gl.useProgram(this.prog);
+      gl.uniform4fv(this.u['uSampling[0]'], sampling);
+    }
     this.smallTex = uploadArray(gl, textures.small, SMALL_SIZE, SMALL_SIZE, smallLevels);
     this.largeTex = uploadArray(gl, textures.large, LARGE_SIZE, LARGE_SIZE, largeLevels);
     this.uploadImages(textures.images);
@@ -1070,14 +1142,14 @@ export class StageSceneRenderer {
     return indices;
   }
 
-  private insert(meta: StageSceneMetadata, graph: StageGraph, index: number): number {
+  private insert(meta: StageSceneMetadata, graph: StageGraph, index: number, u: Uniforms): number {
     const s = meta.sprites[index], gl = this.gl, extra = this.extra!, words = this.extraWords!;
     const image = graph.images[s.slot] < 0 ? s.image : graph.images[s.slot];
     let count = 6;
     if (s.emitter) {
       count = this.emitters!.pack(index, extra, words);
       if (!count) return 0;
-      gl.uniform4f(this.u.uInsertTint, 1, 1, 1, 1);
+      gl.uniform4f(u.uInsertTint, 1, 1, 1, 1);
     } else {
       if (!this.visiblePicture(s, graph)) return 0;
       for (let i = 0; i < 6; ++i) {
@@ -1088,9 +1160,9 @@ export class StageSceneRenderer {
         extra[q + 5] = this.picture[p + 3];
         words[q + 8] = 0xffffffff;
       }
-      gl.uniform4fv(this.u.uInsertTint, graph.data, (graph.slotBase + s.slot * SLOT_TEXELS) * 4, 4);
+      gl.uniform4fv(u.uInsertTint, graph.data, (graph.slotBase + s.slot * SLOT_TEXELS) * 4, 4);
     }
-    gl.uniform3i(this.u.uInsert, this.imageLayers[image], s.emitter ? 0 : 1, s.blend === 2 ? 1 : 0);
+    gl.uniform3i(u.uInsert, this.imageLayers[image], s.emitter ? 0 : 1, s.blend === 2 ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0 + 6);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.images[image]);
     gl.activeTexture(gl.TEXTURE0);
@@ -1378,13 +1450,13 @@ export class StageSceneRenderer {
     return right > 0 && left < 1920 && bottom > 0 && top < 1080;
   }
 
-  private drawSprites(meta: StageSceneMetadata, graph: StageGraph, bucket: number): number {
+  private drawSprites(meta: StageSceneMetadata, graph: StageGraph, bucket: number, reduced: boolean): number {
     let calls = 0, count = 0;
     let first: StageSceneSprite | null = null;
     let firstImage = 0;
     for (let i = 0; i < meta.sprites.length; i++) {
       const sprite = meta.sprites[i];
-      if (sprite.bucket !== bucket || this.inserts?.[bucket - 1] === i) continue;
+      if ((reduced && sprite.emitter) || sprite.bucket !== bucket || this.inserts?.[bucket - 1] === i) continue;
       if (sprite.emitter ? !this.emitters!.visible(i) : !this.visiblePicture(sprite, graph)) continue;
       const selected = graph.images[sprite.slot];
       const image = selected < 0 ? sprite.image : selected;
@@ -1441,7 +1513,7 @@ export class StageSceneRenderer {
    * Draws the unfiltered stage into its own framebuffer, which stays bound, and returns the number of
    * draw calls (0 without a scene). Follow with `applyFilter` once everything of the stage is drawn.
    */
-  draw(curMs: number, aspect: number, pixels?: Pixels, openingSkill = false): number {
+  draw(curMs: number, aspect: number, pixels?: Pixels, openingSkill = false, reduced = false): number {
     const scene = this.scene;
     const graph = this.graph;
     if (!scene || !graph || this.uploaded !== scene) return 0;
@@ -1455,9 +1527,9 @@ export class StageSceneRenderer {
     this.frame = frame;
     graph.evaluate(frame);
     this.computeCamera(meta, graph.world, aspect);
-    this.mapPass?.camera.update(this.mapPass.map, graph.world, this.camPos, this.view, this.proj, this.viewProj);
+    if (!reduced) this.mapPass?.camera.update(this.mapPass.map, graph.world, this.camPos, this.view, this.proj, this.viewProj);
     if (pixels) offsetHalfPixel(this.viewProj, pixels.width, pixels.height);
-    this.emitters?.update(frame, this.view);
+    if (!reduced) this.emitters?.update(frame, this.view);
 
     if (meta.ambient !== null) {
       const c = graph.light(meta.ambient, frame);
@@ -1511,14 +1583,15 @@ export class StageSceneRenderer {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.dataTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, STAGE_DATA_WIDTH, graph.dataRows, gl.RGBA, gl.FLOAT, graph.data);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, reduced ? this.reducedTarget!.framebuffer : this.sceneFbo);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     let calls = 0;
     if (meta.buckets.length > 0) {
-      const u = this.u;
-      gl.useProgram(this.prog);
+      const u = reduced ? this.baseU : this.u;
+      const program = reduced ? this.baseProg : this.prog;
+      gl.useProgram(program);
       gl.uniformMatrix4fv(u.uViewProj, false, this.viewProj);
       gl.uniformMatrix4fv(u.uView, false, this.view);
       gl.uniform1i(u.uData, 2);
@@ -1549,12 +1622,12 @@ export class StageSceneRenderer {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.largeTex);
       gl.depthFunc(gl.LEQUAL);
-      if (this.mapPass) calls += this.drawMap(this.mapPass, meta, graph, pixels);
+      if (!reduced && this.mapPass) calls += this.drawMap(this.mapPass, meta, graph, pixels);
       for (let b = 0; b < meta.buckets.length; b++) {
-        const sprites = this.drawSprites(meta, graph, b);
+        const sprites = this.drawSprites(meta, graph, b, reduced);
         calls += sprites;
         if (b === 0 || sprites > 0) {
-          gl.useProgram(this.prog);
+          gl.useProgram(program);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.smallTex);
           gl.bindVertexArray(this.vao);
@@ -1568,7 +1641,7 @@ export class StageSceneRenderer {
         gl.uniform1i(u.uPremultiply, bucket.blend === 1 ? 1 : 0);
         if (bucket.blend === 1) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         const index = this.inserts?.[b] ?? -1;
-        const extra = index < 0 ? 0 : this.insert(meta, graph, index);
+        const extra = index < 0 || (reduced && meta.sprites[index].emitter) ? 0 : this.insert(meta, graph, index, u);
         gl.drawElements(gl.TRIANGLES, bucket.count + extra, gl.UNSIGNED_INT, (this.drawOffsets?.[b] ?? bucket.start) * 4);
         calls++;
       }
@@ -1577,7 +1650,7 @@ export class StageSceneRenderer {
       gl.disable(gl.DEPTH_TEST);
     }
 
-    calls += this.drawSprites(meta, graph, meta.buckets.length);
+    calls += this.drawSprites(meta, graph, meta.buckets.length, reduced);
 
     gl.bindVertexArray(null);
     gl.blendEquation(gl.FUNC_ADD);
@@ -1585,43 +1658,47 @@ export class StageSceneRenderer {
     return calls;
   }
 
-  canBatchBackEffects(): boolean {
-    return !!this.scene && !!this.screenTex && !this.tonemap;
+  canBatchBackEffects(reduced = false): boolean {
+    return reduced || (!!this.scene && !!this.screenTex && !this.tonemap);
   }
 
   /** Writes the colour-filtered stage into `target`, which stays bound; returns the draw calls. */
-  applyFilter(target: WebGLFramebuffer | null, back?: BackEffects, viewport?: Pixels): number {
+  applyFilter(target: WebGLFramebuffer | null, back?: BackEffects, viewport?: Pixels, stage?: Pixels): number {
     const meta = this.scene?.meta;
-    if (!meta || !this.screenTex) return 0;
+    const reduced = !!stage;
+    const screen = reduced ? this.reducedTarget?.color : this.screenTex;
+    if (!meta || !screen) return 0;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.sceneFbo);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.screenFbo);
-    gl.blitFramebuffer(
-      0, 0, this.width, this.height, 0, 0, this.width, this.height,
-      gl.COLOR_BUFFER_BIT | (this.post?.config.kind === 'dof' ? gl.DEPTH_BUFFER_BIT : 0), gl.NEAREST,
-    );
-    if (meta.tonemap && this.tonemap) {
-      return this.tonemap.render(this.screenTex, meta.tonemap, this.frame, meta.filter, target, this.width, this.height);
+    if (!reduced) {
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.sceneFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.screenFbo);
+      gl.blitFramebuffer(
+        0, 0, this.width, this.height, 0, 0, this.width, this.height,
+        gl.COLOR_BUFFER_BIT | (this.post?.config.kind === 'dof' ? gl.DEPTH_BUFFER_BIT : 0), gl.NEAREST,
+      );
+      if (meta.tonemap && this.tonemap) {
+        return this.tonemap.render(screen, meta.tonemap, this.frame, meta.filter, target, this.width, this.height);
+      }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, target);
     gl.enable(gl.SCISSOR_TEST);
-    gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
+    gl.bindTexture(gl.TEXTURE_2D, screen);
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(this.emptyVao);
-    const bloom = meta.bloom;
+    const bloom = reduced ? undefined : meta.bloom;
     const tone = this.graph!.filter;
-    const post = this.post;
+    const post = reduced ? null : this.post;
     const early = post?.config.kind === 'mlaa' && post.config.beforeGlow && !!bloom;
     let calls = bloom ? 4 : 1;
     if (early) {
       // Equal filter orders follow the AFNC list. Resolve tone and MLAA before reduction.
-      calls += post.begin(this.screenTex, this.glowTex[2], 3, tone) + 1;
+      calls += post.begin(screen, this.glowTex[2], 3, tone) + 1;
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.screenFbo);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
+      gl.bindTexture(gl.TEXTURE_2D, screen);
     }
     if (bloom) {
       gl.disable(gl.SCISSOR_TEST);
@@ -1657,14 +1734,14 @@ export class StageSceneRenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, target);
       gl.viewport(0, 0, this.width, this.height);
       gl.enable(gl.SCISSOR_TEST);
-      gl.bindTexture(gl.TEXTURE_2D, this.screenTex);
+      gl.bindTexture(gl.TEXTURE_2D, screen);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.glowTex[2]);
     }
     const glowing = bloom ? (bloom.last ? 2 : 1) : 0;
     let u = this.uFilter;
     if (post && !early) {
-      calls += post.begin(this.screenTex, this.glowTex[2], glowing, tone);
+      calls += post.begin(screen, this.glowTex[2] ?? null, glowing, tone);
       u = post.finish.u;
       gl.bindFramebuffer(gl.FRAMEBUFFER, target);
       gl.viewport(0, 0, this.width, this.height);
@@ -1674,6 +1751,8 @@ export class StageSceneRenderer {
       gl.uniform1i(u.uImage, 0);
       gl.uniform1i(u.uBloom, 1);
       gl.uniform1i(u.uGlowing, early ? 3 : glowing);
+      gl.uniform2f(u.uStageScale, stage ? stage.width / viewport!.width : 0,
+        stage ? stage.height / viewport!.height : 0);
       gl.uniform4fv(u.uTone, tone, 1, 4);
       gl.uniform4f(u.uMono, tone[5], tone[6], tone[7], tone[0]);
     }
@@ -1701,6 +1780,7 @@ export class StageSceneRenderer {
   dispose(): void {
     const gl = this.gl;
     this.releaseScene();
+    this.reducedTarget?.dispose();
     gl.deleteProgram(this.prog);
     gl.deleteProgram(this.spriteProg);
     gl.deleteProgram(this.filterProg);
@@ -1709,17 +1789,7 @@ export class StageSceneRenderer {
     gl.deleteBuffer(this.ibo);
     gl.deleteVertexArray(this.vao);
     gl.deleteVertexArray(this.emptyVao);
-    gl.deleteFramebuffer(this.sceneFbo);
-    gl.deleteRenderbuffer(this.sceneColor);
-    gl.deleteRenderbuffer(this.sceneDepth);
-    gl.deleteFramebuffer(this.screenFbo);
-    if (this.screenTex) gl.deleteTexture(this.screenTex);
-    this.screenTex = null;
-    for (const fbo of this.glowFbo) gl.deleteFramebuffer(fbo);
-    for (const tex of this.glowTex) gl.deleteTexture(tex);
-    this.glowTex.length = 0;
-    this.tonemap?.dispose();
-    this.tonemap = null;
+    this.releaseFullTargets();
     this.scene = null;
   }
 }

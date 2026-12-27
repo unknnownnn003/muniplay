@@ -19,7 +19,10 @@ import {
   type NoteData,
   type SlideSample,
 } from '@muniplay/core';
-import { DEFAULT_STAGE_ID, loadStageBackdropImage } from '../assets/asset-pack.js';
+import {
+  DEFAULT_STAGE_ID, loadStageBackdropImage, releaseUploadedFieldImages, releaseUploadedStage,
+  resolveStageId, setStreamingStageMode,
+} from '../assets/asset-pack.js';
 import {
   GLYPH_VERTEX_FLOATS,
   GRADE_ATTACK,
@@ -69,6 +72,7 @@ import type {
   OpticalViewport,
   PointerUnprojection,
   RenderFrameState,
+  RenderQuality,
   RendererTelemetry,
   StageFieldLook,
 } from '../types.js';
@@ -88,6 +92,8 @@ import { ArcadeNoteCollector, HELD_SPAN_FLOATS, HeldKind, createArcadeFrame } fr
 import { FIELD_GEOMETRY } from './field-lines.js';
 import { getStagePalette } from './palettes.js';
 import { ARCADE_LAYOUT, ARCADE_VERTEX_FLOATS, ArcadeBatch, Material } from './arcade-batch.js';
+import { GpuTimer } from './gpu-timer.js';
+import { RenderTarget } from './render-target.js';
 import { StageSceneRenderer, type BackEffects } from './stage-scene.js';
 import {
   PARTICLE_INSTANCE_FLOATS,
@@ -187,6 +193,27 @@ function getAirDirectionParams(dir: AirDirection | undefined) {
   return AIR_DIRECTIONS[dir ?? 'AIR'] ?? AIR_DIRECTIONS.AIR;
 }
 
+/** Keep the output rectangle and camera, even when rendering into fewer pixels. */
+function fitViewport(src: OpticalViewport, width: number, height: number, out: OpticalViewport): void {
+  const scale = Math.min(1, width / src.width, height / src.height);
+  out.width = Math.max(1, Math.round(src.width * scale));
+  out.height = Math.max(1, Math.round(src.height * scale));
+  out.aspect = src.aspect;
+}
+
+interface MultisampleTarget {
+  framebuffer: WebGLFramebuffer;
+  color: WebGLRenderbuffer;
+  depth: WebGLRenderbuffer;
+  samples: number;
+}
+
+interface ArcadeUpload {
+  vao: WebGLVertexArrayObject;
+  vbo: WebGLBuffer;
+  ibo: WebGLBuffer;
+}
+
 export class WebGL2FieldRenderer implements IFieldRenderer {
   public readonly backend = 'webgl2' as const;
 
@@ -199,6 +226,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private chart: ChartIR | null = null;
   private assetPack: GameAssetPack | null = null;
   private stageId: string = DEFAULT_STAGE_ID;
+  private appliedStageId: string | null = null;
+  private stageLoading?: Promise<void>;
   private fieldWallId: FieldWallId = '0001';
   private hasStageBackdrop = false;
   private stageFieldLineLayer = 28; // field_line_orange (default Mate stage 000012)
@@ -214,12 +243,27 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private bufferHeight = 720;
   private readonly viewport: OpticalViewport = { x: 0, y: 0, width: 1280, height: 720, aspect: 16 / 9 };
   private readonly camera: CameraMatrices;
+  private readonly mediumViewport: OpticalViewport = { x: 0, y: 0, width: 1, height: 1, aspect: 16 / 9 };
+  private readonly lowViewport: OpticalViewport = { x: 0, y: 0, width: 1, height: 1, aspect: 16 / 9 };
+  private readonly stageViewport: OpticalViewport = { x: 0, y: 0, width: 1, height: 1, aspect: 16 / 9 };
+  private reducedTarget: RenderTarget | null = null;
+  private reducedMsaa: MultisampleTarget | null = null;
+  private qualityPlan: RenderQuality | 'auto';
+  private prepareHigh = true;
+  private prepareMedium = false;
+  private prepareLow = false;
+  private cssWidth = 1280;
+  private cssHeight = 720;
+  private dpr = 1;
+  private readonly canPresentReduced: boolean;
+  private readonly gpuTimer: GpuTimer;
+  private readonly initialQuality: RenderQuality;
+  private quality: RenderQuality = 'high';
+  private resized = false;
 
   // Offscreen MSAA FBO
   private readonly msaaSamples: number;
-  private msaaFbo: WebGLFramebuffer | null = null;
-  private msaaColorRb: WebGLRenderbuffer | null = null;
-  private msaaDepthRb: WebGLRenderbuffer | null = null;
+  private fullMsaa: MultisampleTarget | null = null;
 
   // Shader programs
   private readonly stageSceneRenderer: StageSceneRenderer;
@@ -290,9 +334,10 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
   private readonly batch = new ArcadeBatch();
   private readonly back: BackEffects;
-  private readonly arcadeVao: WebGLVertexArrayObject;
-  private readonly arcadeVbo: WebGLBuffer;
-  private readonly arcadeIbo: WebGLBuffer;
+  private readonly noteUploads: readonly ArcadeUpload[];
+  private readonly backUpload: ArcadeUpload;
+  private readonly fieldUpload: ArcadeUpload;
+  private noteUploadIndex = 0;
 
   private readonly chevronVao: WebGLVertexArrayObject;
   private readonly chevronMeshVbo: WebGLBuffer;
@@ -363,6 +408,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
   // Frame state & telemetry
   private lastRenderMs = 0;
+  private renderId = 0;
+  private arcadeUploadMs = 0;
+  private arcadeUploadBytes = 0;
   private disposed = false;
   private resourceAllocCount = 0;
   private readonly telemetry: RendererTelemetry = {
@@ -398,6 +446,16 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     const ctxAttrs = gl.getContextAttributes?.();
     const canBlitToDefault = !ctxAttrs || (!ctxAttrs.antialias && ctxAttrs.alpha !== false);
+    this.canPresentReduced = canBlitToDefault;
+    this.gpuTimer = new GpuTimer(gl);
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+    const adapter = debugInfo?.UNMASKED_RENDERER_WEBGL === undefined ? '' :
+      String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL));
+    this.initialQuality = /intel.*(?:uhd|hd graphics)/i.test(adapter) ? 'low' :
+      /intel.*iris/i.test(adapter) ? 'medium' : 'high';
+    this.resourceAllocCount += this.gpuTimer.resourceCount;
+    this.qualityPlan = options.quality ?? 'high';
+    this.configureTargets(this.qualityPlan);
     const maxSamples = canBlitToDefault ? Number(gl.getParameter(gl.MAX_SAMPLES) ?? 0) : 0;
     this.msaaSamples = maxSamples >= 2 ? Math.min(4, maxSamples) : 0;
 
@@ -512,7 +570,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     this.texNotesAtlas = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
     this.texFxSprites = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
     this.texArcadeGlyphs = this.createDummy2DTex(gl.CLAMP_TO_EDGE);
-    this.texRibbonArray = this.createDummy2DArrayTex(RIBBON_LAYER_WIDTH, RIBBON_LAYER_HEIGHT, RIBBON_LAYER_COUNT);
+    this.texRibbonArray = this.createDummy2DArrayTex(1, 1, 1);
     this.texFlipbookArray = this.createDummy2DArrayTex(1, 1, 1);
 
     // Line SVOs share the ribbon array but have only level zero, even under minification.
@@ -673,22 +731,16 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.vertexAttribPointer(6, 4, gl.FLOAT, false, niStride, 32);
     gl.vertexAttribDivisor(6, 1);
 
-    // 6b. Shared ordered triangle stream. Size the storage when the asset pack is attached.
-    this.arcadeVao = this.createVao();
-    this.arcadeVbo = this.createBuf();
-    this.arcadeIbo = this.createBuf();
+    // Keep frame-in-flight note ranges separate from the two small earlier passes.
+    this.noteUploads = [this.createArcadeUpload(), this.createArcadeUpload(), this.createArcadeUpload()];
+    this.backUpload = this.createArcadeUpload();
+    this.fieldUpload = this.createArcadeUpload();
+    this.reserveArcadeUpload(this.backUpload, EFFECT_MAX_VERTICES + 3);
+    this.reserveArcadeUpload(this.fieldUpload, 128 * 4 + 12);
     this.back = {
-      vao: this.arcadeVao, count: 0, texture: this.texFxSprites,
+      vao: this.backUpload.vao, count: 0, texture: this.texFxSprites,
       viewProj: this.camera.viewProj, glowRect: new Float32Array(4),
     };
-    gl.bindVertexArray(this.arcadeVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.arcadeVbo);
-    const stride = ARCADE_VERTEX_FLOATS * 4;
-    for (let a = 0, offset = 0; a < ARCADE_LAYOUT.length; a++) {
-      gl.enableVertexAttribArray(a);
-      gl.vertexAttribPointer(a, ARCADE_LAYOUT[a], gl.FLOAT, false, stride, offset * 4);
-      offset += ARCADE_LAYOUT[a];
-    }
 
     // 7. Instanced Procedural 3D Extruded Air Chevron VAO
     const chevronMesh = buildAirChevronMesh();
@@ -904,61 +956,79 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.vertexAttribDivisor(5, 1);
   }
 
-  private rebuildMsaaFbo(): void {
+  private createMsaa(samples: number, width: number, height: number): MultisampleTarget | null {
+    if (samples < 2) return null;
     const gl = this.gl;
-    if (this.msaaFbo) {
-      gl.deleteFramebuffer(this.msaaFbo);
-      this.msaaFbo = null;
+    const framebuffer = gl.createFramebuffer();
+    const color = gl.createRenderbuffer();
+    const depth = gl.createRenderbuffer();
+    if (!framebuffer || !color || !depth) {
+      gl.deleteFramebuffer(framebuffer);
+      gl.deleteRenderbuffer(color);
+      gl.deleteRenderbuffer(depth);
+      return null;
     }
-    if (this.msaaColorRb) {
-      gl.deleteRenderbuffer(this.msaaColorRb);
-      this.msaaColorRb = null;
-    }
-    if (this.msaaDepthRb) {
-      gl.deleteRenderbuffer(this.msaaDepthRb);
-      this.msaaDepthRb = null;
-    }
-
-    if (this.msaaSamples < 2) return;
-
-    const fbo = gl.createFramebuffer();
-    const colorRb = gl.createRenderbuffer();
-    const depthRb = gl.createRenderbuffer();
-    if (!fbo || !colorRb || !depthRb) return;
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.bindRenderbuffer(gl.RENDERBUFFER, colorRb);
-    gl.renderbufferStorageMultisample(
-      gl.RENDERBUFFER,
-      this.msaaSamples,
-      gl.RGBA8,
-      this.bufferWidth,
-      this.bufferHeight,
-    );
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, colorRb);
-
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
-    gl.renderbufferStorageMultisample(
-      gl.RENDERBUFFER,
-      this.msaaSamples,
-      gl.DEPTH_COMPONENT24,
-      this.bufferWidth,
-      this.bufferHeight,
-    );
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
-
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
-      this.msaaFbo = fbo;
-      this.msaaColorRb = colorRb;
-      this.msaaDepthRb = depthRb;
-      this.resourceAllocCount += 3;
-    } else {
-      gl.deleteFramebuffer(fbo);
-      gl.deleteRenderbuffer(colorRb);
-      gl.deleteRenderbuffer(depthRb);
-    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, color);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, width, height);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
+    const actual = Number(gl.getRenderbufferParameter?.(gl.RENDERBUFFER, gl.RENDERBUFFER_SAMPLES)) || samples;
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, width, height);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    const target = { framebuffer, color, depth, samples: actual };
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindRenderbuffer(gl.RENDERBUFFER, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!complete) {
+      this.releaseMsaa(target);
+      return null;
+    }
+    this.resourceAllocCount += 3;
+    return target;
+  }
+
+  private releaseMsaa(target: MultisampleTarget | null): void {
+    if (!target) return;
+    this.gl.deleteFramebuffer(target.framebuffer);
+    this.gl.deleteRenderbuffer(target.color);
+    this.gl.deleteRenderbuffer(target.depth);
+  }
+
+  private configureTargets(quality: RenderQuality | 'auto'): void {
+    this.prepareHigh = quality === 'high' || (quality === 'auto' && this.initialQuality === 'high');
+    this.prepareMedium = quality === 'medium' || quality === 'auto';
+    this.prepareLow = quality === 'low' || quality === 'auto';
+  }
+
+  prepareQuality(quality: RenderQuality | 'auto'): void {
+    if (this.disposed || quality === this.qualityPlan) return;
+    this.qualityPlan = quality;
+    const hadStage = this.prepareHigh || this.prepareMedium;
+    this.configureTargets(quality);
+    const wantStage = this.prepareHigh || this.prepareMedium;
+    const pack = this.assetPack;
+    if (pack && hadStage !== wantStage) setStreamingStageMode(pack, wantStage);
+    this.resized = false;
+    this.resize(this.cssWidth, this.cssHeight, this.dpr);
+    if (pack && hadStage !== wantStage) {
+      this.appliedStageId = null;
+      this.stageLoading = undefined;
+      if (!wantStage) this.stageSceneRenderer.setScene(null);
+      this.setStageId(this.stageId);
+    }
+  }
+
+  whenStageReady(): Promise<void> | undefined {
+    return this.stageLoading;
+  }
+
+  supportsQuality(quality: RenderQuality): boolean {
+    switch (quality) {
+      case 'high': return this.prepareHigh;
+      case 'medium': return this.prepareMedium;
+      case 'low': return this.prepareLow;
+    }
   }
 
   setChart(chart: ChartIR | null): void {
@@ -968,6 +1038,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   }
 
   resetTimeline(): void {
+    this.stageSceneRenderer.invalidateReducedFrame();
+    this.gpuTimer.invalidate();
     this.arcadeNotes?.clearHits();
     this.judgePopupBatcher.clearPopups();
     this.particlePool.reset();
@@ -987,6 +1059,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   setAssetPack(pack: GameAssetPack | null): void {
     if (this.disposed) return;
     this.assetPack = pack;
+    this.appliedStageId = null;
+    this.stageLoading = undefined;
     this.arcadeNotes = pack ? new ArcadeNoteCollector(pack) : null;
     this.effects = pack ? new EffectLibrary(pack.fxSprites) : null;
     this.effectPool.reset();
@@ -1028,9 +1102,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     const rH = pack.ribbons.layerHeight || RIBBON_LAYER_HEIGHT;
     const rCount = Math.min(RIBBON_LAYER_COUNT, pack.ribbonImages.length);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
-    if (rW !== RIBBON_LAYER_WIDTH || rH !== RIBBON_LAYER_HEIGHT) {
-      gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA, rW, rH, rCount, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    }
+    const ribbonDepth = rW === RIBBON_LAYER_WIDTH && rH === RIBBON_LAYER_HEIGHT ? RIBBON_LAYER_COUNT : rCount;
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA, rW, rH, Math.max(1, ribbonDepth),
+      0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     for (let i = 0; i < rCount; i++) {
       const img = pack.ribbonImages[i];
       if (!img) continue;
@@ -1099,6 +1173,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.useProgram(this.arcadeProg);
     gl.uniform1f(this.uArcade.uSheetCols, first?.cols ?? FLIPBOOK_COLS);
 
+    releaseUploadedFieldImages(pack);
+    setStreamingStageMode(pack, this.prepareHigh || this.prepareMedium);
+
     // 4. Active FieldWall & Stage Backdrop
     this.setFieldWallId(this.fieldWallId);
     this.setStageId(this.stageId);
@@ -1109,22 +1186,35 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
    * without creating any new WebGLTexture handles.
    */
   setStageId(stageId: string | null): void {
-    const raw = stageId && stageId.trim().length > 0 ? stageId.trim() : DEFAULT_STAGE_ID;
-    const canonical = raw.length < 6 ? raw.padStart(6, '0') : raw;
-    this.stageId = canonical;
-
     const pack = this.assetPack;
+    const raw = stageId?.trim() || DEFAULT_STAGE_ID;
+    const canonical = pack?.manifest?.fallbackStageId ? resolveStageId(pack, stageId) : raw.padStart(6, '0');
+    if (this.stageLoading && this.stageId === canonical) return;
+    this.stageId = canonical;
     if (!pack || this.disposed) return;
 
     if (pack.stageImages[canonical] || pack.stageScenes?.[canonical]) {
       this.applyStage(pack, canonical);
       return;
     }
-    // Keep showing the current stage until every image of the next one is there
-    void loadStageBackdropImage(pack, canonical).then((img) => {
-      if (this.disposed || this.assetPack !== pack || this.stageId !== canonical) return;
-      this.applyStage(pack, img || pack.stageScenes?.[canonical] ? canonical : DEFAULT_STAGE_ID);
+    if (this.appliedStageId === canonical) return;
+    const current = () => !this.disposed && this.assetPack === pack &&
+      this.stageId === canonical && this.stageLoading === pending;
+    const pending: Promise<void> = loadStageBackdropImage(pack, canonical).then(async img => {
+      if (!current()) return;
+      const low = !this.prepareHigh && !this.prepareMedium;
+      if (img || pack.stageScenes?.[canonical] || (low && pack.stages[canonical])) {
+        this.applyStage(pack, canonical);
+        return;
+      }
+      const fallback = resolveStageId(pack);
+      if (fallback === this.appliedStageId) return;
+      if (fallback !== canonical) await loadStageBackdropImage(pack, fallback);
+      if (current()) this.applyStage(pack, fallback);
+    }).finally(() => {
+      if (pending === this.stageLoading) this.stageLoading = undefined;
     });
+    this.stageLoading = pending;
   }
 
   private applyStage(pack: GameAssetPack, stageId: string): void {
@@ -1134,8 +1224,10 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     this.stageBarlineLayer = pack.ribbons.byName[`barline_${lineColor}`] ?? 27;
     this.stageRailTint = STAGE_LINE_RGB[lineColor] ?? STAGE_LINE_RGB.orange;
 
-    this.stageSceneRenderer.setScene(pack.stageScenes?.[stageId] ?? null);
-    const backdrop = pack.stageImages[stageId];
+    const live = this.prepareHigh || this.prepareMedium;
+    const scene = live ? pack.stageScenes?.[stageId] : undefined;
+    this.stageSceneRenderer.setScene(scene ?? null);
+    const backdrop = live ? pack.stageImages[stageId] : undefined;
     this.hasStageBackdrop = !!backdrop;
     if (backdrop) {
       this.upload2DImage(this.texStageBackdrop, backdrop, false);
@@ -1149,10 +1241,27 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     const particles = entry?.particles;
     // Older v7 scenes still rely on the strip, even alongside other emitter types.
-    const liveParticles = pack.stageScenes?.[stageId]?.meta.sprites.some(s => s.emitter?.kind === 6001008);
-    const strip = particles && !liveParticles && pack.stageImages[particles.image];
+    const liveParticles = scene?.meta.sprites.some(s => s.emitter?.kind === 6001008);
+    const strip = live && particles && !liveParticles && pack.stageImages[particles.image];
     this.stageParticles = strip ? new StageParticles(particles) : null;
     if (strip) this.upload2DImage(this.texStageParticles, strip, false);
+    if (!backdrop || !strip || !deck) {
+      const gl = this.gl;
+      if (!backdrop) {
+        gl.bindTexture(gl.TEXTURE_2D, this.texStageBackdrop);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+      if (!strip) {
+        gl.bindTexture(gl.TEXTURE_2D, this.texStageParticles);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+      if (!deck) {
+        gl.bindTexture(gl.TEXTURE_2D, this.texDeck);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+    }
+    this.appliedStageId = stageId;
+    releaseUploadedStage(pack, stageId);
   }
 
   /**
@@ -1170,20 +1279,50 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
   resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {
     if (this.disposed) return;
+    this.cssWidth = widthCssPx;
+    this.cssHeight = heightCssPx;
+    this.dpr = dpr;
     const clampedDpr = Math.max(1, Math.min(this.maxDpr, Number.isFinite(dpr) ? dpr : 1));
-    const w = Math.max(1, Math.round(widthCssPx * clampedDpr));
-    const h = Math.max(1, Math.round(heightCssPx * clampedDpr));
-    if (this.bufferWidth === w && this.bufferHeight === h && this.canvas.width === w &&
-        this.canvas.height === h && this.msaaFbo) return;
+    const rawW = Math.max(1, Math.round(widthCssPx * clampedDpr));
+    const rawH = Math.max(1, Math.round(heightCssPx * clampedDpr));
+    // Cap the compositor surface as well as private render targets. The renderer's CSS box is unchanged.
+    const maxPixels = this.prepareHigh ? 3840 * 2160 : this.prepareMedium ? 1920 * 1080 : 1280 * 720;
+    const reduction = Math.min(1, Math.sqrt(maxPixels / (rawW * rawH)));
+    const w = Math.max(1, Math.floor(rawW * reduction));
+    const h = Math.max(1, Math.floor(rawH * reduction));
+    if (this.resized && this.bufferWidth === w && this.bufferHeight === h &&
+        this.canvas.width === w && this.canvas.height === h) return;
+    this.resized = true;
     if (this.canvas.width !== w) this.canvas.width = w;
     if (this.canvas.height !== h) this.canvas.height = h;
     this.bufferWidth = w;
     this.bufferHeight = h;
-    this.stageSceneRenderer.resize(w, h, this.msaaSamples);
-
     computeOpticalViewport(w, h, this.aspectMode, this.viewport);
     updateCameraMatrices(this.camera, this.viewport.aspect, this.viewport);
-    this.rebuildMsaaFbo();
+    fitViewport(this.viewport, 1920, 1080, this.mediumViewport);
+    fitViewport(this.viewport, 1280, 720, this.lowViewport);
+    fitViewport(this.viewport, 1280, 720, this.stageViewport);
+    this.stageSceneRenderer.resize(w, h, this.msaaSamples, this.prepareHigh);
+    if (this.canPresentReduced && this.prepareMedium) {
+      this.stageSceneRenderer.resizeReduced(this.stageViewport.width, this.stageViewport.height);
+    } else {
+      this.stageSceneRenderer.releaseReduced();
+    }
+
+    this.releaseMsaa(this.fullMsaa);
+    this.releaseMsaa(this.reducedMsaa);
+    this.reducedTarget?.dispose();
+    this.fullMsaa = this.prepareHigh ? this.createMsaa(this.msaaSamples, w, h) : null;
+    this.reducedMsaa = null;
+    this.reducedTarget = null;
+    if (this.canPresentReduced && (this.prepareMedium || this.prepareLow)) {
+      const vp = this.prepareMedium ? this.mediumViewport : this.lowViewport;
+      this.reducedMsaa = this.createMsaa(Math.min(2, this.msaaSamples), vp.width, vp.height);
+      this.reducedTarget = new RenderTarget(this.gl, this.gl.RGBA8, !this.reducedMsaa);
+      this.reducedTarget.resize(vp.width, vp.height);
+      this.resourceAllocCount += this.reducedMsaa ? 2 : 3;
+    }
+    this.gpuTimer.invalidate();
   }
 
   restoreStageCamera(previous: IFieldRenderer): void {
@@ -1209,7 +1348,21 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     return unprojectPointerMath(vpNormX, vpNormY, this.camera.invViewProj);
   }
 
+  getInitialQuality(): RenderQuality {
+    return this.initialQuality;
+  }
+
+  getGpuFrameMs(): number | null {
+    return this.gpuTimer.ms;
+  }
+
   getTelemetry(): RendererTelemetry {
+    this.telemetry.arcadeUploadMs = this.arcadeUploadMs;
+    this.telemetry.arcadeUploadBytes = this.arcadeUploadBytes;
+    this.telemetry.gpuFrameMs = this.gpuTimer.ms;
+    this.telemetry.gpuSamples = this.gpuTimer.samples;
+    this.telemetry.renderId = this.renderId;
+    this.telemetry.gpuRenderId = this.gpuTimer.resultId;
     this.telemetry.resourceAllocCount =
       this.resourceAllocCount +
       this.shadowBatcher.allocCount +
@@ -1300,12 +1453,35 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     const models = (notes.groundModels.vertices.length + notes.airModels.vertices.length) / NOTE_MODEL_VERTEX_FLOATS;
     const ribbons = notes.groundRibbons.vertices.length / RIBBON_VERTEX_FLOATS;
     if (!this.batch.reserve(models + ribbons + EFFECT_MAX_VERTICES + 4 * (FLIPBOOK_CAPACITY + POPUP_QUADS))) return;
+    const capacity = this.batch.vertices.length / ARCADE_VERTEX_FLOATS;
+    for (const upload of this.noteUploads) this.reserveArcadeUpload(upload, capacity);
+  }
+
+  private createArcadeUpload(): ArcadeUpload {
     const gl = this.gl;
-    gl.bindVertexArray(this.arcadeVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.arcadeVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.batch.vertices.byteLength, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.arcadeIbo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, this.batch.indices.byteLength, gl.DYNAMIC_DRAW);
+    const vao = this.createVao();
+    const vbo = this.createBuf();
+    const ibo = this.createBuf();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    const stride = ARCADE_VERTEX_FLOATS * 4;
+    for (let a = 0, offset = 0; a < ARCADE_LAYOUT.length; a++) {
+      gl.enableVertexAttribArray(a);
+      gl.vertexAttribPointer(a, ARCADE_LAYOUT[a], gl.FLOAT, false, stride, offset * 4);
+      offset += ARCADE_LAYOUT[a];
+    }
+    gl.bindVertexArray(null);
+    return { vao, vbo, ibo };
+  }
+
+  private reserveArcadeUpload(upload: ArcadeUpload, vertices: number): void {
+    const gl = this.gl;
+    gl.bindVertexArray(upload.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, upload.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices * ARCADE_VERTEX_FLOATS * 4, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, upload.ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, vertices * 3 * 4, gl.DYNAMIC_DRAW);
     gl.bindVertexArray(null);
   }
 
@@ -1341,8 +1517,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRibbonArray);
   }
 
-  private uploadArcade(): void {
-    this.batch.upload(this.gl, this.arcadeVao, this.arcadeVbo, this.arcadeIbo);
+  private uploadArcade(upload: ArcadeUpload): void {
+    const started = performance.now();
+    this.batch.upload(this.gl, upload.vao, upload.vbo, upload.ibo);
+    this.arcadeUploadMs += performance.now() - started;
+    this.arcadeUploadBytes += (this.batch.vertexCount * ARCADE_VERTEX_FLOATS + this.batch.indexCount) * 4;
   }
 
   private drawArcadeNotes(chart: ChartIR | null, curFrame: number, wallZ: number, wallEnabled: number): number {
@@ -1366,7 +1545,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (!b.indexCount) return 0;
 
     this.bindArcade(wallZ, wallEnabled);
-    this.uploadArcade();
+    this.uploadArcade(this.noteUploads[this.noteUploadIndex]);
+    this.noteUploadIndex = (this.noteUploadIndex + 1) % this.noteUploads.length;
     let calls = 0;
     if (solid) {
       gl.drawElements(gl.TRIANGLES, solid, gl.UNSIGNED_INT, 0);
@@ -1469,6 +1649,21 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   render(state: RenderFrameState): void {
     if (this.disposed) return;
     const gl = this.gl;
+    const preference = state.quality ?? this.qualityPlan;
+    const requested = preference === 'auto' ? this.initialQuality : preference;
+    const quality = this.supportsQuality(requested) ? requested :
+      this.prepareHigh ? 'high' : this.prepareMedium ? 'medium' : 'low';
+    if (quality !== this.quality) {
+      this.quality = quality;
+      this.stageSceneRenderer.invalidateReducedFrame();
+      this.gpuTimer.invalidate();
+    }
+    const reduced = quality !== 'high' && !!this.reducedTarget?.ready;
+    const vp = reduced ? (quality === 'low' ? this.lowViewport : this.mediumViewport) : this.viewport;
+    const msaa = reduced ? this.reducedMsaa : quality === 'high' ? this.fullMsaa : null;
+    const target = msaa?.framebuffer ?? (reduced ? this.reducedTarget!.framebuffer : null);
+    this.gpuTimer.begin(++this.renderId);
+    this.arcadeUploadMs = this.arcadeUploadBytes = 0;
     const opts = state.options;
     const pack = this.assetPack;
     const hasAssets = pack !== null ? 1.0 : 0.0;
@@ -1516,23 +1711,14 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     const animationFrame = this.chart ? noteAnimationFrame(this.chart, visualMs) : 0;
     const glowPhase = holdGlowPhase(animationFrame);
 
-    // Bind offscreen MSAA FBO if available
-    if (this.msaaFbo) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.msaaFbo);
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    }
-
-    // Clear full buffer (pillarbox/letterbox bars stay pure deep black)
-    gl.disable(gl.SCISSOR_TEST);
-    gl.viewport(0, 0, this.bufferWidth, this.bufferHeight);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    gl.scissor(vp.x, vp.y, vp.width, vp.height);
+    if (reduced) gl.enable(gl.SCISSOR_TEST);
+    else gl.disable(gl.SCISSOR_TEST); // Clear the letterbox as well as the optical rectangle.
     gl.clearColor(0.01, 0.012, 0.02, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
-    // Restrict optical rendering to the 16:9 or wide-optical viewport
     gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(this.viewport.x, this.viewport.y, this.viewport.width, this.viewport.height);
-    gl.viewport(this.viewport.x, this.viewport.y, this.viewport.width, this.viewport.height);
 
     let drawCalls = 0;
     let activeNotes = 0;
@@ -1543,21 +1729,31 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
-    const liveStageCalls = pack
-      ? this.stageSceneRenderer.draw(state.curMs, this.viewport.aspect, this.viewport,
-          state.openingSkillWindow ?? !!state.snapshot.startSkillCount)
-      : 0;
-    if (liveStageCalls > 0) {
-      drawCalls += liveStageCalls;
-    } else {
+    const openingSkill = state.openingSkillWindow ?? !!state.snapshot.startSkillCount;
+    let liveStage = false;
+    if (pack && quality === 'high') {
+      const stageCalls = this.stageSceneRenderer.draw(state.curMs, vp.aspect, vp, openingSkill);
+      drawCalls += stageCalls;
+      liveStage = stageCalls > 0;
+    } else if (pack && quality === 'medium' && reduced) {
+      const stage = this.stageViewport;
+      gl.viewport(0, 0, stage.width, stage.height);
+      gl.scissor(0, 0, stage.width, stage.height);
+      liveStage = this.stageSceneRenderer.drawReduced(state.curMs, vp.aspect, stage, openingSkill,
+        state.forceStageRefresh ?? false, state.presentationMs);
+      gl.viewport(vp.x, vp.y, vp.width, vp.height);
+      gl.scissor(vp.x, vp.y, vp.width, vp.height);
+      drawCalls += this.stageSceneRenderer.updatedDrawCalls;
+    }
+    if (!liveStage && quality !== 'low') {
       // A scene with nothing visible still leaves its own framebuffer bound.
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.msaaFbo);
-      gl.viewport(this.viewport.x, this.viewport.y, this.viewport.width, this.viewport.height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.viewport(vp.x, vp.y, vp.width, vp.height);
       gl.useProgram(this.backdropProg);
       gl.uniform3fv(this.uBackdrop.uSkyTop, palette.skyTop);
       gl.uniform3fv(this.uBackdrop.uSkyHorizon, palette.skyHorizon);
       gl.uniform3fv(this.uBackdrop.uSkyGlow, palette.skyGlow);
-      gl.uniform1f(this.uBackdrop.uTime, timeSec);
+      gl.uniform1f(this.uBackdrop.uTime, quality === 'high' ? timeSec : 0);
       gl.uniform1f(this.uBackdrop.uFieldColorTint, fieldColorTint);
       gl.uniform1i(this.uBackdrop.uBackdropTex, 0);
       gl.uniform1f(this.uBackdrop.uHasBackdrop, pack && this.hasStageBackdrop ? 1.0 : 0.0);
@@ -1573,8 +1769,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     // =========================================================================
     gl.enable(gl.BLEND);
     if (pack) {
-      if (liveStageCalls > 0) this.stageParticles?.setCamera(this.stageSceneRenderer.viewProj);
-      const particleCount = this.stageParticles?.pack(timeSec, this.stageParticleData) ?? 0;
+      if (liveStage && quality === 'high') this.stageParticles?.setCamera(this.stageSceneRenderer.viewProj);
+      const particleCount = quality === 'high' ? (this.stageParticles?.pack(timeSec, this.stageParticleData) ?? 0) : 0;
       if (particleCount > 0) {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.useProgram(this.stageParticleProg);
@@ -1590,21 +1786,22 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       this.effectBatcher.begin(this.camera.view);
       this.effectPool.emit(this.effectBatcher, EffectLayer.BACK, state.curFrame);
       const hasBack = this.effectBatcher.indexCount > 0;
-      const join = hasBack && liveStageCalls > 0 && this.stageSceneRenderer.canBatchBackEffects();
+      const join = hasBack && liveStage && this.stageSceneRenderer.canBatchBackEffects(reduced);
       if (hasBack) {
         this.batch.reset(join);
         this.batch.append(this.effectBatcher, Material.EFFECT);
-        this.uploadArcade();
+        this.uploadArcade(this.backUpload);
         this.back.count = this.batch.indexCount;
       }
-      if (liveStageCalls > 0) {
-        drawCalls += this.stageSceneRenderer.applyFilter(this.msaaFbo, join ? this.back : undefined, this.viewport);
-        gl.viewport(this.viewport.x, this.viewport.y, this.viewport.width, this.viewport.height);
+      if (liveStage) {
+        drawCalls += this.stageSceneRenderer.applyFilter(target, join ? this.back : undefined, vp,
+          reduced ? this.stageViewport : undefined);
+        gl.viewport(vp.x, vp.y, vp.width, vp.height);
         gl.enable(gl.BLEND);
       }
       if (hasBack && !join) {
         this.bindArcade(wallZ, wallEnabled);
-        gl.bindVertexArray(this.arcadeVao);
+        gl.bindVertexArray(this.backUpload.vao);
         gl.drawElements(gl.TRIANGLES, this.batch.indexCount, gl.UNSIGNED_INT, 0);
         drawCalls++;
       }
@@ -1732,7 +1929,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       this.batch.wall(wallZ);
       this.bindArcade(wallZ, wallEnabled);
       gl.uniform1f(this.uArcade.uClipWall, 1);
-      this.uploadArcade();
+      this.uploadArcade(this.fieldUpload);
       gl.drawElements(gl.TRIANGLES, this.batch.indexCount, gl.UNSIGNED_INT, 0);
       drawCalls++;
     } else {
@@ -1825,9 +2022,25 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.depthMask(true);
     gl.disable(gl.SCISSOR_TEST);
 
-    // Resolve MSAA FBO to default framebuffer
-    if (this.msaaFbo) {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaaFbo);
+    if (reduced) {
+      const dst = this.viewport;
+      const resolve = this.reducedTarget!.framebuffer;
+      if (msaa) {
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, resolve);
+        gl.blitFramebuffer(0, 0, vp.width, vp.height, 0, 0, vp.width, vp.height,
+          gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      }
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, resolve);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      if (dst.width !== this.bufferWidth || dst.height !== this.bufferHeight) {
+        gl.clearColor(0.01, 0.012, 0.02, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      gl.blitFramebuffer(0, 0, vp.width, vp.height, dst.x, dst.y, dst.x + dst.width, dst.y + dst.height,
+        gl.COLOR_BUFFER_BIT, gl.LINEAR);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    } else if (msaa) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msaa.framebuffer);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
       gl.blitFramebuffer(
         0, 0, this.bufferWidth, this.bufferHeight,
@@ -1843,6 +2056,12 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.colorMask(true, true, true, true);
 
+    this.gpuTimer.end();
+    this.telemetry.renderWidth = vp.width;
+    this.telemetry.renderHeight = vp.height;
+    this.telemetry.msaaSamples = msaa?.samples ?? 0;
+    this.telemetry.stageWidth = liveStage ? (reduced ? this.stageViewport.width : this.bufferWidth) : 0;
+    this.telemetry.stageHeight = liveStage ? (reduced ? this.stageViewport.height : this.bufferHeight) : 0;
     this.telemetry.drawCalls = drawCalls;
     this.telemetry.activeNotes = activeNotes;
     this.telemetry.activeRibbonQuads = ribbonQuads;
@@ -2700,10 +2919,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     this.disposed = true;
     const gl = this.gl;
 
-    if (this.msaaFbo) gl.deleteFramebuffer(this.msaaFbo);
-    if (this.msaaColorRb) gl.deleteRenderbuffer(this.msaaColorRb);
-    if (this.msaaDepthRb) gl.deleteRenderbuffer(this.msaaDepthRb);
+    this.releaseMsaa(this.fullMsaa);
+    this.releaseMsaa(this.reducedMsaa);
 
+    this.gpuTimer.dispose();
+    this.reducedTarget?.dispose();
     this.stageSceneRenderer.dispose();
     gl.deleteProgram(this.backdropProg);
     gl.deleteProgram(this.stageParticleProg);
@@ -2724,7 +2944,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.deleteVertexArray(this.barlineVao);
     gl.deleteVertexArray(this.ribbonVao);
     gl.deleteVertexArray(this.noteVao);
-    gl.deleteVertexArray(this.arcadeVao);
+    for (const upload of [...this.noteUploads, this.backUpload, this.fieldUpload]) {
+      gl.deleteVertexArray(upload.vao);
+      gl.deleteBuffer(upload.vbo);
+      gl.deleteBuffer(upload.ibo);
+    }
     gl.deleteVertexArray(this.chevronVao);
     gl.deleteVertexArray(this.stemVao);
     gl.deleteVertexArray(this.glyphVao);
@@ -2740,8 +2964,6 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.deleteBuffer(this.noteMeshVbo);
     gl.deleteBuffer(this.noteMeshIbo);
     gl.deleteBuffer(this.noteInstVbo);
-    gl.deleteBuffer(this.arcadeVbo);
-    gl.deleteBuffer(this.arcadeIbo);
     gl.deleteBuffer(this.chevronMeshVbo);
     gl.deleteBuffer(this.chevronMeshIbo);
     gl.deleteBuffer(this.chevronInstVbo);

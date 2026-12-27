@@ -14,6 +14,8 @@ import {
   type FieldInfoMode,
   type KeyboardBindingConfig,
   type PitchMode,
+  type PlayerQuality,
+  isPlayerQuality,
   type SePresetId,
 } from '@muniplay/player';
 import { DEFAULT_PLAYER_NAME, normalizePlayerName, type ArcadeHudFrameTheme, type FieldWallId } from '@muniplay/renderer';
@@ -49,6 +51,7 @@ export interface ActiveChartMetadata {
 
 export interface StudioState {
   readonly locale: StudioLocale;
+  readonly quality: PlayerQuality;
   readonly arcadeHudVisible: boolean;
   readonly arcadeHudWingVisible: boolean;
   readonly stageIdOverride: string | 'auto';
@@ -89,6 +92,7 @@ export interface StudioState {
 
 interface PersistedPreferences {
   locale?: StudioLocale;
+  quality?: PlayerQuality;
   arcadeHudVisible?: boolean;
   arcadeHudWingVisible?: boolean;
   stageIdOverride?: string | 'auto';
@@ -211,6 +215,7 @@ function savePersisted(state: StudioState): void {
   try {
     const payload: PersistedPreferences = {
       locale: state.locale,
+      quality: state.quality,
       arcadeHudVisible: state.arcadeHudVisible,
       arcadeHudWingVisible: state.arcadeHudWingVisible,
       stageIdOverride: state.stageIdOverride,
@@ -309,6 +314,7 @@ export class StudioStore {
 
     this.state = {
       locale,
+      quality: isPlayerQuality(saved.quality) ? saved.quality : 'auto',
       arcadeHudVisible: saved.arcadeHudVisible ?? true,
       arcadeHudWingVisible: saved.arcadeHudWingVisible ?? true,
       stageIdOverride,
@@ -416,6 +422,7 @@ export class StudioStore {
     this.commit(
       {
         ...this.state,
+        quality: 'auto',
         arcadeHudVisible: true,
         arcadeHudWingVisible: true,
         stageIdOverride: 'auto',
@@ -441,6 +448,11 @@ export class StudioStore {
       },
       true,
     );
+  }
+
+  setQuality(quality: PlayerQuality): void {
+    if (!isPlayerQuality(quality) || quality === this.state.quality) return;
+    this.commit({ ...this.state, quality }, true);
   }
 
   setLocale(locale: StudioLocale): void {

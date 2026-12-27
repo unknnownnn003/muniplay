@@ -112,6 +112,12 @@ export interface I18nDictionary {
   // Options Drawer — Section 3: Field & Stage Visuals
   readonly optSecFieldTitle: string;
   readonly optSecFieldTag: string;
+  readonly optQualityLabel: string;
+  readonly optQualityDesc: string;
+  readonly optQualityAuto: string;
+  readonly optQualityHigh: string;
+  readonly optQualityMedium: string;
+  readonly optQualityLow: string;
   readonly optArcadeHudLabel: string;
   readonly optArcadeHudDesc: string;
   readonly optArcadeWingLabel: string;
@@ -426,6 +432,12 @@ export const ZH_CN_DICT: I18nDictionary = {
   // Options Drawer — Section 3: Field & Stage Visuals
   optSecFieldTitle: '场地与舞台视觉',
   optSecFieldTag: '3D 舞台 / 挡板',
+  optQualityLabel: '画质',
+  optQualityDesc: '自动按帧时间调整舞台效果与分辨率。Windows 用户可在「设置 → 系统 → 显示 → 图形」中为浏览器选择高性能 GPU。',
+  optQualityAuto: '自动',
+  optQualityHigh: '高',
+  optQualityMedium: '中',
+  optQualityLow: '低',
   optArcadeHudLabel: '街机游玩界面 (Arcade HUD)',
   optArcadeHudDesc: '显示原版 1920×1080 街机顶部信息栏、血条与分数框',
   optArcadeWingLabel: '角色与企鹅伴侣',
@@ -740,6 +752,12 @@ export const EN_DICT: I18nDictionary = {
   // Options Drawer — Section 3: Field & Stage Visuals
   optSecFieldTitle: 'Field & Stage Visuals',
   optSecFieldTag: 'STAGE / WALL',
+  optQualityLabel: 'Graphics quality',
+  optQualityDesc: 'Auto adjusts stage effects and resolution based on frame times. On Windows, choose the high-performance GPU for your browser in Settings → System → Display → Graphics.',
+  optQualityAuto: 'Auto',
+  optQualityHigh: 'High',
+  optQualityMedium: 'Medium',
+  optQualityLow: 'Low',
   optArcadeHudLabel: 'Arcade HUD',
   optArcadeHudDesc: 'Show authentic 1920×1080 Surfboard top bar, Clear Gauge & Score frame',
   optArcadeWingLabel: 'Character & Penguin Wing',

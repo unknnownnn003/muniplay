@@ -1,3 +1,4 @@
+import type { HudClipAtlas } from './clip-atlas.js';
 import type { HudClipData, HudClipNode, HudClipSheet } from '../types.js';
 import { createSurface } from './bitmap-font.js';
 
@@ -78,8 +79,9 @@ export class HudClip {
   constructor(
     data: HudClipData,
     private readonly rects: ReadonlyArray<readonly number[]>,
-    private readonly image: CanvasImageSource,
+    private readonly image: CanvasImageSource | undefined,
     private readonly scratch: { surface: CanvasImageSource; ctx: Canvas2DContext } | null,
+    private readonly atlas?: HudClipAtlas,
   ) {
     this.length = data.length;
     this.nodes = data.nodes.map((n) => {
@@ -191,12 +193,16 @@ export class HudClip {
           if (k <= 0) continue;
           ctx.globalCompositeOperation = 'lighter';
           ctx.globalAlpha = outerAlpha * alpha * k;
-          const r = this.rects[glows[g].sprite];
-          this.drawMaskedImage(ctx, data, r, -data.px!, -data.py!, values[Track.Width], data.h!);
+          this.drawMaskedImage(ctx, data, glows[g].sprite, -data.px!, -data.py!, values[Track.Width], data.h!);
         }
       }
       ctx.restore();
     }
+  }
+
+  private spriteImage(id: number): CanvasImageSource {
+    const atlas = this.atlas;
+    return atlas ? atlas.pages[atlas.pageBySprite[id]] : this.image!;
   }
 
   private drawImage(
@@ -212,7 +218,7 @@ export class HudClip {
     if (data.role === 'difficulty') index = params.difficulty;
     else if (data.role === 'track') index = params.track - 1;
     else if (data.role === 'norm') index = params.norm;
-    const r = this.rects[sprites[index < 0 ? 0 : index >= sprites.length ? sprites.length - 1 : index]];
+    const id = sprites[index < 0 ? 0 : index >= sprites.length ? sprites.length - 1 : index];
     const flip = data.flip ?? 0;
     const h = data.h!;
     let x = -data.px!;
@@ -225,18 +231,21 @@ export class HudClip {
     if (data.add) ctx.globalCompositeOperation = 'lighter';
     if (data.role === 'norm') {
       // Number casts are left-aligned and keep the digits' own size
-      ctx.drawImage(this.image, r[0], r[1], r[2], r[3], x, -r[3] / 2, r[2], r[3]);
+      const r = this.rects[id];
+      ctx.drawImage(this.spriteImage(id), r[0], r[1], r[2], r[3], x, -r[3] / 2, r[2], r[3]);
       return;
     }
-    this.drawMaskedImage(ctx, data, r, x, y, width, h);
+    this.drawMaskedImage(ctx, data, id, x, y, width, h);
   }
 
   private drawMaskedImage(
-    ctx: Canvas2DContext, data: HudClipNode, r: readonly number[],
+    ctx: Canvas2DContext, data: HudClipNode, id: number,
     x: number, y: number, width: number, h: number,
   ): void {
+    const r = this.rects[id];
+    const image = this.spriteImage(id);
     if (!data.mask || !this.scratch) {
-      ctx.drawImage(this.image, r[0], r[1], r[2], r[3], x, y, width, h);
+      ctx.drawImage(image, r[0], r[1], r[2], r[3], x, y, width, h);
       return;
     }
     // Wipe: the mask window slides from its first crop to its second
@@ -256,9 +265,9 @@ export class HudClip {
     const scratchW = Math.max(r[2], Math.ceil(w));
     const scratchH = Math.max(r[3], Math.ceil(mh));
     s.globalCompositeOperation = 'copy';
-    s.drawImage(this.image, r[0], r[1], r[2], r[3], 0, 0, scratchW, scratchH);
+    s.drawImage(image, r[0], r[1], r[2], r[3], 0, 0, scratchW, scratchH);
     s.globalCompositeOperation = 'destination-in';
-    s.drawImage(this.image, m[0] + left, m[1] + top, Math.min(m[2], w), Math.min(m[3], mh),
+    s.drawImage(this.spriteImage(data.maskSprite!), m[0] + left, m[1] + top, Math.min(m[2], w), Math.min(m[3], mh),
       0, 0, scratchW, scratchH);
     ctx.drawImage(this.scratch.surface, 0, 0, scratchW, scratchH, x, y, width, h);
   }
@@ -274,8 +283,9 @@ export type HudClipName = 'startIn' | 'startOut' | 'allJustice' | 'fullCombo'
 export function createHudClips(
   sheet: HudClipSheet | undefined,
   image: CanvasImageSource | undefined,
+  atlas?: HudClipAtlas,
 ): Partial<Record<HudClipName, HudClip>> | null {
-  if (!sheet || !image) return null;
+  if (!sheet || (!image && !atlas)) return null;
   let maskW = 0;
   let maskH = 0;
   const clips = Object.entries(sheet.clips);
@@ -298,7 +308,7 @@ export function createHudClips(
   const scratch = surface && ctx ? { surface: surface as CanvasImageSource, ctx } : null;
   const out: Partial<Record<HudClipName, HudClip>> = {};
   for (const [name, clip] of clips) {
-    out[name as HudClipName] = new HudClip(clip, sheet.sprites, image, scratch);
+    out[name as HudClipName] = new HudClip(clip, atlas?.rects ?? sheet.sprites, image, scratch, atlas);
   }
   return out;
 }

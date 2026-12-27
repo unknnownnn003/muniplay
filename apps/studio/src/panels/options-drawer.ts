@@ -14,7 +14,7 @@ import {
   type TrackSkipMode,
   resolveSpeedValue,
 } from '@muniplay/core';
-import { type FieldInfoMode, SE_PRESETS, type SePresetId } from '@muniplay/player';
+import { type FieldInfoMode, type PlayerQuality, SE_PRESETS, type SePresetId } from '@muniplay/player';
 import {
   type ArcadeHudFrameTheme,
   type FieldWallId,
@@ -74,6 +74,15 @@ function speedToTableIndex(speed: SpeedOption): number {
 
 function rgbTupleCss(rgb: readonly [number, number, number]): string {
   return `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
+}
+
+function getQualityOptions(locale: StudioLocale): ReadonlyArray<{ value: PlayerQuality; label: string }> {
+  return [
+    { value: 'auto', label: t(locale, 'optQualityAuto') },
+    { value: 'high', label: t(locale, 'optQualityHigh') },
+    { value: 'medium', label: t(locale, 'optQualityMedium') },
+    { value: 'low', label: t(locale, 'optQualityLow') },
+  ];
 }
 
 function getTrackSkipOptions(locale: StudioLocale): ReadonlyArray<{ value: TrackSkipMode; label: string }> {
@@ -198,6 +207,7 @@ export class OptionsPanel {
   private readonly windowTableBody: HTMLTableSectionElement;
 
   // Arcade Visual Controls
+  private readonly qualitySelect: SelectControl<PlayerQuality>;
   private readonly arcadeHudSwitch: SwitchControl;
   private readonly arcadeWingSwitch: SwitchControl;
   private readonly hudFrameThemeSelect: SelectControl<ArcadeHudFrameTheme>;
@@ -418,6 +428,14 @@ export class OptionsPanel {
     );
     this.fieldSecHead = fieldSec;
 
+    this.qualitySelect = createSelect<PlayerQuality>({
+      label: t(this.locale, 'optQualityLabel'),
+      description: t(this.locale, 'optQualityDesc'),
+      options: getQualityOptions(this.locale),
+      value: s.quality,
+      testId: 'opt-quality',
+      onChange: (value) => this.store.setQuality(value),
+    });
     this.arcadeHudSwitch = createSwitch({
       label: t(this.locale, 'optArcadeHudLabel'),
       description: t(this.locale, 'optArcadeHudDesc'),
@@ -557,6 +575,7 @@ export class OptionsPanel {
       palGrid.appendChild(btn);
     }
 
+    fieldSec.section.appendChild(this.qualitySelect.element);
     fieldSec.section.appendChild(this.arcadeHudSwitch.element);
     fieldSec.section.appendChild(this.arcadeWingSwitch.element);
     fieldSec.section.appendChild(this.hudFrameThemeSelect.element);
@@ -829,6 +848,8 @@ export class OptionsPanel {
 
     this.fieldSecHead.titleEl.textContent = t(loc, 'optSecFieldTitle');
     if (this.fieldSecHead.tagEl) this.fieldSecHead.tagEl.textContent = t(loc, 'optSecFieldTag');
+    this.qualitySelect.setCopy(t(loc, 'optQualityLabel'), t(loc, 'optQualityDesc'));
+    this.qualitySelect.setOptions(getQualityOptions(loc));
     this.arcadeHudSwitch.setCopy(t(loc, 'optArcadeHudLabel'), t(loc, 'optArcadeHudDesc'));
     this.arcadeWingSwitch.setCopy(t(loc, 'optArcadeWingLabel'), t(loc, 'optArcadeWingDesc'));
     this.hudFrameThemeSelect.setCopy(
@@ -916,6 +937,7 @@ export class OptionsPanel {
     this.presetSelect.setValue(o.judgePreset);
     this.renderWindowTable(o.judgePreset);
 
+    this.qualitySelect.setValue(state.quality);
     this.arcadeHudSwitch.setChecked(state.arcadeHudVisible);
     this.arcadeWingSwitch.setChecked(state.arcadeHudWingVisible);
     this.hudFrameThemeSelect.setValue(state.hudFrameTheme);

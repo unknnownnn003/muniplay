@@ -317,14 +317,14 @@ void main() {
     this.coc[3] = -f(f(focus) + f(d.farOffset)) * this.coc[2];
   }
 
-  private bind(pass: Pass, name: string, unit: number, tex: WebGLTexture): void {
+  private bind(pass: Pass, name: string, unit: number, tex: WebGLTexture | null): void {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D,tex);
     gl.uniform1i(pass.u[name],unit);
   }
 
-  private input(pass: Pass, image: WebGLTexture, bloom: WebGLTexture, glowing: number, tone: Float32Array): void {
+  private input(pass: Pass, image: WebGLTexture, bloom: WebGLTexture | null, glowing: number, tone: Float32Array): void {
     const gl = this.gl, u = pass.u;
     gl.useProgram(pass.program);
     this.bind(pass,'uImage',0,image);
@@ -340,7 +340,7 @@ void main() {
   }
 
   /** Leaves finish bound for the joined stage and back-effects draw. */
-  begin(image: WebGLTexture, bloom: WebGLTexture, glowing: number, tone: Float32Array): number {
+  begin(image: WebGLTexture, bloom: WebGLTexture | null, glowing: number, tone: Float32Array): number {
     const gl = this.gl;
     gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0,0,this.width,this.height);

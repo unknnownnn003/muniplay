@@ -41,3 +41,5 @@ export function createFieldRenderer(options: FieldRendererOptions): IFieldRender
     return new Canvas2DFallbackRenderer(options);
   }
 }
+
+export { paginateHudAtlas, warmHudClipAtlas, type HudClipAtlas } from './hud/clip-atlas.js';

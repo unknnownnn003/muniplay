@@ -91,6 +91,7 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
       'note-thickness',
       'judge-pos',
       'field-info',
+      'quality',
       'best-score',
       'playback-rate',
       'controls',
@@ -111,7 +112,14 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
     el.setAttribute('playback-rate', '0.75');
     el.setAttribute('field-info', 'SCORE');
     el.setAttribute('note-thickness', '1.4');
+    el.setQuality('medium');
+    expect(el.getQuality()).toBe('medium');
     document.body.appendChild(el);
+    expect(el.player?.getTelemetry().activeQuality).toBe('medium');
+    el.setQuality('low');
+    expect(el.player?.getQuality()).toBe('low');
+    el.removeAttribute('quality');
+    expect(el.getQuality()).toBe('high');
 
     const p = el.player!;
     expect(p.getMode()).toBe('autoplay');

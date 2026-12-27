@@ -366,7 +366,9 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       ? (pack.stageImages[this.stageId] ?? pack.stageImages[fallbackStage] ??
         (pack.manifest?.fallbackStageId ? pack.stageScenes?.[fallbackStage]?.textures.images[0] : null))
       : null;
-    if (stageImg && canDrawImage) {
+    if (state.quality === 'low') {
+      // The canvas already has a solid background.
+    } else if (stageImg && canDrawImage) {
       ctx.drawImage(stageImg as CanvasImageSource, vp.x, vp.y, vp.width, vp.height);
     } else {
       const grad = ctx.createLinearGradient(vp.x, vp.y, vp.x, vp.y + vp.height);

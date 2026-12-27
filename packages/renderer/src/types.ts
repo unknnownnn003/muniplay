@@ -1,3 +1,4 @@
+import type { HudClipAtlas } from './hud/clip-atlas.js';
 import type { ChartData, JudgeEvent, PlayOptions, SimulationSnapshot } from '@muniplay/core';
 import type { StageEmitterSpec } from './webgl2/stage-emitters.js';
 import type { StageTonemap } from './webgl2/stage-tonemap.js';
@@ -755,6 +756,8 @@ export interface GameAssetPack {
   readonly fieldWallImages: Record<FieldWallId, AssetImageSource>;
   readonly hudLayout: HudLayoutMetadata | null;
   readonly hudTextures: Record<string, CanvasImageSource>;
+  /** Small playback pages prepared from the legacy clip sheet during loading. */
+  readonly hudClipAtlas?: HudClipAtlas;
   readonly stages: Record<string, StageManifestEntry>;
   /** Cache of loaded stage backdrop images keyed by stageId (default `'000012'` pre-loaded). */
   readonly stageImages: Record<string, AssetImageSource>;
@@ -783,6 +786,7 @@ export type FieldInfoMode =
 export interface FieldRendererOptions {
   canvas: HTMLCanvasElement | OffscreenCanvas;
   backend?: RendererBackendType;
+  quality?: RenderQuality | 'auto';
   maxDpr?: number;
   stagePalette?: number; // 0..9
   aspectMode?: AspectMode;
@@ -797,7 +801,16 @@ export interface RenderInputVisualState {
   airMask: number;
 }
 
+/** Resolved rendering preset. Presentation only. */
+export type RenderQuality = 'high' | 'medium' | 'low';
+
 export interface RenderFrameState {
+  /** Defaults to high for standalone renderers. */
+  quality?: RenderQuality;
+  /** Wall-clock time for background cadence during the display loop. */
+  presentationMs?: number;
+  /** Sample this exact stage time for manual rendering or after a seek. */
+  forceStageRefresh?: boolean;
   curFrame: number;
   curMs: number;
   options: PlayOptions;
@@ -819,6 +832,20 @@ export interface RendererTelemetry {
   activeNotes: number;
   activeRibbonQuads: number;
   resourceAllocCount: number;
+  gpuFrameMs?: number | null;
+  gpuSamples?: number;
+  renderId?: number;
+  /** IDs associate asynchronously completed queries with the frame that submitted them. */
+  gpuRenderId?: number | null;
+  /** CPU submission time and bytes for the last frame's arcade triangle stream. */
+  arcadeUploadMs?: number;
+  arcadeUploadBytes?: number;
+  /** Optical size before presentation scaling. */
+  renderWidth?: number;
+  renderHeight?: number;
+  msaaSamples?: number;
+  stageWidth?: number;
+  stageHeight?: number;
 }
 
 export interface PointerUnprojection {
@@ -867,5 +894,12 @@ export interface IFieldRenderer {
   render(state: RenderFrameState): void;
   unprojectPointer(normX: number, normY: number): PointerUnprojection;
   getTelemetry(): RendererTelemetry;
+  getGpuFrameMs?(): number | null;
+  /** Device hint for the auto controller's initial preset. */
+  getInitialQuality?(): RenderQuality;
+  /** Prepare targets at a layout or transport boundary. */
+  prepareQuality?(quality: RenderQuality | 'auto'): void;
+  supportsQuality?(quality: RenderQuality): boolean;
+  whenStageReady?(): Promise<void> | undefined;
   dispose(): void;
 }

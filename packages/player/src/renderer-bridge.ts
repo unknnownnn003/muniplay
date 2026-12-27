@@ -37,6 +37,7 @@ export type {
   PointerUnprojection,
   RenderFrameState,
   RenderInputVisualState,
+  RenderQuality,
   RendererBackendType,
   RendererTelemetry,
   StageManifestEntry,

@@ -283,6 +283,7 @@ function bootstrapStudio(): void {
 
   const playerEl = document.createElement('muni-player') as MuniPlayerElement;
   playerEl.setAttribute('mode', initialState.mode);
+  playerEl.setQuality(initialState.quality);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
   playerEl.setAttribute('lang', initialState.locale);
 
@@ -974,7 +975,11 @@ function bootstrapStudio(): void {
 
   store.subscribe((next, prev) => {
     root.dataset.theater = String(next.theaterMode);
-    syncDrawerDom(next.activeDrawerTab);
+    if (next.activeDrawerTab !== prev.activeDrawerTab) {
+      syncDrawerDom(next.activeDrawerTab);
+      if (next.activeDrawerTab === 'analytics') analyticsPanel.update(player.getSnapshot());
+    }
+    if (next.quality !== prev.quality) playerEl.setQuality(next.quality);
 
     if (next.locale !== prev.locale) {
       applyShellLocale(next.locale);
@@ -1118,9 +1123,7 @@ function bootstrapStudio(): void {
     analyticsPanel.update(player.getSnapshot());
   });
   player.on('snapshot', (snap) => {
-    if (!batchStepping) {
-      bottomDock.updatePlaybackTime(snap.curMs);
-    }
+    if (!batchStepping && player.getState() !== 'playing') bottomDock.updatePlaybackTime(snap.curMs);
     headerBar.updateSnapshot(snap);
     if (!batchStepping && store.getState().activeDrawerTab === 'analytics') {
       analyticsPanel.update(snap);
@@ -1150,18 +1153,26 @@ function bootstrapStudio(): void {
     }
   });
 
-  // --- 60fps UI Telemetry & Touch-Deck Sensor Sync Loop ---
-  let lastAnalyticsSync = 0;
+  // The minimap and sensor lights have their own UI cadence.
+  let lastUiBucket = -1;
+  let lastTimeBucket = -1;
   const uiLoop = (nowPerfMs: number) => {
-    const curMs = player.getAudioEngine().getMediaMs(nowPerfMs);
-    if (player.getState() === 'playing') {
+    requestAnimationFrame(uiLoop);
+    const bucket = Math.floor(nowPerfMs * 60 / 1000);
+    if (bucket === lastUiBucket) return;
+    lastUiBucket = bucket;
+    const playing = player.getState() === 'playing';
+    const curMs = playing ? player.getAudioEngine().getMediaMs(nowPerfMs) : 0;
+    const timeBucket = Math.floor(bucket / 2);
+    if (playing && timeBucket !== lastTimeBucket) {
+      lastTimeBucket = timeBucket;
       bottomDock.updatePlaybackTime(curMs);
     }
 
     const vis = player.getInputHub().getVisualState();
     let autoGround = 0;
     let autoAir = 0;
-    if (player.getMode() !== 'play' && player.getState() === 'playing') {
+    if (player.getMode() !== 'play' && playing) {
       const autoMasks = computeAutoplayVisualMasks(
         player.getChart(),
         curMs,
@@ -1176,12 +1187,7 @@ function bootstrapStudio(): void {
     const activeTab = store.getState().activeDrawerTab;
     if (activeTab === 'input') {
       controllerPanel.updateLiveMonitor(vis.groundMask, vis.airMask);
-    } else if (activeTab === 'analytics' && nowPerfMs - lastAnalyticsSync > 120) {
-      lastAnalyticsSync = nowPerfMs;
-      analyticsPanel.update(player.getSnapshot());
     }
-
-    requestAnimationFrame(uiLoop);
   };
   requestAnimationFrame(uiLoop);
 
@@ -1331,17 +1337,22 @@ function bootstrapStudio(): void {
   // --- Boot: Load Real Game-Asset Pack + Official Catalog + Prism Calibration BEFORE readyPromise resolves ---
   // All WebGL2 textures are uploaded BEFORE frame 0 telemetry baselines are recorded (resourceAllocDelta === 0).
   const readyPromise = (async () => {
-    const pack = await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL);
+    const renderer = player.getRenderer();
+    const pack = await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL, {
+      preloadHudClips: store.getState().arcadeHudVisible,
+      streamWebGL: renderer.backend === 'webgl2',
+      loadStageScenes: renderer.supportsQuality?.('medium') !== false || renderer.supportsQuality?.('high') !== false,
+    });
     assetPack = pack;
     if (pack) {
       const initialStageId = resolveStageId(
         pack, initialState.stageIdOverride !== 'auto' ? initialState.stageIdOverride : null,
       );
       await loadStageBackdropImage(pack, initialStageId);
+      applyPlayerStageId(player, initialStageId);
       applyPlayerAssetPack(player, pack);
       applyPlayerFieldWallId(player, initialState.fieldWallTheme);
       appliedStageId = initialStageId;
-      applyPlayerStageId(player, initialStageId);
       applyPlayerHudVisible(player, initialState.arcadeHudVisible);
       applyPlayerHudProfile(player, {
         frameTheme: initialState.hudFrameTheme,
