@@ -322,6 +322,18 @@ describe('ArcadeHudRenderer: gauge box math, marquee scroll & difficulty/avatar 
 });
 
 describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-alloc rendering', () => {
+  it.each([true, false])('draws the default and sanitized player name on canvas (asset pack: %s)', (usePack) => {
+    const mock = createMockCanvas2D();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: usePack ? createMockAssetPack().pack : null, visible: true });
+    hud.render(createBaseFrameState({ profile: undefined }));
+    expect(mock.fillTexts.map(({ text }) => text)).toContain('ＭＵＮＩＰＬＡＹ');
+    expect(mock.fillTexts.map(({ text }) => text)).toContain('NEW COMER');
+    mock.resetCounts();
+    hud.render(createBaseFrameState({ profile: { playerName: ' A\u0000B\u202e12日本語😀extra ' } }));
+    expect(mock.fillTexts.map(({ text }) => text)).toContain('ＡＢ１２日本語😀');
+    hud.dispose();
+  });
+
   it('uses only the large trophy crop and the ticket name cast after the icon slot', () => {
     const mock = createMockCanvas2D();
     const rects: number[][] = [];

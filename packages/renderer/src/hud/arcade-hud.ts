@@ -3,6 +3,7 @@ import {
   AWARD_DELAY, READY_FRAMES, READY_OUT_FRAMES, setupFrames, gaugeDelay, resultDelay, SKILL_APPLY, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
 } from './flow.js';
 import { AvatarMotion } from './avatar-motion.js';
+import { normalizePlayerName, toFullWidth } from './player-name.js';
 import type { GameAssetPack } from '../types.js';
 import { HudBitmapFont, HudTextField, createSurface } from './bitmap-font.js';
 import { sampleClipTrack, createHudClips, HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
@@ -56,9 +57,8 @@ const MARQUEE_GAP_EM = 3;
 const TWO_PI = Math.PI * 2;
 const SONG_CARD_CLIP_WIDTH = 340;
 
-/** What the cabinet shows for a player who has not logged in. */
-const GUEST_NAME = 'ようこそゲストさん';
-const GUEST_TROPHY = '（´・ω・｀）';
+/** Default player title from Trophy.xml (000000, rareType 0). */
+const DEFAULT_TROPHY = 'NEW COMER';
 
 const FONT_VEC_TEXT = '700 20px "Noto Sans JP", "Yu Gothic UI", "Segoe UI", sans-serif';
 const FONT_VEC_LABEL = '700 13px "Segoe UI", sans-serif';
@@ -313,11 +313,6 @@ function hasLevelPlus(song: ArcadeHudSongInfo): boolean {
   return (song.levelDecimal ?? 0) >= 50 || (song.levelDisplay?.includes('+') ?? false);
 }
 
-/** Player and team names are stored in full-width characters on the cabinet. */
-function toFullWidth(text: string): string {
-  return text.replace(/[ -~]/g, (c) => (c === ' ' ? '\u3000' : String.fromCharCode(c.charCodeAt(0) + 0xfee0)));
-}
-
 /** Closed-eye frames of the 800-frame `PAT_Face` track. */
 function isBlinking(f: number): boolean {
   return (
@@ -563,9 +558,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private readonly teamText = new HudTextField({ size: 18, color: '#ffffff', outline: true });
   private readonly ticketText = new HudTextField({ size: 14, color: '#ffffff' });
   private readonly creditText = new HudTextField({ size: 18, color: '#ffffff', outline: true });
-  private playerName = '';
+  private playerNameSource: string | null | undefined = null;
   private playerNameWide = '';
-  private playerNameSpacing = 0;
   private credits = -1;
   private creditString = '';
 
@@ -1361,6 +1355,14 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.renderMarqueeMetadata(ctx, song.title, song.artist, curMs);
   }
 
+  private getDisplayPlayerName(name: string | undefined): string {
+    if (name !== this.playerNameSource) {
+      this.playerNameSource = name;
+      this.playerNameWide = toFullWidth(normalizePlayerName(name));
+    }
+    return this.playerNameWide;
+  }
+
   private renderTopLeftNamePlate(
     ctx: Canvas2DContext,
     state: ArcadeHudFrameState,
@@ -1381,7 +1383,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       this.drawMarquee(ctx, this.ticketText, 226, 168, 214, 186, 1, 14, true, curMs);
     }
 
-    const rarity: ArcadeHudTrophyRarity = profile?.trophyRarity ?? 'silver';
+    const rarity: ArcadeHudTrophyRarity = profile?.trophyRarity ?? 'normal';
     if (profile?.trophyImage) {
       // CHU_UI_Trophy_dummy crop 0. The bottom of the sheet holds two small plates.
       ctx.drawImage(profile.trophyImage, 0, 0, 608, 72, 135.2, 38.8, 425.6, 50.4);
@@ -1389,27 +1391,19 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       if (tex.title_rank_00) {
         ctx.drawImage(tex.title_rank_00, 0, TROPHY_RARITY_ROW_Y[rarity], 608, 72, 135.2, 38.8, 425.6, 50.4);
       }
-      this.trophyText.set(ctx, profile?.trophyText ?? GUEST_TROPHY, this.fonts[32]);
+      this.trophyText.set(ctx, profile?.trophyText ?? DEFAULT_TROPHY, this.fonts[32]);
       this.drawMarquee(ctx, this.trophyText, 152, 40, 392, 73, 0.7, 32, true, curMs);
     }
 
-    // T_player_name shows eight full-width cells in the 226 px guest field (32 pt).
-    // The observed guest string continues beyond the right clip. Keep custom names unchanged.
-    const name = profile?.playerName ?? GUEST_NAME;
-    const guest = name === GUEST_NAME;
-    if (name !== this.playerName) {
-      this.playerName = name;
-      this.playerNameWide = toFullWidth(name);
-      const n = this.playerNameWide.length;
-      this.playerNameSpacing = n >= 8 ? Math.max(-8, Math.min(-4, Math.floor(224 / n) - 32)) : -1;
-    }
-    this.nameText.set(ctx, this.playerNameWide, this.fonts[32], guest ? 0 : this.playerNameSpacing);
+    // T_player_name is 226 px wide at 32 pt. Fit the measured text inside the cast.
+    this.nameText.set(ctx, this.getDisplayPlayerName(profile?.playerName), this.fonts[32]);
     ctx.save();
     ctx.beginPath();
     ctx.rect(229, 90, 226, 50);
     ctx.clip();
     ctx.translate(232, 129);
-    if (guest && this.fonts[32]) ctx.scale(226 / (8 * 32), 1);
+    const availableWidth = 229 + 226 - 232;
+    if (this.nameText.width > availableWidth) ctx.scale(availableWidth / this.nameText.width, 1);
     this.nameText.draw(ctx, 0, 0);
     ctx.restore();
 
@@ -2034,7 +2028,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.font = FONT_VEC_TEXT;
     ctx.textAlign = 'center';
     ctx.fillStyle = '#1c2233';
-    ctx.fillText(profile?.trophyText ?? GUEST_TROPHY, 348, 63, 360);
+    ctx.fillText(profile?.trophyText ?? DEFAULT_TROPHY, 348, 63, 360);
 
     // Lv + Player Name + Rating
     const playerLevel = profile?.playerLevel ?? -1;
@@ -2046,7 +2040,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.textAlign = 'left';
     ctx.fillStyle = '#1a1f2b';
     ctx.fillText(this.vecPlayerLevelStr, 196, 108);
-    ctx.fillText(profile?.playerName ?? GUEST_NAME, 274, 108, 184);
+    ctx.fillText(this.getDisplayPlayerName(profile?.playerName), 274, 108, 184);
 
     const rating = profile?.rating ?? -1;
     const ratingKey = Math.round(rating * 100);

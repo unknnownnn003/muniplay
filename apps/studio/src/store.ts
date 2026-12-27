@@ -16,7 +16,7 @@ import {
   type PitchMode,
   type SePresetId,
 } from '@muniplay/player';
-import type { ArcadeHudFrameTheme, FieldWallId } from '@muniplay/renderer';
+import { DEFAULT_PLAYER_NAME, normalizePlayerName, type ArcadeHudFrameTheme, type FieldWallId } from '@muniplay/renderer';
 import type { StudioLocale } from './i18n/index.js';
 
 export type DrawerTab = 'options' | 'charts' | 'analytics' | 'input';
@@ -81,6 +81,7 @@ export interface StudioState {
   readonly characterImageId: string | null;
   /** Chuni Penguin costume selections: avatar accessory category (1..7) -> accessory id. */
   readonly avatarSelections: Readonly<Record<number, string>>;
+  readonly playerName: string;
   readonly nameplateId: string;
   readonly titleId: string;
   readonly systemVoiceId: string;
@@ -109,6 +110,7 @@ interface PersistedPreferences {
   characterId?: string;
   characterImageId?: string | null;
   avatarSelections?: Record<number, string>;
+  playerName?: string;
   nameplateId?: string;
   titleId?: string;
   systemVoiceId?: string;
@@ -230,6 +232,7 @@ function savePersisted(state: StudioState): void {
       characterId: state.characterId,
       characterImageId: state.characterImageId,
       avatarSelections: { ...state.avatarSelections },
+      playerName: state.playerName,
       nameplateId: state.nameplateId,
       titleId: state.titleId,
       systemVoiceId: state.systemVoiceId,
@@ -349,6 +352,7 @@ export class StudioStore {
               ),
             )
           : {},
+      playerName: normalizePlayerName(saved.playerName),
       nameplateId:
         typeof saved.nameplateId === 'string' && saved.nameplateId
           ? saved.nameplateId
@@ -430,6 +434,7 @@ export class StudioStore {
         characterId: '000000',
         characterImageId: null,
         avatarSelections: {},
+        playerName: DEFAULT_PLAYER_NAME,
         nameplateId: '00000001',
         titleId: '000000',
         systemVoiceId: '0001',
@@ -573,6 +578,10 @@ export class StudioStore {
     if (accessoryId) next[category] = accessoryId;
     else delete next[category];
     this.commit({ ...this.state, avatarSelections: next }, true);
+  }
+
+  setPlayerName(value: string): void {
+    this.commit({ ...this.state, playerName: normalizePlayerName(value) }, true);
   }
 
   setNameplateId(nameplateId: string): void {

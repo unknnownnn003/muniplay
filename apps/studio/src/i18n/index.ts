@@ -126,6 +126,8 @@ export interface I18nDictionary {
   readonly stageAutoOption: string;
   readonly optSecProfileTitle: string;
   readonly optSecProfileTag: string;
+  readonly optPlayerNameLabel: string;
+  readonly optPlayerNameDesc: string;
   readonly optCharacterLabel: string;
   readonly optCharacterDesc: string;
   readonly optCharacterImageLabel: string;
@@ -439,6 +441,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   stageAutoOption: '跟随曲目 (Auto)',
   optSecProfileTitle: '角色 · 技能 · 外观',
   optSecProfileTag: 'SKILL / LOOK',
+  optPlayerNameLabel: '玩家名',
+  optPlayerNameDesc: '最多 {max} 个全角字符。留空使用 {name}。',
   optCharacterLabel: '角色',
   optCharacterDesc: '选择 HUD 角色立绘与头像 (Chara.xml 全量目录)',
   optCharacterImageLabel: '角色差分立绘',
@@ -752,6 +756,8 @@ export const EN_DICT: I18nDictionary = {
   stageAutoOption: 'Auto (Follow Song)',
   optSecProfileTitle: 'Character · Skill · Appearance',
   optSecProfileTag: 'SKILL / LOOK',
+  optPlayerNameLabel: 'Player name',
+  optPlayerNameDesc: 'Up to {max} full-width characters. Leave blank to use {name}.',
   optCharacterLabel: 'Character',
   optCharacterDesc: 'Select the HUD character bust & icon (full Chara.xml catalog)',
   optCharacterImageLabel: 'Character Art Variation',

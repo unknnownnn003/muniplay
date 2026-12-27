@@ -19,6 +19,8 @@ import {
   type ArcadeHudFrameTheme,
   type FieldWallId,
   STAGE_PALETTES,
+  DEFAULT_PLAYER_NAME,
+  PLAYER_NAME_MAX_LENGTH,
 } from '@muniplay/renderer';
 import { OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
 import { EMPTY_CATALOG, type StudioCatalog } from '../catalog.js';
@@ -239,6 +241,7 @@ export class OptionsPanel {
   private catalog: StudioCatalog = EMPTY_CATALOG;
   private profileSection: HTMLElement | null = null;
   private profileControls: {
+    playerName: HTMLInputElement;
     character: SelectControl<string>;
     characterImage: SelectControl<string>;
     skill: SelectControl<string>;
@@ -798,6 +801,7 @@ export class OptionsPanel {
     audioSec.section.appendChild(presetRow);
     this.element.appendChild(audioSec.section);
     this.element.appendChild(resetRow);
+    this.renderProfileSection();
 
     this.applyLocale();
     this.syncState(s);
@@ -1008,6 +1012,37 @@ export class OptionsPanel {
     const s = this.store.getState();
     const sec = createSection(t(loc, 'optSecProfileTitle'), t(loc, 'optSecProfileTag'));
 
+    const nameRow = document.createElement('div');
+    nameRow.className = 'ctrl-row';
+    const nameLabelWrap = document.createElement('div');
+    nameLabelWrap.className = 'ctrl-label-wrap';
+    const nameLabel = document.createElement('label');
+    nameLabel.className = 'ctrl-label';
+    nameLabel.htmlFor = 'opt-player-name';
+    nameLabel.textContent = t(loc, 'optPlayerNameLabel');
+    const nameHelp = document.createElement('span');
+    nameHelp.id = 'opt-player-name-help';
+    nameHelp.className = 'ctrl-desc';
+    nameHelp.textContent = t(loc, 'optPlayerNameDesc', { max: PLAYER_NAME_MAX_LENGTH, name: DEFAULT_PLAYER_NAME });
+    nameLabelWrap.append(nameLabel, nameHelp);
+    const playerName = document.createElement('input');
+    playerName.type = 'text';
+    playerName.className = 'text-input';
+    playerName.id = 'opt-player-name';
+    playerName.dataset.testid = 'opt-player-name';
+    playerName.setAttribute('aria-describedby', nameHelp.id);
+    playerName.value = s.playerName;
+    playerName.placeholder = DEFAULT_PLAYER_NAME;
+    playerName.addEventListener('change', () => {
+      this.store.setPlayerName(playerName.value);
+      playerName.value = this.store.getState().playerName;
+    });
+    playerName.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) playerName.blur();
+    });
+    nameRow.append(nameLabelWrap, playerName);
+    sec.section.append(nameRow);
+
     const characterOptions: Array<{ value: string; label: string }> =
       this.catalog.characters.length > 0
         ? this.catalog.characters.map((c) => ({
@@ -1148,6 +1183,7 @@ export class OptionsPanel {
     this.element.appendChild(sec.section);
     this.profileSection = sec.section;
     this.profileControls = {
+      playerName,
       character,
       characterImage,
       skill,
@@ -1163,6 +1199,7 @@ export class OptionsPanel {
   private syncProfileControls(state: StudioState): void {
     const pc = this.profileControls;
     if (!pc) return;
+    if (document.activeElement !== pc.playerName) pc.playerName.value = state.playerName;
     const prevChar = pc.character.selectEl.value;
     pc.character.setValue(state.characterId);
     if (prevChar !== state.characterId || pc.characterImage.selectEl.options.length === 0) {

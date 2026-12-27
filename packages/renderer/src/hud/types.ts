@@ -42,7 +42,7 @@ export interface ArcadeHudAvatarTextures {
   back?: CanvasImageSource | null;
 }
 
-/** Player card content. Every omitted field shows what the cabinet shows for a guest. */
+/** Player card content. Omitted fields use the HUD defaults. */
 export interface ArcadeHudPlayerProfile {
   playerName?: string;
   /** Omitted: `**`. */

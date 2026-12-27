@@ -765,6 +765,7 @@ function bootstrapStudio(): void {
   applyPlayerHudProfile(player, {
     frameTheme: initialState.hudFrameTheme,
     showCharacterWing: initialState.arcadeHudWingVisible,
+    playerName: initialState.playerName,
   });
 
   async function buildHudProfileFromState(): Promise<Partial<ArcadeHudPlayerProfile>> {
@@ -1028,12 +1029,14 @@ function bootstrapStudio(): void {
       if (player.getState() !== 'playing') player.renderNow();
     }
     if (
+      next.playerName !== prev.playerName ||
       next.arcadeHudWingVisible !== prev.arcadeHudWingVisible ||
       next.hudFrameTheme !== prev.hudFrameTheme
     ) {
       applyPlayerHudProfile(player, {
         frameTheme: next.hudFrameTheme,
         showCharacterWing: next.arcadeHudWingVisible,
+        playerName: next.playerName,
       });
       if (player.getState() !== 'playing') player.renderNow();
     }
