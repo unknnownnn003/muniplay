@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it } from 'vitest';
-import { JUDGE_TIMING_PRESETS, MS_PER_FRAME } from '@muniplay/core';
+import { JUDGE_TIMING_PRESETS, MS_PER_FRAME, buildJudgeRanges, parseC2s } from '@muniplay/core';
 import { DEFAULT_JUDGE_RANGE_CONFIG } from '@muniplay/player';
 import { OptionsPanel } from '../src/panels/options-drawer.js';
 import { StudioStore } from '../src/store.js';
@@ -126,4 +126,16 @@ it.each([
   expect(container.querySelector('.judge-range-axis')!.textContent).toBe(axis);
   expect(row(container, 'ground').getAttribute('aria-label')).toMatch(new RegExp(`^${ground}.*JHV.*MISS`));
   expect(row(container, 'mine').getAttribute('aria-label')).toContain(mine);
+});
+
+it('shifts the scale with offset B exactly as the simulated windows shift', () => {
+  const container = document.createElement('div');
+  const chart = parseC2s('RESOLUTION\t384\nBPM\t0\t0\t120\nTAP\t1\t0\t0\t4');
+  const { bounds } = buildJudgeRanges(chart, { judgePreset: 'normal', offsetB: 2 });
+  renderJudgeRangeScales(container, 'normal', chart.header.difficulty,
+    { ground: true, flick: false, air: false, mine: false }, 'en', 2);
+  const values = [...container.querySelectorAll('.judge-range-value')].map(e => Number(e.textContent!.replace('−', '-')));
+  // The simulated edge lies between adjacent float32 samples.
+  expect(Math.abs(values[0] - bounds[0])).toBeLessThan(0.1);
+  expect(Math.abs(values[values.length - 1] - bounds[9])).toBeLessThan(0.1);
 });

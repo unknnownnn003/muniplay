@@ -135,6 +135,8 @@ it('paints input-tinted grade steps and the range outline between a ribbon and t
   expect(painted.filter((fill) => fill.style === tint('mine'))).toHaveLength(0);
   expect(outlines).toEqual([tint('ground'), tint('air'), tint('mine')]);
   expect(ctx.strokeRect.mock.calls.map(([, y, , h]) => [y, h])).toEqual(Array(3).fill([base - 60 * TICK_HEIGHT, 45 * TICK_HEIGHT]));
+  const firstBand = painted.findIndex((fill) => fill.style === tint('ground'));
+  expect(ctx.fill.mock.invocationCallOrder[0]).toBeLessThan(ctx.fillRect.mock.invocationCallOrder[firstBand]);
   expect(ctx.fill.mock.invocationCallOrder[0]).toBeLessThan(ctx.strokeRect.mock.invocationCallOrder[0]);
   const head = painted.findIndex((fill) => fill.style === NOTE_COLORS.HOLD && fill.alpha === 1);
   expect(ctx.fillRect.mock.invocationCallOrder[head]).toBeGreaterThan(ctx.strokeRect.mock.invocationCallOrder[2]);

@@ -47,6 +47,7 @@ export function renderJudgeRangeScales(
   difficulty: number,
   types: Readonly<Record<RangeType, boolean>>,
   locale: RangeLocale,
+  offsetB = 0,
 ): void {
   container.replaceChildren();
   const checked = JUDGE_RANGE_TYPES.filter(type => types[type]);
@@ -67,14 +68,14 @@ export function renderJudgeRangeScales(
   container.append(axis);
 
   const rows = checked.map(type => {
-    const centre = type === 'air' ? airWindowCentre(preset, air, 0) : 0;
+    const centre = type === 'air' ? airWindowCentre(preset, air, offsetB) : offsetB;
     const toMs = (frames: number, offset: number) => Math.fround(frames + offset) * MS_PER_FRAME;
     const grades = type === 'mine' ? [] : GRADES.map(([key, label, fast, late]) => ({
       key, label,
       interval: [toMs(windows[type][fast], centre), toMs(windows[type][late], centre)] as const,
     }));
     const { IN, OUT, OFFSET } = preset.MINE;
-    const outer = grades.at(-1)?.interval ?? [toMs(IN, OFFSET), toMs(OUT, OFFSET)] as const;
+    const outer = grades.at(-1)?.interval ?? [toMs(IN, offsetB + OFFSET), toMs(OUT, offsetB + OFFSET)] as const;
     return { type, grades, outer, extent: Math.max(Math.abs(outer[0]), Math.abs(outer[1])) };
   });
   const groundExtent = Math.max(0, ...rows.map(row => row.type === 'air' ? 0 : row.extent));

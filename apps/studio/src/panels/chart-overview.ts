@@ -681,19 +681,21 @@ export class ChartOverview {
   };
 
   private async savePng(): Promise<void> {
-    if (!this.model || this.exporting || !this.metadataReady()) return;
+    const model = this.model;
+    if (!model || this.exporting || !this.metadataReady()) return;
+    const meta = this.store.getState().activeChart;
     this.exporting = true;
     this.exportButton.disabled = true;
     this.status.textContent = '';
     this.exportButton.textContent = this.copy.saving;
     try {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      if (!this.model) return;
+      if (this.model !== model) return;
       this.syncSpritePack();
       await this.atlasLoad;
-      if (!this.model) return;
-      const meta = this.store.getState().activeChart;
-      const blob = await exportChartOverview(this.model, this.layers, meta, this.copy, this.sprites);
+      // The sprites belong to the open chart, so an export cannot outlive a chart change.
+      if (this.model !== model) return;
+      const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
       await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
     } catch {
       this.status.textContent = this.copy.failed;

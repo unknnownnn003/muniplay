@@ -154,10 +154,12 @@ function createJudgeRangeControls(store: StudioStore) {
       for (const { key, input } of types) input.checked = config[key];
       if (config.enabled && (
         !rendered || rendered.locale !== locale || rendered.playOptions.judgePreset !== next.playOptions.judgePreset ||
+        rendered.playOptions.offsetB !== next.playOptions.offsetB ||
         rendered.activeChart.difficulty !== next.activeChart.difficulty ||
         JUDGE_RANGE_TYPES.some(key => rendered?.judgeRanges[key] !== config[key])
       )) {
-        renderJudgeRangeScales(scales, next.playOptions.judgePreset, next.activeChart.difficulty, config, locale);
+        renderJudgeRangeScales(scales, next.playOptions.judgePreset, next.activeChart.difficulty, config, locale,
+          next.playOptions.offsetB);
         rendered = next;
       }
     },
