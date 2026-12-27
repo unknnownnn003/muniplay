@@ -349,7 +349,9 @@ Method: the original song is aligned to official movies 005001-005004 and subtra
 - After song subtraction, the matched-filter peak RMS at 164 and 229 isolated ground-head timeouts was 0.50 and 1.13 dB below local random controls. Only 2999 has mines. At 95 isolated mine centres the default Tap template was 0.83 dB above controls, with no convincing detection across A..J. The guide controls were 28.82 and 29.28 dB above baseline.
 - Both cues share `VolumeOptions_Tap` (category 14), independent of `VolumeOptions_Guide` (13). The recordings are consistent with muted Tap audio. Keep the executable's grade-4 Tap request for a safe mine and the miss request for an expired ground head. Their gain with Tap enabled remains unverified in these recordings.
 - Interior keep ticks have no regular hit cue. The measured headphone mix shows no lane panning or chord level normalization.
-- Amplitude relative to the song at option step 5: guide .82, tap A .59, laser .48, Hold/Slide end .67, air up .58, AirHold in .48, AirHold beat .39, hold loop .30, AirHold loop .47, count .41, All Justice voice .60 (peak-based gains of the rendered cues; they include a common factor 0.9, and a further 0.82 for taps, fitted to the movies).
+- Amplitude relative to the song at option step 5 (peak-based gains of the rendered cues): guide .91, tap A .80, laser .53, Hold/Slide end .75, air up .65, AirHold in .54, AirHold beat .44, hold loop .34, AirHold loop .53, count .45. These are the plain chu.acb/chu.acf table products with no fitted factor.
+- After drift correction the four official movies give the same ratios: guide .92, tap .79, laser .53, air up .65, AirHold in .53, AirHold beat .44 (within 2 % of the tables). Larger residuals of unknown origin remain for the hold loop (-5 %), count (-6 %), AirHold loop (-9 %, wide spread) and Hold/Slide end (+12 %); the table values are kept.
+- The All Justice voice measures 1.00 against 1.71 from the tables. The measured level is used and the cause is unknown. SE fall to .90-.92 while the voice plays, matching ReactTable[2].
 
 **Verified in game data**
 
@@ -365,7 +367,7 @@ Method: the original song is aligned to official movies 005001-005004 and subtra
 
 **Implementation approximations**
 
-The mix uses the unity-send Phone_1pass path at full headphone level (chu.acf BusTable[4], gain 0.5), measured trims, approximate filters and procedural fallbacks. The application does not emulate the full CRI mixer or result screen.
+The mix uses the unity-send Phone_1pass path at full headphone level (chu.acf BusTable[4], gain 0.5), table cue levels, a measured voice level, approximate filters and procedural fallbacks. The application does not emulate the full CRI mixer or result screen.
 - A successful TAP or short head also starts cue 57 (ActionTracks 0-5 of 50/59/60), the hold body's waveform for 550 ms under the hold volume. Long heads start 47/48 instead. The movies confirm it at a third of the loop level (.016-.024 against .07, random positions 0).
 - AIR HOLD / AIR SLIDE loops keep running until the last keep or action resolves; their volume is 1 while the current gap is within the first keep limit (12 frames) and 0 beyond it (`0xc46476`, `0xc4a4cb`, `0xc46718`).
 - System voices are limited to one and lower the sound effects to 90% over 50 ms (chu.acf ReactTable 2). The song is not lowered.

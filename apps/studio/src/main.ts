@@ -906,7 +906,7 @@ function bootstrapStudio(): void {
             : hudSkill === 'brave' || hudSkill === 'absolute' || hudSkill === 'catastrophy'
               ? 'skillStartDanger'
               : 'skillStart';
-    audio.playUiCue(cue, 0.85);
+    audio.playUiCue(cue);
   }
 
   let voiceLoad: Promise<void> = Promise.resolve();

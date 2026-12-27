@@ -60,7 +60,7 @@ const PHONE_BUS_GAIN = 0.5;
 const DEFAULT_VOLUME = 0.85;
 
 /** Movie-calibrated level for a raw system voice line relative to the song. */
-export const SYSTEM_VOICE_GAIN = 0.59;
+export const SYSTEM_VOICE_GAIN = 0.985;
 
 const DEFAULT_RELEASE_SEC = 0.005;
 
@@ -839,7 +839,7 @@ export class AudioEngine {
    * Plays a UI / opening / result cue from the loaded custom SE pack (independent of the
    * player's tap/guide volume options). Silently no-ops when the cue is not in the pack.
    */
-  playUiCue(slot: SeCueSlot, gain = 0.9): void {
+  playUiCue(slot: SeCueSlot, gain = 1): void {
     const entry = this.seBank.getCueEntry(slot);
     if (entry) this.startCueVoice(slot, entry, Math.max(0, gain) * (entry.gain ?? 1), 0);
   }
