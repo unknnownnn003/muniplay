@@ -1,6 +1,6 @@
 {
   "name": "@muniplay/renderer",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "MIT",
   "description": "Clean-room zero-GC WebGL2 3D perspective field renderer & Canvas2D fallback for MuniPlay",
   "type": "module",

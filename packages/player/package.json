@@ -1,6 +1,6 @@
 {
   "name": "@muniplay/player",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "MIT",
   "description": "Embeddable MuniPlay SDK, <muni-player> Web Component, WebAudio PLL engine, and multi-transport input hub",
   "type": "module",
