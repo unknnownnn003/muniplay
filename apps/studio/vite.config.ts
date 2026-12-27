@@ -1,5 +1,6 @@
 import { createReadStream, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { cp, stat } from 'node:fs/promises';
 import { defineConfig, loadEnv, type Connect, type Plugin } from 'vite';
 
 /**
@@ -45,8 +46,28 @@ function localSongs(dir: string | undefined): Plugin {
   };
 }
 
+function releaseAssets(): Plugin {
+  const input = process.env.MUNIPLAY_RELEASE_PACK_DIR;
+  if (!input) throw new Error('Set MUNIPLAY_RELEASE_PACK_DIR to the output of npm run pack:release');
+  const pack = resolve(__dirname, '../..', input);
+  return {
+    name: 'release-assets',
+    async buildStart() {
+      for (const name of ['manifest.json', 'release-files.json']) {
+        if (!(await stat(resolve(pack, name), { throwIfNoEntry: false }))?.isFile()) {
+          throw new Error(`Release pack is missing ${name}: ${pack}`);
+        }
+      }
+    },
+    async writeBundle(options) {
+      if (!options.dir) throw new Error('Release build requires an output directory');
+      await cp(pack, resolve(options.dir, 'game-assets'), { recursive: true });
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => ({
-  ...(mode === 'engine' ? { publicDir: false as const, envDir: false as const } : {}),
+  ...(mode === 'engine' || mode === 'release' ? { publicDir: false as const, envDir: false as const } : {}),
   plugins: mode === 'engine'
     ? [{
         name: 'offline-engine',
@@ -54,7 +75,9 @@ export default defineConfig(({ mode }) => ({
           return html.replace(/<link\b[^>]*href="https:\/\/fonts\.(?:googleapis|gstatic)\.com[^"]*"[^>]*>/gi, '');
         },
       }]
-    : [localSongs(loadEnv(mode, __dirname, 'MUNIPLAY_').MUNIPLAY_SONGS_DIR)],
+    : mode === 'release'
+      ? [releaseAssets()]
+      : [localSongs(loadEnv(mode, __dirname, 'MUNIPLAY_').MUNIPLAY_SONGS_DIR)],
   resolve: {
     alias: [
       { find: /^@muniplay\/core\/(.*)$/, replacement: resolve(__dirname, '../../packages/core/src/$1') },
@@ -75,6 +98,6 @@ export default defineConfig(({ mode }) => ({
   },
   build: {
     target: 'es2022',
-    outDir: mode === 'engine' ? 'dist-engine' : 'dist',
+    outDir: mode === 'engine' ? 'dist-engine' : mode === 'release' ? 'dist-release' : 'dist',
   },
 }));

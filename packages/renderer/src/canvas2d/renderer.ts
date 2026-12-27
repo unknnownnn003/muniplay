@@ -57,6 +57,7 @@ import {
   DEFAULT_STAGE_ID,
   getNoteAtlasRect,
   loadStageBackdropImage,
+  resolveStageId,
 } from '../assets/asset-pack.js';
 import type {
   AspectMode,
@@ -173,12 +174,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
   }
 
   setStageId(stageId: string | null): void {
-    const raw = stageId && stageId.trim().length > 0 ? stageId.trim() : DEFAULT_STAGE_ID;
-    const canonical = raw.length < 6 ? raw.padStart(6, '0') : raw;
-    this.stageId = canonical;
-    if (this.assetPack && !this.assetPack.stageImages[canonical]) {
-      void loadStageBackdropImage(this.assetPack, canonical);
-    }
+    this.stageId = resolveStageId(null, stageId);
+    if (this.assetPack) void loadStageBackdropImage(this.assetPack, this.stageId);
   }
 
   setFieldWallId(wallId: FieldWallId): void {
@@ -364,8 +361,10 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     // 1. Stage Backdrop (authentic stage image when assetPack loaded, else procedural gradient)
     const pack = this.assetPack;
     const canDrawImage = typeof (ctx as CanvasRenderingContext2D).drawImage === 'function';
+    const fallbackStage = pack?.manifest?.fallbackStageId ?? DEFAULT_STAGE_ID;
     const stageImg = pack
-      ? (pack.stageImages[this.stageId] ?? pack.stageImages[DEFAULT_STAGE_ID] ?? null)
+      ? (pack.stageImages[this.stageId] ?? pack.stageImages[fallbackStage] ??
+        (pack.manifest?.fallbackStageId ? pack.stageScenes?.[fallbackStage]?.textures.images[0] : null))
       : null;
     if (stageImg && canDrawImage) {
       ctx.drawImage(stageImg as CanvasImageSource, vp.x, vp.y, vp.width, vp.height);

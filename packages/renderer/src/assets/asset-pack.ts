@@ -99,8 +99,8 @@ const noteRectLookupCache = new WeakMap<
   Map<string, (NoteAtlasRect | null)[]>
 >();
 
-/** Deduplicates concurrent `loadStageBackdropImage` calls per pack. */
-const stageInFlightCache = new WeakMap<
+/** Shares each stage load, including failures, for the lifetime of the pack. */
+const stageLoadCache = new WeakMap<
   GameAssetPack,
   Map<string, Promise<AssetImageSource | null>>
 >();
@@ -348,15 +348,20 @@ export async function loadGameAssetPack(
       officialCharts: manifest.officialCharts ?? [],
     };
 
-    // Pre-load default stage ('000012') and cache it in pack.stageImages
-    if (pack.stages[DEFAULT_STAGE_ID]) {
-      await loadStageBackdropImage(pack, DEFAULT_STAGE_ID);
-    }
+    await loadStageBackdropImage(pack, resolveStageId(pack));
 
     return pack;
   } catch {
     return null;
   }
+}
+
+/** Resolves saved or chart stage IDs using the stages actually published by the pack. */
+export function resolveStageId(pack: GameAssetPack | null, stageId?: string | null): string {
+  const requested = stageId?.trim() || DEFAULT_STAGE_ID;
+  const id = requested.padStart(6, '0');
+  if (!pack?.stages || Object.hasOwn(pack.stages, id)) return id;
+  return pack.manifest?.fallbackStageId ?? DEFAULT_STAGE_ID;
 }
 
 /**
@@ -380,14 +385,8 @@ export async function loadStageBackdropImage(
     return cachedPadded;
   }
 
-  const canonicalId = pack.stages[stageId]
-    ? stageId
-    : pack.stages[paddedId]
-      ? paddedId
-      : null;
-  if (!canonicalId) return null;
-
-  const stageEntry = pack.stages[canonicalId];
+  const canonicalId = pack.manifest?.fallbackStageId ? resolveStageId(pack, stageId) : paddedId;
+  const stageEntry = Object.hasOwn(pack.stages, canonicalId) ? pack.stages[canonicalId] : undefined;
   if (!stageEntry || (!stageEntry.backdrop && !stageEntry.scene)) return null;
 
   // A scene-only stage never populates the backdrop cache.
@@ -399,17 +398,17 @@ export async function loadStageBackdropImage(
     (!deck || pack.stageImages[deck]) &&
     (!particles || pack.stageImages[particles])
   ) {
-    if (stageId !== canonicalId) pack.stageScenes[stageId] = cachedScene;
+    if (paddedId === canonicalId && stageId !== canonicalId) pack.stageScenes[stageId] = cachedScene;
     return null;
   }
 
-  let inFlightMap = stageInFlightCache.get(pack);
-  if (!inFlightMap) {
-    inFlightMap = new Map();
-    stageInFlightCache.set(pack, inFlightMap);
+  let loads = stageLoadCache.get(pack);
+  if (!loads) {
+    loads = new Map();
+    stageLoadCache.set(pack, loads);
   }
 
-  const existing = inFlightMap.get(canonicalId);
+  const existing = loads.get(canonicalId);
   if (existing) return existing;
 
   const loadExtra = async (file: string | null | undefined) => {
@@ -453,24 +452,21 @@ export async function loadStageBackdropImage(
     .then(([img, , , scene]) => {
       if (img) {
         pack.stageImages[canonicalId] = img;
-        if (stageId !== canonicalId) {
+        if (paddedId === canonicalId && stageId !== canonicalId) {
           pack.stageImages[stageId] = img;
         }
       }
       if (scene) {
         pack.stageScenes[canonicalId] = scene;
-        if (stageId !== canonicalId) {
+        if (paddedId === canonicalId && stageId !== canonicalId) {
           pack.stageScenes[stageId] = scene;
         }
       }
       return img;
     })
-    .catch(() => null)
-    .finally(() => {
-      inFlightMap?.delete(canonicalId);
-    });
+    .catch(() => null);
 
-  inFlightMap.set(canonicalId, promise);
+  loads.set(canonicalId, promise);
   return promise;
 }
 

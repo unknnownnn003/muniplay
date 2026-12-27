@@ -12,6 +12,7 @@
     "dev": "npm --workspace @muniplay/studio run dev",
     "build": "tsc -b && npm run build --workspaces --if-present",
     "typecheck": "tsc -b",
+    "pack:release": "node scripts/build-release-pack.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "bench": "vitest bench --run && node --expose-gc scripts/bench-zero-alloc.mjs",

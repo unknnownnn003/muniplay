@@ -6,6 +6,7 @@ import {
   type OfficialChartDifficultyMeta,
   type OfficialChartMeta,
   loadStageBackdropImage,
+  resolveStageId,
 } from '@muniplay/renderer';
 import {
   type DemoAudioPcm,
@@ -119,7 +120,7 @@ export async function loadOfficialChartCatalog(
               const i = featured.indexOf(id);
               return i < 0 ? featured.length : i;
             };
-            await fillLocalSongFiles(baseUrl, songs);
+            if (!manifest?.fallbackStageId) await fillLocalSongFiles(baseUrl, songs);
             songs.sort((a, b) => rank(a.musicId) - rank(b.musicId) || a.musicId.localeCompare(b.musicId));
             return songs;
           }
@@ -216,8 +217,9 @@ export async function loadOfficialChart(
 
   const c2sUrl = resolveGameAssetUrl(baseUrl, diff.file);
   const jacketUrl = songMeta.jacket ? resolveGameAssetUrl(baseUrl, songMeta.jacket) : null;
-  const targetStageId =
-    options.stageIdOverride !== 'auto' ? options.stageIdOverride : songMeta.stageId || '000012';
+  const targetStageId = resolveStageId(
+    options.assetPack, options.stageIdOverride !== 'auto' ? options.stageIdOverride : songMeta.stageId,
+  );
 
   // Fetch .c2s, decode 300x300 jacket, and preload stage backdrop concurrently
   const [c2sText, jacketImage] = await Promise.all([

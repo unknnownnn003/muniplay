@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "build:engine": "vite build --mode engine",
+    "build:release": "vite build --mode release",
     "preview": "vite preview"
   },
   "dependencies": {

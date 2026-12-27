@@ -35,6 +35,7 @@ import {
   createCameraMatrices,
   loadGameAssetPack,
   loadStageBackdropImage,
+  resolveStageId,
   projectWorldToScreen,
 } from '@muniplay/renderer';
 import {
@@ -59,6 +60,8 @@ import {
   loadStudioCatalog,
   mapSkillHudIcon,
   mapTrophyRarity,
+  resolveCatalogProfile,
+  loadSystemVoiceSource,
 } from './catalog.js';
 import { BestScores, localChartKey } from './best-scores.js';
 import { AnalyticsPanel } from './panels/analytics-panel.js';
@@ -381,7 +384,7 @@ function bootstrapStudio(): void {
   let wantedStageId: string | null = null;
   async function syncStageForChart(chartStageId?: string): Promise<void> {
     const override = store.getState().stageIdOverride;
-    const targetStageId = override !== 'auto' ? override : chartStageId || DEFAULT_STAGE_ID;
+    const targetStageId = resolveStageId(assetPack, override !== 'auto' ? override : chartStageId);
     wantedStageId = targetStageId;
     if (targetStageId === appliedStageId) return;
     if (assetPack) {
@@ -772,21 +775,14 @@ function bootstrapStudio(): void {
     const st = store.getState();
     const assetUrl = (rel: string | null | undefined) =>
       rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : null;
-    const ch =
-      studioCatalog.characters.find((c) => c.id === st.characterId) ??
-      studioCatalog.characters.find((c) => c.defaultHave) ??
-      null;
-    const imageId = st.characterImageId ?? ch?.defaultImageId ?? null;
-    const trophyEntry = studioCatalog.trophies.find((x) => x.id === st.titleId) ?? null;
+    const { character: ch, imageId, nameplate: plate, trophy: trophyEntry } = resolveCatalogProfile(studioCatalog, st);
     const hudTextures = player.getAssetPack()?.hudTextures;
     const mainArt = imageId === '000000' ? hudTextures?.chara_main
       : imageId === '026600' ? hudTextures?.chara_mate_main : undefined;
     const [bust, icon, nameplate, trophyImage, art] = await Promise.all([
       imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_bust.png`)) : Promise.resolve(null),
       imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_icon.png`)) : Promise.resolve(null),
-      st.nameplateId
-        ? loadCatalogImage(assetUrl(`catalog/nameplate/${st.nameplateId}.png`))
-        : Promise.resolve(null),
+      loadCatalogImage(assetUrl(plate?.image)),
       trophyEntry?.image ? loadCatalogImage(assetUrl(trophyEntry.image)) : Promise.resolve(null),
       mainArt ?? (imageId && imageId === ch?.defaultImageId
         ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_art.png`)) : Promise.resolve(null)),
@@ -805,7 +801,7 @@ function bootstrapStudio(): void {
     await Promise.all(
       Object.entries(st.avatarSelections).map(async ([catKey, accessoryId]) => {
         const key = keyByCategory[Number(catKey)];
-        const acc = studioCatalog.avatars.find((a) => a.id === accessoryId);
+        const acc = studioCatalog.avatars.find((a) => a.category === Number(catKey) && a.id === accessoryId);
         if (!key || !acc?.texture) return;
         const img = await loadCatalogImage(assetUrl(acc.texture));
         if (img) avatar[key] = img;
@@ -821,9 +817,8 @@ function bootstrapStudio(): void {
       characterIcon: icon,
       nameplateImage: nameplate,
       trophyImage,
-      ...(studioCatalog.trophies.length > 0
-        ? { trophyText: trophyEntry?.name ?? '', trophyRarity: mapTrophyRarity(trophyEntry?.rareType ?? 0) }
-        : {}),
+      trophyText: trophyEntry?.name,
+      trophyRarity: trophyEntry ? mapTrophyRarity(trophyEntry.rareType) : undefined,
       avatarTextures: avatar,
       skill: mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never)),
     };
@@ -850,11 +845,7 @@ function bootstrapStudio(): void {
     const meta = st.activeChart;
     const assetUrl = (rel: string | null | undefined) =>
       rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : '';
-    const ch =
-      studioCatalog.characters.find((c) => c.id === st.characterId) ??
-      studioCatalog.characters.find((c) => c.defaultHave) ??
-      null;
-    const imageId = st.characterImageId ?? ch?.defaultImageId ?? null;
+    const { character: ch, imageId } = resolveCatalogProfile(studioCatalog, st);
     const skillDef = studioCatalog.skills.find((sk) => sk.id === st.skillId);
     const hudSkill = mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never));
     const q = <T extends Element>(sel: string) => openingOverlay.querySelector<T>(sel);
@@ -878,9 +869,11 @@ function bootstrapStudio(): void {
     diff.textContent = meta.difficultyLabel;
     level.textContent = meta.levelDisplay ?? (meta.level > 0 ? meta.level.toFixed(1) : '—');
     stage.textContent = meta.stageName ?? meta.subtitle ?? '';
-    jacketEl.src = meta.jacketUrl ?? assetUrl(`charts/${meta.musicId ?? ''}/jacket.png`);
-    jacketEl.style.visibility = meta.jacketUrl || meta.isOfficial ? 'visible' : 'hidden';
-    artEl.src = imageId ? assetUrl(`catalog/chara/${imageId}_art.png`) : '';
+    if (meta.jacketUrl) jacketEl.src = meta.jacketUrl;
+    else jacketEl.removeAttribute('src');
+    jacketEl.style.visibility = meta.jacketUrl ? 'visible' : 'hidden';
+    if (imageId) artEl.src = assetUrl(`catalog/chara/${imageId}_art.png`);
+    else artEl.removeAttribute('src');
     artEl.style.visibility = imageId ? 'visible' : 'hidden';
     charaName.textContent = ch?.name ?? '';
     skillName.textContent =
@@ -911,27 +904,31 @@ function bootstrapStudio(): void {
   }
 
   let voiceLoad: Promise<void> = Promise.resolve();
+  let voicePreviewGen = 0;
 
   /** Loads the FULL COMBO / ALL JUSTICE lines of the selected system voice. */
   async function applySystemVoice(preview: boolean): Promise<void> {
-    const voice = studioCatalog.voices.find((v) => v.id === store.getState().systemVoiceId);
-    if (!voice) return;
+    const id = store.getState().systemVoiceId;
     const audio = player.getAudioEngine();
-    const previewUrl = studioCatalog.voiceAudio[voice.cue];
-    if (preview && previewUrl) void audio.playSystemVoice(previewUrl);
-    // A voice without its own lines uses those of the first system voice.
-    const lines = studioCatalog.voiceLines[voice.cue] ?? studioCatalog.voiceLines[studioCatalog.voices[0].cue];
-    const pack: CustomSePackSource = {};
-    if (lines?.fullCombo) pack.resultFullCombo = { source: lines.fullCombo, gain: SYSTEM_VOICE_GAIN };
-    if (lines?.allJustice) pack.resultAllJustice = { source: lines.allJustice, gain: SYSTEM_VOICE_GAIN };
-    // Loads run in order so that a quick second selection wins.
-    voiceLoad = voiceLoad.then(() => audio.loadCustomSePack(pack));
-    try {
-      await voiceLoad;
-    } catch {
-      voiceLoad = Promise.resolve();
-      // Missing lines keep the default voice of the SE pack.
+    if (preview) {
+      const gen = ++voicePreviewGen;
+      void loadSystemVoiceSource(studioCatalog, id, 'preview').then((source) => {
+        if (source && gen === voicePreviewGen) return audio.playSystemVoice(source);
+      });
     }
+    // Loads run in order so that a quick second selection wins.
+    voiceLoad = voiceLoad.then(async () => {
+      const [fullCombo, allJustice] = await Promise.all([
+        loadSystemVoiceSource(studioCatalog, id, 'fullCombo'),
+        loadSystemVoiceSource(studioCatalog, id, 'allJustice'),
+      ]);
+      if (!fullCombo && !allJustice) return;
+      const pack: CustomSePackSource = {};
+      if (fullCombo) pack.resultFullCombo = { source: fullCombo, gain: SYSTEM_VOICE_GAIN };
+      if (allJustice) pack.resultAllJustice = { source: allJustice, gain: SYSTEM_VOICE_GAIN };
+      await audio.loadCustomSePack(pack);
+    }).catch(() => undefined);
+    await voiceLoad;
   }
 
   const applyShellLocale = (locale: StudioLocale) => {
@@ -1359,8 +1356,9 @@ function bootstrapStudio(): void {
     const pack = await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL);
     assetPack = pack;
     if (pack) {
-      const initialStageId =
-        initialState.stageIdOverride !== 'auto' ? initialState.stageIdOverride : DEFAULT_STAGE_ID;
+      const initialStageId = resolveStageId(
+        pack, initialState.stageIdOverride !== 'auto' ? initialState.stageIdOverride : null,
+      );
       await loadStageBackdropImage(pack, initialStageId);
       applyPlayerAssetPack(player, pack);
       applyPlayerFieldWallId(player, initialState.fieldWallTheme);
@@ -1373,28 +1371,24 @@ function bootstrapStudio(): void {
       });
     }
 
-    const catalog = await loadOfficialChartCatalog(DEFAULT_GAME_ASSETS_BASE_URL, pack);
+    const catalog = pack ? await loadOfficialChartCatalog(DEFAULT_GAME_ASSETS_BASE_URL, pack) : [];
     officialCatalog = catalog;
 
-    // Load the full extracted catalog (all songs, stages, characters, avatars, nameplates,
-    // trophies, system voices, Skill.xml definitions) and decoded SE / voice manifests.
-    studioCatalog = await loadStudioCatalog(DEFAULT_GAME_ASSETS_BASE_URL, catalog);
+    studioCatalog = pack
+      ? await loadStudioCatalog(DEFAULT_GAME_ASSETS_BASE_URL, catalog, pack.manifest)
+      : EMPTY_CATALOG;
     optionsPanel.setCatalog(studioCatalog);
     loaderPanel.setOfficialCatalog(catalog);
     headerBar.setOfficialCatalog(catalog);
 
-    if (pack) {
+    if (pack?.manifest.seManifest) {
       try {
-        await player
-          .getAudioEngine()
-          .loadSePackManifest(
-            resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, 'audio/se-manifest.json'),
-          );
+        await player.getAudioEngine().loadSePackManifest(resolveGameAssetUrl(pack.baseUrl, pack.manifest.seManifest));
       } catch {
-        // No SE manifest: procedural SynthSeBank fallback remains active.
+        // The procedural SynthSeBank stays active.
       }
-      await applySystemVoice(false);
     }
+    if (pack) await applySystemVoice(false);
     await applyProfileFromState();
 
     if (catalog.length > 0) {

@@ -17,6 +17,21 @@ MuniPlay is a TypeScript implementation targeting 1:1 arcade reproduction, verif
 
 ---
 
+## Local Studio release pack
+
+Generate the pack from a complete extracted `game-assets` directory and build Studio with it.
+
+```sh
+npm run pack:release -- --out ./release-game-assets
+MUNIPLAY_RELEASE_PACK_DIR=./release-game-assets npm --workspace @muniplay/studio run build:release
+```
+
+The generator reads `apps/studio/public/game-assets` by default. Pass `--source <directory>` to use another local copy and choose a new output directory. It writes `release-files.json` with the asset paths and sizes. Studio copies that pack into `apps/studio/dist-release/game-assets`. The usual Studio build still uses `public/`.
+
+The pack includes the playfield, note and judgement graphics, fonts, HUD, opening and result/skill assets, and all gameplay SE and TAP presets. It includes one fallback stage, penguin profile, normal outfit, nameplate, title, and voice. Songs, charts, jackets, and BGM are excluded by default. Add `--songs 3030,2999` to include selected songs, all their charts and jackets, and any BGM already present in the source pack.
+
+The source assets come from a commercial game. Generate the release pack locally. The repository owner decides whether to publish it and is responsible for confirming the applicable permissions.
+
 ## Quick Start
 
 ```bash

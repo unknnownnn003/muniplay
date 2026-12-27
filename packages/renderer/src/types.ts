@@ -712,12 +712,15 @@ export interface GameAssetManifest {
   };
   fieldWalls: Record<FieldWallId, FieldWallManifestEntry>;
   stages: Record<string, StageManifestEntry>;
+  /** Preferred fallback when the requested stage is outside this pack. */
+  fallbackStageId?: string;
   hud: {
     metadata: string;
     textures: Record<string, string>;
   };
   officialCharts: OfficialChartManifestEntry[];
   seManifest: string | null;
+  voiceManifest?: string;
   catalog?: {
     songs?: { file: string; count?: number };
     stages?: { file: string; count?: number };

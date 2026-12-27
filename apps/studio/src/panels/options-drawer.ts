@@ -23,7 +23,7 @@ import {
   PLAYER_NAME_MAX_LENGTH,
 } from '@muniplay/renderer';
 import { OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
-import { EMPTY_CATALOG, type StudioCatalog } from '../catalog.js';
+import { EMPTY_CATALOG, resolveCatalogProfile, type StudioCatalog } from '../catalog.js';
 import {
   type JudgeTierDetail,
   type StudioState,
@@ -919,7 +919,11 @@ export class OptionsPanel {
     this.arcadeHudSwitch.setChecked(state.arcadeHudVisible);
     this.arcadeWingSwitch.setChecked(state.arcadeHudWingVisible);
     this.hudFrameThemeSelect.setValue(state.hudFrameTheme);
-    this.officialStageSelect.setValue(state.stageIdOverride);
+    const stageId = this.catalog.stages.length > 0 && state.stageIdOverride !== 'auto' &&
+      !this.catalog.stages.some((stage) => stage.stageId === state.stageIdOverride.padStart(6, '0'))
+      ? 'auto'
+      : state.stageIdOverride;
+    this.officialStageSelect.setValue(stageId === 'auto' ? stageId : stageId.padStart(6, '0'));
     this.fieldWallSlider.setValue(o.fieldWallLevel);
     this.fieldWallSkinSelect.setValue(state.fieldWallTheme);
     this.fieldColorSlider.setValue(o.fieldColorLevel);
@@ -1200,24 +1204,29 @@ export class OptionsPanel {
     const pc = this.profileControls;
     if (!pc) return;
     if (document.activeElement !== pc.playerName) pc.playerName.value = state.playerName;
+    const profile = resolveCatalogProfile(this.catalog, state);
+    const characterId = profile.character?.id ?? '000000';
     const prevChar = pc.character.selectEl.value;
-    pc.character.setValue(state.characterId);
-    if (prevChar !== state.characterId || pc.characterImage.selectEl.options.length === 0) {
-      pc.characterImage.setOptions(this.characterImageOptions(state.characterId));
+    pc.character.setValue(characterId);
+    if (prevChar !== characterId || pc.characterImage.selectEl.options.length === 0) {
+      pc.characterImage.setOptions(this.characterImageOptions(characterId));
     }
-    pc.characterImage.setValue(state.characterImageId ?? '');
+    pc.characterImage.setValue(profile.imageId === profile.character?.defaultImageId ? '' : profile.imageId ?? '');
     pc.skill.setValue(state.skillId);
     pc.skillGrade.setValue(state.skillGrade);
     let ai = 0;
     for (let category = 1; category <= 7; category++) {
       if (this.catalog.avatars.some((a) => a.category === category)) {
         const ctrl = pc.avatars[ai++];
-        if (ctrl) ctrl.setValue(state.avatarSelections[category] ?? '');
+        if (ctrl) {
+          const id = state.avatarSelections[category];
+          ctrl.setValue(this.catalog.avatars.some((item) => item.category === category && item.id === id) ? id : '');
+        }
       }
     }
-    pc.nameplate.setValue(state.nameplateId);
-    pc.title.setValue(state.titleId);
-    pc.voice.setValue(state.systemVoiceId);
+    pc.nameplate.setValue(profile.nameplate?.id ?? '00000001');
+    pc.title.setValue(profile.trophy?.id ?? '000000');
+    pc.voice.setValue(profile.voice?.id ?? '0001');
   }
 
   private renderWindowTable(presetName: JudgePresetName): void {

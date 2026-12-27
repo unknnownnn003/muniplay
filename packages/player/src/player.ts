@@ -25,7 +25,7 @@ import {
 } from '@muniplay/core';
 import {
   ArcadeHudRenderer, INTERRUPT_END_FRAME, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
-  gaugeDelay, resultDelay,
+  gaugeDelay, resultDelay, resolveStageId,
 } from '@muniplay/renderer';
 import {
   AudioEngine,
@@ -407,9 +407,7 @@ export class MuniPlayer {
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);
     }
-    if (this.stageId !== null) {
-      this.renderer.setStageId?.(this.stageId);
-    }
+    this.applyRendererStage();
     if (options?.fieldWallId !== undefined) {
       this.renderer.setFieldWallId?.(this.fieldWallId);
     }
@@ -880,6 +878,7 @@ export class MuniPlayer {
     this.assertNotDestroyed();
     this.assetPack = pack;
     this.renderer.setAssetPack?.(pack);
+    if (pack?.manifest?.fallbackStageId) this.applyRendererStage();
     this.hudRenderer?.setAssetPack(pack);
 
     if (!this.arcadeHudUserToggled) {
@@ -937,10 +936,16 @@ export class MuniPlayer {
   setStageId(stageId: string | null): void {
     this.assertNotDestroyed();
     this.stageId = stageId;
-    this.renderer.setStageId?.(stageId);
+    this.applyRendererStage(true);
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  private applyRendererStage(force = false): void {
+    const fallback = this.assetPack?.manifest?.fallbackStageId;
+    if (!force && this.stageId === null && !fallback) return;
+    this.renderer.setStageId?.(fallback ? resolveStageId(this.assetPack, this.stageId) : this.stageId);
   }
 
   getStageId(): string | null {
@@ -1118,9 +1123,7 @@ export class MuniPlayer {
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);
     }
-    if (this.stageId !== null) {
-      this.renderer.setStageId?.(this.stageId);
-    }
+    this.applyRendererStage();
     this.renderer.setFieldWallId?.(this.fieldWallId);
     if (this.sim) {
       this.renderer.setChart(this.sim.getChart());
@@ -1511,9 +1514,7 @@ export class MuniPlayer {
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);
     }
-    if (this.stageId !== null) {
-      this.renderer.setStageId?.(this.stageId);
-    }
+    this.applyRendererStage();
     this.renderer.setFieldWallId?.(this.fieldWallId);
     if (this.sim) {
       this.renderer.setChart(this.sim.getChart());

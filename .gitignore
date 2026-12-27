@@ -3,6 +3,7 @@ node_modules/
 dist/
 dist-bundle/
 dist-engine/
+dist-release/
 __pycache__/
 *.tsbuildinfo
 
@@ -28,6 +29,7 @@ Thumbs.db
 *.dll
 *.vhd
 apps/studio/public/game-assets/
+/release-game-assets/
 
 # Local reference gameplay videos
 /examples/
