@@ -23,3 +23,20 @@ it('shares 24 text slots and keeps Heaven on the ground sheet only', () => {
   b.emitArcadeJudgePopups(pack, 1500, opts);
   expect(b.quadCount).toBe(0);
 });
+
+it('uses the two MomMatrixGoal power curves including the delayed second Air rise', () => {
+  const sheet = { u0: 0, v0: 0, u1: 1, v1: 1 };
+  const pack = { arcadeGlyphs: { glyphs: { judge_textset: sheet } } } as unknown as GameAssetPack;
+  const center = (category: 'TAP' | 'AIR', age: number) => {
+    const batch = new GlyphQuadBatcher(createGlyphAtlas());
+    batch.ingestJudges([{ tickId: 1, noteId: 0, category, grade: 0, timingSide: 'NONE', lane: 2, width: 2,
+      frame: 0, height: 0, deltaFrame: 0 }], 0, DEFAULT_PLAY_OPTIONS);
+    batch.emitArcadeJudgePopups(pack, age * 1000 / 60, DEFAULT_PLAY_OPTIONS);
+    expect(batch.quadCount).toBe(1);
+    return (batch.vertices[1] + batch.vertices[19]) / 2;
+  };
+  expect(center('TAP', 5)).toBeCloseTo(0.41 + 18 * 0.2 ** 0.15, 5);
+  expect(center('AIR', 4)).toBeCloseTo(0.35 + 7 + 6 * 0.5 ** 0.4, 5);
+  expect(center('AIR', 24)).toBeCloseTo(0.35 + 13, 5);
+  expect(center('AIR', 28)).toBeCloseTo(0.35 + 13 + 6 * 0.4 ** 0.4, 5);
+});

@@ -72,6 +72,37 @@ const parse = (...lines: string[]) => parseC2s(['BPM\t0\t0\t120', ...lines].join
 describe('ArcadeNoteCollector ground notes', () => {
   const ground = (...lines: string[]) => collect(parse(...lines), 1500, 'groundModels');
 
+  it('scales the entire ground model and standalone Air, keeping both long Air arrows unchanged', () => {
+    const pack = createPack();
+    const parts = pack.notesAtlas.meshes.ntt_tap['04'];
+    parts.push({ ...parts[0], role: 'cha_eff' });
+    for (const air of ['AIR', 'AHD', 'ASD']) {
+      const suffix = air === 'AIR' ? 'DEF' : air === 'AHD' ? '96\tDEF' : '5.0\t96\t4\t4\t5.0\tDEF';
+      const chart = parse('TAP\t1\t0\t4\t4', `${air}\t1\t0\t4\t4\tTAP\t${suffix}`);
+      const notes = new ArcadeNoteCollector(pack);
+      notes.setChart(chart);
+      const f = createArcadeFrame();
+      f.speedValue = 0.8;
+      f.visualMs = 1500;
+      f.thickness = 1.3;
+      notes.collect(chart, f);
+      for (const [batch, rect, depth, count] of [
+        [notes.groundModels, FAMILY.ntt_tap, 5.2, 2],
+        [notes.airModels, FAMILY.ntt_airup, air === 'AIR' ? 5.2 : 4, 1],
+      ] as const) {
+        const z = [];
+        for (let i = 0; i < batch.vertexCount; i++) {
+          const o = i * NOTE_MODEL_VERTEX_FLOATS;
+          if (Math.abs(batch.vertices[o + 5] - rect) < 1e-5) z.push(batch.vertices[o + Z]);
+        }
+        expect(z).toHaveLength(count * 3);
+        for (let i = 0; i < z.length; i += 3) {
+          expect(z[i] - z[i + 2]).toBeCloseTo(depth, 4);
+        }
+      }
+    }
+  });
+
   it('keeps a Tap red under an Air note and turns the end of a long note green', () => {
     const tap = ground('TAP\t1\t0\t4\t4', 'ASD\t1\t0\t4\t4\tTAP\t5.0\t96\t4\t4\t5.0\tDEF');
     expect(tap(FAMILY.ntt_tap)).toHaveLength(3);

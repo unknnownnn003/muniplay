@@ -283,6 +283,20 @@ export function updateCameraMatrices(cam: CameraMatrices, aspect: number, pixels
 }
 
 /**
+ * The arcade projects (0, 0, z) and intersects the rays five pixels above
+ * and below it with Y=0 (0xd661d0..0xd663e9). On this plane NDC y is a
+ * ratio of two linear functions of Z, so we can invert it directly.
+ */
+export function barlineDepthScale(z: number, viewProj: Float32Array): number {
+  const y = (viewProj[9] * z + viewProj[13]) / (viewProj[11] * z + viewProj[15]);
+  const above = y + 10 / 1080;
+  const below = y - 10 / 1080;
+  const farZ = (viewProj[13] - above * viewProj[15]) / (above * viewProj[11] - viewProj[9]);
+  const nearZ = (viewProj[13] - below * viewProj[15]) / (below * viewProj[11] - viewProj[9]);
+  return (nearZ - farZ) / 2.9;
+}
+
+/**
  * Moves a projection half a pixel right and down. Direct3D 9 samples pixels at their corner, so
  * everything the game draws in 3D sits there, and vertical lines at x = 0 fall on one pixel column.
  */

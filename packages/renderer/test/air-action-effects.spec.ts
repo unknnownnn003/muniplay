@@ -28,3 +28,21 @@ it.each([
     expect(popups.popups[i].worldZ).toBe(ends[i] ? -65 : -105);
   });
 });
+
+it('only draws the populated Air Crush group while preserving lower grade text', () => {
+  const spawn = vi.fn();
+  const renderer = Object.assign(Object.create(WebGL2FieldRenderer.prototype), { effectPool: { spawn } });
+  for (const grade of [1, 2, 3, 4] as const) {
+    const ev: JudgeEvent = {
+      tickId: grade, noteId: 0, category: 'AIR_CRUSH_TICK', grade, timingSide: 'NONE',
+      frame: 60, deltaFrame: 0, lane: 2, width: 4, height: 5,
+    };
+    spawn.mockClear();
+    renderer.spawnHitEffects(ev, { airCrush: '110' }, false);
+    expect(spawn).toHaveBeenCalledTimes(grade >= 3 ? 1 : 0);
+    const batch = new GlyphQuadBatcher(createGlyphAtlas());
+    batch.ingestJudges([ev], 1000, DEFAULT_PLAY_OPTIONS);
+    expect(batch.popups[0].grade).toBe(grade);
+    expect(batch.popups[0].active).toBe(true);
+  }
+});

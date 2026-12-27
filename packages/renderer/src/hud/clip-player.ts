@@ -26,7 +26,7 @@ export interface HudClipParams {
   difficulty: number;
   track: number;
   norm: number;
-  paintRole?: (ctx: Canvas2DContext, role: string) => void;
+  paintRole?: (ctx: Canvas2DContext, role: string, node: HudClipNode) => void;
 }
 
 /** Draws the avatar with its origin at the current transform. */
@@ -36,6 +36,7 @@ interface CompiledNode {
   readonly data: HudClipNode;
   readonly tracks: ReadonlyArray<Float64Array | null>;
   readonly base: Float64Array;
+  readonly periods: Float64Array | null;
   readonly glows: ReadonlyArray<{ readonly sprite: number; readonly keys: Float64Array }>;
 }
 
@@ -43,11 +44,11 @@ interface CompiledNode {
  * Samples a Surfride track of flattened `[frame, value, interpolation, in, out]` keys.
  * Interpolation 0 holds, 1 is linear, 2 is a cubic Hermite with per-frame tangents.
  */
-export function sampleClipTrack(keys: Float64Array, frame: number): number {
+export function sampleClipTrack(keys: Float64Array | number[], frame: number, offset = 0): number {
   const last = keys.length - 5;
-  if (frame <= keys[0]) return keys[1];
+  if (frame <= keys[offset]) return keys[offset + 1];
   if (frame >= keys[last]) return keys[last + 1];
-  let i = 0;
+  let i = offset;
   while (keys[i + 5] <= frame) i += 5;
   const a = keys[i + 1];
   const mode = keys[i + 2];
@@ -89,10 +90,12 @@ export class HudClip {
         // from heterogeneous JSON objects boxes doubles on the hot draw path in V8.
         data: {
           p: n.p, x: n.x, y: n.y, sx: n.sx, sy: n.sy, basis: n.basis, ns: n.ns ?? 0,
-          w: n.w ?? 0, h: n.h ?? 0, px: n.px ?? 0, py: n.py ?? 0, s: n.s,
+          w: n.w ?? 0, h: n.h ?? 0, px: n.px ?? 0, py: n.py ?? 0, s: n.s ?? n.frames,
+          frames: n.frames, source: n.source,
           role: n.role, add: n.add ?? 0, flip: n.flip ?? 0, mask: n.mask, maskSprite: n.maskSprite,
         },
         base,
+        periods: n.periods ? Float64Array.from(TRACK_NAMES, name => n.periods![name] ?? 0) : null,
         tracks: TRACK_NAMES.map((name) => {
           const keys = n.k?.[name];
           return keys ? Float64Array.from(keys) : null;
@@ -108,15 +111,22 @@ export class HudClip {
     frame: number,
     params: HudClipParams,
     paintAvatar: HudClipAvatarPainter | null = null,
+    outerAlpha = 1,
   ): void {
     const { world, values } = this;
     for (let i = 0; i < this.nodes.length; i++) {
-      const { data, base, tracks, glows } = this.nodes[i];
+      const { data, base, tracks, periods, glows } = this.nodes[i];
       const o = i * STRIDE;
       const p = data.p * STRIDE;
       for (let t = 0; t < Track.Count; t++) {
         const keys = tracks[t];
-        values[t] = keys ? sampleClipTrack(keys, frame) : base[t];
+        const period = periods?.[t];
+        let f = frame;
+        if (keys && period) {
+          const delta = frame - keys[0];
+          f = keys[0] + delta - Math.floor(delta / period) * period;
+        }
+        values[t] = keys ? sampleClipTrack(keys, f) : base[t];
       }
       const alpha = values[Track.Display] ? Math.min(1, values[Track.Alpha]) * (p >= 0 ? world[p + 6] : 1) : 0;
       world[o + 6] = alpha;
@@ -162,18 +172,18 @@ export class HudClip {
       if (isAvatar ? !paintAvatar : !data.s && !(dynamic && params.paintRole)) continue;
       ctx.save();
       ctx.transform(world[o], world[o + 1], world[o + 2], world[o + 3], world[o + 4], world[o + 5]);
-      ctx.globalAlpha = alpha;
+      ctx.globalAlpha = outerAlpha * alpha;
       if (isAvatar) {
         paintAvatar!(ctx);
       } else if (dynamic) {
-        params.paintRole!(ctx, dynamic);
+        params.paintRole!(ctx, dynamic, data);
       } else {
-        this.drawImage(ctx, data, params);
+        this.drawImage(ctx, data, params, frame);
         for (let g = 0; g < glows.length; g++) {
           const k = sampleClipTrack(glows[g].keys, frame);
           if (k <= 0) continue;
           ctx.globalCompositeOperation = 'lighter';
-          ctx.globalAlpha = alpha * k;
+          ctx.globalAlpha = outerAlpha * alpha * k;
           const r = this.rects[glows[g].sprite];
           ctx.drawImage(this.image, r[0], r[1], r[2], r[3], -data.px!, -data.py!, data.w!, data.h!);
         }
@@ -186,12 +196,13 @@ export class HudClip {
     ctx: Canvas2DContext,
     data: HudClipNode,
     params: HudClipParams,
+    frame: number,
   ): void {
     const width = this.values[Track.Width];
     const crop = this.values[Track.Crop];
     const maskBlend = this.values[Track.Mask];
     const sprites = data.s!;
-    let index = Math.round(crop);
+    let index = data.frames ? Math.floor(frame) : Math.round(crop);
     if (data.role === 'difficulty') index = params.difficulty;
     else if (data.role === 'track') index = params.track - 1;
     else if (data.role === 'norm') index = params.norm;

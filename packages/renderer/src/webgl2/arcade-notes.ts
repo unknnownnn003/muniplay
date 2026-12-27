@@ -285,8 +285,7 @@ export class ArcadeNoteCollector {
       if (part.role === 'cha_eff') v = this.scroll(EXTAP_AURA_CYCLES);
       else if (part.role === 'biri04') u = (f.curFrame / DAMAGE_ARC_FRAMES) % 1;
       else if (part.role === 'birief01') u = evalDmgSparkU(f.curFrame, this.pack);
-      const flat = part.role === 'base';
-      this.groundModels.push(part, x, 0, z, sx, 1, flat ? f.thickness : 1, 1, u, v, layer, priority);
+      this.groundModels.push(part, x, 0, z, sx, 1, f.thickness, 1, u, v, layer, priority);
     }
   }
 
@@ -309,6 +308,7 @@ export class ArcadeNoteCollector {
     scaleY: number,
     cyclesPerFrame: number,
     layer: number,
+    scaleZ = 1,
   ): void {
     const model = family[Math.max(1, Math.min(16, Math.round(width)))];
     if (!model) return;
@@ -318,7 +318,7 @@ export class ArcadeNoteCollector {
     for (let p = 0; p < model.parts.length; p++) {
       const part = model.parts[p];
       this.airModels.push(
-        part, x, y, z, sx, scaleY, 1, 1, 0, isScrollingPart(part) ? scroll : 0,
+        part, x, y, z, sx, scaleY, scaleZ, 1, 0, isScrollingPart(part) ? scroll : 0,
         layer === NOTE_LAYER.RING && part.opaque ? NOTE_LAYER.RING_SOLID : layer,
       );
     }
@@ -539,11 +539,11 @@ export class ArcadeNoteCollector {
     // The arrow comes last: it blends over the upright line of its own hold.
     this.airJoints(chart, note, z, hit, f);
     if (!this.isDrawable(z, note.endMsec, (hit & AIR_HIT) !== 0, f)) return 0;
-    this.airArrow(note, z);
+    this.airArrow(note, z, f.thickness);
     return 1;
   }
 
-  private airArrow(note: NoteData, z: number): void {
+  private airArrow(note: NoteData, z: number, thickness: number): void {
     const m = this.models;
     const direction = note.airDirection;
     const isDown = direction === 'ADW' || direction === 'ADL' || direction === 'ADR';
@@ -561,7 +561,10 @@ export class ArcadeNoteCollector {
     // AirSlide scales the arrow from ground level (1) to the head height (exe 0xC4C86C).
     const head = note.airType === 8 ? note.airSlideNodes?.[0] : undefined;
     const scaleY = head ? (head.height10 / 10 - 1) / (AIR_HOLD_HEIGHT - 1) : 1;
-    this.airModel(family, note.endLane, note.endWidth, 0, z, mirror, scaleY, cycles, NOTE_LAYER.ARROW);
+    // AirNote loads the shared scale. AirHold and AirSlide set Z to 1
+    // independently (0xc42c33, 0xc4876d and 0xc4c8e9).
+    const scaleZ = note.airType === 5 || note.airType === 8 ? 1 : thickness;
+    this.airModel(family, note.endLane, note.endWidth, 0, z, mirror, scaleY, cycles, NOTE_LAYER.ARROW, scaleZ);
   }
 
   private airJoints(chart: ChartData, note: NoteData, z: number, hit: number, f: ArcadeFrame): void {

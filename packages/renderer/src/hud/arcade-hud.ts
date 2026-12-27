@@ -2,10 +2,12 @@ import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, gaugeThresholdPoints, type Simul
 import {
   AWARD_DELAY, READY_FRAMES, gaugeDelay, resultDelay, SKILL_APPLY, SKILL_GROUP, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
 } from './flow.js';
+import { AvatarMotion } from './avatar-motion.js';
 import type { GameAssetPack } from '../types.js';
 import { HudBitmapFont, HudTextField, createSurface } from './bitmap-font.js';
-import { sampleClipTrack, createHudClips, type HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
+import { sampleClipTrack, createHudClips, HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
 import type {
+  ArcadeHudAvatarTextures,
   ArcadeHudFrameState,
   ArcadeHudFrameTheme,
   ArcadeHudPlayerProfile,
@@ -110,6 +112,67 @@ const STOCK_SCALE = new Float64Array([
   10, 1, 2, -0.10224439948797226, -0.10224439948797226,
 ]);
 const CLEAR_LETTER_CENTERS_X: readonly number[] = [868, 914, 958, 1008, 1059];
+
+// L_Playing_gauge/A_success_disp. Cast 6 has no second texture and
+// therefore no A_gauge_up wipe. Its opaque crop switches to gold at key 1.
+const BODY_ROWS = 24;
+const LETTER_Y = BODY_ROWS * 58;
+const LETTER_WIDTH = 319;
+
+export function clearBodyAlpha(frame: number): number {
+  const a = Math.max(0, Math.min(1, frame / 5, (25 - frame) / 10));
+  return Math.trunc(Math.fround(a) * 255) / 255;
+}
+
+/** Modulate by cast colour, then add illumination (SimpleShaderPS.cg 63–72).
+ * The input is straight RGBA. Alpha is applied separately at draw time. */
+export function lightClearPixels(pixels: Uint8ClampedArray, frame: number, letters: boolean): void {
+  let r: number, g: number, b: number;
+  if (letters) {
+    // Cast 53, inherited by casts 54, 56, 58, 60 and 62 (flag 0x80000).
+    const t = Math.max(0, Math.min(1, (frame - 10) / 8));
+    const weight = Math.max(0, Math.min(1, (26 - frame) / 8));
+    r = Math.trunc(255 * weight);
+    g = Math.trunc((255 - 86 * t) * weight);
+    b = Math.trunc(255 * (1 - t));
+  } else {
+    r = g = Math.trunc(255 * Math.min(1, frame / 15));
+    b = 0;
+  }
+  const blue = letters ? 255 : Math.trunc(255 * Math.min(1, (25 - frame) / 10));
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] += r;
+    pixels[i + 1] += g;
+    pixels[i + 2] = pixels[i + 2] * blue / 255 + b;
+  }
+}
+
+/** Cache the two short colour sequences once, outside the frame loop. */
+function clearSheet(image: CanvasImageSource): CanvasImageSource | null {
+  const surface = createSurface(544, LETTER_Y + 25 * 70);
+  const ctx = surface?.getContext('2d') as Canvas2DContext | null | undefined;
+  if (!surface || !ctx?.getImageData) return null;
+  ctx.drawImage(image, 1190, 293, 544, 58, 0, 0, 544, 58);
+  ctx.drawImage(image, 1682, 2, LETTER_WIDTH, 70, 0, LETTER_Y, LETTER_WIDTH, 70);
+  // Custom packs may use cross-origin images without readback permission.
+  let body: ImageData, text: ImageData;
+  try {
+    body = ctx.getImageData(0, 0, 544, 58);
+    text = ctx.getImageData(0, LETTER_Y, LETTER_WIDTH, 70);
+  } catch {
+    return null;
+  }
+  for (const letters of [false, true]) {
+    const source = letters ? text : body;
+    const row = ctx.createImageData(source.width, source.height);
+    for (let f = 1; f <= (letters ? 25 : BODY_ROWS); f++) {
+      row.data.set(source.data);
+      lightClearPixels(row.data, f, letters);
+      ctx.putImageData(row, 0, (letters ? LETTER_Y : 0) + (f - 1) * row.height);
+    }
+  }
+  return surface;
+}
 
 /** Judge counters left to right: `NUM_*` centre X, tint, and the black `DIS_*_zero` cover's X / W. */
 const JUDGE_COUNTER_X: readonly number[] = [802, 968, 1135, 1286];
@@ -463,6 +526,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   /** Tinted copies of the judge / stock digit strips, built once per asset pack. */
   private judgeDigits: Array<CanvasImageSource | null> = [];
   private stockDigits: Array<CanvasImageSource | null> = [];
+  private clearLight: CanvasImageSource | null = null;
   private gaugeGlow: CanvasImageSource | null = null;
   private ratingStrip: CanvasImageSource | null = null;
   private ratingStripTint: string | null = null;
@@ -549,6 +613,21 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     },
   };
   /** Figure drawn by the clips' avatar cast; bound once so that drawing stays allocation-free. */
+  private readonly avatarMotion = new AvatarMotion();
+  private avatarClips: Record<string, HudClip> = {};
+  private costume: ArcadeHudAvatarTextures | null = null;
+  private readonly avatarParams: HudClipParams = {
+    difficulty: 0, track: 1, norm: 0,
+    paintRole: (ctx, role, node) => {
+      const tex = this.assetPack!.hudTextures;
+      const image = this.costume?.[role as keyof ArcadeHudAvatarTextures] ??
+        (role === 'skin' ? tex.avatar_skin : role === 'wear' ? tex.avatar_wear :
+          role === 'head' ? tex.avatar_head : null);
+      if (!image || !node.source) return;
+      const r = node.source;
+      ctx.drawImage(image, r[0], r[1], r[2] - r[0], r[3] - r[1], -node.px!, -node.py!, node.w!, node.h!);
+    },
+  };
   private avatarState: ArcadeHudFrameState | null = null;
   private readonly paintClipAvatar = (ctx: Canvas2DContext): void => {
     const tex = this.assetPack?.hudTextures;
@@ -681,6 +760,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   reset(): void {
+    this.avatarMotion.reset();
     this.gaugeFrame = -Infinity;
     this.bannerStartFrame = -1;
     this.clearCanvas();
@@ -697,6 +777,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   /** Builds everything derived from the asset pack: fonts and tinted digit strips. */
   private preparePack(): void {
+    this.avatarMotion.reset();
     const fonts = this.assetPack?.hudLayout?.fonts;
     this.fonts = {};
     for (const size of [14, 18, 24, 32] as const) {
@@ -705,6 +786,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
     const playing00 = this.assetPack?.hudTextures.playing_00;
     // C_gauge_eff_00 has ARGB (255, 255, 255, 93). The last channel tints blue.
+    this.clearLight = playing00 ? clearSheet(playing00) : null;
     this.gaugeGlow = playing00 ? tintedCopy(playing00, 1592, 45, 82, 4, '#ffff5d') : null;
     this.judgeDigits = JUDGE_COUNTER_COLORS.map((c) =>
       playing00 ? tintedCopy(playing00, 1187, 41, 138, 14, c) : null,
@@ -721,6 +803,14 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
     this.lastArt = null;
     if (this.ctx && this.assetPack?.hudLayout?.clips) this.forcedText.set(this.ctx, 'ゲームを強制終了します', this.fonts[24]);
+    this.avatarClips = {};
+    const layout = this.assetPack?.hudLayout;
+    const atlas = this.assetPack?.hudTextures.avatar;
+    if (layout?.avatarMotions && layout.avatarSprites && atlas) {
+      for (const [name, pose] of Object.entries(layout.avatarMotions)) {
+        if (pose.clip) this.avatarClips[name] = new HudClip(pose.clip, layout.avatarSprites, atlas, null);
+      }
+    }
     this.clips = createHudClips(this.assetPack?.hudLayout?.clips, this.assetPack?.hudTextures.clips);
   }
 
@@ -784,6 +874,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.renderTopRightSongCard(ctx, state, playing00);
     if (profile?.showCharacterWing !== false) {
       this.renderCharacterCard(ctx, profile, tex, state);
+      const motions = pack.hudLayout?.avatarMotions;
+      if (motions) this.avatarMotion.update(motions, state.curFrame, state.snapshot);
       // The end sequence moves the avatar to its own spot
       if (!this.clips || this.bannerFrame(state) < 0) {
         const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
@@ -1001,6 +1093,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     if (fillW >= 0.5) {
       ctx.drawImage(playing00, 1734 - fillW, gold ? 293 : 231, fillW, 58, 689, 70, fillW, 58);
     }
+    const flash = gauge.isCleared ? Math.floor(age) : Infinity;
+    if (flash >= 1 && flash <= BODY_ROWS) {
+      ctx.globalAlpha = clearBodyAlpha(flash);
+      if (this.clearLight) ctx.drawImage(this.clearLight, 0, (flash - 1) * 58, 544, 58, 689, 70, 544, 58);
+      else ctx.drawImage(playing00, 1190, 293, 544, 58, 689, 70, 544, 58);
+      ctx.globalAlpha = 1;
+    }
     if (fillW > 0) {
       // A_gauge_up, tracks 0 and 6. The 83px glow expands to full size at key 147.
       const f = gauge.cellFrac * 1000;
@@ -1048,7 +1147,11 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         const w = CLEAR_LETTER_CROP_W[i];
         const from = i === 1 ? 957 : 960;
         const x = from + (CLEAR_LETTER_CENTERS_X[i] - from) * spread - w * 0.5;
-        ctx.drawImage(playing00, CLEAR_LETTER_CROP_X[i], 2, w, 70, x, 61, w, 70);
+        if (this.clearLight && flash >= 1 && flash <= 25) {
+          ctx.drawImage(this.clearLight, CLEAR_LETTER_CROP_X[i] - 1682, LETTER_Y + (flash - 1) * 70, w, 70, x, 61, w, 70);
+        } else {
+          ctx.drawImage(playing00, CLEAR_LETTER_CROP_X[i], 2, w, 70, x, 61, w, 70);
+        }
       }
       ctx.globalAlpha = 1;
     } else if (snapshot.finished) {
@@ -1342,7 +1445,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   /**
-   * `L_Playing_Avatar` + `L_Common_Avatar_00` in the pose of `001_Default_loop`: the body rocks
+   * `L_Playing_Avatar` + `L_Common_Avatar_00` with `001_Default_loop` as the legacy fallback: the body rocks
    * about the hips, feet stay flat, knees bend, crest and flippers trail, eyes blink.
    */
   private renderAvatar(
@@ -1384,6 +1487,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     tex: Record<string, CanvasImageSource>,
     avatarTextures?: ArcadeHudPlayerProfile['avatarTextures'],
   ): void {
+    const clip = this.avatarClips[this.avatarMotion.currentAction];
+    if (clip) {
+      this.costume = avatarTextures ?? null;
+      clip.draw(ctx, this.avatarMotion.localFrame, this.avatarParams, null, ctx.globalAlpha);
+      this.costume = null;
+      return;
+    }
     const body = tex.avatar_body;
     const skinBase = avatarTextures?.skin ?? tex.avatar_skin;
     const face = tex.avatar_face;
@@ -1391,43 +1501,60 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     const head = avatarTextures?.head ?? tex.avatar_head;
     const customFace = avatarTextures?.face ?? null;
     const customItem = avatarTextures?.item ?? null;
-    const customFront = avatarTextures?.front ?? null;
+    // Playing_01 leaves accessory slot 8 (front) unbound, 0xd082b0 / 0xc5dd66.
     const customBack = avatarTextures?.back ?? null;
     const skin = skinBase;
     if (!body || !skin || !face) return;
 
     const f = Number.isFinite(curFrame) ? curFrame : 0;
-    const roll = sway(f, 60, 2, 140, -2, 200);
-    const knee = 120 + sway(f % 100, 50, 5, 50, 5, 100);
-    const crest = sway(f, 50, -10, 140, 10, 200);
+    const pose = this.assetPack?.hudLayout?.avatarMotions ? this.avatarMotion : null;
+    const roll = pose?.roll ?? sway(f, 60, 2, 140, -2, 200);
+    const knee = pose?.knee ?? 120 + sway(f % 100, 50, 5, 50, 5, 100);
+    const crest = pose?.crest ?? sway(f, 50, -10, 140, 10, 200);
     const arm = sway(f, 50, 5, 140, -5, 200);
     const blink = isBlinking(((f % 800) + 800) % 800);
 
     ctx.save();
-    ctx.translate(0, 75);
+    ctx.translate(pose?.x ?? 0, pose ? 257 + pose.y : 75);
     ctx.rotate(roll * DEG);
     // L_Common_Avatar_00, Pos_Knee_back follows the same keys as Pos_Knee.
-    if (customBack) drawPart(ctx, customBack, 0, 0, 544, 588, -3, knee - 224, 272, 294, 0);
-    drawPart(ctx, skin, 0, 408, 84, 104, -48, 130, 56, 20, -roll);
-    drawPart(ctx, skin, 84, 408, 84, 104, 48, 130, 28, 20, -roll);
+    if (customBack) {
+      ctx.save();
+      if (pose?.kneeAngle) {
+        ctx.translate(0, knee);
+        ctx.rotate(pose.kneeAngle * DEG);
+        ctx.translate(0, -knee);
+      }
+      drawPart(ctx, customBack, 0, 0, 544, 588, -3, knee - 224, 272, 294, 0);
+      ctx.restore();
+    }
+    drawPart(ctx, skin, 0, 408, 84, 104, -48, 130, 56, 20, pose?.foot0 ?? -roll);
+    drawPart(ctx, skin, 84, 408, 84, 104, 48, 130, 28, 20, pose?.foot1 ?? -roll);
     ctx.translate(0, knee);
+    if (pose?.kneeAngle) ctx.rotate(pose.kneeAngle * DEG);
     drawPart(ctx, body, 2, 156, 96, 164, 0, -347, 59, 164, crest);
     drawPart(ctx, skin, 0, 0, 256, 408, -2, -179, 128, 204, 0);
     drawPart(ctx, body, 84, 100, 100, 48, -2, -265, 50, 24, 0);
-    drawPart(ctx, face, blink ? 224 : 0, 0, 224, 140, -1, -300, 112, 70, 0);
+    drawPart(ctx, face, pose?.faceX ?? (blink ? 224 : 0), pose?.faceY ?? 0, 224, 140, -1, -300, 112, 70, 0);
     drawPart(ctx, body, 101, 150, 64, 64, -1, -337, 32, 32, 0);
     if (wear) drawPart(ctx, wear, 0, 0, (wear as { width?: number }).width || 516, (wear as { height?: number }).height || 436, -2.5, -139, 258, 218, 0);
     // PAT_FaceCover (82) overlays the blinking face and clothing, below PAT_Head.
     if (customFace) drawPart(ctx, customFace, 0, 0, 232, 208, -3, -273, 116, 104, 0);
     if (head) drawPart(ctx, head, 0, 0, (head as { width?: number }).width || 400, (head as { height?: number }).height || 300, 0.5, -362, 200, 150, 0);
-    // PAT_item00/01 (91/97) split the sheet between the two swinging hands.
+    // Compact packs predate the clips. DISPLAY is constant within each
+    // action. Play uses 88/94 instead of 87/93. Only idle shows 91/97.
+    const playing = pose?.currentAction.startsWith('play');
     for (let hand = 0; hand < 2; hand++) {
       ctx.save();
       ctx.translate(hand === 0 ? -105 : 99, -207);
-      ctx.rotate(arm * DEG);
+      ctx.rotate((pose ? (hand === 0 ? pose.arm0 : pose.arm1) : arm) * DEG);
       if (hand === 1) ctx.scale(-1, 1);
-      ctx.drawImage(body, 2, 2, 80, 152, -68, -10, 80, 152);
-      if (customItem) {
+      if (playing) {
+        ctx.drawImage(body, 84, 2, 115, 96, hand === 0 ? 26 - 68 : 59 + 12 - 115, -10, 115, 96);
+      } else {
+        ctx.drawImage(body, 2, 2, 80, 152, -68, -10, 80, 152);
+      }
+      if (customItem && (!pose || pose.currentAction === 'idle')) {
         if (hand === 1) ctx.scale(-1, 1);
         const side = hand === 0 ? -1 : 1;
         ctx.translate(side * 42, 119);
@@ -1437,7 +1564,6 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.restore();
     }
     ctx.restore();
-    if (customFront) ctx.drawImage(customFront, -260, -470, 520, 440);
   }
 
   /** `L_Common_network`: credit counter, in-shop matching seat and network status. */

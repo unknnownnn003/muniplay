@@ -5,6 +5,8 @@ import {
   MARQUEE_PAUSE_MS,
   MARQUEE_SPEED_PX_PER_SEC,
   TOTAL_GAUGE_STOCK_BOXES,
+  clearBodyAlpha,
+  lightClearPixels,
   computeAvatarBobOffset,
   computeGaugeState,
   computeGaugeVisualStateFromPoints,
@@ -667,6 +669,21 @@ describe('ArcadeHudRenderer: visibility toggle, Surfboard crops, banners & zero-
   });
 });
 
+it('applies the separate body and inherited letter colours before opacity', () => {
+  expect([0, 5, 11, 15, 20, 25].map(clearBodyAlpha)).toEqual([0, 1, 1, 1, 127 / 255, 0]);
+  const light = (f: number, letters = false) => {
+    const pixels = new Uint8ClampedArray([255, 110, 10, 255, 0, 0, 0, 83]);
+    lightClearPixels(pixels, f, letters);
+    return [...pixels];
+  };
+  expect(light(5)).toEqual([255, 195, 10, 255, 85, 85, 0, 83]);
+  expect(light(15)).toEqual([255, 255, 10, 255, 255, 255, 0, 83]);
+  expect(light(20)[2]).toBe(5);
+  expect(light(10, true).slice(4)).toEqual([255, 255, 255, 83]);
+  expect(light(18, true).slice(4)).toEqual([255, 169, 0, 83]);
+  expect(light(26, true).slice(4)).toEqual([0, 0, 0, 83]);
+});
+
 it('tracks gauge points once per frame and animates both CLEAR crossings', () => {
   const mock = createMockCanvas2D();
   const { pack, tags } = createMockAssetPack();
@@ -684,10 +701,17 @@ it('tracks gauge points once per frame and animates both CLEAR crossings', () =>
   expect(bar(1, 6000)[2]).toBeCloseTo(544 * 0.025);
   expect(bar(2, 1200)[2]).toBeCloseTo(54.4);
   expect(bar(3, 24000)[2]).toBe(544);
-  expect(draw(8, 24000).some(c => c.args[0] === 1381)).toBe(false);
+  const atFive = draw(8, 24000);
+  expect(atFive.some(c => c.args[0] === 1381)).toBe(false);
+  const crops = atFive.map(c => c.args[1]);
+  expect(crops.indexOf(293)).toBeGreaterThan(crops.indexOf(231));
+  expect(crops.indexOf(293)).toBeLessThan(crops.indexOf(45));
+  expect(atFive.find(c => c.args[1] === 293)!.args).toEqual([1190, 293, 544, 58, 689, 70, 544, 58]);
   expect(draw(10, 24000).find(c => c.args[0] === 1381)!.args[6]).toBeCloseTo(64 * 0.5516888518333435);
   expect(bar(13, 24000)[1]).toBe(231);
   expect(bar(14, 24000)[1]).toBe(293);
+  expect(draw(18, 24000).filter(c => c.args[1] === 293)).toHaveLength(2);
+  expect(draw(28, 24000).filter(c => c.args[1] === 293)).toHaveLength(1);
   expect(bar(28, 24000)[2]).toBe(544);
   expect(bar(29, 23999)[1]).toBe(293);
   expect(bar(37, 23999)[1]).toBe(231);
@@ -706,6 +730,7 @@ describe('L_Common_Avatar_00 accessories', () => {
     const mock = createMockCanvas2D();
     const { pack, tags } = createMockAssetPack();
     const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    const front = {} as CanvasImageSource;
     const back = {} as CanvasImageSource;
     const face = {} as CanvasImageSource;
     const item = {} as CanvasImageSource;
@@ -713,10 +738,95 @@ describe('L_Common_Avatar_00 accessories', () => {
     const rotations: number[] = [];
     mock.ctx.translate = (x, y) => { moves.push([x, y]); };
     mock.ctx.rotate = (angle) => { rotations.push(angle); };
-    hud.render(createBaseFrameState({ curFrame, profile: { avatarTextures: { back, face, item } } }));
+    hud.render(createBaseFrameState({ curFrame, profile: { avatarTextures: { front, back, face, item } } }));
     hud.dispose();
-    return { calls: mock.drawCalls, tags, back, face, item, moves, rotations };
+    return { calls: mock.drawCalls, tags, front, back, face, item, moves, rotations };
   }
+
+  it('leaves the zero front cast unbound and still draws the back', () => {
+    const { calls, front, back } = render(0);
+    expect(calls.some(c => c.img === front)).toBe(false);
+    expect(calls.some(c => c.img === back)).toBe(true);
+  });
+
+  it('uses current combo quartiles and restarts the one-second miss action', () => {
+    const mock = createMockCanvas2D();
+    const { pack, tags } = createMockAssetPack();
+    const key = (v: number) => [0, 0, v, 0, 0, 0];
+    const pose = (x: number, y: number) => ({
+      length: 540, faceX: key(x), faceY: key(y), x: key(0), y: key(-182),
+      roll: key(0), knee: [60, 0, 125, 2, 0, 0, 30, 120, 2, 0, 0, 60, 125, 1, 0, 0],
+      kneeAngle: key(0), crest: key(0), foot0: key(0), foot1: key(0), arm0: key(0), arm1: key(0),
+    });
+    const avatarMotions = {
+      idle: pose(0, 0), play04: pose(0, 0), play00: pose(224, 280), play01: pose(672, 420),
+      play02: pose(0, 560), death: pose(672, 280),
+      miss: { ...pose(0, 0), length: 60, faceY: [0, 0, 0, 0, 0, 0, 3, 140, 0, 0, 0, 54, 0, 0, 0, 0] },
+    };
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: {
+      ...pack, hudLayout: { avatarMotions, designResolution: { width: 1920, height: 1080 }, textures: {} },
+    } });
+    const draw = (curFrame: number, combo: number, mis = 0, skillFailed = false) => {
+      mock.resetCounts();
+      const snapshot = createBaseSnapshot({ combo, totalCount: 800, skillFailed });
+      snapshot.counts.mis = mis;
+      hud.render(createBaseFrameState({ curFrame, snapshot }));
+      return mock.drawCalls.find(c => c.img === tags.avatar_face)!.args.slice(0, 2);
+    };
+    expect(draw(0, 199)).toEqual([0, 0]);
+    expect(draw(1, 200)).toEqual([224, 280]);
+    expect(draw(2, 400)).toEqual([672, 420]);
+    expect(draw(3, 600)).toEqual([0, 560]);
+    expect(draw(4, 0, 1)).toEqual([0, 0]);
+    expect(draw(7, 1, 1)).toEqual([0, 140]);
+    expect(draw(8, 0, 2)).toEqual([0, 0]);
+    expect(draw(11, 1, 2)).toEqual([0, 140]);
+    expect(draw(68, 1, 2)).toEqual([0, 0]);
+    expect(draw(69, 0, 3, true)).toEqual([672, 280]);
+    hud.dispose();
+  });
+
+  it('draws the Playing_01 clips with custom costume casts and falls back to compact hand crops', () => {
+    const mock = createMockCanvas2D();
+    mock.ctx.transform = () => {};
+    const { pack, tags } = createMockAssetPack();
+    const key = [0, 0, 0, 0, 0, 0];
+    const base = {
+      length: 420, x: key, y: key, roll: key, knee: key, kneeAngle: key, foot0: key, foot1: key,
+      crest: key, arm0: key, arm1: key, faceX: key, faceY: key,
+    };
+    const hand = { p: -1, x: 26, y: 0, sx: 1, sy: 1, w: 115, h: 96, px: 68, py: 10 };
+    const skin = { ...hand, role: 'skin', source: [84, 408, 168, 512], w: 84, h: 104, px: 28, py: 20 };
+    const play04 = { ...base, clip: { length: 420, nodes: [skin, { ...hand, s: [0] }] } };
+    const avatarMotions = { play04, miss: { ...base, length: 60 } };
+    const hudLayout = {
+      avatarMotions, avatarSprites: [[1, 1, 115, 96]], designResolution: { width: 1920, height: 1080 }, textures: {},
+    };
+    const atlas = {} as CanvasImageSource;
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: {
+      ...pack, hudLayout, hudTextures: { ...pack.hudTextures, avatar: atlas },
+    } });
+    const custom = {} as CanvasImageSource;
+    const item = {} as CanvasImageSource;
+    const snapshot = createBaseSnapshot({ combo: 0 });
+    const state = createBaseFrameState({ curFrame: 0, snapshot, profile: { avatarTextures: { skin: custom, item } } });
+    hud.render(state);
+    expect(mock.drawCalls.find(c => c.img === custom)?.args).toEqual([84, 408, 84, 104, -28, -20, 84, 104]);
+    expect(mock.drawCalls.find(c => c.img === atlas)?.args).toEqual([1, 1, 115, 96, -68, -10, 115, 96]);
+    hud.setAssetPack({ ...pack, hudLayout });
+    mock.resetCounts();
+    hud.render(state);
+    const hands = () => mock.drawCalls.filter(c => c.img === tags.avatar_body).slice(-2).map(c => c.args);
+    expect(hands()).toEqual([[84, 2, 115, 96, -42, -10, 115, 96], [84, 2, 115, 96, -44, -10, 115, 96]]);
+    expect(mock.drawCalls.some(c => c.img === item)).toBe(false);
+    mock.resetCounts();
+    state.curFrame++;
+    snapshot.counts.mis++;
+    hud.render(state);
+    expect(hands().map(args => args.slice(0, 4))).toEqual([[2, 2, 80, 152], [2, 2, 80, 152]]);
+    expect(mock.drawCalls.some(c => c.img === item)).toBe(false);
+    hud.dispose();
+  });
 
   it('keeps PAT_Face blinking under the separate face cover', () => {
     for (const frame of [60, 70]) {

@@ -33,8 +33,6 @@ void main() {
     // UNPACK_FLIP_Y_WEBGL = false -> v=0 is top of 1920x1080 PNG, vUv.y=1 is top of screen
     vec2 texUv = vec2(clamp(vUv.x, 0.0, 1.0), clamp(1.0 - vUv.y, 0.0, 1.0));
     vec3 col = texture(uBackdropTex, texUv).rgb;
-    // Slight wing dimming when FieldColor is darkened to -5
-    col *= mix(0.76, 1.0, uFieldColorTint);
     fragColor = vec4(col, 1.0);
     return;
   }
@@ -120,13 +118,17 @@ void main() {
 
 export const FIELD_DECK_VS = `#version 300 es
 precision highp float;
-layout(location = 0) in vec3 aPos;
+layout(location = 0) in vec4 aField;
 uniform mat4 uViewProj;
 out vec3 vWorldPos;
+out vec2 vGuideUv;
+flat out int vGuide;
 
 void main() {
-  vWorldPos = aPos;
-  gl_Position = uViewProj * vec4(aPos, 1.0);
+  vWorldPos = vec3(aField.x, 0.0, aField.y);
+  vGuideUv = aField.zw;
+  vGuide = aField.w < 0.0 ? 0 : 1;
+  gl_Position = uViewProj * vec4(vWorldPos, 1.0);
 }
 `;
 
@@ -135,6 +137,8 @@ precision highp float;
 precision highp sampler2DArray;
 
 in vec3 vWorldPos;
+in vec2 vGuideUv;
+flat in int vGuide;
 
 uniform vec3 uDeckBase;
 uniform vec3 uRailTrim;
@@ -155,6 +159,7 @@ uniform vec3 uSideTint;
 uniform vec3 uMainTint;
 uniform sampler2D uDeckTex;  // top view of a stage's own deck, X -36..36 by Z -500..-50: stage x left half + right half
 uniform float uHasDeckTex;
+uniform int uDeckState; // -1 for legacy decks
 uniform int uDeckPass;       // 0 opaque deck, 1 tint multiplied into the stage, 2 premultiplied lines and touch light
 
 out vec4 fragColor;
@@ -171,16 +176,16 @@ vec4 originalDeck(float x, float z) {
   vec4 base;
   if (uHasDeckTex > 0.5) {
     float column = clamp((x + 36.0) / 144.0, 0.002, 0.498) + (uDeckPass == 2 ? 0.5 : 0.0);
-    base = vec4(texture(uDeckTex, vec2(column, z > -50.0 ? 1.0 : fract((z + 500.0) / 450.0))).rgb, 1.0);
+    vec2 uv = vec2(column, z > -50.0 ? 1.0 : fract((z + 500.0) / 450.0));
+    base = vec4(texture(uDeckTex, uv).rgb, 1.0);
     base.rgb *= tile;
   } else {
     float shade = z > -50.0 ? 1.0 : deckGradient(z) * tile;
     base = vec4((rail ? uSideTint : uMainTint) * shade, 1.0);
   }
   if (uDeckPass == 2 && uHasDeckTex < 0.5) base.rgb = vec3(0.0);
-  vec3 col = rail ? base.rgb : base.rgb * uFieldColorTint;
+  vec3 col = (rail || uDeckState >= 0) ? base.rgb : base.rgb * uFieldColorTint;
   if (uDeckPass == 1) return vec4(col, base.a);
-  float cover = 0.0;
 
   float lane = clamp((x + 32.0) * 0.25, 0.0, 15.999);
   float touch = uLaneTouch[int(lane)];
@@ -188,28 +193,40 @@ vec4 originalDeck(float x, float z) {
     col += uTouchColor * touch * 0.59 * clamp((z + 171.0) / 114.0, 0.0, 1.0);
   }
 
-  if (uGuideDivisions >= 1.5) {
-    float spacing = 64.0 / uGuideDivisions;
-    // The outermost lines straddle the edge between lanes and rails.
-    float dx = rail ? abs(x) - 32.0 : abs(fract((x + 32.0) / spacing + 0.5) - 0.5) * spacing;
-    float along = clamp((z + 692.0) / 627.0, 0.0, 1.0);
-    // The 8-division model widens its beams with distance to keep them readable.
-    float width = 0.13 * (abs(uGuideDivisions - 8.0) < 0.5 ? mix(2.5, 1.0, along) : 1.0);
-    float px = max(fwidth(x), 1e-4);
-    float coverage = clamp((width * 0.5 + px * 0.5 - dx) / px, 0.0, min(1.0, width / px));
-    vec3 tile = uTile[int(uFieldLineLayer)];
-    bool eight = abs(uGuideDivisions - 8.0) < 0.5 && tile.z > 0.0;
-    float centre = eight ? tile.z : 0.5078125 * tile.x; // 32.5 / 64
-    float v = eight ? (z + 695.0) / 630.0 : along;
-    float inset = 0.5 / float(textureSize(uRibbonArray, 0).y);
-    vec4 line = textureLod(uRibbonArray, vec3(centre, clamp(v * tile.y, inset, tile.y - inset), uFieldLineLayer), 0.0);
-    cover = line.a * coverage;
-    col = mix(col, line.rgb, cover);
+  return vec4(col, uDeckPass == 2 ? 0.0 : base.a);
+}
+
+vec4 sampleGuide() {
+  vec3 tile = uTile[int(uFieldLineLayer)];
+  vec2 dx = dFdx(vGuideUv), dy = dFdy(vGuideUv);
+  if (uGuideDivisions == 8.0 && tile.z > 0.0) {
+    // Native 16 x 64 inset to the right of the first 64 x 64 tile.
+    // Its V neighbours are not copies. Wrap the two rows at the seam explicitly.
+    vec2 unit = 1.0 / vec2(textureSize(uRibbonArray, 0).xy);
+    vec2 scale = vec2(16.0 * unit.x, tile.y);
+    float x = tile.x + vGuideUv.x * scale.x;
+    float row = fract(vGuideUv.y) * tile.y;
+    float halfRow = 0.5 * unit.y;
+    if (row < halfRow || row > tile.y - halfRow) {
+      vec4 last = textureLod(uRibbonArray, vec3(x, tile.y - halfRow, uFieldLineLayer), 0.0);
+      vec4 first = textureLod(uRibbonArray, vec3(x, halfRow, uFieldLineLayer), 0.0);
+      return mix(last, first, fract(row / unit.y + 0.5));
+    }
+    return textureGrad(uRibbonArray, vec3(x, row, uFieldLineLayer), dx * scale, dy * scale);
   }
-  return vec4(col, uDeckPass == 2 ? cover : base.a);
+  // Repeat the native tile away from the 08 inset. Differentiate before wrapping.
+  vec2 uv = (fract(vGuideUv) + (tile.z > 0.0 ? 2.0 : 0.0)) * tile.xy;
+  return textureGrad(uRibbonArray, vec3(uv, uFieldLineLayer), dx * tile.xy, dy * tile.xy);
 }
 
 void main() {
+  if (vGuide != 0) {
+    vec4 line = sampleGuide();
+    // stevia::State._alphaRef is 25 on every FieldLine, 0 on barlines.
+    if (line.a < 25.0 / 255.0) discard;
+    fragColor = uDeckPass == 2 ? vec4(line.rgb * line.a, line.a) : line;
+    return;
+  }
   float x = vWorldPos.x;
   float z = vWorldPos.z;
 
@@ -224,7 +241,7 @@ void main() {
   if (uHasAssets > 0.5) {
     vec4 deck = originalDeck(x, z);
     if (uDeckPass != 2 && deck.a < 0.5) discard;
-    fragColor = vec4(deck.rgb * wallVis, deck.a);
+    fragColor = deck;
     return;
   }
 
@@ -293,7 +310,7 @@ export const BARLINE_VS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 aCorner; // x in [-32, 32], zOff in [-0.5, 0.5]
 layout(location = 1) in float iZ;
-layout(location = 2) in float iMajor;
+layout(location = 2) in float iScaleOrMajor;
 
 uniform mat4 uViewProj;
 uniform float uHasAssets;
@@ -305,12 +322,12 @@ out vec2 vUv;
 
 void main() {
   float halfThickness = (uHasAssets > 0.5)
-    ? uLineGeometry.x
-    : mix(0.35, 0.85, iMajor);
+    ? uLineGeometry.x * iScaleOrMajor
+    : mix(0.35, 0.85, iScaleOrMajor);
   float y = (uHasAssets > 0.5) ? uLineGeometry.y : 0.05;
   vec3 wp = vec3(aCorner.x, y, iZ + aCorner.y * halfThickness * 2.0);
   vWorldZ = wp.z;
-  vMajor = iMajor;
+  vMajor = iScaleOrMajor;
   vUv = vec2((aCorner.x + 32.0) / 64.0, 0.5 + aCorner.y * (1.0 - 2.0 * uLineGeometry.z));
   gl_Position = uViewProj * vec4(wp, 1.0);
 }
@@ -335,18 +352,18 @@ uniform float uBarlineLayer;
 out vec4 fragColor;
 
 void main() {
+  if (uHasAssets > 0.5) {
+    vec2 scale = uTile[int(uBarlineLayer)].xy;
+    vec2 dx = dFdx(vUv) * scale, dy = dFdy(vUv) * scale;
+    if (uWallEnabled > 0.5 && vWorldZ < uWallZ) discard;
+    fragColor = textureGrad(uRibbonArray, vec3(vUv * scale, uBarlineLayer), dx, dy);
+    return;
+  }
   float wallVis = (uWallEnabled > 0.5)
     ? smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ)
     : 1.0;
   if (wallVis < 0.01) discard;
-
   float fade = smoothstep(-580.0, -490.0, vWorldZ);
-  if (uHasAssets > 0.5) {
-    vec4 tex = texture(uRibbonArray, vec3(vUv * uTile[int(uBarlineLayer)].xy, uBarlineLayer));
-    fragColor = vec4(tex.rgb, tex.a * fade * wallVis);
-    return;
-  }
-
   float alpha = mix(0.22, 0.58, vMajor) * fade * wallVis;
   vec3 col = mix(vec3(0.62, 0.72, 0.88), vec3(0.95, 0.98, 1.0), vMajor);
   fragColor = vec4(col, alpha);
@@ -606,17 +623,6 @@ void main() {
 `;
 
 /** Original note models, already expanded and ordered on the CPU (see `NoteModelBatcher`). */
-const WALL_FRAGMENT = `
-void wall(vec2 vLocalXY) {
-  float y = vLocalXY.y;
-  float bottomEdge = exp(-y * 0.95);
-  vec2 uv = vec2((vLocalXY.x + 36.0) / 72.0, clamp(1.0 - y / 54.0, 0.0, 1.0));
-  vec4 tex = texture(uWallTex, uv);
-  vec3 col = tex.rgb + uWallTrim * (bottomEdge * 0.45);
-  fragColor = vec4(col, clamp(tex.a, 0.92, 0.98));
-}
-`;
-
 const GLYPH_FRAGMENT = `
 void glyph(vec4 vColor) {
   bool mips = all(greaterThanEqual(vUv, uMipRect.xy)) && all(lessThanEqual(vUv, uMipRect.zw));
@@ -626,7 +632,7 @@ void glyph(vec4 vColor) {
 
   float wallVis = 1.0;
   if (uClipWall > 0.5 && uWallEnabled > 0.5) {
-    wallVis = smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ);
+    wallVis = step(uWallZ, vWorldZ);
   }
   // A negative vertex alpha marks an additive sprite.
   float a = tex.a * abs(vColor.a) * wallVis;
@@ -694,8 +700,6 @@ void main() {
     pos += vec3(aUv * aMeta.x * 0.5, 0.0);
     vec2 cellUv = vec2(aUv.x * (0.5 - aRect.w) + 0.5, 0.5 - aUv.y * 0.5);
     vMeta = vec3(uSheetCols == 1.0 ? cellUv : (aRect.yz + clamp(cellUv, 0.004, 0.996)) / uSheetCols, aRect.x);
-  } else if (vKind == ${Material.WALL}) {
-    vUv = aPos.xy;
   }
   gl_Position = uViewProj * vec4(pos, 1.0);
   if (uOverlay && vKind != ${Material.MODEL}) gl_Position.z = -gl_Position.w;
@@ -724,7 +728,6 @@ uniform float uWallFeather;
 uniform sampler2D uAtlas;
 uniform vec4 uMipRect;
 uniform float uClipWall;
-uniform vec3 uWallTrim;
 uniform sampler2D uWallTex;
 uniform sampler2DArray uRibbonArray;
 uniform vec3 uTile[39];
@@ -733,7 +736,6 @@ out vec4 fragColor;
 
 ${EFFECT_FRAGMENT}
 ${GLYPH_FRAGMENT}
-${WALL_FRAGMENT}
 ${RIBBON_FRAGMENT}
 
 // The cells of the atlas have mip levels of their own in the game, so the level is worked out here.
@@ -747,8 +749,7 @@ float level(vec2 uv, vec2 size) {
 
 void model() {
   if (!gl_FrontFacing) discard;
-  float vis = smoothstep(-580.0, -500.0, vWorldZ);
-  if (uWallEnabled > 0.5) vis *= smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ);
+  if (uWallEnabled > 0.5 && vWorldZ < uWallZ) discard;
 
   vec2 size = vRect.zw - vRect.xy;
   vec2 local = (vMode & 4) != 0 ? fract(vUv) : clamp(vUv, 0.0, 1.0);
@@ -764,7 +765,7 @@ void model() {
   }
 
   tex.rgb *= vTint;
-  float alpha = tex.a * vAlpha * vis;
+  float alpha = tex.a * vAlpha;
   int blend = vMode & 3;
   if (blend == 0) fragColor = vec4(tex.rgb * alpha, alpha);
   else if (blend == 1) fragColor = vec4(tex.rgb * alpha, 0.0);
@@ -774,17 +775,17 @@ void model() {
 void main() {
   if (vKind == ${Material.MODEL}) model();
   else if (vKind == ${Material.GLYPH}) glyph(vColor);
-  else if (vKind == ${Material.WALL}) wall(vUv);
+  else if (vKind == ${Material.WALL}) {
+    vec4 tex = texture(uWallTex, vUv);
+    float alpha = tex.a * vAlpha;
+    fragColor = vec4(tex.rgb * alpha, alpha);
+  }
   else if (vKind == ${Material.FLIPBOOK}) fragColor = vec4(texture(uFlipbookArray, vMeta).rgb, 0.0);
   else if (vKind == ${Material.EFFECT}) effect(vMeta);
   else {
-    float wallVis = (uWallEnabled > 0.5)
-      ? smoothstep(uWallZ - uWallFeather, uWallZ + uWallFeather, vWorldZ)
-      : 1.0;
-    if (wallVis < 0.01) discard;
+    if (uWallEnabled > 0.5 && vWorldZ < uWallZ) discard;
     float width = max(vAcross.y, 0.001);
-    ribbon(int(vMeta.x + 0.5), vMeta.y, 2.0 / width, vAcross.x / width,
-      wallVis * smoothstep(-600.0, -540.0, vWorldZ));
+    ribbon(int(vMeta.x + 0.5), vMeta.y, 2.0 / width, vAcross.x / width, 1.0);
   }
 }
 `;
@@ -872,21 +873,12 @@ export const WALL_FS = `#version 300 es
 precision highp float;
 in vec2 vLocalXY;
 uniform vec3 uWallTrim;
-uniform sampler2D uWallTex;
-uniform float uHasAssets;
 out vec4 fragColor;
-
-${WALL_FRAGMENT}
 
 void main() {
   float y = vLocalXY.y;
   float xNorm = abs(vLocalXY.x) / 36.0;
   float bottomEdge = exp(-y * 0.95);
-
-  if (uHasAssets > 0.5) {
-    wall(vLocalXY);
-    return;
-  }
 
   vec3 panelCol = vec3(0.03, 0.05, 0.09);
   float sideEdge = smoothstep(0.92, 1.0, xNorm);

@@ -65,11 +65,23 @@ export class ArcadeBatch {
   }
 
   wall(z: number): void {
+    // 0xd66742..0xd66a35. Only the two constant-U strips fade.
+    const left = SPACE.FIELD_WALL_X_MIN;
+    const right = SPACE.FIELD_WALL_X_MAX;
+    this.wallStrip(z, left, right, 0, 1, 1, 1);
+    this.wallStrip(z, left - SPACE.FIELD_WALL_FEATHER, left, 0, 0, 0, 1);
+    this.wallStrip(z, right, right + SPACE.FIELD_WALL_FEATHER, 1, 1, 1, 0);
+  }
+
+  private wallStrip(z: number, x0: number, x1: number, u0: number, u1: number, a0: number, a1: number): void {
     for (let k = 0; k < 4; k++) {
       const i = (this.vertexCount + k) * ARCADE_VERTEX_FLOATS;
-      this.vertices[i] = k & 1 ? SPACE.FIELD_WALL_X_MAX : SPACE.FIELD_WALL_X_MIN;
+      this.vertices[i] = k & 1 ? x1 : x0;
       this.vertices[i + 1] = k & 2 ? SPACE.FIELD_WALL_Y_MAX : SPACE.FIELD_WALL_Y_MIN;
       this.vertices[i + 2] = z;
+      this.vertices[i + 3] = k & 1 ? u1 : u0;
+      this.vertices[i + 4] = k & 2 ? 0 : 1;
+      this.vertices[i + 9] = k & 1 ? a1 : a0;
       this.vertices[i + ARCADE_VERTEX_FLOATS - 1] = Material.WALL;
     }
     this.strip();

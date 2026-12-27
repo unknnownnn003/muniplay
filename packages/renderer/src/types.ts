@@ -246,6 +246,8 @@ export interface StageFieldLook {
   mainTint: [number, number, number];
   deck: string | null;
   deckMipmaps?: boolean;
+  /** Six FieldColor states in a 3 by 2 grid of multiply/add pairs. */
+  deckStates?: boolean;
   /** The deck darkens the stage behind it instead of hiding it (all but a few stages; default true). */
   multiply?: boolean;
 }
@@ -573,6 +575,12 @@ export interface HudClipNode {
   /** Pivot inside the image. */
   px?: number;
   py?: number;
+  /** Per-track loops, relative to the first key. */
+  periods?: Record<string, number>;
+  /** Frame-indexed atlas sprites with colour and crop baked together. */
+  frames?: number[];
+  /** Crop [left, top, right, bottom] on a replaceable costume texture. */
+  source?: number[];
   /** Atlas sprites selectable by crop index `c`. */
   s?: number[];
   c?: number;
@@ -601,6 +609,18 @@ export interface HudClipSheet {
 }
 
 export interface HudLayoutMetadata {
+  /** Rectangles in hud/avatar.png for the complete Playing_01 clips. */
+  avatarSprites?: number[][];
+  /** Per-track repeat period followed by flattened SurfRide keys. */
+  avatarMotions?: Record<string, {
+    clip?: HudClipData;
+    length: number;
+    x: number[]; y: number[]; roll: number[];
+    knee: number[]; kneeAngle: number[];
+    foot0: number[]; foot1: number[];
+    crest: number[]; arm0: number[]; arm1: number[];
+    faceX: number[]; faceY: number[];
+  }>;
   designResolution: {
     width: number;
     height: number;

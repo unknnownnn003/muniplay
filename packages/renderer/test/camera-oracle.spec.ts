@@ -1,3 +1,4 @@
+import { barlineDepthScale } from '../src/math.js';
 import { describe, expect, it } from 'vitest';
 import {
   CAMERA_MOTION_0,
@@ -41,6 +42,18 @@ describe('camera-oracle: 1920x1080 CAMERA_MOTION_0 golden landmarks & pointer un
   const W = 1920;
   const H = 1080;
   const cam = createCameraMatrices(CAMERA_MOTION_0.aspect);
+
+  it('scales the 2.9-unit barline by the span between the two ground intersections', () => {
+    // Independent ray intersections using the camera pitch and vertical FOV.
+    const pitch = Math.atan(54 / 190.5);
+    const focal = 540 / Math.tan(27.5 * Math.PI / 360);
+    for (const z of [-550, -400, -300, -100, -65]) {
+      const y = focal * Math.tan(Math.atan(57 / (44 - z)) - pitch);
+      const far = 44 - 57 / Math.tan(pitch + Math.atan((y - 5) / focal));
+      const near = 44 - 57 / Math.tan(pitch + Math.atan((y + 5) / focal));
+      expect(barlineDepthScale(z, cam.viewProj) * 2.9).toBeCloseTo(near - far, 4);
+    }
+  });
 
   it('matches all 7 golden 1920x1080 CAMERA_MOTION_0 pixel landmarks within <= 0.01 px', () => {
     // 1. Judge Center (0, 0, -65) -> (960.00, 1000.24)

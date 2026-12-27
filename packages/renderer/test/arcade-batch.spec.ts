@@ -32,3 +32,23 @@ it('separates overlays that could become visible if moved across a clip plane', 
   expect(visible(eye[1], eye[2])).toBe(false);
   expect(visible(0, -2 * CAMERA_MOTION_0.far)).toBe(false);
 });
+
+it('uses the opaque wall centre and fades the two outer strips along X only', () => {
+  const batch = new ArcadeBatch();
+  batch.reserve(12);
+  batch.wall(-276);
+  expect(batch.vertexCount).toBe(12);
+  expect(batch.indexCount).toBe(18);
+  const xs = [-36, 36, -36.1, -36, 36, 36.1];
+  for (let k = 0; k < 12; k++) {
+    const j = k * ARCADE_VERTEX_FLOATS;
+    const col = 2 * Math.floor(k / 4) + (k & 1);
+    expect(batch.vertices[j]).toBeCloseTo(xs[col], 4);
+    expect(batch.vertices[j + 1]).toBe(k & 2 ? 54 : 0);
+    expect(batch.vertices[j + 2]).toBe(-276);
+    expect(batch.vertices[j + 3]).toBe(xs[col] < 0 ? 0 : 1);
+    expect(batch.vertices[j + 4]).toBe(k & 2 ? 0 : 1);
+    expect(batch.vertices[j + 9]).toBe(Math.abs(xs[col]) > 36 ? 0 : 1);
+    expect(batch.vertices[j + ARCADE_VERTEX_FLOATS - 1]).toBe(Material.WALL);
+  }
+});
