@@ -1,3 +1,4 @@
+import { EffectSlots } from '../src/geometry/effect-slots.js';
 import { expect, it } from 'vitest';
 import { DEFAULT_PLAY_OPTIONS } from '@muniplay/core';
 import { GlyphQuadBatcher, createGlyphAtlas } from '../src/geometry/glyph-atlas.js';
@@ -68,4 +69,10 @@ it('reuses expired ground text before evicting an older AIR text', () => {
   add(5, 'TAP', 450);
   add(6, 'TAP', 450);
   expect(b.popups.map(p => p.tickId)).toEqual([5, 4, 6]);
+});
+
+it('keeps acquisition order for drawing when a middle slot is reused', () => {
+  const slots = new EffectSlots(3);
+  expect([slots.acquire(0, 10), slots.acquire(0, 2), slots.acquire(1, 10), slots.acquire(3, 10)]).toEqual([0, 1, 2, 1]);
+  expect([...slots.drawOrder]).toEqual([0, 2, 1]);
 });

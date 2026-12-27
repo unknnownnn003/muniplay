@@ -208,7 +208,7 @@ Asset loading: bitmaps must be decoded with premultiplyAlpha 'none', because the
 
 **Inferred (fitted or assumed)**
 - The background interval 5.0 is in frames.
-- Autoplay shows hit effects and texts about 2 frames after the note time. Manual play uses no delay.
+- Autoplay shows hit effects and texts 0.5 frames (one 120 Hz update) after the judgement. This was measured by comparing 60 isolated taps of `movie005001` with renders delayed by 0 to 2 frames. Manual play uses no delay. Overlapping texts are drawn oldest first, following the append order of the game's list (0xb35d60); the final sort is not confirmed.
 - An emitter limited to n frames emits on n - 1 of them (from the Tap star count).
 - Node flag +24 detaches a child from its parent's transform while keeping the parent's fade (one node uses it, Slide_Keep's floor glow).
 - Manual play lights beams by the highest active sensor, from the exe's hand-height table; Float shows no blinking in footage although its colour key has mode 6.

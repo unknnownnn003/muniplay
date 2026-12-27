@@ -792,7 +792,7 @@ export class GlyphQuadBatcher {
    */
   emitJudgePopups(curMs: number, options: PlayOptions): void {
     for (let i = 0; i < this.popups.length; i++) {
-      const p = this.popups[i];
+      const p = this.popups[this.popupSlots.drawOrder[i]];
       if (!p.active) continue;
       const air = p.category === 'AIR' || p.category === 'AIR_ACTION';
       const age = (curMs - p.startMs) * 60 / 1000;
@@ -1148,7 +1148,7 @@ export class GlyphQuadBatcher {
     }
 
     for (let i = 0; i < this.popups.length; i++) {
-      const p = this.popups[i];
+      const p = this.popups[this.popupSlots.drawOrder[i]];
       if (!p.active) continue;
       const age = ((curMs - p.startMs) * 60) / 1000;
       const isAir = p.category === 'AIR' || p.category === 'AIR_ACTION';

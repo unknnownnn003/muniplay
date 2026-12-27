@@ -138,8 +138,11 @@ const FLIPBOOK_SIZE = 1280;
 const FLIPBOOK_COLS = 5;
 const EFFECT_MAX_VERTICES = 24576;
 const BACKGROUND_INTERVAL_FRAMES = 5;
-/** Frames from a note's time to its hit effects and text in autoplay footage. */
-const AUTOPLAY_EFFECT_DELAY = 2;
+/**
+ * Frames from the judgement to its hit effects and text in autoplay: one 120 Hz update. Fitted on 60 isolated
+ * taps of movie005001 against renders delayed by 0, 0.5, 1, 1.5 and 2 frames.
+ */
+const AUTOPLAY_EFFECT_DELAY = 0.5;
 const AIR_BEAM_COUNT = 5;
 const AIR_BEAM_FADE_FRAMES = 5;
 const AIR_KEEP_FADE_FRAMES = 30;
