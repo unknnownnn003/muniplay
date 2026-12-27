@@ -37,7 +37,7 @@ import {
   type JudgePopupDecision,
 } from '../geometry/glyph-atlas.js';
 import {
-  AIR_STRIP_FRACTION, AIR_STRIP_MAX, AIR_STRIP_MIN, BAND_COLORS, BAND_GAP_HALF,
+  AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD, AIR_STRIP_MIN, BAND_COLORS, BAND_GAP_HALF,
   COLUMN_FRACTION, COLUMN_MAX_WIDTH, COLUMN_MIN_HALF_PX, COLUMN_OUTLINE_PX,
   EDGE_WIDTH, JUDGE_BAND_FLOATS, JudgeBandGap, JudgeBandPart, JudgeRangeGeometry,
 } from '../geometry/judge-ranges.js';
@@ -102,8 +102,8 @@ function hexToCss(hex: number, alpha = 1.0): string {
 
 const JUDGE_BAND_CSS = BAND_COLORS.map(rgb => rgbStr(rgb));
 
-function judgeAirStripWidth(width: number): number {
-  return Math.min(width * 0.5, Math.max(AIR_STRIP_MIN, Math.min(AIR_STRIP_MAX, width * AIR_STRIP_FRACTION)));
+function judgeAirStripWidth(width: number, worldWidth: number): number {
+  return Math.min(width, Math.max(AIR_STRIP_MIN, width * Math.min(AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD / worldWidth)));
 }
 
 /**
@@ -218,10 +218,11 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       const b = this.proj(x1, y, z0, this.p1);
       if (a.w <= 0 || b.w <= 0) continue;
       ctx.beginPath();
-      if (part === JudgeBandPart.EDGE) {
+      if (part === JudgeBandPart.EDGE || part === JudgeBandPart.AIR_CAP) {
         ctx.strokeStyle = css;
         ctx.lineWidth = EDGE_WIDTH;
-        ctx.moveTo(a.x, a.y);
+        const left = part === JudgeBandPart.AIR_CAP ? b.x - judgeAirStripWidth(b.x - a.x, x1 - x0) : a.x;
+        ctx.moveTo(left, a.y);
         ctx.lineTo(b.x, b.y);
         ctx.stroke();
       } else {
@@ -275,22 +276,13 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
           ctx.closePath();
           calls++;
         } else {
-          const startWidth = judgeAirStripWidth(startRight - startLeft);
-          const endWidth = judgeAirStripWidth(endRight - endLeft);
-          if (part !== JudgeBandPart.AIR_RIGHT) {
-            ctx.moveTo(startLeft, startY);
-            ctx.lineTo(startLeft + startWidth, startY);
-            ctx.lineTo(endLeft + endWidth, endY);
-            ctx.lineTo(endLeft, endY);
-            ctx.closePath();
-          }
-          if (part !== JudgeBandPart.AIR_LEFT) {
-            ctx.moveTo(startRight - startWidth, startY);
-            ctx.lineTo(startRight, startY);
-            ctx.lineTo(endRight, endY);
-            ctx.lineTo(endRight - endWidth, endY);
-            ctx.closePath();
-          }
+          const startWidth = judgeAirStripWidth(startRight - startLeft, x1 - x0);
+          const endWidth = judgeAirStripWidth(endRight - endLeft, x1 - x0);
+          ctx.moveTo(startRight - startWidth, startY);
+          ctx.lineTo(startRight, startY);
+          ctx.lineTo(endRight, endY);
+          ctx.lineTo(endRight - endWidth, endY);
+          ctx.closePath();
         }
         ctx.fill();
       }

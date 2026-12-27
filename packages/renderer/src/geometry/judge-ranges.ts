@@ -30,7 +30,7 @@ export const BAND_COLORS = [
 const MINE_COLOR = 5;
 const LINE_COLOR = 6;
 export const JUDGE_BAND_FLOATS = 9;
-export const JudgeBandPart = { FILL: 0, EDGE: 1, AIR_BOTH: 2, AIR_LEFT: 3, AIR_RIGHT: 4 } as const;
+export const JudgeBandPart = { FILL: 0, EDGE: 1, AIR: 2, AIR_CAP: 3 } as const;
 export const JudgeBandGap = { START: 1, END: 2 } as const;
 export const EDGE_WIDTH = 1;
 export const COLUMN_FRACTION = 0.4;
@@ -38,14 +38,15 @@ export const COLUMN_MAX_WIDTH = 2 * SPACE.LANE_WIDTH;
 export const COLUMN_MIN_HALF_PX = 2;
 export const COLUMN_OUTLINE_PX = 1;
 export const BAND_GAP_HALF = 0.5;
-export const AIR_STRIP_FRACTION = 0.05;
-export const AIR_STRIP_MIN = 1.25;
-export const AIR_STRIP_MAX = 7;
+export const AIR_STRIP_FRACTION = 0.1;
+export const AIR_STRIP_MIN = 3;
+export const AIR_STRIP_MAX_WORLD = SPACE.LANE_WIDTH / 3;
 const MAX_BANDS = 16384;
 const BANDS_OUTSIDE_IN = [0, 8, 1, 7, 2, 6, 3, 5, 4];
 const MISS_ALPHA_SCALE = 5 / 9;
 const FULL_RANGE_MS = 200;
 const FADE_START_MS = 450;
+const AIR_FADE_MS = 80;
 const HANDOFF_MS = 70;
 
 
@@ -109,6 +110,7 @@ export class JudgeRangeGeometry {
   private columnEnd = new Uint8Array(0);
   private airRightRow = new Int32Array(0);
   private airRows = new Int32Array(0);
+  private airCrushPending = new Uint8Array(0);
   private firstLane = new Uint8Array(0);
   private endLane = new Uint8Array(0);
   config = DEFAULT_JUDGE_RANGE_CONFIG;
@@ -122,6 +124,7 @@ export class JudgeRangeGeometry {
   private fastMs = 0;
   private lateMs = 0;
   private minCentreShift = 0;
+  private airFastMs = Infinity;
 
   configure(chart: ChartData | null, table: JudgeRangeTable | null, config: JudgeRangeConfig): void {
     this.config = config;
@@ -131,6 +134,7 @@ export class JudgeRangeGeometry {
       this.timelines.clear();
       this.lostMs = 0;
       this.minDcm = 1;
+      this.airCrushPending = new Uint8Array(chart?.notes.length ?? 0);
       this.tickTimelines = chart ? Int32Array.from(chart.judgeTicks, t => bandTimeline(t, chart.notes[t.noteId]))
         : new Int32Array(0);
       const dcm = new Set<number>();
@@ -167,12 +171,15 @@ export class JudgeRangeGeometry {
       this.firstLane = new Uint8Array(count);
       this.endLane = new Uint8Array(count);
       this.fastMs = this.lateMs = this.minCentreShift = 0;
+      this.airFastMs = Infinity;
       if (table) {
         for (let i = 0; i < table.count; i++) {
           const first = Math.max(0, Math.min(SPACE.LANE_COUNT - 1, Math.floor(table.lane[i])));
           this.firstLane[i] = first;
           this.endLane[i] = Math.max(first + 1, Math.min(SPACE.LANE_COUNT, Math.ceil(table.lane[i] + table.width[i])));
-          this.fastMs = Math.min(this.fastMs, table.bounds[i * JUDGE_RANGE_BOUNDS]);
+          const fast = table.bounds[i * JUDGE_RANGE_BOUNDS];
+          this.fastMs = Math.min(this.fastMs, fast);
+          if (isAir(table.kind[i])) this.airFastMs = Math.min(this.airFastMs, fast);
           this.lateMs = Math.max(this.lateMs, table.bounds[(i + 1) * JUDGE_RANGE_BOUNDS - 1]);
           this.minCentreShift = Math.min(this.minCentreShift, centreAt(table, i, 0) - table.targetMs[i]);
         }
@@ -232,19 +239,20 @@ export class JudgeRangeGeometry {
     const reach = (SPACE.Z_JUDGE - SPACE.VISIBILITY_Z_MIN) * MS_PER_FRAME /
       (SPACE.SCROLL_BASE_FACTOR * speed * (useDcm ? this.minDcm : 1));
     const minCentreShift = table.centreMs ? this.minCentreShift : centreOffset;
+    const fadeReach = Math.max(FADE_START_MS - minCentreShift, config.air ? AIR_FADE_MS - this.airFastMs : -Infinity);
     const end = upperBound(table.targetMs, Math.min(
-      visualMs + reach + this.lostMs - this.fastMs + 1, playMs + FADE_START_MS - minCentreShift,
+      visualMs + reach + this.lostMs - this.fastMs + 1, playMs + fadeReach,
     ));
     const start = upperBound(table.targetMs, playMs - this.lateMs - HANDOFF_MS);
     if (start >= end) return;
     this.updateVisibility(chart, table, state, start, end, playMs, centreOffset);
     this.groupAir(chart, table, start, end);
     for (let i = end - 1; i >= start && this.count < this.strokeStart; i--) {
-      const visibility = this.rowVisibility[i];
-      if (visibility <= 0) continue;
       const air = isAir(table.kind[i]);
       const rightRow = this.airRightRow[i];
       if (air && rightRow < 0) continue;
+      const visibility = this.rowVisibility[air ? rightRow : i];
+      if (visibility <= 0) continue;
       this.collectRange(chart, table, i, rightRow, visibility * config.opacity,
         visualFrame, visualMs, speed, zMin, useDcm);
     }
@@ -274,16 +282,16 @@ export class JudgeRangeGeometry {
     const endMs = target + bounds[base + JUDGE_RANGE_BOUNDS - 1];
     if (x1 <= x0 || startMs >= endMs) return;
 
-    if (!air) {
-      const startZ = this.projectZ(chart, tl, visualFrame, visualMs, startMs, speed, useDcm);
-      const endZ = this.projectZ(chart, tl, visualFrame, visualMs, endMs, speed, useDcm);
-      this.pushStroke(x0, x1, y, Math.max(startZ, endZ), zMin, opacity * 0.55);
-      if (endZ !== startZ) this.pushStroke(x0, x1, y, Math.min(startZ, endZ), zMin, opacity * 0.42);
+    const startZ = this.projectZ(chart, tl, visualFrame, visualMs, startMs, speed, useDcm);
+    const endZ = this.projectZ(chart, tl, visualFrame, visualMs, endMs, speed, useDcm);
+    const cap = air ? JudgeBandPart.AIR_CAP : JudgeBandPart.EDGE;
+    this.pushStroke(x0, x1, y, Math.max(startZ, endZ), zMin, opacity * 0.55, cap);
+    if (endZ !== startZ) {
+      this.pushStroke(x0, x1, y, Math.min(startZ, endZ), zMin, opacity * 0.42, cap);
     }
 
     const cuts = this.timelines.get(tl);
-    const part = air ? JudgeBandPart.AIR_BOTH : JudgeBandPart.FILL;
-    const rightOpacity = air ? this.rowVisibility[rightRow] * this.config.opacity : opacity;
+    const part = air ? JudgeBandPart.AIR : JudgeBandPart.FILL;
     for (let b = 0; b < (mine ? 1 : BANDS_OUTSIDE_IN.length); b++) {
       const band = BANDS_OUTSIDE_IN[b];
       const color = mine ? MINE_COLOR : Math.min(band, 8 - band);
@@ -292,7 +300,6 @@ export class JudgeRangeGeometry {
       if (start >= to) continue;
       const scale = color === 0 ? MISS_ALPHA_SCALE : 1;
       const alpha = opacity * scale;
-      const rightAlpha = rightOpacity * scale;
       let from = start;
       let cut = cuts ? upperBound(cuts, Math.max(from, visualMs)) : 0;
       let df = getEffectiveDeltaFrame(chart, tl, visualMs, from);
@@ -314,11 +321,11 @@ export class JudgeRangeGeometry {
             const stop = Math.min(high, split);
             if (stop < a) continue;
             const rate = getDcmMultiplier(chart, visualFrame, (a + stop) * 0.5, true, true);
-            this.pushBand(x0, x1, y, color, a, stop, rate, speed, zMin, part, alpha, rightAlpha, gapFrom, gapTo);
+            this.pushBand(x0, x1, y, color, a, stop, rate, speed, zMin, part, alpha, gapFrom, gapTo);
             a = stop;
           } while (a < high && this.count < this.strokeStart);
         } else {
-          this.pushBand(x0, x1, y, color, low, high, 1, speed, zMin, part, alpha, rightAlpha, gapFrom, gapTo);
+          this.pushBand(x0, x1, y, color, low, high, 1, speed, zMin, part, alpha, gapFrom, gapTo);
         }
         df = nextDf;
         from = next;
@@ -328,10 +335,11 @@ export class JudgeRangeGeometry {
 
   private updateVisibility(chart: ChartData, table: JudgeRangeTable, state: RenderFrameState,
     start: number, end: number, playMs: number, centreOffset: number): void {
-    const { config, laneReleaseMs, rowVisibility, simultaneousAir } = this;
+    const { config, laneReleaseMs, rowVisibility, simultaneousAir, airCrushPending } = this;
     const pending = state.judgeRangeState;
     laneReleaseMs.fill(-Infinity);
     simultaneousAir.fill(-Infinity);
+    airCrushPending.fill(0);
     let airTarget = -Infinity;
     rowVisibility.fill(0, start, end);
     for (let i = start; i < end;) {
@@ -361,11 +369,21 @@ export class JudgeRangeGeometry {
             playMs < target + bounds[base + JUDGE_RANGE_BOUNDS - 1]) {
           const first = air ? this.firstLane[row] : this.columnFirst[row];
           const limit = air ? this.endLane[row] : this.columnEnd[row];
+          if (kind === JudgeRangeKind.AIR_CRUSH) {
+            const note = table.noteId[row];
+            if (airCrushPending[note]) continue;
+            airCrushPending[note] = 1;
+          }
           let release = -Infinity;
           for (let lane = first; lane < limit; lane++) release = Math.max(release, laneReleaseMs[layer + lane]);
-          const fade = smoothUnit((FADE_START_MS - (centreAt(table, row, centreOffset) - playMs)) /
-            (FADE_START_MS - FULL_RANGE_MS));
-          rowVisibility[row] = fade * smoothUnit((playMs - release) / HANDOFF_MS);
+          if (air) {
+            const open = target + bounds[base];
+            if (release !== Infinity) rowVisibility[row] = smoothUnit((playMs - open + AIR_FADE_MS) / AIR_FADE_MS);
+          } else {
+            const fade = smoothUnit((FADE_START_MS - (centreAt(table, row, centreOffset) - playMs)) /
+              (FADE_START_MS - FULL_RANGE_MS));
+            rowVisibility[row] = fade * smoothUnit((playMs - release) / HANDOFF_MS);
+          }
         }
       }
       // A manual Flick tap closes its window before the slash emits a judgement event.
@@ -448,7 +466,7 @@ export class JudgeRangeGeometry {
   }
 
   private pushBand(x0: number, x1: number, y: number, color: number, a: number, b: number,
-    rate: number, speed: number, zMin: number, part: number, alpha: number, rightAlpha: number,
+    rate: number, speed: number, zMin: number, part: number, alpha: number,
     gapFrom: number, gapTo: number): void {
     const za = calcPosZ(a, speed, rate);
     const zb = calcPosZ(b, speed, rate);
@@ -462,19 +480,12 @@ export class JudgeRangeGeometry {
     const end = reversed ? a : b;
     const gap = (low === z0 && (start === gapFrom || start === gapTo) ? JudgeBandGap.START : 0) |
       (high === z1 && (end === gapFrom || end === gapTo) ? JudgeBandGap.END : 0);
-    if (part === JudgeBandPart.AIR_BOTH && alpha !== rightAlpha) {
-      this.write(this.count++, x0, x1, y, color, low, high, JudgeBandPart.AIR_LEFT, alpha, gap);
-      if (this.count < this.strokeStart) {
-        this.write(this.count++, x0, x1, y, color, low, high, JudgeBandPart.AIR_RIGHT, rightAlpha, gap);
-      }
-    } else {
-      this.write(this.count++, x0, x1, y, color, low, high, part, alpha, gap);
-    }
+    this.write(this.count++, x0, x1, y, color, low, high, part, alpha, gap);
   }
 
-  private pushStroke(x0: number, x1: number, y: number, z: number, zMin: number, alpha: number): void {
+  private pushStroke(x0: number, x1: number, y: number, z: number, zMin: number, alpha: number, part: number): void {
     if (this.count >= this.strokeStart || z < zMin || z > SPACE.RIBBON_CLIP_Z_MAX) return;
-    this.write(--this.strokeStart, x0, x1, y, LINE_COLOR, z, z, JudgeBandPart.EDGE, alpha, 0);
+    this.write(--this.strokeStart, x0, x1, y, LINE_COLOR, z, z, part, alpha, 0);
   }
 
   private write(index: number, x0: number, x1: number, y: number, color: number,

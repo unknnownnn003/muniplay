@@ -6,6 +6,7 @@ import {
 } from '@muniplay/core';
 import { Canvas2DFallbackRenderer, DEFAULT_JUDGE_RANGE_CONFIG, WebGL2FieldRenderer, type RenderFrameState } from '../src/index.js';
 import { BAND_COLORS, JUDGE_BAND_FLOATS, JudgeBandGap, JudgeBandPart, JudgeRangeGeometry } from '../src/geometry/judge-ranges.js';
+import { createCameraMatrices, projectWorldToScreen } from '../src/math.js';
 
 const enabled = { ...DEFAULT_JUDGE_RANGE_CONFIG, enabled: true };
 const tap = 'TAP\t1\t0\t4\t4';
@@ -84,7 +85,7 @@ it('uses the grade palette and full-width end caps on simultaneous neighbours', 
   batch.configure(chart, table, enabled);
   const parts = collect(batch, state);
   const fills = parts.filter(b => b[6] === JudgeBandPart.FILL);
-  const surfaces = parts.filter(b => b[6] !== JudgeBandPart.EDGE);
+  const surfaces = parts.filter(b => b[6] === JudgeBandPart.FILL || b[6] === JudgeBandPart.AIR);
   expect(parts.slice(0, surfaces.length)).toEqual(surfaces);
   const [right, left] = heavenColumns(parts);
   expect(right[0]).toBe(left[1]);
@@ -117,7 +118,7 @@ it('uses the grade palette and full-width end caps on simultaneous neighbours', 
   expect(ground[8][2]).toBeCloseTo(zAt(2000 + table.bounds[JUDGE_RANGE_BOUNDS - 1]), 4);
 });
 
-it('segments both Air strips by grade and draws a red Mine column', () => {
+it('segments the Air strip by grade, caps its ends, and draws a red Mine column', () => {
   const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nAIR\t1\t0\t4\t4\tTAP\tDEF\nMNE\t1\t0\t10\t4');
   const sim = new SimulationEngine(chart, { mode: 'play', playOptions: { offsetB: 0.5 } });
   const table = buildJudgeRanges(chart, sim.getOptions());
@@ -130,8 +131,11 @@ it('segments both Air strips by grade and draws a red Mine column', () => {
   const zBound = (i: number, k: number) => zAt(table.targetMs[i] + table.bounds[i * JUDGE_RANGE_BOUNDS + k]);
   const air = table.kind.indexOf(JudgeRangeKind.AIR);
   const airParts = parts.filter(b => b[4] > 1);
-  expect(airParts.every(b => b[6] === JudgeBandPart.AIR_BOTH)).toBe(true);
-  const sides = airParts.sort((a, b) => b[2] - a[2]);
+  const sides = airParts.filter(b => b[6] === JudgeBandPart.AIR).sort((a, b) => b[2] - a[2]);
+  const airCaps = airParts.filter(b => b[6] === JudgeBandPart.AIR_CAP).sort((a, b) => a[2] - b[2]);
+  expect(airCaps).toHaveLength(2);
+  expect(airCaps[0][2]).toBeCloseTo(zBound(air, 9), 4);
+  expect(airCaps[1][2]).toBeCloseTo(zBound(air, 0), 4);
   const airColors = [
     JUDGE_GRADE_COLORS.miss, JUDGE_GRADE_COLORS.attack, JUDGE_GRADE_COLORS.justice, JUDGE_GRADE_COLORS.critical,
     JUDGE_GRADE_COLORS.heaven, JUDGE_GRADE_COLORS.critical, JUDGE_GRADE_COLORS.justice, JUDGE_GRADE_COLORS.attack,
@@ -313,7 +317,7 @@ it('only colors the first Air on shared lanes and keeps a parallel Air visible',
   const batch = new JudgeRangeGeometry();
   batch.configure(chart, table, enabled);
   const air = collect(batch, frame(sim, 1950))
-    .filter(b => b[6] === JudgeBandPart.AIR_BOTH && BAND_COLORS[b[5]] === JUDGE_GRADE_COLORS.heaven);
+    .filter(b => b[6] === JudgeBandPart.AIR && BAND_COLORS[b[5]] === JUDGE_GRADE_COLORS.heaven);
   expect(air).toHaveLength(2);
   const [first, parallel] = air.sort((a, b) => a[0] - b[0]);
   expect(first[2]).toBeGreaterThan(parallel[2]);
@@ -335,13 +339,11 @@ it('merges adjacent equal Air windows and updates the outer edges as members res
     judgeRangeState: { isJudgeRangePending: tick => chart.judgeTicks[tick].lane !== resolveLane },
   });
   const best = (parts: number[][]) => parts.filter(b => BAND_COLORS[b[5]] === JUDGE_GRADE_COLORS.heaven);
-  expect(bars(1549)).toHaveLength(0);
-  expect(bars(1560).length).toBeGreaterThan(0);
   const merged = best(bars(1950));
   expect(merged).toHaveLength(1);
   expect(merged[0][0]).toBeCloseTo(calcPosXEdge(4) + 0.45, 5);
   expect(merged[0][1]).toBeCloseTo(calcPosXEdge(10) - 0.45, 5);
-  expect(bars(1950).every(b => b[6] === JudgeBandPart.AIR_BOTH)).toBe(true);
+  expect(bars(1950).filter(b => b[6] === JudgeBandPart.AIR_CAP)).toHaveLength(2);
   const shorter = best(bars(1950, 4));
   expect(shorter).toHaveLength(1);
   expect(shorter[0][0]).toBeCloseTo(calcPosXEdge(6) + 0.45, 5);
@@ -359,6 +361,59 @@ it('merges adjacent equal Air windows and updates the outer edges as members res
 
   table.bounds[right * JUDGE_RANGE_BOUNDS] -= 10;
   expect(best(bars(1950))).toHaveLength(2);
+});
+
+it('fades Air on the play clock over the 80 ms before the offset window opens', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nAIR\t1\t0\t4\t4\tTAP\tDEF');
+  const sim = new SimulationEngine(chart, { mode: 'play', playOptions: { offsetA: 1, offsetB: -1.5 } });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const air = table.kind.indexOf(JudgeRangeKind.AIR);
+  const open = table.targetMs[air] + table.bounds[air * JUDGE_RANGE_BOUNDS];
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, table, { ...enabled, ground: false });
+  const mediaTime = (delta: number) => open + delta + sim.getOptions().offsetA * MS_PER_FRAME;
+  const at = (delta: number) => collect(batch, frame(sim, mediaTime(delta)));
+  const heaven = (parts: number[][]) => parts.find(b => b[6] === JudgeBandPart.AIR && BAND_COLORS[b[5]] === JUDGE_GRADE_COLORS.heaven);
+  expect(at(-81)).toHaveLength(0);
+  const half = at(-40);
+  expect(heaven(half)?.[7]).toBeCloseTo(0.45, 5);
+  expect(heaven(at(0))?.[7]).toBeCloseTo(0.9, 5);
+  const far = at(-79);
+  expect(heaven(far)?.[7]).toBeGreaterThan(0);
+  expect(heaven(far)?.[7]).toBeLessThan(0.002);
+  sim.seek(mediaTime(-40) / MS_PER_FRAME);
+  expect(at(-40)).toEqual(half);
+});
+
+it('only displays the next pending tick on each Air Crush, even when its ticks move to different lanes', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nALD\t1\t0\t0\t1\t24\t5.0\t96\t12\t1\t5.0\tCYN' +
+    '\nALD\t1\t0\t15\t1\t24\t6.0\t96\t15\t1\t6.0\tCYN');
+  const sim = new SimulationEngine(chart, { mode: 'autoplay' });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, table, enabled);
+  const moving = Array.from(table.lane.keys()).filter(i => table.noteId[i] === table.noteId[0]);
+  const [first, next] = moving;
+  expect(table.kind[first]).toBe(JudgeRangeKind.AIR_CRUSH);
+  expect(table.lane[next]).toBeGreaterThan(table.lane[first] + table.width[first]);
+  const beforeTime = table.targetMs[first] - 10;
+  expect(table.targetMs[next] + table.bounds[next * JUDGE_RANGE_BOUNDS]).toBeLessThan(beforeTime);
+
+  const capsAt = (time: number) => {
+    sim.seek(time / MS_PER_FRAME);
+    return collect(batch, frame(sim, time)).filter(b => b[6] === JudgeBandPart.AIR_CAP);
+  };
+  const before = capsAt(beforeTime);
+  expect(before).toHaveLength(4);
+  const movingCaps = (parts: number[][]) => parts.filter(b => b[0] < calcPosXEdge(15));
+  const rightEdge = (i: number) => calcPosXEdge(table.lane[i] + table.width[i]) - 0.45;
+  expect(movingCaps(before)).toHaveLength(2);
+  expect(movingCaps(before)[0][1]).toBeCloseTo(rightEdge(first), 5);
+  const after = capsAt(table.targetMs[first] + 10);
+  expect(after).toHaveLength(4);
+  expect(movingCaps(after)).toHaveLength(2);
+  expect(movingCaps(after)[0][1]).toBeCloseTo(rightEdge(next), 5);
+  expect(capsAt(beforeTime)).toEqual(before);
 });
 
 it('filters coincident Air independently and removes resolved/expired bands across seeks', () => {
@@ -391,7 +446,7 @@ it('submits one GPU batch with reusable storage only while enabled', () => {
     get: (target, prop: keyof typeof calls) => target[prop] ?? (/^[A-Z]/.test(prop) ? 1 : () => true),
   });
   const renderer = new WebGL2FieldRenderer({ canvas: {} as HTMLCanvasElement }, gl as unknown as WebGL2RenderingContext);
-  const chart = parseC2s('BPM\t0\t0\t120\n' + tap);
+  const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nAIR\t1\t0\t4\t4\tTAP\tDEF');
   const sim = new SimulationEngine(chart, { mode: 'play' });
   const table = buildJudgeRanges(chart, sim.getOptions());
   renderer.setChart(chart);
@@ -411,7 +466,7 @@ it('submits one GPU batch with reusable storage only while enabled', () => {
   renderer.render(state);
   expect(renderer.getTelemetry().drawCalls).toBe(baseline.drawCalls);
   expect(drawArraysInstanced.mock.calls.length).toBe(instancedBefore * 3 + 1);
-  renderer.setJudgeRanges(table, { ...enabled, ground: false });
+  renderer.setJudgeRanges(table, { ...enabled, ground: false, air: false });
   renderer.render(state);
   expect(renderer.getTelemetry().drawCalls).toBe(baseline.drawCalls);
   expect(renderer.getTelemetry().resourceAllocCount).toBe(baseline.resourceAllocCount);
@@ -487,13 +542,39 @@ it('paints projected Canvas2D grade gaps and Air strips under the field foregrou
   renderer.render(state);
   const airFills = operations.filter(op => op.css === heaven && !op.stroke);
   expect(airFills).toHaveLength(1);
-  const [sides] = airFills;
-  expect(sides.alpha).toBeCloseTo(0.9, 5);
-  expect(sides.points).toHaveLength(8);
-  const width = sides.points[5][0] - sides.points[0][0];
-  const strip = Math.min(7, Math.max(1.25, width * 0.05));
-  expect(widthOf(sides.points)).toBeCloseTo(strip, 4);
-  expect(widthOf(sides.points.slice(4))).toBeCloseTo(strip, 4);
+  const [strip] = airFills;
+  expect(strip.alpha).toBeCloseTo(0.9, 5);
+  expect(strip.points).toHaveLength(4);
+  const caps = operations.filter(op => op.stroke && op.css === palette[6]);
+  expect(caps).toHaveLength(2);
+  const [farAir, nearAir] = caps.sort((a, b) => a.points[0][1] - b.points[0][1]);
+  const bands = operations.filter(op => !op.stroke && palette.slice(0, 5).includes(op.css))
+    .sort((a, b) => a.points[0][1] - b.points[0][1]);
+  expect(farAir.points[0]).toEqual(bands[0].points[0]);
+  expect(farAir.points[1]).toEqual(bands[0].points[1]);
+  expect(nearAir.points[0]).toEqual(bands.at(-1)!.points[3]);
+  expect(nearAir.points[1]).toEqual(bands.at(-1)!.points[2]);
+
+  const geometry = new JudgeRangeGeometry();
+  geometry.configure(chart, table, { ...enabled, ground: false });
+  const airEnd = collect(geometry, state).filter(b => b[6] === JudgeBandPart.AIR_CAP).sort((a, b) => a[2] - b[2])[0];
+  const vp = renderer.getViewportPixels();
+  const camera = createCameraMatrices(vp.aspect);
+  const [airLeft, airRight, z, , y] = airEnd;
+  const projectX = (x: number) => vp.x + projectWorldToScreen(x, y, z, vp.width, vp.height, camera.viewProj).x;
+  expect(farAir.points[1][0]).toBeCloseTo(projectX(airRight), 4);
+  const projectedLaneThird = projectX(airRight) - projectX(airRight - SPACE.LANE_WIDTH / 3);
+  expect(projectedLaneThird).toBeLessThan((projectX(airRight) - projectX(airLeft)) * 0.1);
+  expect(widthOf(farAir.points)).toBeCloseTo(projectedLaneThird, 4);
+  const originalWidth = vp.width;
+  renderer.resize(320, 180, 1);
+  operations.length = 0;
+  renderer.render(state);
+  const smallCaps = operations.filter(op => op.stroke && op.css === palette[6])
+    .sort((a, b) => a.points[0][1] - b.points[0][1]);
+  expect(smallCaps).toHaveLength(2);
+  expect(widthOf(smallCaps[0].points)).toBeCloseTo(3, 5);
+  expect(widthOf(smallCaps[1].points)).toBeCloseTo(widthOf(nearAir.points) * vp.width / originalWidth, 5);
 
   for (const [noteWidth, viewWidth] of [[12, 1280], [1, 320]]) {
     const sizedChart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t' + noteWidth);
