@@ -141,6 +141,10 @@ const SHADOW_STYLES = `
   overflow: hidden;
 }
 
+:host([fixed-frame]) .mp-stage {
+  min-height: 0;
+}
+
 .mp-canvas {
   position: absolute;
   inset: 0;
@@ -302,6 +306,9 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private pendingHudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
   private pendingStageId: string | null = null;
   private pendingFieldWallId?: FieldWallId;
+
+  /** Optional touch surface surrounding the canvas. Set before connecting the element. */
+  canvasTouchSurface?: HTMLElement;
 
   constructor() {
     super();
@@ -802,6 +809,8 @@ export class MuniPlayerElement extends BaseHTMLElement {
       playbackRate,
       hudCanvas: this.hudCanvasEl,
       snapCanvasToDevicePixels: true,
+      fixedFrame: this.hasAttribute('fixed-frame'),
+      canvasTouchSurface: this.canvasTouchSurface,
       assetPack: this.pendingAssetPack,
       arcadeHudVisible: this.pendingArcadeHudVisible,
       hudSongInfo: this.pendingHudSongInfo,

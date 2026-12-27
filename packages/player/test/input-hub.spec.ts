@@ -120,7 +120,7 @@ describe('CanvasPointerAdapter', () => {
     adapter.attach();
 
     // Pointer down at lane 2 (x = 25), y = 85
-    canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 7, clientX: 25, clientY: 85 }));
+    canvas.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 7, clientX: 25, clientY: 85, pointerType: 'mouse' }));
     expect(hub.getLanesMask()).toBe(1 << 2);
 
     // Fast swipe across lanes 2 -> 8 in one coalesced move while dragging upward (y = 85 -> 55)
@@ -129,6 +129,7 @@ describe('CanvasPointerAdapter', () => {
     canvas.dispatchEvent(
       makePointerEvent('pointermove', {
         pointerId: 7,
+        pointerType: 'mouse',
         clientX: 85,
         clientY: 55,
         coalesced: [c1, c2],

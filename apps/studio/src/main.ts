@@ -233,6 +233,8 @@ function bootstrapStudio(): void {
 
   const store = new StudioStore();
   const initialState = store.getState();
+  const compactTouch = window.matchMedia?.('(pointer: coarse) and (max-height: 600px)');
+  const portraitTouch = window.matchMedia?.('(pointer: coarse) and (orientation: portrait)');
 
   let assetPack: GameAssetPack | null = null;
   let officialCatalog: OfficialChartMeta[] = [];
@@ -281,7 +283,14 @@ function bootstrapStudio(): void {
   stageViewport.className = 'stage-viewport';
   stageViewport.dataset.testid = 'stage-viewport';
 
+  const stageFrame = document.createElement('div');
+  stageFrame.className = 'stage-frame';
+  stageFrame.dataset.testid = 'stage-frame';
+  stageViewport.append(stageFrame);
+
   const playerEl = document.createElement('muni-player') as MuniPlayerElement;
+  if (window.matchMedia?.('(pointer: coarse)').matches) playerEl.setAttribute('fixed-frame', '');
+  playerEl.canvasTouchSurface = stageViewport;
   playerEl.setAttribute('mode', initialState.mode);
   playerEl.setQuality(initialState.quality);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
@@ -314,8 +323,7 @@ function bootstrapStudio(): void {
         </div>
       </div>
     </div>`;
-  stageViewport.appendChild(playerEl);
-  stageViewport.appendChild(openingOverlay);
+  stageFrame.append(playerEl, openingOverlay);
   stageViewport.appendChild(dropOverlay);
   stageViewport.appendChild(toastEl);
 
@@ -324,6 +332,23 @@ function bootstrapStudio(): void {
   theaterExitBtn.type = 'button';
   theaterExitBtn.className = 'theater-exit-pill';
   theaterExitBtn.addEventListener('click', () => store.setTheaterMode(false));
+
+  const touchPause = document.createElement('button');
+  touchPause.type = 'button';
+  touchPause.className = 'stage-touch-pause';
+  touchPause.dataset.testid = 'touch-pause';
+  touchPause.textContent = 'Ⅱ';
+  touchPause.addEventListener('click', () => {
+    player.pause();
+    store.setTheaterMode(false);
+  });
+  stageViewport.append(touchPause);
+  stageViewport.addEventListener('contextmenu', (ev) => {
+    if (compactTouch?.matches) ev.preventDefault();
+  });
+
+  const rotatePrompt = document.createElement('p');
+  rotatePrompt.className = 'stage-rotate-prompt';
 
   // --- Right Slide-Over Drawer (380px, 4 Tabs) ---
   const drawerEl = document.createElement('aside');
@@ -400,11 +425,23 @@ function bootstrapStudio(): void {
     song: OfficialChartMeta,
     difficultyIndex: number,
     attachedBgm?: File | null,
+    fromPicker = false,
   ): Promise<ChartData | null> {
+    return queueSongLoad(() => loadOfficialSongNow(song, difficultyIndex, attachedBgm), fromPicker);
+  }
+
+  function queueSongLoad(loadChart: () => Promise<ChartData>, fromPicker: boolean): Promise<ChartData | null> {
+    const autoStart = fromPicker && compactTouch?.matches;
+    if (autoStart) void player.getAudioEngine().unlock();
     const token = ++songLoadToken;
-    const load = songLoad.then(() =>
-      token === songLoadToken ? loadOfficialSongNow(song, difficultyIndex, attachedBgm) : null,
-    );
+    const load = songLoad.then(async () => {
+      if (token !== songLoadToken) return null;
+      const chart = await loadChart();
+      if (autoStart && token === songLoadToken && compactTouch?.matches && !portraitTouch?.matches) {
+        await player.play();
+      }
+      return chart;
+    });
     songLoad = load.catch(() => undefined);
     return load;
   }
@@ -481,7 +518,7 @@ function bootstrapStudio(): void {
       store.setLocale(next);
     },
     onSelectOfficialChart: (song, diffIdx) => {
-      void loadOfficialSong(song, diffIdx);
+      void loadOfficialSong(song, diffIdx, undefined, true);
     },
   });
 
@@ -632,7 +669,7 @@ function bootstrapStudio(): void {
 
   const loaderPanel = new LoaderPanel(initialState, {
     onLoadOfficialChart: async (song, diffIdx, attachedBgm) => {
-      await loadOfficialSong(song, diffIdx, attachedBgm);
+      await loadOfficialSong(song, diffIdx, attachedBgm, true);
     },
     onAttachOfficialBgm: async (song, audioFile) => {
       const active = store.getState().activeChart;
@@ -643,7 +680,11 @@ function bootstrapStudio(): void {
       showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
     },
     onLoadDemo: async (demo, format) => {
-      await loadDemoByEntry(demo, format);
+      if (compactTouch?.matches) {
+        await queueSongLoad(() => loadDemoByEntry(demo, format), true);
+      } else {
+        await loadDemoByEntry(demo, format);
+      }
     },
     onLoadLocalChart: async (text, filename, metaOverride, audioFile) => {
       const detected = detectChartFormat(text, filename);
@@ -741,6 +782,7 @@ function bootstrapStudio(): void {
   root.appendChild(workspace);
   root.appendChild(bottomDock.element);
   root.appendChild(theaterExitBtn);
+  root.appendChild(rotatePrompt);
 
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
   player = playerEl.player!;
@@ -758,7 +800,7 @@ function bootstrapStudio(): void {
     button.type = 'button';
     resultActions.append(button);
   }
-  stageViewport.append(resultActions);
+  stageFrame.append(resultActions);
 
   let showResultDetails = false;
   let previousResultFocus: HTMLElement | null = null;
@@ -953,6 +995,8 @@ function bootstrapStudio(): void {
     closeDrawerBtn.title = t(locale, 'closeDrawerTitle');
     closeDrawerBtn.setAttribute('aria-label', t(locale, 'closeDrawerAria'));
     theaterExitBtn.innerHTML = `${t(locale, 'exitTheater')} <span class="kbd-hint">F</span>`;
+    touchPause.setAttribute('aria-label', t(locale, 'touchPause'));
+    rotatePrompt.textContent = t(locale, 'rotatePrompt');
     dropTitleEl.textContent = t(locale, 'dropOverlayTitle');
     dropSubEl.textContent = t(locale, 'dropOverlaySub');
 
@@ -986,6 +1030,13 @@ function bootstrapStudio(): void {
   const syncOpticalDeckSize = () => {
     const rect = stageViewport.getBoundingClientRect();
     bottomDock.syncOpticalWidth(rect.width, rect.height);
+    if (!compactTouch?.matches || !store.getState().theaterMode) return;
+    const frame = stageFrame.getBoundingClientRect();
+    const style = getComputedStyle(touchPause);
+    const width = touchPause.offsetWidth + 8;
+    const left = frame.left - rect.left - parseFloat(style.marginLeft);
+    const right = rect.right - frame.right - parseFloat(style.marginRight);
+    touchPause.dataset.side = right < width && left >= width ? 'left' : 'right';
   };
   if (typeof ResizeObserver !== 'undefined') {
     const stageRo = new ResizeObserver(() => syncOpticalDeckSize());
@@ -1013,6 +1064,7 @@ function bootstrapStudio(): void {
     controllerPanel.element.dataset.active = String(tab === 'input');
   };
 
+  root.dataset.theater = String(initialState.theaterMode);
   syncDrawerDom(initialState.activeDrawerTab);
   syncKeyboardEnabled();
 
@@ -1133,6 +1185,16 @@ function bootstrapStudio(): void {
   let batchStepping = false;
 
   player.on('play', () => {
+    if (portraitTouch?.matches) {
+      player.pause();
+      return;
+    }
+    if (compactTouch?.matches) {
+      headerBar.setPopoverOpen(false);
+      store.setDrawerTab(null);
+      store.setTheaterMode(true);
+    }
+    root.dataset.playing = 'true';
     bottomDock.setPlaying(true);
     hideToast();
     const mediaMs = player.getAudioEngine().getMediaMs();
@@ -1158,8 +1220,16 @@ function bootstrapStudio(): void {
       previousResultFocus = null;
     }
   });
-  player.on('pause', () => bottomDock.setPlaying(false));
+  portraitTouch?.addEventListener?.('change', () => {
+    if (portraitTouch.matches) player.pause();
+  });
+  player.on('pause', () => {
+    root.dataset.playing = 'false';
+    bottomDock.setPlaying(false);
+    if (compactTouch?.matches || portraitTouch?.matches) store.setTheaterMode(false);
+  });
   player.on('stop', () => {
+    root.dataset.playing = 'false';
     bottomDock.setPlaying(false);
     activeAutoHits.length = 0;
     bottomDock.updatePlaybackTime(0);
@@ -1167,6 +1237,12 @@ function bootstrapStudio(): void {
     analyticsPanel.update(player.getSnapshot());
   });
   player.on('ended', ({ snapshot }) => {
+    root.dataset.playing = 'false';
+    if (compactTouch?.matches) {
+      queueMicrotask(() => {
+        if (player.getState() === 'ended' && !player.isResultVisible()) store.setTheaterMode(false);
+      });
+    }
     bottomDock.setPlaying(false);
     bottomDock.updatePlaybackTime(snapshot.curMs);
     headerBar.updateSnapshot(snapshot);

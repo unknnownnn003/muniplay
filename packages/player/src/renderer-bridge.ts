@@ -69,6 +69,7 @@ export function unprojectCameraRay(
   normX: number,
   normY: number,
   aspect = CAMERA_MOTION_0.aspect,
+  touch = false,
 ): PointerUnprojection {
   const [ex, ey, ez] = CAMERA_MOTION_0.eye;
   const [tx, ty, tz] = CAMERA_MOTION_0.target;
@@ -105,6 +106,17 @@ export function unprojectCameraRay(
   const dx = fx + rx * camX + ux * camY;
   const dy = fy + ry * camX + uy * camY;
   const dz = fz + rz * camX + uz * camY;
+
+  if (touch) {
+    const tJudge = (SPACE.Z_JUDGE - ez) / dz;
+    const height = ey + dy * tJudge;
+    const airZone = Math.max(0, Math.min(6, Math.floor(height / SPACE.AIR_HEIGHT_UNIT)));
+    // Use the judge plane above the line, where the ground ray can run out to the horizon.
+    const t = height >= 0 ? tJudge : -ey / dy;
+    const rawLane = (ex + dx * t - SPACE.FIELD_X_MIN) / SPACE.LANE_WIDTH;
+    const lane = rawLane >= 0 && rawLane < SPACE.LANE_COUNT ? Math.floor(rawLane) : -1;
+    return { rawLane, lane, row: height < 0 ? 1 : 0, airZone };
+  }
 
   let worldX = 0;
   let worldZ = SPACE.Z_JUDGE;
@@ -259,6 +271,10 @@ export class FallbackFieldRenderer implements IFieldRenderer {
       return { rawLane: -1, lane: -1, row: 0, airZone: 0 };
     }
     return unprojectCameraRay(vpNormX, vpNormY, vp.aspect);
+  }
+
+  getViewportPixels(): ReturnType<typeof computeOpticalViewport> {
+    return computeOpticalViewport(this.canvas.width, this.canvas.height, this.aspectMode);
   }
 
   getTelemetry(): RendererTelemetry {

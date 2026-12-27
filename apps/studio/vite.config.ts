@@ -68,6 +68,7 @@ function releaseAssets(): Plugin {
 
 export default defineConfig(({ mode }) => ({
   ...(mode === 'engine' || mode === 'release' ? { publicDir: false as const, envDir: false as const } : {}),
+  ...(mode === 'engine' ? { base: './' } : {}),
   plugins: mode === 'engine'
     ? [{
         name: 'offline-engine',

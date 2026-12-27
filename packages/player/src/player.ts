@@ -59,6 +59,7 @@ import {
   type RenderQuality,
   type RendererBackendType,
   type RendererTelemetry,
+  unprojectCameraRay,
   computeOpticalViewport,
   createFieldRendererSync,
 } from './renderer-bridge.js';
@@ -116,6 +117,8 @@ export interface MuniPlayerOptions {
   quality?: PlayerQuality;
   /** Size the field canvas in whole device pixels inside its container. */
   snapCanvasToDevicePixels?: boolean;
+  /** The container already fits a 16:9 frame. Keep its backing rasters exactly 16:9. */
+  fixedFrame?: boolean;
   stagePalette?: number; // 0..9
   aspectMode?: AspectMode;
   mode?: SimulationMode;
@@ -134,6 +137,7 @@ export interface MuniPlayerOptions {
   enableKeyboard?: boolean;
   keyboardBindings?: Partial<KeyboardBindingConfig>;
   enableCanvasPointer?: boolean;
+  canvasTouchSurface?: HTMLElement;
   /** Optional 2D overlay canvas locked to the 16:9 optical viewport for `ArcadeHudRenderer`. */
   hudCanvas?: HTMLCanvasElement;
   /** Optional pre-created 2D HUD renderer instance (useful for custom overlays or testing). */
@@ -307,6 +311,7 @@ export class MuniPlayer {
   private readonly keyboardAdapter: KeyboardAdapter | null;
 
   private readonly snapCanvasToDevicePixels: boolean;
+  private readonly fixedFrame: boolean;
   private resolutionQuery: MediaQueryList | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private sim: SimulationEngine | null = null;
@@ -409,6 +414,7 @@ export class MuniPlayer {
 
     this.hudCanvas = options?.hudCanvas ?? null;
     this.snapCanvasToDevicePixels = options?.snapCanvasToDevicePixels ?? false;
+    this.fixedFrame = options?.fixedFrame ?? false;
     this.mode = options?.mode ?? 'play';
     this.gaugeSetId = options?.gaugeSetId ?? 34;
     this.playOptions = normalizePlayOptions(options?.playOptions ?? DEFAULT_PLAY_OPTIONS);
@@ -440,7 +446,7 @@ export class MuniPlayer {
       maxDpr: options?.maxDpr ?? 2,
       stagePalette: this.stagePalette,
       quality: options?.quality,
-      aspectMode: options?.aspectMode ?? 'locked-16-9',
+      aspectMode: this.fixedFrame ? 'locked-16-9' : options?.aspectMode ?? 'locked-16-9',
     };
 
     this.renderer =
@@ -526,6 +532,15 @@ export class MuniPlayer {
     if (options?.enableCanvasPointer !== false) {
       this.pointerAdapter = new CanvasPointerAdapter(this.canvas, this.inputHub, {
         unprojectPointer: (nx, ny) => this.renderer.unprojectPointer(nx, ny),
+        touchSurface: options?.canvasTouchSurface,
+        unprojectTouch: (nx, ny) => {
+          const bw = this.canvas.width, bh = this.canvas.height;
+          const vp = this.renderer.getViewportPixels?.() ??
+            computeOpticalViewport(bw, bh, this.rendererOptions.aspectMode);
+          const x = (nx * bw - vp.x) / vp.width;
+          const y = Math.max(0, Math.min(1, (ny * bh - vp.y) / vp.height));
+          return unprojectCameraRay(x, y, vp.aspect, true);
+        },
       });
       this.pointerAdapter.attach();
     } else {
@@ -619,7 +634,7 @@ export class MuniPlayer {
         checkCurrent();
       }
 
-      this.inputHub.releaseAll();
+      this.releaseInput();
       this.openingSkillWindow = undefined;
       this.baseChart = chart;
       this.sim = new SimulationEngine(chart, {
@@ -688,7 +703,7 @@ export class MuniPlayer {
     if (this.state === 'ended') {
       this.resultPractice = false;
       this.interruptMs = -1;
-      this.inputHub.releaseAll();
+      this.releaseInput();
       this.sim.reset();
       this.renderer.resetTimeline?.();
       this.judgeHistory.length = 0;
@@ -739,7 +754,7 @@ export class MuniPlayer {
     if (this.state !== 'playing') return;
     const curMs = this.audio.pause();
     this.stopLoop();
-    this.inputHub.releaseAll();
+    this.releaseInput();
     this.state = 'paused';
     if (this.pendingQuality || this.qualityLayoutPending) this.prepareSelectedQuality();
     this.renderCurrentFrame(curMs);
@@ -756,7 +771,7 @@ export class MuniPlayer {
     this.openingSkillWindow = undefined;
     this.resetSequence();
     this.audio.stop();
-    this.inputHub.releaseAll();
+    this.releaseInput();
     if (this.sim) {
       this.sim.reset();
       this.renderer.resetTimeline?.();
@@ -1331,6 +1346,27 @@ export class MuniPlayer {
     let h = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight || 360);
     const requested = dpr ?? (typeof window !== 'undefined' ? window.devicePixelRatio : 1);
     const ratio = Number.isFinite(requested) && requested > 0 ? requested : 1;
+    if (this.fixedFrame) {
+      // Match the prepared compositor limits before the renderer rounds each dimension.
+      const maxUnits = this.renderer.supportsQuality?.('high') !== false ? 240
+        : this.renderer.supportsQuality?.('medium') !== false ? 120 : 80;
+      const scale = Math.min(this.rendererOptions.maxDpr ?? 2, Math.max(1, ratio));
+      const units = Math.max(1, Math.min(maxUnits, Math.floor(Math.min(w / 16, h / 9) * scale + 0.0001)));
+      this.renderer.resize(units * 16, units * 9, 1);
+      if (this.hudCanvas) {
+        this.hudCanvas.style.left = '0';
+        this.hudCanvas.style.top = '0';
+        this.hudCanvas.style.width = '100%';
+        this.hudCanvas.style.height = '100%';
+        this.hudOpticalWidth = units * 16;
+        this.hudOpticalHeight = units * 9;
+        this.hudDeviceScale = 1;
+        this.hudDirty = true;
+        this.resizeHud(this.quality.active);
+      }
+      if (this.state !== 'playing') this.renderCurrentFrame(this.audio.getMediaMs());
+      return;
+    }
     if (this.snapCanvasToDevicePixels && this.container) {
       w = Math.max(1, Math.floor(w * ratio + 0.01)) / ratio;
       h = Math.max(1, Math.floor(h * ratio + 0.01)) / ratio;
@@ -1366,6 +1402,11 @@ export class MuniPlayer {
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  private releaseInput(): void {
+    this.pointerAdapter?.clearTouches();
+    this.inputHub.releaseAll();
   }
 
   on<K extends keyof MuniPlayerEventMap>(
@@ -1531,7 +1572,7 @@ export class MuniPlayer {
         this.resultPlayed = false;
         this.interruptSnapshot = snap;
         this.interruptMs = 0;
-        this.inputHub.releaseAll();
+        this.releaseInput();
       }
 
       if (snap.finished && !snap.skillFailed && !this.audio.getLoopRange()) {

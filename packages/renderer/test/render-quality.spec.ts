@@ -52,6 +52,14 @@ it('presents reduced field pixels into the original viewport without allocating 
   renderer.dispose();
 });
 
+it.each([['Adreno (TM) 740', 'medium'], ['Mali-G715', 'medium'], ['NVIDIA GeForce RTX 4060', 'high']])(
+  'starts %s at %s', (adapter, quality) => {
+    const { gl } = mockGl(adapter);
+    const r = new WebGL2FieldRenderer({ canvas: {} as HTMLCanvasElement, quality: 'auto' }, gl);
+    expect(r.getInitialQuality()).toBe(quality);
+    r.dispose();
+  });
+
 it('keeps integrated auto within its two prepared tiers and releases unused target classes when idle', () => {
   const { gl, calls } = mockGl('Intel(R) UHD Graphics 630');
   const canvas = {} as HTMLCanvasElement;

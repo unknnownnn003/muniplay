@@ -19,6 +19,8 @@ export interface I18nDictionary {
   readonly closeDrawerTitle: string;
   readonly closeDrawerAria: string;
   readonly exitTheater: string;
+  readonly touchPause: string;
+  readonly rotatePrompt: string;
   readonly dropOverlayTitle: string;
   readonly dropOverlaySub: string;
 
@@ -351,6 +353,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   closeDrawerTitle: '关闭面板 (Esc)',
   closeDrawerAria: '关闭面板',
   exitTheater: '退出影院',
+  touchPause: '暂停',
+  rotatePrompt: '请横屏',
   dropOverlayTitle: '拖入 CHUNITHM 谱面、Music.xml 或音频文件',
   dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
 
@@ -570,7 +574,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   chartsSecOfficialTitle: '官方示例谱面',
   chartsSecOfficialTag: '8 曲 · 35 谱',
   chartsOfficialLoading: '正在加载 CHUNITHM MATE 官方示例谱面目录...',
-  chartsOfficialUnavailable: '未找到 /game-assets/manifest.json，运行资源提取脚本后即可启用 8 首官方示例曲目。',
+  chartsOfficialUnavailable: '内置演示曲可直接游玩。运行资源提取脚本可启用官方谱面。',
   chartsOfficialAttachBgm: '挂载原曲音频',
   chartsOfficialBgmReady: '已挂载原曲',
   chartsOfficialGuideAudio: '合成节拍引导音',
@@ -683,6 +687,8 @@ export const EN_DICT: I18nDictionary = {
   closeDrawerTitle: 'Close Drawer (Esc)',
   closeDrawerAria: 'Close drawer',
   exitTheater: 'Exit Theater',
+  touchPause: 'Pause',
+  rotatePrompt: 'Please rotate to landscape',
   dropOverlayTitle: 'Drop CHUNITHM Chart, Music.xml, or Audio',
   dropOverlaySub: '.c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
 
@@ -902,7 +908,7 @@ export const EN_DICT: I18nDictionary = {
   chartsSecOfficialTitle: 'Official Showcase Charts',
   chartsSecOfficialTag: '8 SONGS · 35 CHARTS',
   chartsOfficialLoading: 'Loading CHUNITHM MATE official showcase catalog...',
-  chartsOfficialUnavailable: 'No /game-assets/manifest.json found. Run the asset extractor to enable the 8 official showcase songs.',
+  chartsOfficialUnavailable: 'Built-in demos are available below. Run the asset extractor to enable official charts.',
   chartsOfficialAttachBgm: 'Attach BGM',
   chartsOfficialBgmReady: 'BGM Attached',
   chartsOfficialGuideAudio: 'Synth Guide Track',

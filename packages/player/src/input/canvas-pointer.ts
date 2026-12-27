@@ -6,6 +6,9 @@ export interface CanvasPointerAdapterOptions {
   slotId?: string;
   /** Unprojects normalized viewport coords `(normX, normY)` in `[0..1]` into lane/air space. */
   unprojectPointer: (normX: number, normY: number) => PointerUnprojection;
+  /** Touch coordinates still normalize against the canvas, even on a larger surface. */
+  touchSurface?: HTMLElement;
+  unprojectTouch?: (normX: number, normY: number) => PointerUnprojection;
   /** Upward normalized Y drag distance that triggers Air IR beams (default `0.06`). */
   upwardAirDragThreshold?: number;
   /** Whether to call `preventDefault()` on pointerdown/move (default `true`). */
@@ -14,6 +17,7 @@ export interface CanvasPointerAdapterOptions {
 
 interface ActivePointer {
   id: number;
+  touch: boolean;
   rawLane: number;
   row: 0 | 1;
   startNormY: number;
@@ -30,9 +34,11 @@ interface ActivePointer {
  */
 export class CanvasPointerAdapter {
   private readonly element: HTMLElement;
+  private readonly surface: HTMLElement;
   private readonly hub: InputHub;
   private readonly slotId: string;
   private unprojectPointer: (normX: number, normY: number) => PointerUnprojection;
+  private readonly unprojectTouch?: (normX: number, normY: number) => PointerUnprojection;
   private readonly upwardAirDragThreshold: number;
   private readonly preventDefault: boolean;
 
@@ -45,9 +51,11 @@ export class CanvasPointerAdapter {
     options: CanvasPointerAdapterOptions,
   ) {
     this.element = element;
+    this.surface = options.touchSurface ?? element;
     this.hub = hub;
     this.slotId = options.slotId ?? 'canvas-pointer';
     this.unprojectPointer = options.unprojectPointer;
+    this.unprojectTouch = options.unprojectTouch;
     this.upwardAirDragThreshold = options.upwardAirDragThreshold ?? 0.06;
     this.preventDefault = options.preventDefault ?? true;
     this.hub.registerAdapter(this.slotId);
@@ -61,21 +69,21 @@ export class CanvasPointerAdapter {
     if (this.attached) return;
     this.attached = true;
     this.element.style.touchAction = 'none';
-    this.element.addEventListener('pointerdown', this.onPointerDown);
-    this.element.addEventListener('pointermove', this.onPointerMove);
-    this.element.addEventListener('pointerup', this.onPointerUp);
-    this.element.addEventListener('pointercancel', this.onPointerUp);
-    this.element.addEventListener('lostpointercapture', this.onPointerUp);
+    this.surface.addEventListener('pointerdown', this.onPointerDown);
+    this.surface.addEventListener('pointermove', this.onPointerMove);
+    this.surface.addEventListener('pointerup', this.onPointerUp);
+    this.surface.addEventListener('pointercancel', this.onPointerUp);
+    this.surface.addEventListener('lostpointercapture', this.onPointerUp);
   }
 
   detach(): void {
     if (!this.attached) return;
     this.attached = false;
-    this.element.removeEventListener('pointerdown', this.onPointerDown);
-    this.element.removeEventListener('pointermove', this.onPointerMove);
-    this.element.removeEventListener('pointerup', this.onPointerUp);
-    this.element.removeEventListener('pointercancel', this.onPointerUp);
-    this.element.removeEventListener('lostpointercapture', this.onPointerUp);
+    this.surface.removeEventListener('pointerdown', this.onPointerDown);
+    this.surface.removeEventListener('pointermove', this.onPointerMove);
+    this.surface.removeEventListener('pointerup', this.onPointerUp);
+    this.surface.removeEventListener('pointercancel', this.onPointerUp);
+    this.surface.removeEventListener('lostpointercapture', this.onPointerUp);
     this.pointers.clear();
     this.hub.clearSlot(this.slotId);
   }
@@ -85,23 +93,36 @@ export class CanvasPointerAdapter {
     this.hub.unregisterAdapter(this.slotId);
   }
 
+  clearTouches(): void {
+    for (const [id, active] of this.pointers) {
+      if (active.touch) this.pointers.delete(id);
+    }
+  }
+
   private readonly onPointerDown = (ev: PointerEvent): void => {
     if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+    const touch = ev.pointerType === 'touch';
+    if (this.surface !== this.element) {
+      const target = ev.composedPath()[0];
+      if (target !== this.element && (!touch || target !== this.surface)) return;
+    }
     if (this.preventDefault) ev.preventDefault();
     try {
-      this.element.setPointerCapture?.(ev.pointerId);
+      (touch ? this.surface : this.element).setPointerCapture?.(ev.pointerId);
     } catch {
       // Synthetic events in jsdom may not support pointer capture
     }
 
     const { normX, normY } = this.clientToNorm(ev.clientX, ev.clientY);
-    const hit = this.unprojectPointer(normX, normY);
+    const hit = (touch ? this.unprojectTouch ?? this.unprojectPointer : this.unprojectPointer)(normX, normY);
     const clampedLane = Math.max(0, Math.min(15.999, hit.rawLane));
     const mask =
-      hit.lane >= 0 ? rasterizeSweptLanesMask(hit.lane, hit.lane, hit.row) : 0;
+      touch ? this.touchMask(clampedLane, clampedLane, hit.row)
+        : hit.lane >= 0 ? rasterizeSweptLanesMask(hit.lane, hit.lane, hit.row) : 0;
 
     this.pointers.set(ev.pointerId, {
       id: ev.pointerId,
+      touch,
       rawLane: clampedLane,
       row: hit.row,
       startNormY: normY,
@@ -123,6 +144,28 @@ export class CanvasPointerAdapter {
     const samples: readonly PointerEvent[] =
       coalesced && coalesced.length > 0 ? coalesced : [ev];
 
+    if (active.touch) {
+      const unproject = this.unprojectTouch ?? this.unprojectPointer;
+      for (const sample of samples) {
+        const { normX, normY } = this.clientToNorm(sample.clientX, sample.clientY);
+        const hit = unproject(normX, normY);
+        const lane = Math.max(0, Math.min(15.999, hit.rawLane));
+        const ts = sample.timeStamp || ev.timeStamp;
+        const steadyMask = this.touchMask(lane, lane, hit.row);
+        active.sweptMask = this.touchMask(active.rawLane, lane, hit.row);
+        active.rawLane = lane;
+        const upwardDelta = active.startNormY - normY;
+        active.airZone = hit.airZone > 0 && upwardDelta >= this.upwardAirDragThreshold
+          ? Math.max(hit.airZone, this.dragBeam(upwardDelta)) : hit.airZone;
+        this.flushToHub(ts);
+        if (active.sweptMask !== steadyMask) {
+          active.sweptMask = steadyMask;
+          this.flushToHub(ts);
+        }
+      }
+      return;
+    }
+
     let sweptMask = 0;
     let lastTs = ev.timeStamp;
 
@@ -143,10 +186,7 @@ export class CanvasPointerAdapter {
       const upwardDelta = active.startNormY - normY;
       let airZone = hit.airZone;
       if (upwardDelta >= this.upwardAirDragThreshold) {
-        const dragBeam = Math.min(
-          6,
-          Math.max(1, Math.ceil((upwardDelta / this.upwardAirDragThreshold) * 2)),
-        );
+        const dragBeam = this.dragBeam(upwardDelta);
         if (dragBeam > airZone) {
           airZone = dragBeam;
         }
@@ -174,17 +214,28 @@ export class CanvasPointerAdapter {
   };
 
   private readonly onPointerUp = (ev: PointerEvent): void => {
-    if (!this.pointers.has(ev.pointerId)) return;
+    const active = this.pointers.get(ev.pointerId);
+    if (!active) return;
     this.pointers.delete(ev.pointerId);
+    const target = active.touch ? this.surface : this.element;
     try {
-      if (this.element.hasPointerCapture?.(ev.pointerId)) {
-        this.element.releasePointerCapture?.(ev.pointerId);
+      if (target.hasPointerCapture?.(ev.pointerId)) {
+        target.releasePointerCapture?.(ev.pointerId);
       }
     } catch {
       // ignore
     }
     this.flushToHub(ev.timeStamp);
   };
+
+  private touchMask(from: number, to: number, row: 0 | 1): number {
+    // A fingertip near a lane boundary can cover both adjacent sensors.
+    return rasterizeSweptLanesMask(Math.min(from, to) - 0.35, Math.max(from, to) + 0.35, row);
+  }
+
+  private dragBeam(upwardDelta: number): number {
+    return Math.min(6, Math.max(1, Math.ceil((upwardDelta / this.upwardAirDragThreshold) * 2)));
+  }
 
   private clientToNorm(clientX: number, clientY: number): { normX: number; normY: number } {
     const rect = this.element.getBoundingClientRect();
