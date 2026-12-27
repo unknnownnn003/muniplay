@@ -78,14 +78,15 @@ export class AvatarMotion {
     this.localFrame = t;
     this.x = sample(pose.x, t);
     this.y = sample(pose.y, t);
-    this.roll = sample(pose.roll, t);
+    // Match the 2D clip rotation convention for compact packs.
+    this.roll = -sample(pose.roll, t);
     this.knee = sample(pose.knee, t);
-    this.kneeAngle = sample(pose.kneeAngle, t);
-    this.foot0 = sample(pose.foot0, t);
-    this.foot1 = sample(pose.foot1, t);
-    this.arm0 = sample(pose.arm0, t);
-    this.arm1 = sample(pose.arm1, t);
-    this.crest = sample(pose.crest, t);
+    this.kneeAngle = -sample(pose.kneeAngle, t);
+    this.foot0 = -sample(pose.foot0, t);
+    this.foot1 = -sample(pose.foot1, t);
+    this.arm0 = -sample(pose.arm0, t);
+    this.arm1 = -sample(pose.arm1, t);
+    this.crest = -sample(pose.crest, t);
     this.faceX = sample(pose.faceX, t);
     this.faceY = sample(pose.faceY, t);
   }

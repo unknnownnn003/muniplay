@@ -268,3 +268,62 @@ it('keeps the pre-bonus game decision until result entry, including after a seek
   expect(sample(379, false)).toEqual([0]);
   expect(sample(380, false)).toEqual([3]);
 });
+
+it('negates both static and sampled SurfRide RZ before composing a 2D child', () => {
+  const clips = createHudClips(sheet([
+    { p: -1, x: 0, y: 0, r: 30, sx: 1, sy: 1 },
+    leaf({ p: 0, x: 10, k: { r: [0, 0, 1, 0, 0, 20, 120, 1, 0, 0] } }),
+  ]), IMAGE)!;
+  const { ctx, draws } = createMockContext();
+  clips.allJustice!.draw(ctx, 10, PARAMS);
+  expect(draws[0].matrix).toEqual([0, -1, 1, 0, Math.sqrt(75), -5].map(v => expect.closeTo(v, 9)));
+});
+
+it('can inherit position without inheriting colour, while DISPLAY still hides descendants', () => {
+  const group = { p: -1, x: 20, y: 30, sx: 1, sy: 1, a: 0 };
+  const clips = createHudClips(sheet([
+    group, leaf({ p: 0 }), leaf({ p: 0, localAlpha: 1, a: 0.25 }),
+    { ...group, d: 0 }, leaf({ p: 3, localAlpha: 1 }),
+  ]), IMAGE)!;
+  const { ctx, draws } = createMockContext();
+  clips.fullCombo!.draw(ctx, 0, PARAMS);
+  expect(draws.map(d => [d.alpha, d.matrix[4], d.matrix[5]])).toEqual([[0.25, 20, 30]]);
+});
+
+it('runs an independent award avatar above the dimmer, leaving the play avatar behind it until out', () => {
+  const { ctx, draws } = createMockContext();
+  const clips = sheet([leaf({ x: 300 }), leaf({ role: 'avatar', s: undefined, a: 0.5 })]);
+  const atlas = {} as CanvasImageSource;
+  const zero = [0, 0, 0, 0, 0, 0];
+  const pose = (x: number) => ({
+    x: zero, y: zero, knee: zero, roll: zero, kneeAngle: zero, arm0: zero, arm1: zero,
+    foot0: zero, foot1: zero, crest: zero, faceX: zero, faceY: zero, length: 200,
+    clip: { length: 200, nodes: [leaf({ k: { x: [0, x, 1, 0, 0, 200, x + 200, 1, 0, 0] } })] },
+  });
+  const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+    assetPack: {
+      hudTextures: { playing_00: {}, clips: IMAGE, avatar: atlas },
+      hudLayout: { clips, avatarSprites: clips.sprites,
+        avatarMotions: { play02: pose(0), allJustice: pose(400), fullCombo: pose(800) } },
+    } as unknown as GameAssetPack,
+  });
+  const sample = (age: number, lamp: string, showCharacterWing = true) => {
+    draws.length = 0;
+    ctx.globalAlpha = 1;
+    hud.render({
+      snapshot: { finishFrame: 100, finished: true, lamp, combo: 1, totalCount: 1, counts: { mis: 0 } },
+      curFrame: 100 + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
+      profile: { showCharacterWing }, options: DEFAULT_PLAY_OPTIONS,
+    } as unknown as ArcadeHudFrameState);
+    return draws.filter(d => d.img === IMAGE || d.img === atlas).map(d => d.matrix[4]);
+  };
+  expect(sample(0, 'AJ')).toEqual([0]);
+  expect(sample(40, 'AJ')).toEqual([40, 300, 438]);
+  expect(draws.find(d => d.img === atlas && d.matrix[4] === 438)?.alpha).toBe(0.5);
+  expect(sample(80, 'AJC')).toEqual([300, 478]);
+  expect(sample(92, 'FC')).toEqual([300, 890]);
+  expect(sample(21, 'FC')).toEqual([0, 300, 819]);
+  expect(sample(23, 'AJ', false)).toEqual([300]);
+  expect(sample(24, 'NONE')).toEqual([3]);
+  expect(sample(80, 'NONE')).toEqual([]);
+});

@@ -632,7 +632,17 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private readonly paintClipAvatar = (ctx: Canvas2DContext): void => {
     const tex = this.assetPack?.hudTextures;
     if (tex && this.avatarState) {
-      this.renderAvatarFigure(ctx, this.avatarState.curFrame, tex, this.avatarState.profile?.avatarTextures);
+      // 0xd06a68 / 0xd06b3d enqueue a separate, non-looping avatar
+      // on the clear layer. A seek must use the banner clock too.
+      const state = this.avatarState;
+      const award = this.avatarClips[state.snapshot.lamp === 'FC' ? 'fullCombo' : 'allJustice'];
+      if (award) {
+        this.costume = state.profile?.avatarTextures ?? null;
+        award.draw(ctx, this.bannerFrame(state), this.avatarParams, null, ctx.globalAlpha);
+        this.costume = null;
+      } else {
+        this.renderAvatarFigure(ctx, state.curFrame, tex, state.profile?.avatarTextures);
+      }
     }
   };
 
@@ -876,11 +886,10 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       this.renderCharacterCard(ctx, profile, tex, state);
       const motions = pack.hudLayout?.avatarMotions;
       if (motions) this.avatarMotion.update(motions, state.curFrame, state.snapshot);
-      // The end sequence moves the avatar to its own spot
-      if (!this.clips || this.bannerFrame(state) < 0) {
-        const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
-        if (exit < 80) this.renderAvatar(ctx, state.curFrame, tex, state.profile?.avatarTextures, exit);
-      }
+      // Playing_01 continues A_Avatar_out behind Playing_00's dimmer.
+      // The foreground LINK_ref_Avatar_00 is a second instance.
+      const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
+      if (exit < 80) this.renderAvatar(ctx, state.curFrame, tex, profile?.avatarTextures, exit);
     }
     this.renderCredits(ctx, profile, tex.common_01);
     this.renderSequences(ctx, state);
@@ -1558,7 +1567,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         if (hand === 1) ctx.scale(-1, 1);
         const side = hand === 0 ? -1 : 1;
         ctx.translate(side * 42, 119);
-        ctx.rotate(-side * 910 * TWO_PI / 65536);
+        ctx.rotate(side * 910 * TWO_PI / 65536);
         ctx.drawImage(customItem, hand * 200, 0, 200, 544, -100, -109 - 272, 200, 544);
       }
       ctx.restore();

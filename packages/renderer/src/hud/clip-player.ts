@@ -71,7 +71,7 @@ export function sampleClipTrack(keys: Float64Array | number[], frame: number, of
 export class HudClip {
   readonly length: number;
   private readonly nodes: readonly CompiledNode[];
-  /** World matrix `[a, b, c, d, e, f]`, alpha (0 marks a hidden branch) and rotation per node. */
+  /** World matrix `[a, b, c, d, e, f]`, alpha (-1 marks a hidden branch) and rotation per node. */
   private readonly world: Float64Array;
   private readonly values = new Float64Array(Track.Count);
 
@@ -89,7 +89,7 @@ export class HudClip {
         // Keep a single shape across text, groups, 3D planes and sprites. Reading pivots
         // from heterogeneous JSON objects boxes doubles on the hot draw path in V8.
         data: {
-          p: n.p, x: n.x, y: n.y, sx: n.sx, sy: n.sy, basis: n.basis, ns: n.ns ?? 0,
+          p: n.p, x: n.x, y: n.y, sx: n.sx, sy: n.sy, basis: n.basis, ns: n.ns ?? 0, localAlpha: n.localAlpha,
           w: n.w ?? 0, h: n.h ?? 0, px: n.px ?? 0, py: n.py ?? 0, s: n.s ?? n.frames,
           frames: n.frames, source: n.source,
           role: n.role, add: n.add ?? 0, flip: n.flip ?? 0, mask: n.mask, maskSprite: n.maskSprite,
@@ -128,16 +128,22 @@ export class HudClip {
         }
         values[t] = keys ? sampleClipTrack(keys, f) : base[t];
       }
-      const alpha = values[Track.Display] ? Math.min(1, values[Track.Alpha]) * (p >= 0 ? world[p + 6] : 1) : 0;
-      world[o + 6] = alpha;
-      if (!(alpha > 0.002)) {
-        world[o + 6] = 0;
+      // DISPLAY hides a subtree. Zero colour alpha still permits a child
+      // with independent colour to draw (0xabf604..0xabf634).
+      const parentAlpha = p >= 0 ? world[p + 6] : 1;
+      if (!values[Track.Display] || parentAlpha < 0) {
+        world[o + 6] = -1;
         continue;
       }
+      const alpha = Math.max(0, Math.min(1, values[Track.Alpha])) * (data.localAlpha ? 1 : parentAlpha);
+      world[o + 6] = alpha;
       const inherited = p >= 0 ? world[p + 7] : 0;
-      const turn = inherited + values[Track.Rotation];
+      // 0xabeb49..0xabeb76 negates 2D RZ. Projected planes also use
+      // downward-positive canvas axes, so F Rz(a) F = Rz(-a).
+      const rotation = -values[Track.Rotation];
+      const turn = inherited + rotation;
       world[o + 7] = turn;
-      const angle = (data.ns ? turn : values[Track.Rotation]) * DEG;
+      const angle = (data.ns ? turn : rotation) * DEG;
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
       const axis = data.basis;
@@ -167,6 +173,7 @@ export class HudClip {
         world[o + 5] = pb * x + pd * y + world[p + 5];
       }
 
+      if (!(alpha > 0.002)) continue;
       const isAvatar = data.role === 'avatar';
       const dynamic = !data.s && !isAvatar && data.role;
       if (isAvatar ? !paintAvatar : !data.s && !(dynamic && params.paintRole)) continue;

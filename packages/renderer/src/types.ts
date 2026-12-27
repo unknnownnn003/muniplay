@@ -566,6 +566,8 @@ export interface HudClipNode {
   r?: number;
   /** Alpha; 1 when omitted. */
   a?: number;
+  /** Skip parent colour multiplication (NODE.48 bit 0x200 clear). */
+  localAlpha?: number;
   /** 1 when the parent's scale moves the cast without resizing it. */
   ns?: number;
   /** 0 when hidden by default. */

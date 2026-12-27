@@ -828,6 +828,52 @@ describe('L_Common_Avatar_00 accessories', () => {
     hud.dispose();
   });
 
+  it('rotates both Play_00 aura halves inward around their lower pivots', () => {
+    const mock = createMockCanvas2D();
+    const matrices: number[][] = [];
+    const flips: number[][] = [];
+    mock.ctx.transform = (a, b, c, d, x, y) => { matrices.push([a, b, c, d, x, y]); };
+    mock.ctx.scale = (x, y) => { flips.push([x, y]); };
+    const { pack } = createMockAssetPack();
+    const key = (v: number) => [0, v, 1, 0, 0];
+    const zero = [0, ...key(0)];
+    const angle = 2548 * 360 / 65536;
+    const parent = { p: -1, x: 0, y: 200, sx: 1, sy: 1, k: { sx: key(0.8), sy: key(0.9) } };
+    const half = (side: number) => ({
+      p: 0, x: 150 * side, y: 35, sx: 1.2, sy: 1.4, w: 200, h: 512, px: 100, py: 512,
+      frames: [0, 1], flip: side > 0 ? 1 : 0,
+      k: { x: key(side * 200), r: key(side * angle), sx: key(1), sy: key(1) },
+    });
+    const play00 = {
+      length: 540, x: zero, y: zero, roll: zero, knee: zero, kneeAngle: zero, foot0: zero, foot1: zero,
+      crest: zero, arm0: zero, arm1: zero, faceX: zero, faceY: zero,
+      clip: { length: 540, nodes: [parent, half(-1), half(1)] },
+    };
+    const atlas = {} as CanvasImageSource;
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: {
+      ...pack, hudTextures: { ...pack.hudTextures, avatar: atlas },
+      hudLayout: { designResolution: { width: 1920, height: 1080 }, textures: {},
+        avatarMotions: { play00 }, avatarSprites: [[1, 1, 64, 256], [67, 1, 64, 256]] },
+    } });
+    hud.render(createBaseFrameState({ curFrame: 0 }));
+    hud.render(createBaseFrameState({ curFrame: 1 }));
+    expect(matrices).toHaveLength(4);
+    for (let i = 0; i < 4; i++) {
+      const [, , c, d, x, y] = matrices[i];
+      const side = i % 2 ? 1 : -1;
+      expect(x).toBe(side * 160);
+      expect(y).toBe(231.5);
+      const radians = angle * Math.PI / 180;
+      expect(x - 512 * c).toBeCloseTo(side * (160 - 512 * 0.8 * Math.sin(radians)));
+      expect(d).toBeCloseTo(0.9 * Math.cos(radians));
+    }
+    expect(flips.filter(([x]) => x < 0)).toEqual([[-1, 1], [-1, 1]]);
+    expect(mock.drawCalls.filter(c => c.img === atlas).map(c => c.args)).toEqual(
+      [1, 1, 67, 67].map(x => [x, 1, 64, 256, -100, -512, 200, 512]),
+    );
+    hud.dispose();
+  });
+
   it('keeps PAT_Face blinking under the separate face cover', () => {
     for (const frame of [60, 70]) {
       const { calls, tags, face } = render(frame);
