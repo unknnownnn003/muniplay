@@ -428,6 +428,10 @@ export class ChartOverview {
 
   private updateRanges(): void {
     this.model?.setRanges(this.player.getPlayOptions());
+    if (this.layers.judge && this.model) {
+      const ctx = this.canvas.getContext('2d', this.canvasOptions);
+      if (ctx) this.model.measureRangeLabels(ctx);
+    }
   }
 
   private syncPlayerOptions(): void {
@@ -557,6 +561,7 @@ export class ChartOverview {
       if (area.pixelScale !== pixelScale) this.sprites.clearPendingHeights();
       area.pixelScale = pixelScale;
       area.pixelScaleX = rx * this.scale;
+      area.pixelOffsetX = rx * this.x;
       area.pixelOffsetY = ry * this.y;
       area.focusedMark = this.inspected;
       this.sprites.bakePendingHeights();
