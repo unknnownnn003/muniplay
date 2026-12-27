@@ -39,6 +39,7 @@ These contain only this repository's code, its procedural graphics and the built
 ```sh
 npm --workspace @muniplay/studio run build:engine
 node scripts/build-standalone.mjs ./MuniPlay.html          # one file, opens with a double click
+node scripts/build-standalone.mjs ./personal.html <pack>    # same, with a local asset pack inside; not for sharing
 android/build.sh apps/studio/dist-engine ./MuniPlay.apk    # needs the Android SDK, see the script
 ```
 
