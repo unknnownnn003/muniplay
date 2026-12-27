@@ -2,15 +2,18 @@ import {
   JUDGE_RANGE_BOUNDS, chartTickAtMs, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction, resTickToMsec,
 } from '@muniplay/core';
 import type { MuniPlayer } from '@muniplay/player';
+import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
 import { chartOverviewText } from '../i18n/index.js';
+import { resolveGameAssetUrl } from '../official-charts.js';
 import type { StudioStore } from '../store.js';
 import { saveFile } from '../ui/save-file.js';
 import {
-  GRADE_COLORS, GRADE_LABELS, GRADES, INSET, LAYERS, NOTE_COLORS, TICK_HEIGHT,
-  drawOverview, hitOverview, overviewGrid, playheadBounds, type OverviewGrid,
+  GRADE_LABELS, GRADES, INSET, LAYERS, TICK_HEIGHT,
+  drawOverview, gradeInk, hitOverview, overviewFont, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
+import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, judge: false, density: false };
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, width: 1, height: 1 };
@@ -37,6 +40,13 @@ export class ChartOverview {
   private readonly title = node('h2');
   private readonly buttonCopy: Array<{ button: HTMLButtonElement; key: CopyKey; symbol?: string }> = [];
   private readonly layers = { ...DEFAULT_LAYERS };
+  private readonly sprites = new OverviewSprites();
+  private readonly drawArea: DrawArea = { left: 0, right: 0, top: 0, bottom: 0, scale: 1, font: overviewFont(1) };
+  private readonly playheadArea = { x: 0, y: 0, width: 0 };
+  private spritePack: GameAssetPack | null = null;
+  private spriteSource: GameAssetPack['notesAtlasImage'] | undefined;
+  private atlasLoad: Promise<void> | null = null;
+  private atlasAbort: AbortController | null = null;
   private readonly pointers = new Map<number, PointerEvent>();
   private readonly releases: Array<() => void> = [];
   private readonly resize = new ResizeObserver(() => this.resizeCanvas());
@@ -151,7 +161,9 @@ export class ChartOverview {
     for (let i = GRADES.length - 1; i >= 0; i--) {
       const item = node('span');
       const swatch = node('i');
-      swatch.style.backgroundColor = GRADE_COLORS[GRADES[i]];
+      const ink = gradeInk(GRADES[i], 0, true);
+      if (GRADES[i] === 'miss') swatch.style.boxShadow = `inset 0 0 0 1px ${ink}`;
+      else swatch.style.backgroundColor = ink;
       item.append(swatch, GRADE_LABELS[i]);
       this.legend.append(item);
     }
@@ -194,7 +206,10 @@ export class ChartOverview {
     this.updateCopy();
     this.refreshChart();
     this.resize.observe(this.viewport);
+    // The player has no asset-pack event, and a pack can arrive while paused.
+    const checkPack = window.setInterval(() => this.syncSpritePack(), 500);
     this.releases.push(
+      () => window.clearInterval(checkPack),
       this.player.on('snapshot', ({ curMs }) => this.updateTime(curMs)),
       this.player.on('seek', ({ curMs }) => this.updateTime(curMs)),
       this.player.on('load', () => this.refreshChart()),
@@ -218,6 +233,10 @@ export class ChartOverview {
     this.pointers.clear();
     this.pinned = this.inspected = undefined;
     this.model = null;
+    this.cancelAtlasLoad();
+    this.spritePack = null;
+    this.spriteSource = undefined;
+    this.sprites.clear();
     this.detail.replaceChildren();
     this.canvas.width = this.canvas.height = 1;
     this.origin?.focus();
@@ -262,6 +281,8 @@ export class ChartOverview {
       this.columnSelect.value = String(this.measuresPerColumn);
     }
     this.model = chart?.notes.length ? new OverviewModel(chart, this.measuresPerColumn) : null;
+    this.sprites.prepareRibbons(this.model?.ribbons ?? []);
+    this.syncSpritePack(true);
     this.pinned = this.inspected = undefined;
     this.empty.hidden = !!this.model;
     this.canvas.tabIndex = this.model ? 0 : -1;
@@ -272,6 +293,56 @@ export class ChartOverview {
     this.renderDetail();
     this.fitOnResize = true;
     this.resizeCanvas();
+  }
+
+  private cancelAtlasLoad(): void {
+    this.atlasAbort?.abort();
+    this.atlasAbort = null;
+    this.atlasLoad = null;
+  }
+
+  private prepareSprites(atlas: CanvasSurface | null): void {
+    try {
+      if (this.model) this.sprites.prepare(this.model.marks, this.spritePack, atlas);
+      else this.sprites.clear();
+    } finally {
+      if (atlas) atlas.width = atlas.height = 1;
+    }
+    this.requestDraw();
+  }
+
+  private syncSpritePack(chartChanged = false): void {
+    const pack = this.player.getAssetPack();
+    const source = pack?.notesAtlasImage;
+    if (!chartChanged && pack === this.spritePack && source === this.spriteSource) return;
+    this.cancelAtlasLoad();
+    this.spritePack = pack;
+    this.spriteSource = source;
+    if (this.model && pack) {
+      const atlas = source ? copyCanvasImage(source) : null;
+      if (atlas) {
+        this.prepareSprites(atlas);
+        return;
+      }
+      const path = pack.notesAtlas.image || pack.manifest.atlases.notes.image;
+      if (path) {
+        // Streaming releases the WebGL upload source. Reopen just the note sheet.
+        const abort = new AbortController();
+        this.atlasAbort = abort;
+        this.atlasLoad = loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, path), abort.signal).then((image) => {
+          if (!('getContext' in image)) {
+            if ('close' in image) image.close();
+            return;
+          }
+          if (abort.signal.aborted) {
+            image.width = image.height = 1;
+            return;
+          }
+          this.prepareSprites(image);
+        }).catch(() => undefined);
+      }
+    }
+    this.prepareSprites(null);
   }
 
   private updateRanges(): void {
@@ -380,11 +451,17 @@ export class ChartOverview {
       const rx = this.canvas.width / this.width;
       const ry = this.canvas.height / this.height;
       ctx.setTransform(rx * this.scale, 0, 0, ry * this.scale, rx * this.x, ry * this.y);
-      drawOverview(ctx, this.model, this.layers, this.grid, {
-        left: -this.x / this.scale, right: (this.width - this.x) / this.scale,
-        top: -this.y / this.scale, bottom: (this.height - this.y) / this.scale,
-        scale: this.scale,
-      });
+      const area = this.drawArea;
+      area.left = -this.x / this.scale;
+      area.right = (this.width - this.x) / this.scale;
+      area.top = -this.y / this.scale;
+      area.bottom = (this.height - this.y) / this.scale;
+      if (area.scale !== this.scale) {
+        area.scale = this.scale;
+        area.font = overviewFont(this.scale);
+      }
+      area.pixelScale = ry * this.scale;
+      drawOverview(ctx, this.model, this.layers, this.grid, area, this.sprites);
     }
     this.updatePlayhead(false);
   }
@@ -404,7 +481,7 @@ export class ChartOverview {
     const columns = this.model?.columns;
     if (!columns) return;
     const index = findChartColumn(columns, tick);
-    const line = playheadBounds(columns[index], index, tick, this.grid);
+    const line = playheadBounds(columns[index], index, tick, this.grid, this.playheadArea);
     this.x = this.width / 2 - (line.x + line.width / 2) * this.scale;
     this.y = this.height / 2 - line.y * this.scale;
   }
@@ -415,7 +492,7 @@ export class ChartOverview {
     const tick = chartTickAtMs(model.chart, this.mediaMs);
     if (tick < 0 || tick >= model.layout.endTick) { this.playhead.hidden = true; return; }
     const index = findChartColumn(model.columns, tick);
-    const line = playheadBounds(model.columns[index], index, tick, this.grid);
+    const line = playheadBounds(model.columns[index], index, tick, this.grid, this.playheadArea);
     let left = this.x + line.x * this.scale;
     let top = this.y + line.y * this.scale;
     const width = line.width * this.scale;
@@ -437,7 +514,8 @@ export class ChartOverview {
   }
 
   private screenHit(x: number, y: number) {
-    return this.model ? hitOverview(this.model, (x - this.x) / this.scale, (y - this.y) / this.scale, this.grid, this.scale) : null;
+    return this.model ? hitOverview(this.model, (x - this.x) / this.scale, (y - this.y) / this.scale,
+      this.grid, this.scale, this.scale * this.canvas.height / this.height) : null;
   }
 
   private inspect(mark: OverviewMark | undefined): void {
@@ -474,7 +552,7 @@ export class ChartOverview {
         (mark.direction.endsWith('L') ? ` ${copy.AIR_LEFT}` : mark.direction.endsWith('R') ? ` ${copy.AIR_RIGHT}` : '')
       : '';
     type.textContent = [copy[mark.kind], combined ? copy[parent.kind] : '', direction].filter(Boolean).join(' · ');
-    type.style.color = NOTE_COLORS[mark.kind];
+    type.style.color = markColor(mark);
     const lines = [
       `${copy.position.replace('{bar}', String(bar.number)).replace('{beat}', compact(beat, 3))} · ${compact(ms)} ms`,
       `${copy.lane.replace('{lane}', compact(mark.lane + 1)).replace('{width}', compact(mark.width))} · BPM ${compact(getBpmAtMsec(chart.bpmTable, ms))}`,
@@ -511,7 +589,7 @@ export class ChartOverview {
         const tr = body.insertRow();
         const grade = tr.insertCell();
         grade.textContent = GRADE_LABELS[j];
-        grade.style.color = GRADE_COLORS[GRADES[j]];
+        grade.style.color = gradeInk(GRADES[j], model.ranges.kind[row]);
         tr.insertCell().textContent = b[first + j] < b[first + j + 1] ? signed(b[first + j]) : '—';
         tr.insertCell().textContent = b[first + 8 - j] < b[first + 9 - j] ? signed(b[first + 9 - j]) : '—';
       }
@@ -603,16 +681,21 @@ export class ChartOverview {
   };
 
   private async savePng(): Promise<void> {
-    if (!this.model || this.exporting || !this.metadataReady()) return;
+    const model = this.model;
+    if (!model || this.exporting || !this.metadataReady()) return;
+    const meta = this.store.getState().activeChart;
     this.exporting = true;
     this.exportButton.disabled = true;
     this.status.textContent = '';
     this.exportButton.textContent = this.copy.saving;
     try {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-      if (!this.model) return;
-      const meta = this.store.getState().activeChart;
-      const blob = await exportChartOverview(this.model, this.layers, meta, this.copy);
+      if (this.model !== model) return;
+      this.syncSpritePack();
+      await this.atlasLoad;
+      // The sprites belong to the open chart, so an export cannot outlive a chart change.
+      if (this.model !== model) return;
+      const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
       await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
     } catch {
       this.status.textContent = this.copy.failed;

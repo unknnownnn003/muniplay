@@ -1,7 +1,7 @@
-import { SPACE, type ChartData, type JudgeRangeTable } from '@muniplay/core';
+import type { ChartData, JudgeRangeTable } from '@muniplay/core';
 import {
-  AIR_FILL_FACTOR, BAND_ALPHA, BAND_COLORS, CENTRE_WIDTH, EDGE_WIDTH, JUDGE_BAND_FLOATS,
-  JudgeRangeGeometry, judgeRangeInk,
+  BAND_TINTS, CENTRE_WIDTH, CORNER_HEIGHT_FRACTION, EDGE_WIDTH, JUDGE_BAND_FLOATS,
+  JudgeBandPart, JudgeRangeGeometry, MAX_CORNER_LENGTH, SIDE_WIDTH,
 } from '../geometry/judge-ranges.js';
 import type { JudgeRangeConfig, RenderFrameState } from '../types.js';
 import { createShaderProgram } from './shaders.js';
@@ -10,73 +10,75 @@ const VS = `#version 300 es
 precision highp float;
 precision highp int;
 layout(location=0) in vec4 aBox;
-layout(location=1) in vec3 aStyle;
+layout(location=1) in vec4 aStyle;
 uniform mat4 uViewProj;
 uniform vec2 uPixel;
-out vec2 vUv;
-out vec3 vWorld;
-flat out int vGrade;
+out float vAcross;
+out float vStrokeOffset;
+flat out int vTint;
 flat out int vPart;
-out float vInk;
+flat out float vAlpha;
+flat out float vCorner;
 void main() {
-  vUv = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-  float x = mix(aBox.x, aBox.y, vUv.x);
-  vGrade = int(aStyle.y);
+  vAcross = float(gl_VertexID & 1);
+  float along = float(gl_VertexID >> 1);
+  float x = mix(aBox.x, aBox.y, vAcross);
+  vTint = int(aStyle.y);
   vPart = int(aStyle.z);
-  vInk = 1.0;
-  if (vPart == 0) {
-    vWorld = vec3(x, aStyle.x, mix(aBox.z, aBox.w, vUv.y));
-    gl_Position = uViewProj * vec4(vWorld, 1.0);
+  vAlpha = aStyle.w;
+  vStrokeOffset = vCorner = 0.0;
+  if (vPart == ${JudgeBandPart.FILL} || vPart == ${JudgeBandPart.SIDES}) {
+    gl_Position = uViewProj * vec4(x, aStyle.x, mix(aBox.z, aBox.w, along), 1.0);
   } else {
-    vWorld = vec3(x, aStyle.x, aBox.z);
-    gl_Position = uViewProj * vec4(vWorld, 1.0);
-    float width = (vPart == 2 ? ${CENTRE_WIDTH} : ${EDGE_WIDTH}) * uPixel.y;
-    if (vPart == 1 && gl_Position.w > 0.0) {
+    gl_Position = uViewProj * vec4(x, aStyle.x, aBox.z, 1.0);
+    float width = (vPart == ${JudgeBandPart.CENTRE} ? ${CENTRE_WIDTH} : ${EDGE_WIDTH}) * uPixel.y;
+    if (vPart == ${JudgeBandPart.EDGE} && aBox.z != aBox.w && gl_Position.w > 0.0) {
       vec4 reference = uViewProj * vec4(x, aStyle.x, aBox.w, 1.0);
-      float gapPx = abs(reference.y / reference.w - gl_Position.y / gl_Position.w) / (uPixel.x * uPixel.y);
-      vInk = smoothstep(0.35, 1.45, gapPx);
+      if (reference.w > 0.0) {
+        float gapPx = (reference.y / reference.w - gl_Position.y / gl_Position.w) / uPixel.x;
+        float limit = ${MAX_CORNER_LENGTH.toFixed(1)} * uPixel.y;
+        vCorner = clamp(gapPx * ${CORNER_HEIGHT_FRACTION}, -limit, limit);
+      }
     }
-    gl_Position.y += (vUv.y - 0.5) * (width + 1.0) * uPixel.x * gl_Position.w;
+    float halfStroke = 0.5 * (width + 1.0);
+    vStrokeOffset = mix(min(-halfStroke, vCorner - 0.5), max(halfStroke, vCorner + 0.5), along);
+    gl_Position.y += vStrokeOffset * uPixel.x * gl_Position.w;
   }
 }`;
 
 const FS = `#version 300 es
 precision highp float;
 precision highp int;
-in vec2 vUv;
-in vec3 vWorld;
-flat in int vGrade;
+in float vAcross;
+in float vStrokeOffset;
+flat in int vTint;
 flat in int vPart;
-in float vInk;
-uniform vec3 uOpacity;
+flat in float vAlpha;
+flat in float vCorner;
 uniform vec2 uPixel;
-uniform float uGuides;
 out vec4 fragColor;
-const vec4 palette[5] = vec4[5](
-  ${BAND_COLORS.map((rgb, i) => `vec4(${[...rgb, BAND_ALPHA[i]].map(x => x.toFixed(3)).join(',')})`).join(',\n  ')}
+const vec3 palette[3] = vec3[3](
+  ${BAND_TINTS.map(rgb => `vec3(${rgb.map(x => x.toFixed(3)).join(',')})`).join(',\n  ')}
 );
 void main() {
-  vec4 band = palette[vGrade];
-  bool air = vWorld.y > 0.03;
-  float alpha;
-  if (vPart != 0) {
-    float width = (vPart == 2 ? ${CENTRE_WIDTH} : ${EDGE_WIDTH}) * uPixel.y;
-    float dist = abs(vUv.y - 0.5) * (width + 1.0);
-    float coverage = 1.0 - smoothstep(0.5 * width - 0.5, 0.5 * width + 0.5, dist);
-    alpha = coverage * vInk * (vPart == 2 ? uOpacity.z : uOpacity.y) * (air ? 0.8 : 1.0);
-  } else if (air) {
-    float dx = max(length(vec2(dFdx(vUv.x), dFdy(vUv.x))), 0.0001);
-    float dist = min(vUv.x, 1.0 - vUv.x) / dx;
-    float side = 1.0 - smoothstep(0.75, 1.55, dist / uPixel.y);
-    alpha = mix(uOpacity.x * band.a * ${AIR_FILL_FACTOR}, uOpacity.y * 0.72, side);
-  } else {
-    alpha = band.a * uOpacity.x;
-    float lane = (vWorld.x + 32.0) / 64.0;
-    float guide = abs(fract(lane * uGuides + 0.5) - 0.5) * 64.0 / max(1.0, uGuides);
-    if (uGuides > 1.0) alpha *= mix(0.36, 1.0, smoothstep(0.08, 0.32, guide));
-    alpha *= mix(0.42, 1.0, smoothstep(1.3, 3.0, abs(vWorld.z - ${SPACE.Z_JUDGE.toFixed(1)})));
+  float coverage = 1.0;
+  if (vPart == ${JudgeBandPart.SIDES}) {
+    float dx = max(length(vec2(dFdx(vAcross), dFdy(vAcross))), 0.0001);
+    float distancePx = min(vAcross, 1.0 - vAcross) / dx;
+    float width = ${SIDE_WIDTH} * uPixel.y;
+    coverage = 1.0 - smoothstep(width - 0.5, width + 0.5, distancePx);
+  } else if (vPart != ${JudgeBandPart.FILL}) {
+    float width = (vPart == ${JudgeBandPart.CENTRE} ? ${CENTRE_WIDTH} : ${EDGE_WIDTH}) * uPixel.y;
+    coverage = 1.0 - smoothstep(0.5 * width - 0.5, 0.5 * width + 0.5, abs(vStrokeOffset));
+    if (vPart == ${JudgeBandPart.EDGE}) {
+      float dx = max(length(vec2(dFdx(vAcross), dFdy(vAcross))), 0.0001);
+      float side = min(vAcross, 1.0 - vAcross) / dx;
+      float stub = 1.0 - smoothstep(width - 0.5, width + 0.5, side);
+      float offset = vStrokeOffset * sign(vCorner);
+      if (offset > 0.0) coverage = max(coverage, stub * clamp(abs(vCorner) + 0.5 - offset, 0.0, 1.0));
+    }
   }
-  fragColor = vec4(band.rgb, min(1.0, alpha));
+  fragColor = vec4(palette[vTint], vAlpha * coverage);
 }`;
 
 export class JudgeRangePass {
@@ -86,15 +88,11 @@ export class JudgeRangePass {
   private readonly buffer: WebGLBuffer;
   private readonly viewProj: WebGLUniformLocation | null;
   private readonly pixel: WebGLUniformLocation | null;
-  private readonly opacity: WebGLUniformLocation | null;
-  private readonly guides: WebGLUniformLocation | null;
 
   constructor(private readonly gl: WebGL2RenderingContext) {
     this.program = createShaderProgram(gl, VS, FS, 'judge ranges');
     this.viewProj = gl.getUniformLocation(this.program, 'uViewProj');
     this.pixel = gl.getUniformLocation(this.program, 'uPixel');
-    this.opacity = gl.getUniformLocation(this.program, 'uOpacity');
-    this.guides = gl.getUniformLocation(this.program, 'uGuides');
     this.vao = gl.createVertexArray()!;
     this.buffer = gl.createBuffer()!;
     gl.bindVertexArray(this.vao);
@@ -105,7 +103,7 @@ export class JudgeRangePass {
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, stride, 0);
     gl.vertexAttribDivisor(0, 1);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 16);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, stride, 16);
     gl.vertexAttribDivisor(1, 1);
     gl.bindVertexArray(null);
   }
@@ -128,9 +126,6 @@ export class JudgeRangePass {
     gl.uniformMatrix4fv(this.viewProj, false, viewProj);
     // Reduced targets still need enough coverage to survive rasterisation.
     gl.uniform2f(this.pixel, 2 / height, Math.max(0.60, height / outputHeight));
-    const opacity = geometry.config.opacity;
-    gl.uniform3f(this.opacity, opacity, judgeRangeInk(opacity, false), judgeRangeInk(opacity, true));
-    gl.uniform1f(this.guides, state.options.guideLineDivision);
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, geometry.data, 0, geometry.count * JUDGE_BAND_FLOATS);

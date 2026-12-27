@@ -1,7 +1,8 @@
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
-import { drawOverview, overviewGrid, type Layers } from './chart-overview-draw.js';
+import { drawOverview, overviewFont, overviewGrid, type Layers } from './chart-overview-draw.js';
 import type { OverviewModel } from './chart-overview-model.js';
+import type { OverviewSprites } from './chart-overview-sprites.js';
 
 const PNG_HEADER = 100;
 const TILE = 1024;
@@ -24,6 +25,7 @@ export function exportChartOverview(
   layers: Layers,
   meta: ActiveChartMetadata,
   copy: ReturnType<typeof chartOverviewText>,
+  sprites: OverviewSprites,
 ): Promise<Blob> {
   const { grid, bitmap } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
     window.matchMedia('(pointer: coarse)').matches);
@@ -36,6 +38,7 @@ export function exportChartOverview(
   const paint = tile.getContext('2d', { alpha: false });
   if (!ctx || !paint) return Promise.reject(new Error('Canvas unavailable'));
   const { scale } = bitmap;
+  const font = overviewFont(scale);
   const chartTop = Math.min(bitmap.height, Math.ceil(PNG_HEADER * scale));
   for (let y = chartTop; y < bitmap.height; y += TILE) {
     for (let x = 0; x < bitmap.width; x += TILE) {
@@ -48,8 +51,8 @@ export function exportChartOverview(
       drawOverview(paint, model, layers, grid, {
         left: x / scale, right: (x + w) / scale,
         top: (y - chartTop) / scale, bottom: (y + h - chartTop) / scale,
-        scale,
-      });
+        scale, font,
+      }, sprites);
       ctx.drawImage(tile, 0, 0, w, h, x, y, w, h);
     }
   }
