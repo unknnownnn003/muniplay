@@ -32,6 +32,16 @@ The pack includes the playfield, note and judgement graphics, fonts, HUD, openin
 
 The source assets come from a commercial game. Generate the release pack locally. The repository owner decides whether to publish it and is responsible for confirming the applicable permissions.
 
+## Shareable builds without game assets
+
+These contain only this repository's code, its procedural graphics and the built-in demo songs. Players can open their own chart and audio files in them.
+
+```sh
+npm --workspace @muniplay/studio run build:engine
+node scripts/build-standalone.mjs ./MuniPlay.html          # one file, opens with a double click
+android/build.sh apps/studio/dist-engine ./MuniPlay.apk    # needs the Android SDK, see the script
+```
+
 ## Quick Start
 
 ```bash
