@@ -51,7 +51,7 @@ import {
   createSwitch,
   setButtonLabel,
 } from '../ui/primitives.js';
-import { JUDGE_RANGE_TYPES, judgeRangeTint, renderJudgeRangeScales } from '../ui/judge-range-scale.js';
+import { JUDGE_RANGE_TYPES, fitJudgeRangeScaleLabels, renderJudgeRangeScales } from '../ui/judge-range-scale.js';
 import { PerformancePanel, QUALITY_LABELS } from './performance-panel.js';
 
 export interface OptionsPanelCallbacks {
@@ -108,12 +108,8 @@ function createJudgeRangeControls(store: StudioStore) {
     input.type = 'checkbox';
     input.dataset.testid = `opt-judge-ranges-${key}`;
     input.addEventListener('change', () => store.setJudgeRanges({ [key]: input.checked }));
-    const dot = document.createElement('span');
-    dot.className = 'judge-range-dot';
-    dot.style.setProperty('--judge-range-tint', judgeRangeTint(key));
-    dot.setAttribute('aria-hidden', 'true');
     const text = document.createElement('span');
-    label.append(input, dot, text);
+    label.append(input, text);
     filters.appendChild(label);
     return { key, input, text };
   });
@@ -132,6 +128,9 @@ function createJudgeRangeControls(store: StudioStore) {
   hint.className = 'judge-range-hint';
   const scales = document.createElement('div');
   scales.className = 'judge-range-scales';
+  const fitLabels = () => fitJudgeRangeScaleLabels(scales);
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(fitLabels).observe(scales);
+  document.fonts?.ready.then(fitLabels);
   details.append(filters, opacity.element, hint, scales);
   element.append(toggle.element, details);
   let locale: StudioLocale | undefined;
