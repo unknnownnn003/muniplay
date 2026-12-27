@@ -3,7 +3,6 @@ import {
   FIELD_COLOR_TINTS,
   FIELD_WALL_Z_TABLE,
   JUDGE_POS_Z_OFFSETS,
-  JUDGE_RANGE_COLORS,
   JUDGE_TIMING_PRESETS,
   type JudgeAppendSeMode,
   type JudgePresetName,
@@ -52,6 +51,7 @@ import {
   createSwitch,
   setButtonLabel,
 } from '../ui/primitives.js';
+import { JUDGE_RANGE_TYPES, judgeRangeTint, renderJudgeRangeScales } from '../ui/judge-range-scale.js';
 import { PerformancePanel, QUALITY_LABELS } from './performance-panel.js';
 
 export interface OptionsPanelCallbacks {
@@ -102,14 +102,18 @@ function createJudgeRangeControls(store: StudioStore) {
   const details = document.createElement('div');
   const filters = document.createElement('div');
   filters.className = 'judge-range-filters';
-  const types = (['ground', 'flick', 'air', 'mine'] as const).map(key => {
+  const types = JUDGE_RANGE_TYPES.map(key => {
     const label = document.createElement('label');
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.dataset.testid = `opt-judge-ranges-${key}`;
     input.addEventListener('change', () => store.setJudgeRanges({ [key]: input.checked }));
+    const dot = document.createElement('span');
+    dot.className = 'judge-range-dot';
+    dot.style.setProperty('--judge-range-tint', judgeRangeTint(key));
+    dot.setAttribute('aria-hidden', 'true');
     const text = document.createElement('span');
-    label.append(input, text);
+    label.append(input, dot, text);
     filters.appendChild(label);
     return { key, input, text };
   });
@@ -124,18 +128,14 @@ function createJudgeRangeControls(store: StudioStore) {
     formatValue: value => `${value}%`,
     testId: 'opt-judge-ranges-opacity',
   });
-  const legend = document.createElement('ul');
-  legend.className = 'judge-range-legend';
-  const labels = { heaven: 'JHV', critical: 'JC', justice: 'JUSTICE', attack: 'ATTACK', miss: 'MISS' };
-  for (const key of Object.keys(labels) as (keyof typeof labels)[]) {
-    const item = document.createElement('li');
-    item.style.setProperty('--judge-range-color', rgbTupleCss(JUDGE_RANGE_COLORS[key]));
-    item.textContent = labels[key];
-    legend.appendChild(item);
-  }
-  details.append(filters, opacity.element, legend);
+  const hint = document.createElement('p');
+  hint.className = 'judge-range-hint';
+  const scales = document.createElement('div');
+  scales.className = 'judge-range-scales';
+  details.append(filters, opacity.element, hint, scales);
   element.append(toggle.element, details);
   let locale: StudioLocale | undefined;
+  let rendered: StudioState | undefined;
   return {
     element,
     sync(next: StudioState): void {
@@ -144,7 +144,7 @@ function createJudgeRangeControls(store: StudioStore) {
         const labels = JUDGE_RANGE_COPY[locale];
         toggle.setCopy(labels.enabled);
         opacity.setLabel(labels.opacity, t(locale, 'sliderResetTitle'));
-        legend.setAttribute('aria-label', labels.legend);
+        hint.textContent = labels.hint;
         for (const { key, text } of types) text.textContent = labels[key];
       }
       const config = next.judgeRanges;
@@ -152,6 +152,14 @@ function createJudgeRangeControls(store: StudioStore) {
       details.hidden = !config.enabled;
       opacity.setValue(Math.round(config.opacity * 100));
       for (const { key, input } of types) input.checked = config[key];
+      if (config.enabled && (
+        !rendered || rendered.locale !== locale || rendered.playOptions.judgePreset !== next.playOptions.judgePreset ||
+        rendered.activeChart.difficulty !== next.activeChart.difficulty ||
+        JUDGE_RANGE_TYPES.some(key => rendered?.judgeRanges[key] !== config[key])
+      )) {
+        renderJudgeRangeScales(scales, next.playOptions.judgePreset, next.activeChart.difficulty, config, locale);
+        rendered = next;
+      }
     },
   };
 }
