@@ -344,3 +344,29 @@ it('runs an independent award avatar above the dimmer, leaving the play avatar b
   expect(sample(24, 'NONE')).toEqual([3]);
   expect(sample(80, 'NONE')).toEqual([]);
 });
+
+it('draws stock bursts on both sides of the quota and stops at their individual clip ends', () => {
+  const { ctx, draws } = createMockContext();
+  const canvas = { width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement;
+  const clips = sheet([]);
+  clips.clips.stockNormal = { length: 20, nodes: [leaf({})] };
+  clips.clips.stockSuccess = { length: 25, nodes: [leaf({ s: [1] })] };
+  const pack = {
+    hudTextures: { playing_00: {}, clips: IMAGE }, hudLayout: { clips },
+  } as unknown as GameAssetPack;
+  const hud = new ArcadeHudRenderer(canvas, { assetPack: pack });
+  function frame(curFrame: number, gaugePoints: number) {
+    draws.length = 0;
+    hud.render({
+      curFrame, options: DEFAULT_PLAY_OPTIONS, song: { difficultyId: 0, level: 1 },
+      snapshot: { counts: {}, gaugePoints, gaugeSpec: { norm: 2, max: 10 }, cleared: gaugePoints >= 24000 },
+    } as unknown as ArcadeHudFrameState);
+    return draws.filter(d => d.img === IMAGE).map(d => d.args[0]);
+  }
+  expect(frame(0, 0)).toEqual([]);
+  expect(frame(1, 24000)).toEqual([0, 20]);
+  expect(frame(21, 24000)).toEqual([20]);
+  expect(frame(26, 24000)).toEqual([]);
+  expect(frame(27, 23999)).toEqual([]);
+  hud.dispose();
+});

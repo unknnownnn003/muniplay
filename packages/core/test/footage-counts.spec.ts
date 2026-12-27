@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { SimulationEngine, detectAndParseChart } from '@muniplay/core';
+import { BUILTIN_SKILLS, JudgeGrade, ScoreTracker, SimulationEngine, buildSkillRuntime, detectAndParseChart } from '@muniplay/core';
 
 const CHART = fileURLToPath(
   new URL('../../../apps/studio/public/game-assets/charts/2999/2999_04.c2s', import.meta.url),
@@ -80,4 +80,51 @@ describe('Judge counts against real footage', () => {
         .toEqual([critical, miss, maxCombo, score]);
     }
   });
+});
+
+const master = (id: number) => new URL(
+  `../../../apps/studio/public/game-assets/charts/${id}/${id}_03.c2s`, import.meta.url,
+);
+
+it.skipIf(!existsSync(master(3025)))('reaches CLEAR at combo 720 with the recorded 405% boost', () => {
+  const chart = detectAndParseChart(readFileSync(master(3025), 'utf8'), { filename: '3025_03.c2s' });
+  const sim = new SimulationEngine(chart, { mode: 'autoplay', skill: '104007', skillGrade: 6 });
+  expect(sim.step(0).snapshot.gaugeSpec).toEqual({ norm: 4, max: 12 });
+  // v3 at 60 s and the first CLEAR, matched by MAX COMBO rather than the video clock.
+  for (const [combo, score, boxes] of [[599, 212277, 3], [720, 255157, 4], [2850, 1010000, 12]]) {
+    const s = sim.step(Math.ceil(chart.judgeTicks[combo - 1].frame)).snapshot;
+    expect(s).toMatchObject({ maxCombo: combo, score, gaugeStockBoxes: boxes, skillRemaining: 10 });
+    expect(s.cleared).toBe(boxes >= 4);
+  }
+  expect(sim.getSnapshot().lamp).toBe('AJC');
+});
+
+it.skipIf(!existsSync(master(2891)))('matches BRAVE counters, stocks and ceiling at recorded AJ checkpoints', () => {
+  const chart = detectAndParseChart(readFileSync(master(2891), 'utf8'), { filename: '2891_03.c2s' });
+  const ticks = chart.judgeTicks.filter(t => t.countsInTotal);
+  // v4 detail screen puts every Justice in TAP. The exact lanes are unknown.
+  // The MATE equivalent of the observed gain is +48.45 per Critical.
+  const score = new ScoreTracker(ticks.length, ticks.reduce((w, t) => w + t.gaugeWeight, 0),
+    buildSkillRuntime(BUILTIN_SKILLS['104005'], 221));
+  let i = 0;
+  for (const [combo, justice, points, stocks, remaining, ceiling] of [
+    [1014, 0, 204828, 4, 150, 1010000],
+    [1932, 5, 390254, 7, 145, 1009990],
+    [2570, 9, 519122, 8, 141, 1009982],
+    [2973, 9, 600528, 9, 141, 1009982],
+    [3409, 14, 688590, 10, 136, 1009972],
+    [5000, 34, 1009932, 12, 116, 1009932],
+  ]) {
+    // Only the grade totals by weight matter for these two positive deltas.
+    let needed = justice - score.cloneCounts().jus;
+    while (i < combo) {
+      const t = ticks[i++];
+      const lower = needed > 0 && t.category === 'TAP';
+      if (lower) needed--;
+      score.record(lower ? JudgeGrade.JUSTICE : JudgeGrade.JUSTICE_CRITICAL, 'NONE', t.category, t.gaugeWeight);
+    }
+    expect([score.getMaxCombo(), score.getScore(), score.getStockBoxes(), score.getSkillRemaining(), score.getCeilingScore()])
+      .toEqual([combo, points, stocks, remaining, ceiling]);
+  }
+  expect(score.getLamp()).toBe('AJ');
 });

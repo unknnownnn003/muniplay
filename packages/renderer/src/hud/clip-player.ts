@@ -253,6 +253,7 @@ export class HudClip {
 export type HudClipName = 'startIn' | 'startOut' | 'allJustice' | 'fullCombo'
   | 'skipIn' | 'skipOut' | 'deathIn' | 'deathOut'
   | 'skillBack' | 'skillRings' | 'skillFront'
+  | 'stockNormal' | 'stockSuccess'
   | 'gameSuccess' | 'gameFailed' | 'resultSuccess' | 'resultFailed';
 
 /** Compiles the clips of a pack, or returns `null` when the pack predates them. */

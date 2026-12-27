@@ -475,6 +475,7 @@ export class SimulationEngine {
   private readonly seEvents: SeEvent[] = [];
   private stepJudgeCount = 0;
   private stepSeCount = 0;
+  private pendingDanger: JudgeEvent | null = null;
   private readonly countsScratch: JudgeGradeCounts = {
     jhv: 0,
     jcr: 0,
@@ -1117,6 +1118,7 @@ export class SimulationEngine {
     // 1. Emit count-in and Guide / Answer SE cues at `-1.0` frame (`preset.OFFSET.ANSWER`)
     if (!this.scoreTracker.isSkillFailed()) this.emitGuideCues(curFrame);
 
+    this.pendingDanger = null;
     // 2. Dispatch by mode
     if (this.mode === 'autoplay') {
       this.stepAutoplay(curFrame);
@@ -1137,6 +1139,7 @@ export class SimulationEngine {
       this.stepInteractive(curFrame, input);
     }
 
+    this.emitSkillDanger(curFrame);
     if (!this.scoreTracker.isSkillFailed()) this.emitTailCues(curFrame, this.mode === 'autoplay');
     this.lastStepFrame = curFrame;
     if (!this.trackSkipped && !this.scoreTracker.isSkillFailed() && this.scoreTracker.isTrackSkipped(this.options.trackSkip, this.options.trackSkipBestScore)) {
@@ -1658,9 +1661,10 @@ export class SimulationEngine {
       );
     }
 
-    // Emit Error Append SE if configured
-    if ((this.options.judgeAppendSe === 'SKILL' && remaining !== this.scoreTracker.getSkillRemaining()) ||
-        shouldEmitErrorAppend(this.options.judgeAppendSe, grade)) {
+    // 0xd07c91..0xd07cf5 compares the counter once after the judgement batch.
+    if (this.options.judgeAppendSe === 'SKILL' && remaining !== this.scoreTracker.getSkillRemaining()) {
+      this.pendingDanger = ev;
+    } else if (shouldEmitErrorAppend(this.options.judgeAppendSe, grade)) {
       this.pushSeEvent(
         'ERROR_APPEND',
         curFrame,
@@ -1670,6 +1674,13 @@ export class SimulationEngine {
         undefined,
         undefined,
       );
+    }
+  }
+
+  private emitSkillDanger(frame: number): void {
+    const ev = this.pendingDanger;
+    if (ev && !this.scoreTracker.isSkillFailed()) {
+      this.pushSeEvent('ERROR_APPEND', frame, ev.lane, ev.grade, ev.timingSide);
     }
   }
 

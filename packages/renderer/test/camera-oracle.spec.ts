@@ -399,6 +399,7 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
 
   it('falls back cleanly to Canvas2DFallbackRenderer via createFieldRenderer and renders a full chart frame', () => {
     const noop = () => {};
+    const labels = new Map<string, number>();
     const mockCtx = {
       fillStyle: '',
       strokeStyle: '',
@@ -417,7 +418,7 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
       lineTo: noop,
       fill: noop,
       stroke: noop,
-      fillText: noop,
+      fillText: (text: string, _x: number, y: number) => labels.set(text, y),
       createLinearGradient: () => ({ addColorStop: noop }),
     };
     const mockCanvas = {
@@ -484,6 +485,21 @@ describe('glyph-atlas, JudgePos, FieldInfo (11 modes), and ParticlePool', () => 
     expect(tel.backend).toBe('canvas2d');
     expect(tel.drawCalls).toBeGreaterThan(4);
     expect(tel.activeNotes).toBeGreaterThan(0);
+
+    const judge = { category: 'TAP', grade: GRADE_JUSTICE, timingSide: 'FAST', lane: 9, width: 3,
+      height: 0, tickId: 1, noteId: 1, frame: 120, deltaFrame: -3 } as const;
+    for (const curFrame of [120, 126]) {
+      renderer.render({
+        curFrame, curMs: curFrame * 1000 / 60,
+        options: { ...DEFAULT_PLAY_OPTIONS, judgePosIndex: 3 },
+        snapshot: { ...snap, ceilingScore: 1_009_982 },
+        input: { groundMask: 0, airMask: 0 }, recentJudges: [judge], fieldInfoMode: 'SCORE_MINUS',
+      });
+    }
+    expect(labels.get('SCORE 1,009,982')).toBeCloseTo(441, 0);
+    expect(labels.get('42')).toBeGreaterThan(labels.get('SCORE 1,009,982')!);
+    expect(labels.get('FAST')).toBeGreaterThan(labels.get('JUSTICE')!);
+    expect(labels.get('FAST')).toBeLessThan(410);
 
     // Center judge line unprojection via renderer matches exact lane 8 boundary
     const unproj = renderer.unprojectPointer(0.5, 1000.24 / 1080);

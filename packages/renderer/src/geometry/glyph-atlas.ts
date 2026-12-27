@@ -337,26 +337,26 @@ function judgeSprite(
   return { w, h, offsetY, u0, v0, u1, v1 };
 }
 
-const JUDGE_TEXT_FRAMES = 25;
-const AIR_TEXT_FRAMES = 30;
+export const JUDGE_TEXT_FRAMES = 25;
+export const AIR_TEXT_FRAMES = 30;
 
 /** Height of a ground judgement text, `CHU_EF_Tap_text`. */
-function judgeTextY(age: number): number {
+export function judgeTextY(age: number): number {
   return 18 * Math.pow(Math.min(1, age / 25), 0.15);
 }
 
-function judgeTextAlpha(age: number): number {
+export function judgeTextAlpha(age: number): number {
   if (age < 3) return (age / 3) * (129 / 255);
   if (age < 20) return 129 / 255 + ((age - 3) / 17) * (126 / 255);
   return Math.max(0, (25 - age) / 5);
 }
 
 /** Height of an Air judgement text, `CHU_EF_Tap_textAirAction`: it rises, rests, and rises again from frame 24. */
-function airTextY(age: number): number {
+export function airTextY(age: number): number {
   return 7 + 6 * Math.pow(Math.min(1, age / 8), 0.4) + 6 * Math.pow(Math.min(1, Math.max(0, age - 24) / 10), 0.4);
 }
 
-function airTextAlpha(age: number): number {
+export function airTextAlpha(age: number): number {
   return Math.max(0, Math.min(1, age / 3, (AIR_TEXT_FRAMES - age) / 3));
 }
 
@@ -416,6 +416,12 @@ const JUDGE_SPRITES: Readonly<Record<JudgePopupDecision['mainKey'], Partial<Reco
     LATE: judgeSprite(5.46, 1.88, -1.85, 0, 0.238, 0.596, 0.68),
   },
 };
+// Without the composite texture, place the two labels at their individual cast centres.
+export function groundLabelOffset(key: JudgePopupDecision['mainKey'] | JudgePopupDecision['subKey']): number {
+  if (!key) return 0;
+  return key === 'FAST' || key === 'LATE' ? JUDGE_SPRITES[''][key]!.offsetY : JUDGE_SPRITES[key]['']!.offsetY;
+}
+
 /** Text scale, text offset, badge scale and badge offset of each `CHU_EF_Tap_textAirAction` variant. */
 interface AirTextLayout {
   scale: number;
@@ -784,10 +790,10 @@ export class GlyphQuadBatcher {
     for (let i = 0; i < this.popups.length; i++) {
       const p = this.popups[i];
       if (!p.active) continue;
-      const lifetimeMs = p.isSubTick ? 180.0 : 300.0;
-      const age = curMs - p.startMs;
+      const air = p.category === 'AIR' || p.category === 'AIR_ACTION';
+      const age = (curMs - p.startMs) * 60 / 1000;
       if (age < 0) continue;
-      if (age > lifetimeMs) {
+      if (age >= (air ? AIR_TEXT_FRAMES : JUDGE_TEXT_FRAMES)) {
         p.active = false;
         continue;
       }
@@ -802,19 +808,15 @@ export class GlyphQuadBatcher {
         options.judgeDetail,
       );
 
-      const t = age / lifetimeMs;
-      const popScale = t < 0.16 ? 0.8 + (t / 0.16) * 0.25 : 1.05 - ((t - 0.16) / 0.84) * 0.09;
-      const alpha = t < 0.65 ? 1.0 : 1.0 - (t - 0.65) / 0.35;
-      const liftY = (p.isSubTick ? 5.2 : 5.8) + t * 2.2;
-      const cz = dec.worldZ;
-      let mainH = (p.isSubTick ? 2.4 : 3.15) * popScale;
+      const alpha = air ? airTextAlpha(age) : judgeTextAlpha(age);
+      const liftY = air ? airTextY(age) : judgeTextY(age);
+      const cz = p.worldZ;
 
       if (dec.showMain && dec.mainKey !== '') {
         let r = 1.0, g = 0.92, b = 0.35;
         let glyphKey: string = dec.mainKey;
         if (dec.mainKey === 'CRITICAL') {
           glyphKey = 'JUSTICE CRITICAL';
-          mainH = (p.isSubTick ? 1.8 : 2.15) * popScale;
           if (dec.isHeaven && options.showJusticeHeaven) {
             // Luminous pearl-gold JHV highlight
             r = 1.0; g = 0.98; b = 0.78;
@@ -829,8 +831,9 @@ export class GlyphQuadBatcher {
           r = 0.65; g = 0.68; b = 0.78;
         }
         const uv = this.atlas.glyphs[glyphKey] ?? this.atlas.glyphs[dec.mainKey];
-        const w = Math.min(13.6, mainH * (uv ? uv.aspect : 3.2));
-        this.emitVerticalGlyph(glyphKey, p.worldX, liftY, cz, w, mainH, r, g, b, alpha);
+        const sprite = JUDGE_SPRITES[dec.mainKey]['']!;
+        const w = uv ? Math.min(sprite.w, sprite.h * uv.aspect) : sprite.w;
+        this.emitVerticalGlyph(glyphKey, p.worldX, liftY + sprite.offsetY, cz, w, sprite.h, r, g, b, alpha);
       }
 
       if (dec.showSub && dec.subKey !== '') {
@@ -838,10 +841,8 @@ export class GlyphQuadBatcher {
         const r = isFast ? 0.22 : 1.0;
         const g = isFast ? 0.76 : 0.28;
         const b = isFast ? 1.0 : 0.42;
-        const uv = this.atlas.glyphs[dec.subKey];
-        const h = 1.85 * popScale;
-        const w = h * (uv ? uv.aspect : 2.3);
-        this.emitVerticalGlyph(dec.subKey, p.worldX, liftY + mainH * 0.78, cz, w, h, r, g, b, alpha);
+        const sprite = JUDGE_SPRITES[''][dec.subKey]!;
+        this.emitVerticalGlyph(dec.subKey, p.worldX, liftY + sprite.offsetY, cz, sprite.w, sprite.h, r, g, b, alpha);
       }
     }
   }

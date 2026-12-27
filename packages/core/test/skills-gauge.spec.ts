@@ -12,6 +12,7 @@ import {
   gaugeBlockIncrement,
   gaugeStockBoxes,
   gaugeThresholdPoints,
+  isHalfGaugeWeightCategory,
   matchesJudgeResultRange,
   parseC2s,
   resolveDefaultGaugeConfig,
@@ -336,7 +337,7 @@ describe('CHUNITHM MATE Clear Gauge math & Skill.xml modifiers (SDHD 2.50.00 dec
     expect(hard.getSnapshot().skillFailed).toBe(false);
   });
 
-  it('parses Hold/Slide head ticks with the 50 weight of NotesSkillTypeTableRecord', () => {
+  it('counts Hold and Slide heads in the full-weight pool and bodies at half weight', () => {
     const chart = parseC2s(
       makeSimpleC2s([
         'TAP\t1\t0\t0\t4',
@@ -348,9 +349,12 @@ describe('CHUNITHM MATE Clear Gauge math & Skill.xml modifiers (SDHD 2.50.00 dec
     const bodyHold = chart.judgeTicks.find((t) => t.category === 'HOLD_TICK');
     const headSlide = chart.judgeTicks.find((t) => t.category === 'SLIDE_HEAD');
     const bodySlide = chart.judgeTicks.find((t) => t.category === 'SLIDE_TICK');
-    expect(headHold?.gaugeWeight).toBe(50);
+    expect(headHold?.gaugeWeight).toBe(100);
     expect(bodyHold?.gaugeWeight).toBe(50);
-    expect(headSlide?.gaugeWeight).toBe(50);
+    expect(headSlide?.gaugeWeight).toBe(100);
+    for (const t of chart.judgeTicks) {
+      expect(isHalfGaugeWeightCategory(t.category)).toBe(t.gaugeWeight === 50);
+    }
     expect(bodySlide?.gaugeWeight).toBe(50);
     const tap = chart.judgeTicks.find((t) => t.category === 'TAP');
     expect(tap?.gaugeWeight).toBe(100);
@@ -368,6 +372,32 @@ it('batches skill groups independently of whether a rule grants a start bonus', 
   expect(engine.seek(0).afterSkillCount).toBe(0);
   const blank = new SimulationEngine(chart, { mode: 'autoplay', skill: '000000' });
   expect(blank.step(300).snapshot).toMatchObject({ startSkillCount: 0, afterSkillCount: 0 });
+});
+
+it('awards AJC with timed Criticals and keeps the two grade totals separate', () => {
+  const score = new ScoreTracker(3, 300, buildSkillRuntime(BUILTIN_SKILLS['104007'], 6));
+  score.record(JudgeGrade.JUSTICE_CRITICAL, 'FAST', 'TAP', 100);
+  expect(score.getGaugePoints()).toBeCloseTo(81000, 3);
+  expect(score.isTrackSkipped('AJC')).toBe(false);
+  score.record(JudgeGrade.JUSTICE_CRITICAL, 'LATE', 'TAP', 100);
+  score.record(JudgeGrade.JUSTICE_HEAVEN, 'NONE', 'TAP', 100);
+  expect(score.cloneCounts()).toMatchObject({ jcr: 2, jhv: 1, fast: 1, late: 1 });
+  expect(score.getSkillRemaining()).toBe(10);
+  expect(score.getLamp()).toBe('AJC');
+  expect(score.getStockBoxes()).toBe(12);
+});
+
+it('counts both BRAVE penalties but requests just one danger cue per update', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t1\t0\t4\t2');
+  for (const judgeAppendSe of ['SKILL', 'MISS', 'OFF'] as const) {
+    const engine = new SimulationEngine(chart, { mode: 'play', skill: '104005', playOptions: { judgeAppendSe } });
+    const r = engine.step(chart.judgeTicks[0].frame + 30);
+    expect(r.snapshot.skillRemaining).toBe(148);
+    expect(r.seEvents.filter(e => e.kind === 'ERROR_APPEND')).toHaveLength(
+      judgeAppendSe === 'SKILL' ? 1 : judgeAppendSe === 'MISS' ? 2 : 0,
+    );
+    expect(engine.step(200).seEvents.some(e => e.kind === 'ERROR_APPEND')).toBe(false);
+  }
 });
 
 it('reports each countdown change and suppresses automatic danger on death and OFF', () => {

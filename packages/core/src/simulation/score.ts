@@ -513,7 +513,7 @@ export class ScoreTracker {
   /**
    * Applies one counted judgement to score, combo, raw gauge and skill-modified final gauge.
    *
-   * `gaugeWeight` is the 50/100 note-type weight from the chart parser (Hold/Slide ticks weigh
+   * `gaugeWeight` is the 50/100 note-type weight from the chart parser (Hold/Slide body ticks weigh
    * 50, all others 100).
    */
   record(
@@ -802,11 +802,9 @@ export class ScoreTracker {
 
   getLamp(): ClearLamp {
     if (this.skillFailed || this.totalCount === 0) return 'NONE';
-    if (this.mis === 0 && this.atk === 0 && this.jus === 0 && this.jcr === 0 && this.judgedCount === this.totalCount) {
-      return 'AJC';
-    }
     if (this.mis === 0 && this.atk === 0 && this.judgedCount === this.totalCount) {
-      return 'AJ';
+      // 0xbb2865..0xbb2929 counts both grade 3 (Critical) and 4 (Heaven).
+      return this.jus === 0 ? 'AJC' : 'AJ';
     }
     if (this.mis === 0 && this.judgedCount === this.totalCount) {
       return 'FC';
@@ -849,7 +847,7 @@ export class ScoreTracker {
       case 'AJ':
         return this.mis > 0 || this.atk > 0;
       case 'AJC':
-        return this.mis > 0 || this.atk > 0 || this.jus > 0 || this.jcr > 0;
+        return this.mis > 0 || this.atk > 0 || this.jus > 0;
       case 'BORDER': {
         // Unreachable clear threshold even with all remaining ticks at JCR.
         const remainingWeight =

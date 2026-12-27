@@ -107,6 +107,8 @@ export interface MuniPlayerOptions {
   fieldInfoMode?: FieldInfoMode;
   /** Map.xml area gaugeName.id. Defaults to the core's set 34 when no map is selected. */
   gaugeSetId?: 31 | 32 | 34;
+  /** Gauge update rate of the emulated cabinet. Defaults to 120 Hz. */
+  gaugeUpdateHz?: 60 | 120;
   noteThickness?: number;
   sePreset?: SePresetId;
   playbackRate?: number;
@@ -433,9 +435,11 @@ export class MuniPlayer {
       try {
         this.hudRenderer = new ArcadeHudRenderer(
           this.hudCanvas,
-          this.arcadeHudUserToggled
-            ? { assetPack: this.assetPack, visible: this.arcadeHudVisible }
-            : { assetPack: this.assetPack },
+          {
+            assetPack: this.assetPack,
+            visible: this.arcadeHudUserToggled ? this.arcadeHudVisible : undefined,
+            gaugeUpdateHz: options?.gaugeUpdateHz,
+          },
         );
       } catch {
         this.hudRenderer = null;

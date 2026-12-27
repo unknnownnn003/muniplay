@@ -1306,7 +1306,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
         n.isEx,
         false,
         true,
-        CLEAR_GAUGE_WEIGHTS.HOLD,
+        n.isEx ? CLEAR_GAUGE_WEIGHTS.EXTAP : CLEAR_GAUGE_WEIGHTS.TAP,
         undefined,
         n.exDirection,
       );
@@ -1361,7 +1361,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
         n.isEx,
         false,
         true,
-        CLEAR_GAUGE_WEIGHTS.SLIDE,
+        n.isEx ? CLEAR_GAUGE_WEIGHTS.EXTAP : CLEAR_GAUGE_WEIGHTS.TAP,
         undefined,
         n.exDirection,
       );

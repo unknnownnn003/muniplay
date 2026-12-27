@@ -20,6 +20,8 @@ import type {
 export interface ArcadeHudRendererOptions {
   assetPack?: GameAssetPack | null;
   visible?: boolean;
+  /** Cabinet updates per second for the gauge accumulator. Clip keys stay at 60 Hz. */
+  gaugeUpdateHz?: 60 | 120;
 }
 
 export interface ClearGaugeVisualState {
@@ -536,6 +538,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private gaugeMax = 0;
   private displayedBoxes = 0;
   private previousBoxes = 0;
+  private readonly gaugeSteps: number;
   private stockFrame = -Infinity;
   private stockWait = 0;
   private barFrame = 0;
@@ -661,6 +664,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private vecRatingStr = '*****';
 
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas, options?: ArcadeHudRendererOptions) {
+    this.gaugeSteps = options?.gaugeUpdateHz === 60 ? 1 : 2;
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d') as Canvas2DContext | null;
     this.assetPack = options?.assetPack ?? null;
@@ -984,11 +988,12 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   /**
-   * PlayMusicInfoObject 0xd07360, normal play. Only advance on a new chart frame.
+   * PlayMusicInfoObject 0xd07360, normal play. The counter at +0x2e4 decrements once per update (0x7dfa70).
    * A seek has no intervening snapshot history, so initialize at the sampled value.
    */
   private updateGauge(frame: number, gauge: ClearGaugeVisualState, spec: GaugeSpec, points: number): void {
-    const now = Math.floor(frame);
+    // The logic runs at 60 or 120 Hz (0xd0f15d). Keep timestamps in clip frames.
+    const now = Math.floor(frame * this.gaugeSteps) / this.gaugeSteps;
     const dt = now - this.gaugeFrame;
     const boxes = gauge.filledBoxes;
     const full = boxes === spec.max;
@@ -1010,11 +1015,11 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       return;
     }
     if (!dt) return;
-    let steps = dt;
+    let steps = dt * this.gaugeSteps;
     if (this.stockWait > 0) {
       // d07b54 updates only the internal value. The layer is sampled on the next normal update.
-      if (now - this.stockFrame <= this.stockWait) return;
-      steps = now - this.stockFrame - this.stockWait;
+      steps = (now - this.stockFrame) * this.gaugeSteps - this.stockWait;
+      if (steps <= 0) return;
       this.stockWait = 0;
       if (this.displayedBoxes > this.previousBoxes && this.displayedBoxes < spec.max) {
         this.barFrame = 0;
@@ -1210,6 +1215,16 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         if (leaving) ctx.globalAlpha = 1;
       }
       if (i === spec.norm - 1) ctx.drawImage(playing00, 1377, 157, 51, 20, x + 15.5, 122, 51, 20);
+      // C_eff is a sibling of the box group and precedes the stock numerals.
+      if (i >= this.previousBoxes && i < filled) {
+        const effect = clearBox ? this.clips?.stockSuccess : this.clips?.stockNormal;
+        if (effect && age < effect.length) {
+          ctx.save();
+          ctx.translate(x + 32, 153);
+          effect.draw(ctx, age, this.clipParams);
+          ctx.restore();
+        }
+      }
     }
     if (filled === 0) return;
 

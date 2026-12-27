@@ -874,12 +874,7 @@ export function resolveSkillDefinition(
 
 /** Gauge ticks whose note type weighs 50 when distributing the recovery pool (Hold / Slide). */
 export function isHalfGaugeWeightCategory(category: JudgeTickCategory): boolean {
-  return (
-    category === 'HOLD_HEAD' ||
-    category === 'HOLD_TICK' ||
-    category === 'SLIDE_HEAD' ||
-    category === 'SLIDE_TICK'
-  );
+  return category === 'HOLD_TICK' || category === 'SLIDE_TICK';
 }
 
 export type { JudgeTickCategory };

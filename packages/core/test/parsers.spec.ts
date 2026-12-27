@@ -275,6 +275,11 @@ describe('.sus parser & PJSekai dialect guard', () => {
     expect(std.header.level).toBe(13.5);
     expect(std.soflanIntervals.length).toBeGreaterThan(0);
 
+    for (const kind of ['HOLD', 'SLIDE']) {
+      expect(std.judgeTicks.find(t => t.category === kind + '_HEAD')?.gaugeWeight).toBe(100);
+      expect(std.judgeTicks.find(t => t.category === kind + '_TICK')?.gaugeWeight).toBe(50);
+    }
+
     // Air down-dir mode swaps 5/6 between ADR and ADL
     const stdAirs = std.notes.filter((n) => n.airType === 3).map((n) => n.airDirection);
     const seaAirs = sea.notes.filter((n) => n.airType === 3).map((n) => n.airDirection);

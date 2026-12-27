@@ -40,3 +40,17 @@ it('uses the two MomMatrixGoal power curves including the delayed second Air ris
   expect(center('AIR', 24)).toBeCloseTo(0.35 + 13, 5);
   expect(center('AIR', 28)).toBeCloseTo(0.35 + 13 + 6 * 0.4 ** 0.4, 5);
 });
+
+it('places FAST below JUSTICE in the procedural batch and honours the ground clip duration', () => {
+  const b = new GlyphQuadBatcher(createGlyphAtlas());
+  const options = { ...DEFAULT_PLAY_OPTIONS, judgePosIndex: 3 };
+  b.ingestJudges([{ tickId: 1, noteId: 0, category: 'TAP', grade: 2, timingSide: 'FAST',
+    lane: 9, width: 3, frame: 0, height: 0, deltaFrame: -3 }], 0, options);
+  b.emitJudgePopups(100, options);
+  expect(b.quadCount).toBe(2);
+  expect(b.vertices[2]).toBe(-165);
+  expect(b.vertices[37] + b.vertices[55]).toBeLessThan(b.vertices[1] + b.vertices[19]);
+  b.reset();
+  b.emitJudgePopups(25 * 1000 / 60, options);
+  expect(b.quadCount).toBe(0);
+});

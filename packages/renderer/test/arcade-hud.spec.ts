@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
+import { BUILTIN_SKILLS, buildSkillRuntime, DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
 import {
   ArcadeHudRenderer,
   MARQUEE_PAUSE_MS,
@@ -684,10 +684,59 @@ it('applies the separate body and inherited letter colours before opacity', () =
   expect(light(26, true).slice(4)).toEqual([0, 0, 0, 83]);
 });
 
-it('tracks gauge points once per frame and animates both CLEAR crossings', () => {
+it('uses the limit crops and replaces all digits immediately without changing the icon scale', () => {
   const mock = createMockCanvas2D();
   const { pack, tags } = createMockAssetPack();
   const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+  const positions: number[][] = [];
+  mock.ctx.translate = (x, y) => { positions.push([x, y]); };
+  mock.ctx.scale = (x, y) => { positions.push([x, y]); };
+  const draw = (curFrame: number, skillRemaining?: number) => {
+    mock.resetCounts();
+    hud.render(createBaseFrameState({ curFrame, snapshot: createBaseSnapshot({ skillRemaining }) }));
+    return mock.drawCalls.filter(c => c.img === tags.skill_data_00).map(c => c.args);
+  };
+  expect(draw(0)).toEqual([[4, 4, 208, 208, -104, -104, 208, 208]]);
+  hud.setSkill(buildSkillRuntime(BUILTIN_SKILLS['104007'], 6));
+  expect(draw(1, 10)).toEqual([
+    [640, 640, 208, 208, -104, -104, 208, 208],
+    [494, 1910, 94, 94, 10, -104, 94, 94],
+    [30, 2014, 22, 30, -22, 55, 22, 30],
+    [4, 2014, 22, 30, 0, 55, 22, 30],
+  ]);
+  hud.setSkill(buildSkillRuntime({ ...BUILTIN_SKILLS['104005'], skillVersion: 4 }));
+  const before = draw(2, 150);
+  expect(before[0][0]).toBe(640);
+  expect(before[0][1]).toBe(428);
+  expect(before[1][0]).toBe(396);
+  expect(draw(3, 149).slice(2).map(a => [a[0], a[4]])).toEqual([[30, -33], [108, -11], [238, 11]]);
+  expect(positions).toContainEqual([526, 292]);
+  expect(positions).toContainEqual([0.54, 0.54]);
+  hud.dispose();
+});
+
+it('holds the full bar for 25 updates and starts the next bar after 13 movie frames at 120 Hz', () => {
+  const mock = createMockCanvas2D();
+  const { pack, tags } = createMockAssetPack();
+  const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+  const bar = (curFrame: number, gaugePoints: number) => {
+    mock.resetCounts();
+    hud.render(createBaseFrameState({ curFrame, snapshot: createBaseSnapshot({ gaugePoints }) }));
+    return mock.drawCalls.find(c => c.img === tags.playing_00 && c.args[1] === 231)?.args[2];
+  };
+  bar(0, 0);
+  expect(bar(1, 12000)).toBe(544);
+  expect(bar(13.5, 18000)).toBe(544);
+  expect(bar(14, 18000)).toBeCloseTo(544 * 0.025);
+  expect(bar(14, 18000)).toBeCloseTo(544 * 0.025);
+  expect(bar(14.5, 18000)).toBeCloseTo(544 * 0.04975);
+  hud.dispose();
+});
+
+it('tracks gauge points once per frame at 60 Hz and animates both CLEAR crossings', () => {
+  const mock = createMockCanvas2D();
+  const { pack, tags } = createMockAssetPack();
+  const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack, gaugeUpdateHz: 60 });
   const draw = (curFrame: number, gaugePoints: number) => {
     mock.resetCounts();
     const snapshot = createBaseSnapshot({ gaugePoints, gaugeSpec: { norm: 2, max: 10 }, cleared: gaugePoints >= 24000 });

@@ -504,7 +504,7 @@ export class HeaderBar {
     const paceCode = snap.trackSkipped
       ? 'SKIPPED'
       : snap.judgedCount > 0 && snap.counts.mis === 0
-        ? snap.counts.atk === 0 && snap.counts.jus === 0 && snap.counts.jcr === 0
+        ? snap.counts.atk === 0 && snap.counts.jus === 0
           ? 'AJC'
           : snap.counts.atk === 0
             ? 'AJ'

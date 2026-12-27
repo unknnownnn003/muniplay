@@ -983,9 +983,9 @@ export const AIR_COLOR_PALETTE: Readonly<Record<string, number>> = Object.freeze
 /**
  * Note-type Clear Gauge weights (`NotesSkillTypeTableRecord`, SDHD 2.50.00).
  *
- * Every judged tick is weighted by its chart note type (`chunithm::NotesSkillTypeTableRecord`
+ * Every judged tick is weighted by its skill type (`chunithm::NotesSkillTypeTableRecord`
  * id 2 = Hold and id 3 = Slide weigh 50; every other type weighs 100). In `.c2s`/`.sus` terms:
- * - `HOLD` / `SLIDE` (50): every tick of a Hold/Slide note, including its head tick.
+ * - `HOLD` / `SLIDE` (50): body ticks only. Heads use Tap/Chara (0xdd1f3e, 0xdd1fae).
  * - Every other tick (100): Tap/ExTap, Flick, Mine, Air, AirHold, AirAction, AirCrush.
  *
  * The static weight table in `chusanApp.exe` (`0x1c269d4`) is `[100, 50, 50, 100, 100, 100,

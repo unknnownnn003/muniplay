@@ -20,6 +20,13 @@ import {
   BORDER_TARGETS,
   COMBO_SHOWN_FROM,
   MINI_ROOT_Z,
+  JUDGE_TEXT_FRAMES,
+  AIR_TEXT_FRAMES,
+  airTextAlpha,
+  airTextY,
+  judgeTextAlpha,
+  judgeTextY,
+  groundLabelOffset,
   NUMBER_ROW_Z,
   GRADE_GUILTY,
   GlyphQuadBatcher,
@@ -441,7 +448,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     // Layer 14 On-Track FieldInfo (skip when occluded behind FieldWall)
     const fiMode = state.fieldInfoMode ?? 'COMBO';
     const best = fiMode === 'BORDER_BEST';
-    const fieldZ = best ? NUMBER_ROW_Z : -210;
+    const scoreMode = fiMode === 'SCORE' || fiMode === 'SCORE_MINUS';
+    const fieldZ = best || scoreMode ? NUMBER_ROW_Z : -210;
     if (fiMode !== 'OFF' && (!wallEnabled || fieldZ >= wallZ)) {
       const center = this.proj(0, 0.06, fieldZ, this.p0);
       ctx.save();
@@ -459,21 +467,20 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         if (isAjPace) fillStyle = 'rgba(255, 224, 82, 0.86)';
         else if (isFcPace) fillStyle = 'rgba(97, 235, 255, 0.86)';
         txt = `${state.snapshot.combo}`;
-      } else if (fiMode === 'SCORE') {
-        txt = `${state.snapshot.score}`;
-      } else if (fiMode === 'SCORE_MINUS') {
-        txt = `${state.snapshot.ceilingScore - state.snapshot.maxScore}`;
-      } else if (best) {
+      } else if (scoreMode || best) {
         if (state.snapshot.combo >= COMBO_SHOWN_FROM) {
           ctx.fillStyle = fillStyle;
           ctx.fillText(String(state.snapshot.combo), center.x, center.y);
           drawCalls++;
         }
-        const margin = state.snapshot.ceilingScore - (opts.trackSkipBestScore ?? 0);
-        if (margin >= 0 && (!wallEnabled || MINI_ROOT_Z >= wallZ)) {
-          this.proj(0, 0.06, MINI_ROOT_Z, center);
+        // 0xdda91a..0xdda938 feeds the attainable total to the same SCORE counter.
+        const value = best ? state.snapshot.ceilingScore - (opts.trackSkipBestScore ?? 0)
+          : fiMode === 'SCORE' ? state.snapshot.score : state.snapshot.ceilingScore;
+        const z = best ? MINI_ROOT_Z : MINI_ROOT_Z - 4.27;
+        if (value >= 0 && (!wallEnabled || z >= wallZ)) {
+          this.proj(0, 0.06, z, center);
           ctx.font = `800 ${Math.round(vp.height * 0.052 * 0.78)}px system-ui, sans-serif`;
-          txt = `BEST ${margin}`;
+          txt = best ? `BEST ${value}` : `SCORE ${value.toLocaleString('en-US')}`;
         }
       } else if (fiMode === 'FAST_LATE') {
         txt = `F:${state.snapshot.counts.fast} L:${state.snapshot.counts.late}`;
@@ -803,7 +810,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     }
 
     // 3D World-Z JudgePos Popups (shared GlyphQuadBatcher)
-    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, opts);
+    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, opts, chart?.notes, 0, chart?.judgeTicks);
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -811,9 +818,10 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     for (let i = 0; i < popups.length; i++) {
       const p = popups[i];
       if (!p.active) continue;
-      const lifetimeMs = p.isSubTick ? 180 : 300;
-      const age = state.curMs - p.startMs;
-      if (age < 0 || age > lifetimeMs) {
+      const air = p.category === 'AIR' || p.category === 'AIR_ACTION';
+      const age = (state.curMs - p.startMs) * 60 / 1000;
+      if (age < 0) continue;
+      if (age >= (air ? AIR_TEXT_FRAMES : JUDGE_TEXT_FRAMES)) {
         p.active = false;
         continue;
       }
@@ -826,9 +834,9 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         this.decisionScratch,
         opts.judgeDetail,
       );
-      const t = age / lifetimeMs;
-      const alpha = t < 0.65 ? 1 : 1 - (t - 0.65) / 0.35;
-      const sp = this.proj(p.worldX, (p.isSubTick ? 5.2 : 5.8) + t * 2.2, dec.worldZ, this.p0);
+      const alpha = air ? airTextAlpha(age) : judgeTextAlpha(age);
+      const y = air ? airTextY(age) : judgeTextY(age);
+      const sp = this.proj(p.worldX, y + groundLabelOffset(dec.mainKey), p.worldZ, this.p0);
       const fontScale = p.isSubTick ? 0.78 : 1.0;
       if (dec.showMain && dec.mainKey) {
         const displayLabel = dec.mainKey === 'CRITICAL' ? 'JUSTICE CRITICAL' : dec.mainKey;
@@ -851,7 +859,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
           dec.subKey === 'FAST'
             ? `rgba(60,195,255,${alpha.toFixed(2)})`
             : `rgba(255,75,110,${alpha.toFixed(2)})`;
-        ctx.fillText(dec.subKey, sp.x, sp.y - vp.height * 0.025);
+        this.proj(p.worldX, y + groundLabelOffset(dec.subKey), p.worldZ, sp);
+        ctx.fillText(dec.subKey, sp.x, sp.y);
       }
     }
 
