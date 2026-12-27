@@ -6,6 +6,8 @@ import {
   MARQUEE_SPEED_PX_PER_SEC,
   TOTAL_GAUGE_STOCK_BOXES,
   clearBodyAlpha,
+  hideBodyAlpha,
+  lightHidePixels,
   lightClearPixels,
   computeAvatarBobOffset,
   computeGaugeState,
@@ -763,7 +765,9 @@ it('tracks gauge points once per frame at 60 Hz and animates both CLEAR crossing
   expect(draw(28, 24000).filter(c => c.args[1] === 293)).toHaveLength(1);
   expect(bar(28, 24000)[2]).toBe(544);
   expect(bar(29, 23999)[1]).toBe(293);
+  expect(draw(34, 23999).filter(c => c.args[0] === 1381)).toHaveLength(2);
   expect(bar(37, 23999)[1]).toBe(231);
+  expect(draw(43, 23999).some(c => c.args[0] === 1381)).toBe(false);
   expect(draw(44, 23999).some(c => c.args[0] === 1682 && c.args[1] === 2)).toBe(false);
   expect(bar(1, 6000)[2]).toBeCloseTo(272);
   expect(bar(2, 12000)[2]).toBe(544);
@@ -955,4 +959,39 @@ describe('L_Common_Avatar_00 accessories', () => {
       expect(calls[index].args).toEqual([0, 0, 544, 588, -275, frame === 0 ? -398 : -393, 544, 588]);
     }
   });
+});
+
+it('retains cast 6 illumination across Stop, then multiplies the hide RGB independently of alpha', () => {
+  expect([0, 7, 11, 15].map(hideBodyAlpha)).toEqual([0, 1, 127 / 255, 0]);
+  const row = new Uint8ClampedArray([255, 110, 15, 210]);
+  lightHidePixels(row, 7, 25);
+  expect([...row]).toEqual([255, 255, 7, 210]);
+  row.set([255, 110, 15, 210]);
+  lightHidePixels(row, 7, 12);
+  expect([...row]).toEqual([204, 204, 7, 210]);
+  row.set([255, 255, 255, 210]);
+  lightHidePixels(row, 0, 0);
+  expect([...row]).toEqual([0, 32, 255, 210]);
+});
+
+it("replaces the level number of a WORLD'S END song with its tag and starDifType strip", () => {
+  const mock = createMockCanvas2D();
+  const { pack, tags } = createMockAssetPack();
+  const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+  const card = (stars?: number) => {
+    mock.resetCounts();
+    const state = createBaseFrameState();
+    if (stars !== undefined) state.song = { ...state.song, difficultyId: 5, level: 0, worldsEnd: { tag: '狂', stars } };
+    hud.render(state);
+    const calls = mock.drawCalls.filter(c => c.img === tags.playing_00);
+    return {
+      stars: calls.find(c => c.args[0] === 1590 && c.args[1] === 57)?.args,
+      digits: calls.filter(c => c.args[1] === 80 && c.args[3] === 42).length,
+    };
+  };
+  expect(card()).toMatchObject({ stars: undefined });
+  expect(card().digits).toBeGreaterThan(0);
+  expect([1, 3, 5, 7, 9].map(s => card(s).stars?.[2])).toEqual([14, 28, 42, 55, 70]);
+  expect(card(5)).toEqual({ stars: [1590, 57, 42, 16, 1765, 44, 42, 16], digits: 0 });
+  hud.dispose();
 });

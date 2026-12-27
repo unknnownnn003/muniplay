@@ -970,6 +970,15 @@ export function formatOfficialLevel(level: number, levelDecimal = 0): string {
   return levelDecimal >= 50 ? `${safeLevel}+` : String(safeLevel);
 }
 
+/** Level label of a catalogue chart. WORLD'S END has an attribute character and one to five stars. */
+export function formatChartLevel(
+  song: { worldsEnd?: { tag: string; stars: number } | null },
+  diff: { id: number; level: number; levelDecimal?: number },
+): string {
+  if (diff.id !== 5 || !song.worldsEnd) return formatOfficialLevel(diff.level, diff.levelDecimal);
+  return song.worldsEnd.tag + '★'.repeat((song.worldsEnd.stars + 1) >> 1);
+}
+
 export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{
   readonly id: string;
   readonly name: string;

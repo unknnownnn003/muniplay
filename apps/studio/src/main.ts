@@ -47,7 +47,7 @@ import { type StudioLocale, t } from './i18n/index.js';
 import {
   DEFAULT_GAME_ASSETS_BASE_URL,
   encodePcmToWavBlob,
-  formatOfficialLevel,
+  formatChartLevel,
   loadOfficialChart,
   loadOfficialChartCatalog,
   resolveGameAssetUrl,
@@ -430,7 +430,7 @@ function bootstrapStudio(): void {
       appliedStageId = res.stageId;
       const diff = res.difficulty;
       best.select(res.chart, `official.${song.musicId}.${diff.id}`);
-      const levelDisplay = formatOfficialLevel(diff.level, diff.levelDecimal);
+      const levelDisplay = formatChartLevel(song, diff);
       store.setActiveChart({
         id: `${song.musicId}_${diff.id}`,
         title: song.title,

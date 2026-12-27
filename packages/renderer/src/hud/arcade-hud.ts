@@ -149,6 +149,47 @@ export function lightClearPixels(pixels: Uint8ClampedArray, frame: number, lette
   }
 }
 
+export function hideBodyAlpha(frame: number): number {
+  const a = Math.max(0, Math.min(frame / 7, (15 - frame) / 8));
+  return Math.trunc(Math.fround(a) * 255) / 255;
+}
+
+// A_success_hide has only tracks 9 and 21 on cast 6. Stop (ac13c0)
+// unregisters the previous motion without restoring crop or illumination.
+export function lightHidePixels(pixels: Uint8ClampedArray, frame: number, previous: number): void {
+  const t = Math.min(1, frame / 7);
+  const green = Math.trunc(32 * (1 - t));
+  const blue = Math.trunc(255 - 136 * t);
+  const yellow = Math.trunc(255 * Math.min(1, previous / 15));
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = yellow;
+    pixels[i + 1] = pixels[i + 1] * green / 255 + yellow;
+    pixels[i + 2] *= blue / 255;
+  }
+}
+
+function hideSurface(image: CanvasImageSource) {
+  const surface = createSurface(544, 58);
+  const ctx = surface?.getContext('2d') as Canvas2DContext | null | undefined;
+  if (!surface || !ctx?.getImageData) return null;
+  try {
+    ctx.drawImage(image, 1190, 231, 544, 58, 0, 0, 544, 58);
+    const cyan = ctx.getImageData(0, 0, 544, 58);
+    ctx.clearRect(0, 0, 544, 58);
+    ctx.drawImage(image, 1190, 293, 544, 58, 0, 0, 544, 58);
+    const gold = ctx.getImageData(0, 0, 544, 58);
+    const row = ctx.createImageData(544, 58);
+    return (frame: number, previous: number) => {
+      row.data.set((previous >= 1 ? gold : cyan).data);
+      lightHidePixels(row.data, frame, previous);
+      ctx.putImageData(row, 0, 0);
+      return surface;
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Cache the two short colour sequences once, outside the frame loop. */
 function clearSheet(image: CanvasImageSource): CanvasImageSource | null {
   const surface = createSurface(544, LETTER_Y + 25 * 70);
@@ -264,6 +305,9 @@ const DEG = Math.PI / 180;
 const COMMA_ADVANCE = 12;
 
 const VEC_JUDGE_LABELS: readonly string[] = ['JUSTICE CRITICAL :', 'JUSTICE :', 'ATTACK :', 'MISS :'];
+
+/** Width of the star strip per `starDifType` (A_WE_level_change, cast 15, track 11). */
+const WE_STAR_WIDTHS: readonly number[] = [8, 14, 21, 28, 35, 42, 49, 55, 62, 70];
 
 function hasLevelPlus(song: ArcadeHudSongInfo): boolean {
   return (song.levelDecimal ?? 0) >= 50 || (song.levelDisplay?.includes('+') ?? false);
@@ -507,9 +551,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   };
 
   /** Game typeface by point size; empty when the pack has none. */
-  private fonts: Partial<Record<14 | 18 | 24 | 32, HudBitmapFont>> = {};
+  private fonts: Partial<Record<14 | 18 | 24 | 32 | 60, HudBitmapFont>> = {};
   private readonly titleText = new HudTextField({ size: 24, color: '#323228' });
   private readonly artistText = new HudTextField({ size: 14, color: '#5a5a50' });
+  // T_music_box_jacket_level_world_end: 60 pt at 0.7 with four vertex colours.
+  private readonly tagText = new HudTextField({
+    size: 60, color: '#6e6d4c', corners: [31, 133, 20, 172, 176, 0, 194, 14, 126, 40, 72, 158],
+  });
   private readonly nameText = new HudTextField({ size: 32, color: '#010000' });
   private readonly trophyText = new HudTextField({ size: 32, color: '#000000' });
   private readonly teamText = new HudTextField({ size: 18, color: '#ffffff', outline: true });
@@ -524,6 +572,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   /** Tinted copies of the judge / stock digit strips, built once per asset pack. */
   private judgeDigits: Array<CanvasImageSource | null> = [];
   private stockDigits: Array<CanvasImageSource | null> = [];
+  private hideLight: ReturnType<typeof hideSurface> = null;
+  private stoppedClearAge = Infinity;
   private clearLight: CanvasImageSource | null = null;
   private gaugeGlow: CanvasImageSource | null = null;
   private ratingStrip: CanvasImageSource | null = null;
@@ -790,12 +840,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.avatarMotion.reset();
     const fonts = this.assetPack?.hudLayout?.fonts;
     this.fonts = {};
-    for (const size of [14, 18, 24, 32] as const) {
+    for (const size of [14, 18, 24, 32, 60] as const) {
       const data = fonts?.[size];
       if (data) this.fonts[size] = new HudBitmapFont(data);
     }
     const playing00 = this.assetPack?.hudTextures.playing_00;
     // C_gauge_eff_00 has ARGB (255, 255, 255, 93). The last channel tints blue.
+    this.hideLight = playing00 ? hideSurface(playing00) : null;
     this.clearLight = playing00 ? clearSheet(playing00) : null;
     this.gaugeGlow = playing00 ? tintedCopy(playing00, 1592, 45, 82, 4, '#ffff5d') : null;
     this.judgeDigits = JUDGE_COUNTER_COLORS.map((c) =>
@@ -1043,6 +1094,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
     this.lastPoints = points;
     if (this.displayedClear !== gauge.isCleared) {
+      // Sample-and-hold between HUD updates, even when the caller skips rendering.
+      if (this.displayedClear) this.stoppedClearAge = Math.max(0, now - this.clearFrame - 1 / this.gaugeSteps);
       this.displayedClear = gauge.isCleared;
       this.clearFrame = now;
     }
@@ -1108,6 +1161,11 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.drawImage(playing00, 1734 - fillW, gold ? 293 : 231, fillW, 58, 689, 70, fillW, 58);
     }
     const flash = gauge.isCleared ? Math.floor(age) : Infinity;
+    if (!gauge.isCleared && age > 0 && age < 15 && this.hideLight) {
+      ctx.globalAlpha = hideBodyAlpha(age);
+      ctx.drawImage(this.hideLight(age, this.stoppedClearAge), 689, 70);
+      ctx.globalAlpha = 1;
+    }
     if (flash >= 1 && flash <= BODY_ROWS) {
       ctx.globalAlpha = clearBodyAlpha(flash);
       if (this.clearLight) ctx.drawImage(this.clearLight, 0, (flash - 1) * 58, 544, 58, 689, 70, 544, 58);
@@ -1155,14 +1213,16 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
     if (gauge.isCleared || (age < 15 && !snapshot.finished)) {
       // A_success_disp / A_success_hide. The second letter starts at x = -3.
-      const spread = gauge.isCleared ? Math.min(1, age / 7) : 1;
+      const letterAge = gauge.isCleared ? age : this.stoppedClearAge;
+      const spread = Math.min(1, letterAge / 7);
+      const letterFrame = Math.max(1, Math.floor(letterAge));
       ctx.globalAlpha = gauge.isCleared ? Math.min(1, age / 5) : 1 - age / 15;
       for (let i = 0; i < CLEAR_LETTER_CROP_X.length; i++) {
         const w = CLEAR_LETTER_CROP_W[i];
         const from = i === 1 ? 957 : 960;
         const x = from + (CLEAR_LETTER_CENTERS_X[i] - from) * spread - w * 0.5;
-        if (this.clearLight && flash >= 1 && flash <= 25) {
-          ctx.drawImage(this.clearLight, CLEAR_LETTER_CROP_X[i] - 1682, LETTER_Y + (flash - 1) * 70, w, 70, x, 61, w, 70);
+        if (this.clearLight && letterFrame <= 25) {
+          ctx.drawImage(this.clearLight, CLEAR_LETTER_CROP_X[i] - 1682, LETTER_Y + (letterFrame - 1) * 70, w, 70, x, 61, w, 70);
         } else {
           ctx.drawImage(playing00, CLEAR_LETTER_CROP_X[i], 2, w, 70, x, 61, w, 70);
         }
@@ -1212,7 +1272,15 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         }
         if (scale > 0) ctx.drawImage(playing00, clearBox ? 1381 : 1251, 179, 64, 46,
           x + 32 * (1 - scale), 130 + 23 * (1 - scale), 64 * scale, 46 * scale);
-        if (leaving) ctx.globalAlpha = 1;
+        if (leaving) {
+          // A_gauge_stock_hide also animates additive sibling 5, with its own alpha ramp.
+          ctx.globalCompositeOperation = 'lighter';
+          ctx.globalAlpha = Math.min(age / 5, (14 - age) / 9);
+          ctx.drawImage(playing00, clearBox ? 1381 : 1251, 179, 64, 46,
+            x + 32 * (1 - scale), 130 + 23 * (1 - scale), 64 * scale, 46 * scale);
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalAlpha = 1;
+        }
       }
       if (i === spec.norm - 1) ctx.drawImage(playing00, 1377, 157, 51, 20, x + 15.5, 122, 51, 20);
       // C_eff is a sibling of the box group and precedes the stock numerals.
@@ -1275,12 +1343,20 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.drawImage(playing00, 1344 + 16 * this.digitBuf[k], 60, 14, 18, 1572 + k * 12, 47, 14, 18);
     }
 
-    const levelLen = this.fillIntDigits(song.level, 1, 2);
-    const levelX = 1798 - (levelLen * 24 + 4) * 0.5;
-    for (let k = 0; k < levelLen; k++) {
-      ctx.drawImage(playing00, 1186 + 30 * this.digitBuf[k], 80, 28, 42, levelX + k * 24, 72, 28, 42);
+    if (song.worldsEnd) {
+      // 0xd05d37..0xd05dc9 hides the number and shows the tag and A_WE_level_change at starDifType.
+      const w = WE_STAR_WIDTHS[Math.max(0, Math.min(9, song.worldsEnd.stars | 0))];
+      ctx.drawImage(playing00, 1590, 57, w, 16, 1765, 44, w, 16);
+      this.tagText.set(ctx, song.worldsEnd.tag, this.fonts[60]);
+      this.tagText.draw(ctx, 1799 - this.tagText.width * 0.35, 66 + (this.fonts[60]?.ascent ?? 53) * 0.7, 0.7);
+    } else {
+      const levelLen = this.fillIntDigits(song.level, 1, 2);
+      const levelX = 1798 - (levelLen * 24 + 4) * 0.5;
+      for (let k = 0; k < levelLen; k++) {
+        ctx.drawImage(playing00, 1186 + 30 * this.digitBuf[k], 80, 28, 42, levelX + k * 24, 72, 28, 42);
+      }
+      if (hasLevelPlus(song)) ctx.drawImage(playing00, 1486, 80, 18, 18, 1820, 65, 18, 18);
     }
-    if (hasLevelPlus(song)) ctx.drawImage(playing00, 1486, 80, 18, 18, 1820, 65, 18, 18);
 
     this.renderMarqueeMetadata(ctx, song.title, song.artist, curMs);
   }
@@ -1938,7 +2014,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
     ctx.font = FONT_VEC_LEVEL;
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(this.vecLevelStr, 1799, 93);
+    ctx.fillText(song.worldsEnd?.tag ?? this.vecLevelStr, 1799, 93);
 
     this.renderMarqueeMetadata(ctx, song.title, song.artist, curMs);
 

@@ -3,7 +3,7 @@ import type { OfficialChartMeta } from '@muniplay/renderer';
 import { type StudioLocale, t } from '../i18n/index.js';
 import {
   DEFAULT_GAME_ASSETS_BASE_URL,
-  formatOfficialLevel,
+  formatChartLevel,
   resolveGameAssetUrl,
 } from '../official-charts.js';
 import type { ActiveChartMetadata, DrawerTab, StudioState } from '../store.js';
@@ -425,7 +425,7 @@ export class HeaderBar {
         pill.dataset.diff = String(diff.id);
         pill.dataset.musicId = song.musicId;
         pill.dataset.diffId = String(diff.id);
-        pill.textContent = `${getDifficultyCode(diff.id)} ${formatOfficialLevel(diff.level, diff.levelDecimal)}`;
+        pill.textContent = `${getDifficultyCode(diff.id)} ${formatChartLevel(song, diff)}`;
         pill.title = `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes`;
         pill.addEventListener('click', () => {
           this.setPopoverOpen(false);

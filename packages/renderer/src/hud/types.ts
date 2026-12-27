@@ -23,6 +23,8 @@ export interface ArcadeHudSongInfo {
   level: number;
   levelDecimal?: number;
   levelDisplay?: string;
+  /** WORLD'S END only: Music.xml `worldsEndTagName` and `starDifType` (half stars minus one, 0..9). */
+  worldsEnd?: { tag: string; stars: number } | null;
   stageId?: string;
   trackNumber?: number;
   jacketImage?: CanvasImageSource | null;

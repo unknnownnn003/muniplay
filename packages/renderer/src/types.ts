@@ -628,7 +628,7 @@ export interface HudLayoutMetadata {
     height: number;
   };
   textures: Record<string, HudTextureMeta>;
-  /** Game bitmap fonts keyed by point size (`14 | 18 | 24 | 32`). */
+  /** Game bitmap fonts keyed by point size (`14 | 18 | 24 | 32`, `60` with the WORLD'S END tags only). */
   fonts?: Record<string, HudBitmapFontData>;
   /** Song start / end animations; absent in packs extracted before they existed. */
   clips?: HudClipSheet;
@@ -666,6 +666,8 @@ export interface OfficialChartMeta {
   stageName: string;
   jacket: string;
   bgmFile: string | null;
+  /** WORLD'S END attribute character and `starDifType`. */
+  worldsEnd?: { tag: string; stars: number } | null;
   difficulties: OfficialChartDifficultyMeta[];
 }
 

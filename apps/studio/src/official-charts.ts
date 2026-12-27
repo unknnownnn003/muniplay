@@ -12,10 +12,10 @@ import {
   synthesizeChartGuideAudio,
   synthesizeChartGuidePcm,
 } from './demos/dsp.js';
-import { formatOfficialLevel } from './i18n/index.js';
+import { formatChartLevel } from './i18n/index.js';
 import { applyPlayerHudSongInfo, applyPlayerStageId } from './player-bridge.js';
 
-export { formatOfficialLevel };
+export { formatChartLevel };
 
 export const DEFAULT_GAME_ASSETS_BASE_URL = '/game-assets';
 
@@ -292,7 +292,8 @@ export async function loadOfficialChart(
     difficultyName: diff.type,
     level: diff.level,
     levelDecimal: diff.levelDecimal,
-    levelDisplay: formatOfficialLevel(diff.level, diff.levelDecimal),
+    levelDisplay: formatChartLevel(songMeta, diff),
+    worldsEnd: diff.id === 5 ? songMeta.worldsEnd ?? null : null,
     stageId: targetStageId,
     jacketImage,
     jacketUrl,

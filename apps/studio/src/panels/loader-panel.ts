@@ -10,7 +10,7 @@ import { DEMO_CATALOG, type DemoEntry } from '../demos/index.js';
 import { type StudioLocale, t } from '../i18n/index.js';
 import {
   DEFAULT_GAME_ASSETS_BASE_URL,
-  formatOfficialLevel,
+  formatChartLevel,
   resolveGameAssetUrl,
 } from '../official-charts.js';
 import type { ActiveChartMetadata, StudioState } from '../store.js';
@@ -624,7 +624,7 @@ export class LoaderPanel {
         pill.dataset.testid = `load-official-${song.musicId}-${diff.id}`;
         const pillActive = isSongActive && this.activeChartMeta.officialDiffId === diff.id;
         pill.dataset.active = String(pillActive);
-        pill.textContent = `${getDifficultyCode(diff.id)} ${formatOfficialLevel(diff.level, diff.levelDecimal)}`;
+        pill.textContent = `${getDifficultyCode(diff.id)} ${formatChartLevel(song, diff)}`;
         pill.title = `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes · ${diff.creator || ''}`;
         pill.addEventListener('click', () => {
           void this.callbacks.onLoadOfficialChart(
