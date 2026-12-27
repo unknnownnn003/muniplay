@@ -1,5 +1,5 @@
 import {
-  JUDGE_RANGE_BOUNDS, chartTickAtMs, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction, resTickToMsec,
+  JUDGE_RANGE_BOUNDS, JudgeRangeKind, chartTickAtMs, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction, resTickToMsec,
 } from '@muniplay/core';
 import type { MuniPlayer } from '@muniplay/player';
 import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
@@ -17,6 +17,8 @@ import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, judge: false, density: false };
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, width: 1, height: 1 };
+const NOTE_FALLBACK_DELAY_MS = 600;
+const ATLAS_EXPORT_WAIT_MS = 5000;
 const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
 const signed = (value: number) => `${value > 0 ? '+' : ''}${compact(value)}`;
 type CopyKey = keyof ReturnType<typeof chartOverviewText>;
@@ -31,6 +33,7 @@ export class ChartOverview {
   readonly element = node('dialog', 'chart-overview');
   private readonly viewport = node('div', 'overview-viewport');
   private readonly canvas = node('canvas', 'overview-canvas');
+  private readonly canvasOptions: CanvasRenderingContext2DSettings = { alpha: false };
   private readonly playhead = node('div', 'overview-playhead');
   private readonly detail = node('aside', 'overview-detail');
   private readonly legend = node('div', 'overview-judge-legend');
@@ -44,9 +47,9 @@ export class ChartOverview {
   private readonly drawArea: DrawArea = { left: 0, right: 0, top: 0, bottom: 0, scale: 1, font: overviewFont(1) };
   private readonly playheadArea = { x: 0, y: 0, width: 0 };
   private spritePack: GameAssetPack | null = null;
-  private spriteSource: GameAssetPack['notesAtlasImage'] | undefined;
   private atlasLoad: Promise<void> | null = null;
   private atlasAbort: AbortController | null = null;
+  private stopNoteFallback: (() => void) | null = null;
   private readonly pointers = new Map<number, PointerEvent>();
   private readonly releases: Array<() => void> = [];
   private readonly resize = new ResizeObserver(() => this.resizeCanvas());
@@ -161,9 +164,7 @@ export class ChartOverview {
     for (let i = GRADES.length - 1; i >= 0; i--) {
       const item = node('span');
       const swatch = node('i');
-      const ink = gradeInk(GRADES[i], 0, true);
-      if (GRADES[i] === 'miss') swatch.style.boxShadow = `inset 0 0 0 1px ${ink}`;
-      else swatch.style.backgroundColor = ink;
+      swatch.style.backgroundColor = gradeInk(GRADES[i]);
       item.append(swatch, GRADE_LABELS[i]);
       this.legend.append(item);
     }
@@ -235,7 +236,6 @@ export class ChartOverview {
     this.model = null;
     this.cancelAtlasLoad();
     this.spritePack = null;
-    this.spriteSource = undefined;
     this.sprites.clear();
     this.detail.replaceChildren();
     this.canvas.width = this.canvas.height = 1;
@@ -299,50 +299,76 @@ export class ChartOverview {
     this.atlasAbort?.abort();
     this.atlasAbort = null;
     this.atlasLoad = null;
+    this.clearNoteFallbackTimer();
   }
 
-  private prepareSprites(atlas: CanvasSurface | null): void {
+  private clearNoteFallbackTimer(): void {
+    this.stopNoteFallback?.();
+    this.stopNoteFallback = null;
+  }
+
+  private prepareSprites(atlas: CanvasSurface | null, allowFallback: boolean): boolean {
     try {
-      if (this.model) this.sprites.prepare(this.model.marks, this.spritePack, atlas);
-      else this.sprites.clear();
+      return this.model ? this.sprites.prepare(this.model.marks, this.spritePack, atlas, allowFallback) : true;
     } finally {
       if (atlas) atlas.width = atlas.height = 1;
+      this.requestDraw();
     }
-    this.requestDraw();
   }
 
   private syncSpritePack(chartChanged = false): void {
     const pack = this.player.getAssetPack();
-    const source = pack?.notesAtlasImage;
-    if (!chartChanged && pack === this.spritePack && source === this.spriteSource) return;
-    this.cancelAtlasLoad();
+    if (!chartChanged && pack === this.spritePack) return;
+    if (pack !== this.spritePack) this.cancelAtlasLoad();
     this.spritePack = pack;
-    this.spriteSource = source;
-    if (this.model && pack) {
-      const atlas = source ? copyCanvasImage(source) : null;
-      if (atlas) {
-        this.prepareSprites(atlas);
-        return;
-      }
-      const path = pack.notesAtlas.image || pack.manifest.atlases.notes.image;
-      if (path) {
-        // Streaming releases the WebGL upload source. Reopen just the note sheet.
-        const abort = new AbortController();
-        this.atlasAbort = abort;
-        this.atlasLoad = loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, path), abort.signal).then((image) => {
-          if (!('getContext' in image)) {
-            if ('close' in image) image.close();
-            return;
-          }
-          if (abort.signal.aborted) {
-            image.width = image.height = 1;
-            return;
-          }
-          this.prepareSprites(image);
-        }).catch(() => undefined);
-      }
+    if (!this.model) {
+      this.cancelAtlasLoad();
+      this.sprites.clear();
+      return;
     }
-    this.prepareSprites(null);
+    const timedOut = !!this.atlasLoad && this.stopNoteFallback === null;
+    if (this.prepareSprites(null, !pack || timedOut)) {
+      this.cancelAtlasLoad();
+      return;
+    }
+    if (!pack || this.atlasLoad) return;
+    const source = pack.notesAtlasImage;
+    const atlas = source ? copyCanvasImage(source) : null;
+    if (atlas) {
+      this.prepareSprites(atlas, true);
+      return;
+    }
+    const path = pack.notesAtlas.image || pack.manifest.atlases.notes.image;
+    if (!path) {
+      this.prepareSprites(null, true);
+      return;
+    }
+    // Streaming releases the WebGL upload source after upload.
+    const abort = new AbortController();
+    this.atlasAbort = abort;
+    const fallback = new Promise<void>((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.stopNoteFallback = null;
+        resolve();
+        if (pack === this.player.getAssetPack()) this.prepareSprites(null, true);
+        else this.syncSpritePack();
+      }, NOTE_FALLBACK_DELAY_MS);
+      this.stopNoteFallback = () => { window.clearTimeout(timer); resolve(); };
+    });
+    this.atlasLoad = loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, path), abort.signal)
+      .catch(() => null).then(async (image) => {
+        const surface = image && 'getContext' in image ? image : null;
+        if (image && 'close' in image) image.close();
+        if (!surface) await fallback;
+        if (abort !== this.atlasAbort || pack !== this.player.getAssetPack()) {
+          if (surface) surface.width = surface.height = 1;
+          if (abort === this.atlasAbort) this.syncSpritePack();
+          return;
+        }
+        this.atlasLoad = this.atlasAbort = null;
+        this.clearNoteFallbackTimer();
+        if (surface) this.prepareSprites(surface, true);
+      });
   }
 
   private updateRanges(): void {
@@ -434,15 +460,17 @@ export class ChartOverview {
 
   private requestDraw(): void {
     if (!this.element.open || this.frame) return;
-    this.frame = requestAnimationFrame(() => {
-      this.frame = 0;
-      this.draw();
-    });
+    this.frame = requestAnimationFrame(this.drawFrame);
   }
+
+  private readonly drawFrame = (): void => {
+    this.frame = 0;
+    this.draw();
+  };
 
   private draw(): void {
     if (!this.width || !this.height) return;
-    const ctx = this.canvas.getContext('2d', { alpha: false });
+    const ctx = this.canvas.getContext('2d', this.canvasOptions);
     if (!ctx) return;
     ctx.resetTransform();
     ctx.fillStyle = '#0b0f17';
@@ -585,11 +613,20 @@ export class ChartOverview {
       }
       const first = row * JUDGE_RANGE_BOUNDS;
       const b = model.ranges.bounds;
+      if (model.ranges.kind[row] === JudgeRangeKind.MINE) {
+        const tr = body.insertRow();
+        const label = tr.insertCell();
+        label.textContent = copy.MINE;
+        label.style.color = gradeInk('mine');
+        tr.insertCell().textContent = signed(b[first]);
+        tr.insertCell().textContent = signed(b[first + 1]);
+        continue;
+      }
       for (let j = 4; j >= 0; j--) {
         const tr = body.insertRow();
         const grade = tr.insertCell();
         grade.textContent = GRADE_LABELS[j];
-        grade.style.color = gradeInk(GRADES[j], model.ranges.kind[row]);
+        grade.style.color = gradeInk(GRADES[j]);
         tr.insertCell().textContent = b[first + j] < b[first + j + 1] ? signed(b[first + j]) : '—';
         tr.insertCell().textContent = b[first + 8 - j] < b[first + 9 - j] ? signed(b[first + 9 - j]) : '—';
       }
@@ -692,9 +729,18 @@ export class ChartOverview {
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       if (this.model !== model) return;
       this.syncSpritePack();
-      await this.atlasLoad;
-      // The sprites belong to the open chart, so an export cannot outlive a chart change.
-      if (this.model !== model) return;
+      // A stalled download must not block the export. The drawn notes are ready by then.
+      const deadline = performance.now() + ATLAS_EXPORT_WAIT_MS;
+      while (this.atlasLoad && performance.now() < deadline) {
+        let timer = 0;
+        const timeout = new Promise<void>((resolve) => {
+          timer = window.setTimeout(resolve, deadline - performance.now());
+        });
+        await Promise.race([this.atlasLoad, timeout]);
+        window.clearTimeout(timer);
+        if (this.model !== model) return;
+        this.syncSpritePack();
+      }
       const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
       await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
     } catch {

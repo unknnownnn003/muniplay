@@ -90,6 +90,7 @@ import {
   StudioStore,
   noteThicknessStepToMultiplier,
 } from './store.js';
+import { mountJudgeRangeLegend } from './ui/judge-range-legend.js';
 import { getDifficultyCode, getDifficultyLabel } from './ui/primitives.js';
 
 export interface StepToEndReport {
@@ -854,6 +855,7 @@ function bootstrapStudio(): void {
 
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
   player = playerEl.player!;
+  mountJudgeRangeLegend(playerEl, store);
   player.on('load', () => { metadataPending = true; });
   syncDiagnostics();
 

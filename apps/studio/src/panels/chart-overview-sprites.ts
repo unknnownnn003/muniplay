@@ -1,7 +1,7 @@
 import { AIR_COLOR_PALETTE } from '@muniplay/core';
 import { createSurface, getNoteAtlasRect, isSwappedAirColor, type CanvasSurface, type GameAssetPack, type NoteAtlasRect } from '@muniplay/renderer';
 import {
-  LANE_WIDTH, TICK_HEIGHT, arrowSpan, nominalMarkHeight, type MarkKind, type OverviewMark, type OverviewRibbon,
+  LANE_WIDTH, arrowSpan, nominalMarkHeight, type MarkKind, type OverviewMark, type OverviewRibbon,
 } from './chart-overview-model.js';
 
 export { LANE_WIDTH };
@@ -9,7 +9,7 @@ export const SPRITE_PIXEL_RATIO = 2;
 export const MAX_OVERVIEW_SPRITES = 384;
 
 export const NOTE_COLORS: Record<MarkKind, string> = {
-  TAP: '#ff697a', EXTAP: '#ffda60', FLICK: '#5adef3', HOLD: '#f7a34d', SLIDE: '#598ef3',
+  TAP: '#ff697a', EXTAP: '#ffda60', FLICK: '#5adef3', HOLD: '#f7a34d', SLIDE: '#27daec',
   AIR: '#8de786', AIR_HOLD: '#81d6a0', AIR_SLIDE: '#ee8ccc', AIR_CRUSH: '#6fcae6', MINE: '#a79ce9',
 };
 
@@ -192,12 +192,12 @@ function bakeSprite(mark: OverviewMark, width: number, ratio: number, atlas: Can
   } else {
     drawSlicedNote(ctx, atlas, rect, w, h);
     if (mark.kind === 'AIR_CRUSH') {
-      ctx.globalCompositeOperation = 'color';
+      ctx.globalCompositeOperation = 'source-atop';
+      ctx.globalAlpha = 0.45;
       ctx.fillStyle = markColor(mark);
       ctx.fillRect(0, 0, w, h);
+      ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = 'source-over';
-      ctx.strokeStyle = '#eefaffb0';
-      ctx.strokeRect(ratio / 2, ratio / 2, w - ratio, h - ratio);
     }
   }
   if (mark.kind === 'FLICK' && mark.direction) {
@@ -213,98 +213,80 @@ function bakeSprite(mark: OverviewMark, width: number, ratio: number, atlas: Can
   return canvas;
 }
 
-function bakeRibbonProfile(color: string): CanvasSurface | null {
-  const surface = createSurface(48, 1);
+function bakeRibbonProfile(kind: 'HOLD' | 'SLIDE'): CanvasSurface | null {
+  const surface = createSurface(2, 128);
   const ctx = surface?.getContext('2d') as Context | null;
   if (!surface || !ctx) return null;
-  const gradient = ctx.createLinearGradient(0, 0, 48, 0);
-  gradient.addColorStop(0, color + '24');
-  gradient.addColorStop(0.5, color + '72');
-  gradient.addColorStop(1, color + '24');
+  const slide = kind === 'SLIDE';
+  const gradient = ctx.createLinearGradient(0, 0, 0, surface.height);
+  gradient.addColorStop(0, '#a15dd98c');
+  gradient.addColorStop(0.08, slide ? '#27daec88' : '#ffda5a98');
+  gradient.addColorStop(0.92, slide ? '#27daec88' : '#fb903e98');
+  gradient.addColorStop(1, '#924de78c');
   ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, 48, 1);
+  ctx.fillRect(0, 0, surface.width, surface.height);
   return surface;
 }
 
-const RIBBON_WIDTH = 16 * LANE_WIDTH;
-const RIBBON_PAGE_HEIGHT = 2048;
-const RIBBON_PAGES = 4;
-const MAX_RIBBON_ROWS = 512;
-
-interface RibbonFill {
-  readonly page: CanvasSurface;
-  readonly y: number;
-  readonly height: number;
-}
-
-function bakeRibbonFill(ctx: Context, ribbon: OverviewRibbon, y: number, height: number): void {
-  const { points, kind } = ribbon;
-  const rgb = parseInt(NOTE_COLORS[kind].slice(1), 16);
-  const image = ctx.createImageData(RIBBON_WIDTH, height + 2);
-  const first = points[0].resTick;
-  const last = points[points.length - 1].resTick;
-  let segment = points.length - 2;
-  let offset = 0;
-  for (let row = -1; row <= height; row++) {
-    // Duplicate the boundary rows for filtering between atlas entries.
-    const tick = last - (Math.max(0, Math.min(height - 1, row)) + 0.5) * (last - first) / height;
-    while (segment > 0 && points[segment].resTick > tick) segment--;
-    const a = points[segment];
-    const b = points[segment + 1];
-    const u = (tick - a.resTick) / (b.resTick - a.resTick);
-    const left = (a.lane + (b.lane - a.lane) * u) * LANE_WIDTH;
-    const width = (a.width + (b.width - a.width) * u) * LANE_WIDTH;
-    for (let x = 0; x < RIBBON_WIDTH; x++) {
-      const distance = Math.min(1, Math.abs(2 * (x + 0.5 - left) / width - 1));
-      image.data[offset++] = rgb >>> 16;
-      image.data[offset++] = (rgb >>> 8) & 255;
-      image.data[offset++] = rgb & 255;
-      image.data[offset++] = 114 - 78 * distance;
-    }
-  }
-  ctx.putImageData(image, 0, y);
-}
-
 export class OverviewSprites {
-  private readonly cache = new Map<string, CanvasSurface | null>();
+  private readonly assetSprites = new WeakMap<GameAssetPack, Map<string, CanvasSurface>>();
+  private readonly fallback: CanvasSurface[] = [];
   private readonly byTick: (CanvasSurface | null)[] = [];
   private holdProfile: CanvasSurface | null = null;
   private slideProfile: CanvasSurface | null = null;
-  private readonly ribbonPages: CanvasSurface[] = [];
-  private readonly ribbonFills = new Map<OverviewRibbon, RibbonFill>();
+  notesPending = false;
 
   constructor(private readonly limit = MAX_OVERVIEW_SPRITES) {}
 
-  prepare(marks: readonly OverviewMark[], pack: GameAssetPack | null, atlas: CanvasSurface | null, ratio = SPRITE_PIXEL_RATIO): void {
+  prepare(marks: readonly OverviewMark[], pack: GameAssetPack | null, atlas: CanvasSurface | null, allowFallback = true): boolean {
     this.clearNotes();
+    let official = pack ? this.assetSprites.get(pack) : undefined;
+    if (pack && !official) this.assetSprites.set(pack, official = new Map());
     const source = atlas?.getContext('2d') as Context | null;
     const croppedRects = new Map<NoteAtlasRect, SpriteRect>();
-    let hold = false;
-    let slide = false;
+    const used = new Map<string, CanvasSurface | null>();
+    let missing = false;
     for (const mark of marks) {
-      hold ||= mark.kind === 'HOLD';
-      slide ||= mark.kind === 'SLIDE';
       const family = overviewSpriteFamily(mark);
       if (!family || mark.height <= 0) continue;
       const lanes = Math.max(1, Math.min(16, Math.round(mark.width)));
       const variant = mark.kind === 'AIR_CRUSH' ? markColor(mark) : mark.direction ?? '';
-      const key = `${family}/${lanes}/${ratio}/${variant}`;
-      let canvas = this.cache.get(key);
-      if (canvas === undefined && this.cache.size < this.limit) {
-        let crop: SpriteRect | null = null;
-        const rect = pack && source ? getNoteAtlasRect(pack, family, lanes) : null;
-        if (source && rect) {
-          crop = croppedRects.get(rect) ?? cropToInk(source, rect);
-          croppedRects.set(rect, crop);
+      const key = `${family}/${lanes}/${variant}`;
+      let canvas = used.get(key);
+      if (canvas === undefined && used.size < this.limit) {
+        canvas = official?.get(key) ?? null;
+        if (canvas && official) {
+          official.delete(key);
+          official.set(key, canvas);
+        } else {
+          const rect = pack ? getNoteAtlasRect(pack, family, lanes) : null;
+          const width = (mark.style === 'arrow' ? arrowSpan(lanes) : lanes) * LANE_WIDTH;
+          if (source && atlas && rect) {
+            const crop = croppedRects.get(rect) ?? cropToInk(source, rect);
+            croppedRects.set(rect, crop);
+            canvas = bakeSprite(mark, width, SPRITE_PIXEL_RATIO, atlas, crop);
+            if (canvas) official?.set(key, canvas);
+          } else if (rect) {
+            missing = true;
+          }
+          if (!canvas && (allowFallback || !rect)) {
+            canvas = bakeSprite(mark, width, SPRITE_PIXEL_RATIO, null, null);
+            if (canvas) this.fallback.push(canvas);
+          }
         }
-        const width = (mark.style === 'arrow' ? arrowSpan(lanes) : lanes) * LANE_WIDTH;
-        canvas = bakeSprite(mark, width, ratio, atlas, crop);
-        this.cache.set(key, canvas);
+        used.set(key, canvas);
       }
       if (canvas) this.byTick[mark.tickIndex] = canvas;
     }
-    if (hold) this.holdProfile = bakeRibbonProfile(NOTE_COLORS.HOLD);
-    if (slide) this.slideProfile = bakeRibbonProfile(NOTE_COLORS.SLIDE);
+    if (official && official.size > this.limit) {
+      for (const [key, canvas] of official) {
+        if (official.size <= this.limit) break;
+        canvas.width = canvas.height = 1;
+        official.delete(key);
+      }
+    }
+    this.notesPending = missing && !allowFallback;
+    return !missing;
   }
 
   get(mark: OverviewMark): CanvasSurface | null {
@@ -317,41 +299,8 @@ export class OverviewSprites {
 
   prepareRibbons(ribbons: readonly OverviewRibbon[]): void {
     this.clearRibbons();
-    const varying: { ribbon: OverviewRibbon; rows: number }[] = [];
-    let totalRows = 0;
-    for (const ribbon of ribbons) {
-      const { kind, points } = ribbon;
-      if ((kind !== 'HOLD' && kind !== 'SLIDE') || points.length < 2) continue;
-      const first = points[0];
-      if (!points.some((p) => p.lane !== first.lane || p.width !== first.width)) continue;
-      const ticks = points[points.length - 1].resTick - first.resTick;
-      if (ticks <= 0) continue;
-      const rows = Math.min(MAX_RIBBON_ROWS, Math.ceil(ticks * TICK_HEIGHT));
-      varying.push({ ribbon, rows });
-      totalRows += rows + 2;
-    }
-    const ratio = Math.min(1, RIBBON_PAGES * (RIBBON_PAGE_HEIGHT - MAX_RIBBON_ROWS) / totalRows);
-    let page: CanvasSurface | null = null;
-    let ctx: Context | null = null;
-    let y = 0;
-    for (const { ribbon, rows } of varying) {
-      const height = Math.max(1, Math.floor(rows * ratio));
-      if (!page || !ctx || y + height + 2 > RIBBON_PAGE_HEIGHT) {
-        if (this.ribbonPages.length === RIBBON_PAGES) break;
-        page = createSurface(RIBBON_WIDTH, RIBBON_PAGE_HEIGHT);
-        ctx = page?.getContext('2d') as Context | null;
-        if (!page || !ctx) break;
-        this.ribbonPages.push(page);
-        y = 0;
-      }
-      bakeRibbonFill(ctx, ribbon, y, height);
-      this.ribbonFills.set(ribbon, { page, y: y + 1, height });
-      y += height + 2;
-    }
-  }
-
-  ribbonFill(ribbon: OverviewRibbon): RibbonFill | undefined {
-    return this.ribbonFills.get(ribbon);
+    if (ribbons.some((ribbon) => ribbon.kind === 'HOLD')) this.holdProfile = bakeRibbonProfile('HOLD');
+    if (ribbons.some((ribbon) => ribbon.kind === 'SLIDE')) this.slideProfile = bakeRibbonProfile('SLIDE');
   }
 
   clear(): void {
@@ -360,19 +309,15 @@ export class OverviewSprites {
   }
 
   private clearRibbons(): void {
-    for (const page of this.ribbonPages) page.width = page.height = 1;
-    this.ribbonPages.length = 0;
-    this.ribbonFills.clear();
-  }
-
-  private clearNotes(): void {
-    for (const canvas of this.cache.values()) {
-      if (canvas) canvas.width = canvas.height = 1;
-    }
-    this.cache.clear();
-    this.byTick.length = 0;
     if (this.holdProfile) this.holdProfile.width = this.holdProfile.height = 1;
     if (this.slideProfile) this.slideProfile.width = this.slideProfile.height = 1;
     this.holdProfile = this.slideProfile = null;
+  }
+
+  private clearNotes(): void {
+    for (const canvas of this.fallback) canvas.width = canvas.height = 1;
+    this.fallback.length = 0;
+    this.byTick.length = 0;
+    this.notesPending = false;
   }
 }

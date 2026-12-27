@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { DEFAULT_PLAY_OPTIONS, JUDGE_RANGE_STRENGTH, JUDGE_RANGE_TINTS, JudgeRangeKind, parseC2s, parseSus } from '@muniplay/core';
+import { DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, chartTickAtMs, parseC2s, parseSus } from '@muniplay/core';
 import type { MuniPlayer, MuniPlayerEventMap } from '@muniplay/player';
+import * as renderer from '@muniplay/renderer';
 import type { GameAssetPack } from '@muniplay/renderer';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
@@ -30,8 +31,7 @@ function recordCanvas() {
     save: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), restore: vi.fn(),
     moveTo: vi.fn(), lineTo: vi.fn(), quadraticCurveTo: vi.fn(), closePath: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
     translate: vi.fn(), scale: vi.fn(), createLinearGradient: vi.fn(() => gradient),
-    createImageData: vi.fn((width: number, height: number) => ({width, height, data: new Uint8ClampedArray(width * height * 4)})),
-    putImageData: vi.fn(),
+    resetTransform: vi.fn(), setTransform: vi.fn(),
   };
   return { ctx, gradient, canvasContext: ctx as unknown as CanvasRenderingContext2D };
 }
@@ -102,44 +102,177 @@ it('folds a long chart into a readable PNG and budgets fewer pixels on a tablet'
   expect(square.width).toBe(square.height);
 });
 
-it('paints input-tinted grade steps and the range outline between a ribbon and the notes', () => {
-  const model = new OverviewModel(parseC2s('HLD\t0\t0\t0\t10\t150'), 1);
+const gradeRgb = (grade: keyof typeof JUDGE_GRADE_COLORS) =>
+  `rgb(${JUDGE_GRADE_COLORS[grade].map(channel => Math.round(channel * 255)).join(',')})`;
+
+it('draws outlined, nearly opaque pillars centred below the notes, with narrower MISS segments', () => {
+  const model = new OverviewModel(parseC2s('HLD\t0\t35\t0\t10\t115\nMNE\t0\t36\t12\t4\nFLK\t0\t90\t15\t1\tL'), 1);
+  const flick = model.marks.find((mark) => mark.kind === 'FLICK')!;
   model.ranges = {
-    count: 3, kind: Uint8Array.of(JudgeRangeKind.GROUND, JudgeRangeKind.AIR, JudgeRangeKind.MINE),
-    tickIndex: Int32Array.of(0, 1, 2), noteId: Int32Array.of(0, 1, 2),
-    lane: Float32Array.of(0, 6, 12), width: Float32Array.of(6, 6, 4),
+    count: 3, kind: Uint8Array.of(JudgeRangeKind.GROUND, JudgeRangeKind.MINE, JudgeRangeKind.FLICK),
+    tickIndex: Int32Array.of(0, 1, flick.tickIndex), noteId: Int32Array.of(0, 1, 2),
+    lane: Float32Array.of(0, 12, 15), width: Float32Array.of(10, 4, 1),
     targetMs: Float64Array.of(0, 0, 0), bounds: new Float32Array(30),
   };
-  model.rangeTicks = Float64Array.of(15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60,
-    15, 60, 60, 60, 60, 60, 60, 60, 60, 60);
+  model.rangeTicks = Float64Array.of(
+    15, 20, 25, 30, 35, 40, 45, 50, 55, 60,
+    15, 60, 60, 60, 60, 60, 60, 60, 60, 60,
+    65, 70, 75, 80, 85, 90, 95, 100, 105, 110,
+  );
+  model.visibleRangeStarts = Float64Array.of(15, 15, 65);
+  model.visibleRangeEnds = Float64Array.of(60, 60, 110);
   model.columns[0].ranges.push(0, 1, 2);
   const { ctx, canvasContext } = recordCanvas();
-  const painted: Array<{ style: string; alpha: number; y: number; h: number }> = [];
-  const outlines: string[] = [];
-  ctx.fillRect.mockImplementation((_x, y, _w, h) => painted.push({ style: ctx.fillStyle, alpha: ctx.globalAlpha, y, h }));
-  ctx.strokeRect.mockImplementation(() => outlines.push(ctx.strokeStyle));
-  const tint = (type: keyof typeof JUDGE_RANGE_TINTS) =>
-    `rgb(${JUDGE_RANGE_TINTS[type].map(channel => Math.round(channel * 255)).join(',')})`;
+  const painted: Array<{ style: string; alpha: number; x: number; y: number; w: number; h: number }> = [];
+  ctx.fillRect.mockImplementation((x, y, w, h) => painted.push({ style: ctx.fillStyle, alpha: ctx.globalAlpha, x, y, w, h }));
   const grid = overviewGrid(model);
-  const base = playheadBounds(model.columns[0], 0, 0, grid).y;
-  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true },
-    grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 0.45 });
-  for (const type of ['ground', 'air'] as const) {
-    const bands = painted.filter((fill) => fill.style === tint(type));
-    expect(bands.map((fill) => fill.alpha)).toEqual([
-      'attack', 'justice', 'critical', 'heaven', 'critical', 'justice', 'attack',
-    ].map((grade) => 0.54 * JUDGE_RANGE_STRENGTH[grade as keyof typeof JUDGE_RANGE_STRENGTH]));
-    expect(bands.map(({ y, h }) => [y, h])).toEqual([25, 30, 35, 40, 45, 50, 55].map((tick) =>
-      [base - tick * TICK_HEIGHT, 5 * TICK_HEIGHT]));
+  const line = playheadBounds(model.columns[0], 0, 0, grid);
+  const area = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 0.5, pixelScale: 1 };
+  const layers = { ...NO_LAYERS, judge: true };
+  drawOverview(canvasContext, model, layers, grid, area);
+  const firstBand = painted.findIndex((fill) => fill.style === gradeRgb('miss'));
+  const grades = ['miss', 'attack', 'justice', 'critical', 'heaven', 'critical', 'justice', 'attack', 'miss'] as const;
+  const bands = painted.slice(firstBand, firstBand + 19);
+  const fillColors = [...grades, 'mine' as const, ...grades].map(gradeRgb);
+  expect(bands.map(({ style }) => style)).toEqual(fillColors);
+  expect(bands.every(({ alpha }) => alpha === 0.95)).toBe(true);
+  expect(ctx.strokeRect.mock.calls).toEqual(bands.map(({ x, y, w, h }) => [x, y, w, h]));
+  expect(ctx.lineWidth * area.pixelScale).toBe(1);
+  for (let i = 0; i < grades.length; i++) {
+    const { x, y, w, h } = bands[i];
+    expect(x + w / 2).toBeCloseTo(line.x + 5 * LANE_WIDTH);
+    expect(w * area.scale).toBe(grades[i] === 'miss' ? 5 : 10);
+    expect(y).toBeGreaterThan(line.y - (20 + 5 * i) * TICK_HEIGHT);
+    expect(h * area.pixelScale).toBeCloseTo(i === 0 || i === 8 ? 5.5 : 6.5);
+    if (i > 0) expect((bands[i - 1].y - y - h) * area.pixelScale).toBeCloseTo(1);
   }
-  expect(painted.filter((fill) => fill.style === tint('mine'))).toHaveLength(0);
-  expect(outlines).toEqual([tint('ground'), tint('air'), tint('mine')]);
-  expect(ctx.strokeRect.mock.calls.map(([, y, , h]) => [y, h])).toEqual(Array(3).fill([base - 60 * TICK_HEIGHT, 45 * TICK_HEIGHT]));
-  const firstBand = painted.findIndex((fill) => fill.style === tint('ground'));
-  expect(ctx.fill.mock.invocationCallOrder[0]).toBeLessThan(ctx.fillRect.mock.invocationCallOrder[firstBand]);
-  expect(ctx.fill.mock.invocationCallOrder[0]).toBeLessThan(ctx.strokeRect.mock.invocationCallOrder[0]);
+  const mine = bands[9];
+  expect(mine.x + mine.w / 2).toBeCloseTo(line.x + 14 * LANE_WIDTH);
+  expect(mine.w).toBeCloseTo(4 * LANE_WIDTH * 0.3);
+  expect(mine.h).toBeCloseTo(45 * TICK_HEIGHT - 3);
+  expect(bands[11].x + bands[11].w / 2).toBeCloseTo(line.x + 15.5 * LANE_WIDTH);
+  expect(bands[11].w * area.scale).toBe(4);
+  const firstBandCall = ctx.fillRect.mock.invocationCallOrder[firstBand];
+  const lastBandCall = ctx.fillRect.mock.invocationCallOrder[firstBand + bands.length - 1];
+  expect(ctx.fill.mock.invocationCallOrder[0]).toBeLessThan(firstBandCall);
   const head = painted.findIndex((fill) => fill.style === NOTE_COLORS.HOLD && fill.alpha === 1);
-  expect(ctx.fillRect.mock.invocationCallOrder[head]).toBeGreaterThan(ctx.strokeRect.mock.invocationCallOrder[2]);
+  expect(ctx.fillRect.mock.invocationCallOrder[head]).toBeGreaterThan(lastBandCall);
+
+  painted.length = 0;
+  ctx.strokeRect.mockClear();
+  drawOverview(canvasContext, model, layers, grid, { ...area, scale: 0.2, pixelScale: 0.2 });
+  expect(painted.filter(({ style }) => fillColors.includes(style)).map(({ style }) => style)).toEqual([gradeRgb('mine')]);
+  expect(ctx.strokeRect).toHaveBeenCalledTimes(1);
+
+  painted.length = 0;
+  drawOverview(canvasContext, model, NO_LAYERS, grid, area);
+  expect(painted.some(({ style }) => fillColors.includes(style))).toBe(false);
+});
+
+it('uses a single centre-lane pillar for a note with lane-specific windows', () => {
+  const model = new OverviewModel(parseC2s('CHR\t0\t48\t4\t8\tUP\nCHR\t0\t68\t6\t4\tUP'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const ranges = model.ranges!;
+  const first = model.rowsForMark(model.marks[0])!;
+  expect(first.map(row => ranges.lane[row])).toEqual([4, 6, 10]);
+  const selected = model.columns[0].ranges.filter(row => first.includes(row));
+  expect(selected).toEqual([first[1]]);
+  expect(model.visibleRangeStarts[selected[0]]).toBe(model.rangeTicks[selected[0] * JUDGE_RANGE_BOUNDS]);
+});
+
+it.each([12, 16])('leaves two device pixels between same-lane pillars %i ticks apart', (gap) => {
+  const model = new OverviewModel(parseC2s(`TAP\t0\t48\t4\t8\nTAP\t0\t${48 + gap}\t4\t8`), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const [earlier, later] = model.columns[0].ranges;
+  const actualLate = model.rangeTicks[(earlier + 1) * JUDGE_RANGE_BOUNDS - 1];
+  const actualEarly = model.rangeTicks[later * JUDGE_RANGE_BOUNDS];
+  expect(actualLate).toBeGreaterThanOrEqual(actualEarly);
+  const seam = (actualLate + actualEarly) / 2;
+  expect(model.visibleRangeEnds[earlier]).toBeCloseTo(seam);
+  expect(model.visibleRangeStarts[later]).toBeCloseTo(seam);
+
+  const { ctx, canvasContext } = recordCanvas();
+  const grid = overviewGrid(model);
+  const seamY = playheadBounds(model.columns[0], 0, seam, grid).y;
+  const pixelScale = 2;
+  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
+    left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1.2, pixelScale,
+  });
+  const earlierTop = Math.min(...ctx.strokeRect.mock.calls.filter(([, y]) => y > seamY).map(([, y]) => y));
+  const laterBottom = Math.max(...ctx.strokeRect.mock.calls.filter(([, y, , h]) => y + h < seamY).map(([, y, , h]) => y + h));
+  const gapPixels = (earlierTop - laterBottom - ctx.lineWidth) * pixelScale;
+  expect(gapPixels).toBeCloseTo(2);
+});
+
+it('draws a single right-edge air band with two device pixels at overlapping seams', () => {
+  const chart = parseC2s([48, 60, 72].flatMap(tick => [
+    `TAP\t0\t${tick}\t4\t8`, `AIR\t0\t${tick}\t4\t8\tTAP\tDEF`,
+  ]).join('\n'));
+  const model = new OverviewModel(chart, 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const ranges = model.ranges!;
+  const rows = model.columns[0].ranges.filter(row => ranges.kind[row] === JudgeRangeKind.AIR);
+  expect(rows).toHaveLength(3);
+  const [first, second, third] = rows;
+  const seams = [54, 66];
+  expect(model.visibleRangeEnds[first]).toBeCloseTo(seams[0]);
+  expect(model.visibleRangeStarts[second]).toBeCloseTo(seams[0]);
+  expect(model.visibleRangeEnds[second]).toBeCloseTo(seams[1]);
+  expect(model.visibleRangeStarts[third]).toBeCloseTo(seams[1]);
+  expect(model.rangeTicks[(first + 1) * JUDGE_RANGE_BOUNDS - 1]).toBeGreaterThan(100);
+  expect(model.rangeTicks[third * JUDGE_RANGE_BOUNDS]).toBeCloseTo(40);
+
+  const { ctx, canvasContext } = recordCanvas();
+  const bands: number[][] = [];
+  const colours = new Set(Object.keys(JUDGE_GRADE_COLORS).map(grade => gradeRgb(grade as keyof typeof JUDGE_GRADE_COLORS)));
+  const scale = 0.55;
+  const grid = overviewGrid(model);
+  const right = playheadBounds(model.columns[0], 0, 0, grid).x + 12 * LANE_WIDTH;
+  for (const pixelScale of [scale, 0.35]) {
+    const width = Math.max(2.5 / scale, 2 / pixelScale);
+    ctx.fillRect.mockImplementation((x, y, w, h) => {
+      if (w === width && colours.has(ctx.fillStyle)) bands.push([x, y, h, ctx.globalAlpha]);
+    });
+    drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
+      left: 0, right: grid.width, top: 0, bottom: grid.height, scale, pixelScale,
+    });
+    expect(bands.length).toBeGreaterThanOrEqual(3);
+    for (const [x, , , alpha] of bands) {
+      expect(x + width).toBeCloseTo(right);
+      expect(alpha).toBe(0.95);
+    }
+    for (const seam of seams) {
+      const y = playheadBounds(model.columns[0], 0, seam, grid).y;
+      expect(bands.some(([, top, h]) => top < y && top + h > y)).toBe(false);
+      const earlierTop = Math.min(...bands.filter(([, top]) => top > y).map(([, top]) => top));
+      const laterBottom = Math.max(...bands.filter(([, top, h]) => top + h < y).map(([, top, h]) => top + h));
+      expect((earlierTop - laterBottom) * pixelScale).toBeCloseTo(2);
+    }
+    bands.length = 0;
+  }
+});
+
+it('merges adjacent simultaneous air windows by their bounds and shares a coincident edge with Air Crush', () => {
+  const chart = parseC2s([
+    ...[0, 2, 4, 10].flatMap(lane => [`TAP\t0\t48\t${lane}\t2`, `AIR\t0\t48\t${lane}\t2\tTAP\tDEF`]),
+    'TAP\t0\t48\t8\t2', 'ADW\t0\t48\t8\t2\tTAP\tDEF', 'ALD\t0\t48\t10\t2\t48\t5.0\t96\t10\t2\t5.0\tCYN',
+  ].join('\n'));
+  const model = new OverviewModel(chart, 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const ranges = model.ranges!;
+  const marks = model.marks.filter(mark => mark.resTick === 48 && (mark.kind === 'AIR' || mark.kind === 'AIR_CRUSH'));
+  const rows = marks.map(mark => model.rowsForMark(mark)![0]);
+  expect(rows).toHaveLength(6);
+  const visible = model.columns[0].ranges.filter(row => rows.includes(row));
+  expect(visible.map(row => ranges.lane[row] + ranges.width[row]).sort((a, b) => a - b)).toEqual([6, 10, 12, 12]);
+
+  const air = visible.find(row => ranges.lane[row] === 10 && ranges.kind[row] === JudgeRangeKind.AIR)!;
+  const crush = visible.find(row => ranges.kind[row] === JudgeRangeKind.AIR_CRUSH)!;
+  const centre = chartTickAtMs(chart, ranges.centreMs![air]);
+  expect(model.visibleRangeEnds[air]).toBeCloseTo(centre);
+  expect(model.visibleRangeStarts[crush]).toBeCloseTo(centre);
+  expect(model.rangeTicks[(air + 1) * JUDGE_RANGE_BOUNDS - 1]).toBeGreaterThan(centre);
+  expect(model.rangeTicks[crush * JUDGE_RANGE_BOUNDS]).toBeLessThan(centre);
 });
 
 it('selects the atlas families for parsed ground and air notes', () => {
@@ -187,14 +320,14 @@ it('crops transparent atlas padding and bakes width-independent caps for aliased
   for (const [i, width] of [5, 6].entries()) {
     const target = width * LANE_WIDTH * 2;
     expect(baked.ctx.drawImage.mock.calls.slice(i * 3, i * 3 + 3)).toEqual([
-      [atlas, 14, 7, 8, 30, 0, 0, 7, 28],
-      [atlas, 22, 7, 64, 30, 7, 0, target - 14, 28],
-      [atlas, 86, 7, 8, 30, target - 7, 0, 7, 28],
+      [atlas, 14, 7, 8, 30, 0, 0, 9, 32],
+      [atlas, 22, 7, 64, 30, 9, 0, target - 18, 32],
+      [atlas, 86, 7, 8, 30, target - 9, 0, 9, 32],
     ]);
   }
 });
 
-it('bounds cached canvases, draws procedural notes without assets and uses blocks below two device pixels', () => {
+it('bounds cached canvases, draws procedural notes without assets and uses blocks below 1.2 device pixels', () => {
   const model = new OverviewModel(parseC2s('TAP\t0\t0\t0\t4\nTAP\t0\t48\t0\t4\nTAP\t0\t96\t0\t5\nTAP\t0\t144\t0\t6'), 1);
   const baked = recordCanvas();
   const createContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(baked.canvasContext);
@@ -209,10 +342,10 @@ it('bounds cached canvases, draws procedural notes without assets and uses block
   expect(baked.ctx.stroke).toHaveBeenCalledTimes(2);
   expect(baked.gradient.addColorStop.mock.calls.map(([offset]) => offset)).toEqual([0, 0.45, 0.53, 1, 0, 0.45, 0.53, 1]);
   const whiteLine = baked.ctx.fillRect.mock.calls[2];
-  expect(whiteLine[0]).toBeCloseTo(11.76);
-  expect(whiteLine[1]).toBeCloseTo(12.6);
-  expect(whiteLine[2]).toBeCloseTo(48.48);
-  expect(whiteLine[3]).toBeCloseTo(3.08);
+  expect(whiteLine[0]).toBeCloseTo(13.44);
+  expect(whiteLine[1]).toBeCloseTo(14.4);
+  expect(whiteLine[2]).toBeCloseTo(45.12);
+  expect(whiteLine[3]).toBeCloseTo(3.52);
 
   const { ctx, canvasContext } = recordCanvas();
   const grid = overviewGrid(model);
@@ -221,11 +354,11 @@ it('bounds cached canvases, draws procedural notes without assets and uses block
   drawOverview(canvasContext, model, NO_LAYERS, grid, area, sprites);
   expect(ctx.drawImage).toHaveBeenCalledTimes(3);
   const sprite = sprites.get(first)!;
-  expect(ctx.drawImage).toHaveBeenCalledWith(sprite, line.x, line.y - 7, LANE_WIDTH * 4, 14);
+  expect(ctx.drawImage).toHaveBeenCalledWith(sprite, line.x, line.y - 8, LANE_WIDTH * 4, 16);
   ctx.drawImage.mockClear();
-  drawOverview(canvasContext, model, NO_LAYERS, grid, { ...area, scale: 0.12 }, sprites);
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { ...area, scale: 0.07 }, sprites);
   expect(ctx.drawImage).not.toHaveBeenCalled();
-  expect(ctx.fillRect).toHaveBeenCalledWith(line.x, line.y - 7, LANE_WIDTH * 4, 14);
+  expect(ctx.fillRect).toHaveBeenCalledWith(line.x, line.y - 8, LANE_WIDTH * 4, 16);
   expect(createContext).toHaveBeenCalledTimes(2);
   sprites.clear();
   expect(sprite.width).toBe(1);
@@ -235,13 +368,54 @@ it('bounds cached canvases, draws procedural notes without assets and uses block
 it('centres dense notes and shares their bounds with the playhead and hit test', () => {
   const model = new OverviewModel(parseC2s('TAP\t0\t0\t0\t4\nTAP\t0\t4\t0\t4\nTAP\t0\t12\t8\t4'), 1);
   const [first, next, separate] = model.marks;
-  expect(first.height).toBeCloseTo(5.1);
+  expect(first.height).toBeCloseTo(5.4);
   expect(next.height).toBe(first.height);
-  expect(separate.height).toBe(14);
+  expect(separate.height).toBe(16);
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, first.resTick, grid);
   expect(hitOverview(model, line.x + 30, line.y - 2.5, grid, 5)?.mark).toBe(first);
   expect(hitOverview(model, line.x + 30, line.y - 6 + 2.5, grid, 5)?.mark).toBe(next);
+});
+
+it('keeps official TAP, FLICK and ExTAP visible and separated across 1/32 and 1/24 gaps', () => {
+  const model = new OverviewModel(parseC2s([
+    'ALD\t0\t0\t0\t4\t48\t5.0\t96\t4\t4\t5.0\tCYN', 'SLD\t0\t0\t0\t4\t96\t0\t4',
+    'TAP\t0\t48\t0\t4', 'FLK\t0\t60\t0\t4\tR', 'CHR\t0\t76\t0\t4\tUP',
+  ].join('\n')), 2);
+  const grid = overviewGrid(model);
+  const scale = 552 / grid.height;
+  const sprites = new OverviewSprites();
+  const atlas = atlasCanvas();
+  const official = new Set<HTMLCanvasElement>();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    const { ctx, canvasContext } = recordCanvas();
+    ctx.drawImage.mockImplementation((source) => { if (source === atlas) official.add(this); });
+    return canvasContext;
+  });
+  const rect = { x: 0, y: 0, w: 64, h: 64 };
+  const pack = { notesAtlas: { rects: {
+    ntt_tap_04: rect, ntt_flick_04: rect, ntt_extap_04: rect, ntt_airlad_bar_04: rect,
+  } } } as unknown as GameAssetPack;
+  sprites.prepare(model.marks, pack, atlas);
+  sprites.prepareRibbons(model.ribbons);
+  const { ctx, canvasContext } = recordCanvas();
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale }, sprites);
+  const [tap, flick, ex] = model.marks.filter((mark) => mark.kind === 'TAP' || mark.kind === 'FLICK' || mark.kind === 'EXTAP');
+  const crush = model.marks.find((mark) => mark.kind === 'AIR_CRUSH' && mark.resTick === tap.resTick)!;
+  const indices = [crush, tap, flick, ex].map(mark => {
+    const sprite = sprites.get(mark);
+    expect(official).toContain(sprite);
+    return ctx.drawImage.mock.calls.findIndex(([source]) => source === sprite);
+  });
+  expect(indices[0]).toBeGreaterThanOrEqual(0);
+  for (let i = 1; i < indices.length; i++) expect(indices[i]).toBeGreaterThan(indices[i - 1]);
+  for (const index of indices.slice(1)) expect(ctx.drawImage.mock.calls[index][4] * scale).toBeGreaterThan(7);
+  for (let i = 2; i < indices.length; i++) {
+    const [, , y, , height] = ctx.drawImage.mock.calls[indices[i]];
+    expect(y + height).toBeLessThan(ctx.drawImage.mock.calls[indices[i - 1]][2]);
+  }
+  const line = playheadBounds(model.columns[0], 0, tap.resTick, grid);
+  expect(hitOverview(model, line.x + 3 * LANE_WIDTH, line.y, grid, scale)?.mark).toBe(tap);
 });
 
 it('draws capped, tilted AIR chevrons above their notes and hits their visible shape', () => {
@@ -265,8 +439,8 @@ it('draws capped, tilted AIR chevrons above their notes and hits their visible s
   const [downX, downY, downW, downH] = ctx.drawImage.mock.calls.find(([source]) => source === fall)!.slice(1);
   const upLine = playheadBounds(model.columns[0], 0, first.resTick, grid);
   const downLine = playheadBounds(model.columns[0], 0, second.resTick, grid);
-  expect([upX, upY, upW, upH]).toEqual([upLine.x + 31.5, upLine.y - 25.5, 27, 18]);
-  expect([downX, downY, downW, downH]).toEqual([downLine.x + 40.5, downLine.y - 25.5, 27, 18]);
+  expect([upX, upY, upW, upH]).toEqual([upLine.x + 31.5, upLine.y - 26.5, 27, 18]);
+  expect([downX, downY, downW, downH]).toEqual([downLine.x + 40.5, downLine.y - 26.5, 27, 18]);
   expect(hitOverview(model, upX + 6, upY + 2, grid, 2)?.mark).toBe(up);
   expect(hitOverview(model, downX + 21, downY + 16, grid, 2)?.mark).toBe(down);
   expect(hitOverview(model, upX + 21, upY + 2, grid, 2)?.mark).toBeUndefined();
@@ -300,33 +474,36 @@ it.each([12, 6])('scales both arrow dimensions to fit a same-lane gap of %i tick
   expect(y).toBeGreaterThan(timeline.y - gap * TICK_HEIGHT + next.height / 2);
 });
 
-it('bakes a continuous gradient which moves and narrows with a slide', () => {
-  const model = new OverviewModel(parseC2s('SLD\t0\t0\t0\t12\t96\t8\t4'), 1);
+it('reuses the cyan slide and warm hold gradients and draws the centreline along a narrowing slide', () => {
+  const model = new OverviewModel(parseC2s('SLD\t0\t0\t0\t12\t96\t8\t4\nHLD\t0\t0\t12\t2\t120'), 1);
   const baked = recordCanvas();
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(baked.canvasContext);
+  const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(baked.canvasContext);
   const sprites = new OverviewSprites();
   sprites.prepareRibbons(model.ribbons);
-  const ribbon = model.ribbons[0];
-  const fill = sprites.ribbonFill(ribbon)!;
-  expect(baked.ctx.putImageData).toHaveBeenCalledTimes(1);
-  const [raster] = baked.ctx.putImageData.mock.calls[0];
-  const alpha = (row: number, x: number) => raster.data[(row * FIELD_WIDTH + x) * 4 + 3];
-  const early = fill.height - 1;
-  expect(alpha(early, 54)).toBeGreaterThan(110);
-  expect(alpha(3, 89)).toBeGreaterThan(110);
-  expect(alpha(3, 54)).toBe(36);
-  expect(alpha(early, 89)).toBeLessThan(alpha(early, 54));
-  const nearEnd = Array.from({ length: 18 }, (_, i) => alpha(3, 72 + i));
-  expect(nearEnd.every((value, i) => i === 0 || value > nearEnd[i - 1] && value - nearEnd[i - 1] <= 5)).toBe(true);
+  const slide = sprites.ribbonProfile('SLIDE')!;
+  const hold = sprites.ribbonProfile('HOLD')!;
+  expect(baked.gradient.addColorStop.mock.calls).toEqual([
+    [0, '#a15dd98c'], [0.08, '#ffda5a98'], [0.92, '#fb903e98'], [1, '#924de78c'],
+    [0, '#a15dd98c'], [0.08, '#27daec88'], [0.92, '#27daec88'], [1, '#924de78c'],
+  ]);
 
   const { ctx, canvasContext } = recordCanvas();
   const grid = overviewGrid(model);
-  for (const scale of [1, 3]) {
-    drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale }, sprites);
+  const line = playheadBounds(model.columns[0], 0, 0, grid);
+  const alphas: number[] = [];
+  ctx.drawImage.mockImplementation(() => alphas.push(ctx.globalAlpha));
+  for (const judge of [false, true]) {
+    drawOverview(canvasContext, model, { ...NO_LAYERS, judge }, grid,
+      { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: judge ? 3 : 1 }, sprites);
   }
-  expect(ctx.drawImage).toHaveBeenCalledTimes(2);
-  expect(ctx.drawImage.mock.calls.map(([source]) => source)).toEqual([fill.page, fill.page]);
-  expect(baked.ctx.putImageData).toHaveBeenCalledTimes(1);
+  expect(alphas).toEqual([1, 1, 1, 1]);
+  const slides = ctx.drawImage.mock.calls.filter(([source]) => source === slide);
+  expect(slides).toEqual(Array(2).fill([slide, line.x, line.y - 96 * TICK_HEIGHT, FIELD_WIDTH, 96 * TICK_HEIGHT]));
+  expect(ctx.drawImage.mock.calls.filter(([source]) => source === hold)).toHaveLength(2);
+  expect(ctx.moveTo).toHaveBeenCalledWith(line.x + 6 * LANE_WIDTH, line.y);
+  expect(ctx.lineTo).toHaveBeenCalledWith(line.x + 10 * LANE_WIDTH, line.y - 96 * TICK_HEIGHT);
+  expect(ctx.clip).toHaveBeenCalledTimes(6);
+  expect(getContext).toHaveBeenCalledTimes(2);
 });
 
 it('reuses baked sprites in the PNG tiles at export resolution', async () => {
@@ -350,52 +527,180 @@ it('reuses baked sprites in the PNG tiles at export resolution', async () => {
   expect(await exportChartOverview(model, NO_LAYERS, new StudioStore().getState().activeChart, chartOverviewText('en'), sprites))
     .toBe(png);
   const sprite = sprites.get(model.marks[0]);
-  expect(sprite?.height).toBe(28);
+  expect(sprite?.height).toBe(32);
   expect(tile.ctx.drawImage.mock.calls.some(([source]) => source === sprite)).toBe(true);
   expect(getContext).toHaveBeenCalledTimes(3);
 });
 
-it('switches an open, paused overview to a late asset pack and releases the baked canvases on close', () => {
+function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
   vi.useFakeTimers();
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
-  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
-  vi.stubGlobal('cancelAnimationFrame', vi.fn());
-  const recorded = recordCanvas();
-  const surfaces = new Set<HTMLCanvasElement>();
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
-    surfaces.add(this);
-    return recorded.canvasContext;
-  });
-  const chart = parseC2s('TAP\t0\t0\t0\t4');
-  let pack: GameAssetPack | null = null;
+  let frame: FrameRequestCallback | undefined;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frame = callback; return 1; });
+  vi.stubGlobal('cancelAnimationFrame', () => { frame = undefined; });
+  const field = recordCanvas();
+  const baked = recordCanvas();
+  let chart = parseC2s(chartText);
+  let pack = initialPack;
+  let refreshChart: () => void;
   const player = {
     getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getAudioEngine: () => ({ getMediaMs: () => 0 }),
-    on: () => () => {},
+    on: (key: string, listener: () => void) => {
+      if (key === 'load') refreshChart = listener;
+      return () => {};
+    },
   } as unknown as MuniPlayer;
   const panel = new ChartOverview(player, new StudioStore(), () => true);
   panel.element.showModal = () => { panel.element.open = true; };
   panel.element.close = () => { panel.element.open = false; };
-  panel.open(document.createElement('button'));
-  expect(surfaces.size).toBe(1);
-  const [fallback] = surfaces;
-  const atlas = document.createElement('canvas');
-  atlas.width = atlas.height = 64;
-  pack = {
-    notesAtlasImage: atlas,
-    notesAtlas: { image: 'atlases/notes-atlas.png', rects: { ntt_tap_04: { x: 0, y: 0, w: 64, h: 64 } } },
+  const viewport = panel.element.querySelector('.overview-viewport')!;
+  Object.defineProperties(viewport, { clientWidth: { value: 1138 }, clientHeight: { value: 552 } });
+  const canvas = panel.element.querySelector('canvas')!;
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    return this === canvas ? field.canvasContext : baked.canvasContext;
+  });
+  const origin = document.createElement('button');
+  return {
+    field, baked,
+    open: () => panel.open(origin),
+    close: () => panel.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })),
+    setPack: (next: GameAssetPack) => { pack = next; },
+    setChart: (text: string) => { chart = parseC2s(text); refreshChart(); },
+    paint: () => {
+      field.ctx.drawImage.mockClear();
+      const callback = frame;
+      frame = undefined;
+      callback?.(0);
+      return field.ctx.drawImage.mock.calls.map(([source]) => source as HTMLCanvasElement);
+    },
+  };
+}
+
+function testPack(baseUrl: string, notesAtlasImage?: HTMLCanvasElement): GameAssetPack {
+  return {
+    baseUrl, notesAtlasImage,
+    notesAtlas: { image: 'notes.png', rects: {
+      ntt_tap_04: { x: 0, y: 0, w: 64, h: 64 },
+      ntt_flick_04: { x: 64, y: 0, w: 64, h: 64 },
+    } },
   } as unknown as GameAssetPack;
-  vi.advanceTimersByTime(500);
-  expect(fallback.width).toBe(1);
-  expect(surfaces.size).toBe(3);
-  const [, copy, sprite] = surfaces;
-  expect(recorded.ctx.drawImage.mock.calls[0][0]).toBe(atlas);
-  expect(recorded.ctx.drawImage.mock.calls.slice(1).map(([source]) => source)).toEqual([copy, copy, copy]);
-  expect(copy.width).toBe(1);
-  expect(sprite.height).toBe(28);
-  panel.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-  expect([copy.width, sprite.width]).toEqual([1, 1]);
-  expect(atlas.width).toBe(64);
+}
+
+function atlasCanvas(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 64;
+  return canvas;
+}
+
+function deferredImage() {
+  let resolve!: (image: CanvasImageSource) => void;
+  const promise = new Promise<CanvasImageSource>((receive) => { resolve = receive; });
+  return { promise, resolve };
+}
+
+it('shows the grid and ribbons while decoding and reuses cropped sprites on reopen', async () => {
+  const decode = deferredImage();
+  const load = vi.spyOn(renderer, 'loadCanvasImage').mockReturnValue(decode.promise);
+  const panel = assetPanel('TAP\t0\t0\t0\t4\nHLD\t0\t48\t4\t4\t96', testPack('/pack'));
+  panel.open();
+  const pending = panel.paint();
+  expect(panel.field.ctx.fillRect).toHaveBeenCalled();
+  expect(pending.map(surface => [surface.width, surface.height])).toEqual([[2, 128]]);
+  await vi.advanceTimersByTimeAsync(599);
+  expect(panel.baked.ctx.drawImage).not.toHaveBeenCalled();
+
+  const decoded = atlasCanvas();
+  decode.resolve(decoded);
+  await vi.advanceTimersByTimeAsync(0);
+  const sprites = panel.paint();
+  const official = sprites.find(surface => surface.height === 32)!;
+  expect(sprites).toHaveLength(4);
+  expect(panel.baked.ctx.drawImage.mock.calls.every(([image]) => image === decoded)).toBe(true);
+  expect([decoded.width, decoded.height]).toEqual([1, 1]);
+
+  panel.close();
+  expect(official.width).toBe(72);
   expect(vi.getTimerCount()).toBe(0);
+  panel.baked.ctx.drawImage.mockClear();
+  panel.open();
+  expect(panel.paint()).toContain(official);
+  expect(load).toHaveBeenCalledExactlyOnceWith('/pack/notes.png', expect.any(AbortSignal));
+  expect(panel.baked.ctx.drawImage).not.toHaveBeenCalled();
+  panel.close();
+});
+
+it('draws procedural notes immediately without a pack and adopts a late ready pack while paused', () => {
+  const panel = assetPanel('TAP\t0\t0\t0\t4', null);
+  panel.open();
+  const [fallback] = panel.paint();
+  expect([fallback.width, fallback.height]).toEqual([72, 32]);
+  const atlas = atlasCanvas();
+  panel.setPack(testPack('/pack', atlas));
+  vi.advanceTimersByTime(500);
+  const [official] = panel.paint();
+  expect(fallback.width).toBe(1);
+  expect(official.width).toBe(72);
+  const [copy] = panel.baked.ctx.drawImage.mock.calls[1];
+  expect(panel.baked.ctx.drawImage.mock.calls[0][0]).toBe(atlas);
+  expect([copy.width, atlas.width]).toEqual([1, 128]);
+  panel.close();
+});
+
+it('keeps the initial grid visible through the fallback delay if the note sheet fails to decode', async () => {
+  vi.spyOn(renderer, 'loadCanvasImage').mockRejectedValue(new Error('decode failed'));
+  const panel = assetPanel('TAP\t0\t0\t0\t4', testPack('/pack'));
+  panel.open();
+  expect(panel.paint()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(599);
+  expect(panel.paint()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(panel.paint()).toHaveLength(1);
+  panel.close();
+});
+
+it('falls back at 600ms and ignores obsolete decodes across chart, pack and dialog changes', async () => {
+  const first = deferredImage();
+  const second = deferredImage();
+  const third = deferredImage();
+  const load = vi.spyOn(renderer, 'loadCanvasImage')
+    .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise).mockReturnValueOnce(third.promise);
+  const panel = assetPanel('TAP\t0\t0\t0\t4', testPack('/first'));
+  panel.open();
+  expect(panel.paint()).toEqual([]);
+  vi.advanceTimersByTime(599);
+  expect(panel.paint()).toEqual([]);
+  vi.advanceTimersByTime(1);
+  const [fallback] = panel.paint();
+  expect(fallback.width).toBe(72);
+
+  panel.setChart('FLK\t0\t48\t0\t4\tR');
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(panel.paint()).toHaveLength(1);
+  panel.setPack(testPack('/second'));
+  const stale = atlasCanvas();
+  first.resolve(stale);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(stale.width).toBe(1);
+  expect(panel.paint()).toEqual([]);
+  expect(load.mock.calls.map(([url]) => url)).toEqual(['/first/notes.png', '/second/notes.png']);
+
+  panel.close();
+  expect(load.mock.calls[1][1]?.aborted).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+  panel.open();
+  const closedDecode = atlasCanvas();
+  second.resolve(closedDecode);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(closedDecode.width).toBe(1);
+  expect(panel.paint()).toEqual([]);
+  const current = atlasCanvas();
+  third.resolve(current);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(panel.paint()).toHaveLength(1);
+  expect(panel.baked.ctx.drawImage.mock.calls.filter(([source]) => source === stale || source === closedDecode)).toHaveLength(0);
+  expect(panel.baked.ctx.drawImage.mock.calls.find(([source]) => source === current)?.[1]).toBe(64);
+  panel.close();
 });
 
 it('seeks from a blank chart position and detaches playback listeners and restores focus on Escape', () => {
@@ -438,7 +743,10 @@ it('seeks from a blank chart position and detaches playback listeners and restor
   expect(legend.hidden).toBe(true);
   judge.click();
   expect(legend.hidden).toBe(false);
-  expect(legend.textContent).toContain('JC');
+  expect(legend.textContent).toBe('JHVJCJUSTICEATTACKMISS');
+  const swatches = Array.from(legend.querySelectorAll<HTMLElement>('span > i'));
+  expect(swatches.map(swatch => swatch.style.backgroundColor.replaceAll(' ', '')))
+    .toEqual(['heaven', 'critical', 'justice', 'attack', 'miss'].map(grade => gradeRgb(grade as keyof typeof JUDGE_GRADE_COLORS)));
   const canvas = panel.element.querySelector('canvas')!;
   canvas.focus();
   canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));

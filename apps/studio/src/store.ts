@@ -112,6 +112,7 @@ interface PersistedPreferences {
   playOptions?: Partial<PlayOptions>;
   judgeDetail?: Partial<JudgeDetailMatrix>;
   judgeRanges?: Partial<JudgeRangeConfig>;
+  judgeRangeStyle?: 2;
   stagePalette?: number;
   fieldInfoMode?: FieldInfoMode;
   noteThicknessStep?: number;
@@ -239,6 +240,7 @@ function savePersisted(state: StudioState): void {
       playOptions: state.playOptions,
       judgeDetail: state.playOptions.judgeDetail,
       judgeRanges: state.judgeRanges,
+      judgeRangeStyle: 2,
       stagePalette: state.stagePalette,
       fieldInfoMode: state.fieldInfoMode,
       noteThicknessStep: state.noteThicknessStep,
@@ -340,7 +342,9 @@ export class StudioStore {
       hudFrameTheme,
       playOptions,
       judgeDetail,
-      judgeRanges: normalizeJudgeRangeConfig(saved.judgeRanges),
+      // Opacity saved for the earlier translucent bands would turn the solid columns muddy.
+      judgeRanges: normalizeJudgeRangeConfig(saved.judgeRangeStyle === 2 ? saved.judgeRanges
+        : { ...saved.judgeRanges, opacity: undefined }),
       mode: 'autoplay',
       stagePalette,
       fieldInfoMode,

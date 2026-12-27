@@ -37,8 +37,9 @@ import {
   type JudgePopupDecision,
 } from '../geometry/glyph-atlas.js';
 import {
-  BAND_TINTS, CENTRE_WIDTH, CORNER_HEIGHT_FRACTION, EDGE_WIDTH, JUDGE_BAND_FLOATS,
-  JudgeBandPart, JudgeRangeGeometry, MAX_CORNER_LENGTH, SIDE_WIDTH,
+  AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD, AIR_STRIP_MIN, BAND_COLORS, BAND_GAP_HALF,
+  COLUMN_FRACTION, COLUMN_MAX_WIDTH, COLUMN_MIN_HALF_PX, COLUMN_OUTLINE_PX,
+  EDGE_WIDTH, JUDGE_BAND_FLOATS, JudgeBandGap, JudgeBandPart, JudgeRangeGeometry,
 } from '../geometry/judge-ranges.js';
 import { NOTE_Z_MAX, NOTE_Z_MIN } from '../geometry/note-mesh.js';
 import {
@@ -99,7 +100,11 @@ function hexToCss(hex: number, alpha = 1.0): string {
   return alpha >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
 }
 
-const JUDGE_BAND_CSS = BAND_TINTS.map(rgb => rgbStr(rgb));
+const JUDGE_BAND_CSS = BAND_COLORS.map(rgb => rgbStr(rgb));
+
+function judgeAirStripWidth(width: number, worldWidth: number): number {
+  return Math.min(width, Math.max(AIR_STRIP_MIN, width * Math.min(AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD / worldWidth)));
+}
 
 /**
  * Clean Canvas2D fallback renderer projecting via the exact same `math.ts` 3D camera
@@ -205,45 +210,82 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     ctx.save();
     for (let i = 0; i < batch.count * JUDGE_BAND_FLOATS; i += JUDGE_BAND_FLOATS) {
       const x0 = data[i], x1 = data[i + 1], z0 = data[i + 2], z1 = data[i + 3];
-      const y = data[i + 4], tint = data[i + 5];
+      const y = data[i + 4], color = data[i + 5];
       const part = data[i + 6];
-      const css = JUDGE_BAND_CSS[tint];
+      const css = JUDGE_BAND_CSS[color];
       ctx.globalAlpha = data[i + 7];
-      if (part === JudgeBandPart.FILL) {
-        this.fillWorldQuad(x0, y, z0, x1, y, z0, x0, y, z1, x1, y, z1, css);
-        calls++;
-        continue;
-      }
-      const left = this.proj(x0, y, z0, this.p0);
-      const right = this.proj(x1, y, z0, this.p1);
-      if (left.w <= 0 || right.w <= 0) continue;
-      ctx.strokeStyle = css;
+      const a = this.proj(x0, y, z0, this.p0);
+      const b = this.proj(x1, y, z0, this.p1);
+      if (a.w <= 0 || b.w <= 0) continue;
       ctx.beginPath();
-      if (part === JudgeBandPart.SIDES) {
-        const otherLeft = this.proj(x0, y, z1, this.p2);
-        const otherRight = this.proj(x1, y, z1, this.p3);
-        if (otherLeft.w <= 0 || otherRight.w <= 0) continue;
-        ctx.lineWidth = SIDE_WIDTH;
-        ctx.moveTo(left.x, left.y);
-        ctx.lineTo(otherLeft.x, otherLeft.y);
-        ctx.moveTo(right.x, right.y);
-        ctx.lineTo(otherRight.x, otherRight.y);
+      if (part === JudgeBandPart.EDGE || part === JudgeBandPart.AIR_CAP) {
+        ctx.strokeStyle = css;
+        ctx.lineWidth = EDGE_WIDTH;
+        const left = part === JudgeBandPart.AIR_CAP ? b.x - judgeAirStripWidth(b.x - a.x, x1 - x0) : a.x;
+        ctx.moveTo(left, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
       } else {
-        let corner = 0;
-        if (part === JudgeBandPart.EDGE && z0 !== z1) {
-          const ref = this.proj(x0, y, z1, this.p2);
-          if (ref.w > 0) {
-            const height = (ref.y - left.y) * CORNER_HEIGHT_FRACTION;
-            corner = Math.max(-MAX_CORNER_LENGTH, Math.min(MAX_CORNER_LENGTH, height));
-          }
+        const c = this.proj(x0, y, z1, this.p2);
+        const d = this.proj(x1, y, z1, this.p3);
+        if (c.w <= 0 || d.w <= 0) continue;
+        const gap = data[i + 8];
+        const dy = c.y - a.y;
+        const dxLeft = c.x - a.x;
+        const dxRight = d.x - b.x;
+        const trim = Math.min(0.5, BAND_GAP_HALF / Math.abs(dy));
+        const startTrim = gap & JudgeBandGap.START ? trim : 0;
+        const endTrim = gap & JudgeBandGap.END ? trim : 0;
+        const startY = a.y + startTrim * dy;
+        const endY = c.y - endTrim * dy;
+        const startLeft = a.x + startTrim * dxLeft;
+        const startRight = b.x + startTrim * dxRight;
+        const endLeft = c.x - endTrim * dxLeft;
+        const endRight = d.x - endTrim * dxRight;
+        ctx.fillStyle = css;
+        if (part === JudgeBandPart.FILL) {
+          const fraction = Math.min(COLUMN_FRACTION, COLUMN_MAX_WIDTH / (x1 - x0));
+          const startWidth = startRight - startLeft;
+          const endWidth = endRight - endLeft;
+          const startRim = Math.min(COLUMN_OUTLINE_PX, startWidth * 0.25);
+          const endRim = Math.min(COLUMN_OUTLINE_PX, endWidth * 0.25);
+          const startHalf = Math.min(startWidth * 0.5 - startRim, Math.max(COLUMN_MIN_HALF_PX, fraction * startWidth * 0.5));
+          const endHalf = Math.min(endWidth * 0.5 - endRim, Math.max(COLUMN_MIN_HALF_PX, fraction * endWidth * 0.5));
+          const sl = (startLeft + startRight) * 0.5 - startHalf;
+          const sr = sl + 2 * startHalf;
+          const el = (endLeft + endRight) * 0.5 - endHalf;
+          const er = el + 2 * endHalf;
+          ctx.moveTo(sl, startY);
+          ctx.lineTo(sr, startY);
+          ctx.lineTo(er, endY);
+          ctx.lineTo(el, endY);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = '#000';
+          ctx.beginPath();
+          ctx.moveTo(sl - startRim, startY);
+          ctx.lineTo(sl, startY);
+          ctx.lineTo(el, endY);
+          ctx.lineTo(el - endRim, endY);
+          ctx.closePath();
+          ctx.moveTo(sr, startY);
+          ctx.lineTo(sr + startRim, startY);
+          ctx.lineTo(er + endRim, endY);
+          ctx.lineTo(er, endY);
+          ctx.closePath();
+          calls++;
+        } else {
+          const startWidth = judgeAirStripWidth(startRight - startLeft, x1 - x0);
+          const endWidth = judgeAirStripWidth(endRight - endLeft, x1 - x0);
+          ctx.moveTo(startRight - startWidth, startY);
+          ctx.lineTo(startRight, startY);
+          ctx.lineTo(endRight, endY);
+          ctx.lineTo(endRight - endWidth, endY);
+          ctx.closePath();
         }
-        ctx.lineWidth = part === JudgeBandPart.CENTRE ? CENTRE_WIDTH : EDGE_WIDTH;
-        ctx.moveTo(left.x, left.y + corner);
-        if (corner !== 0) ctx.lineTo(left.x, left.y);
-        ctx.lineTo(right.x, right.y);
-        if (corner !== 0) ctx.lineTo(right.x, right.y + corner);
+        ctx.fill();
       }
-      ctx.stroke();
       calls++;
     }
     ctx.restore();
