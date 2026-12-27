@@ -54,3 +54,18 @@ it('places FAST below JUSTICE in the procedural batch and honours the ground cli
   b.emitJudgePopups(25 * 1000 / 60, options);
   expect(b.quadCount).toBe(0);
 });
+
+it('reuses expired ground text before evicting an older AIR text', () => {
+  const b = new GlyphQuadBatcher(createGlyphAtlas(), 256, 3);
+  const add = (tickId: number, category: 'AIR' | 'TAP', ms: number) =>
+    b.ingestJudges([{ tickId, noteId: tickId, grade: 4, timingSide: 'NONE', lane: 2, width: 2,
+      frame: 0, height: 0, deltaFrame: 0, category }], ms, DEFAULT_PLAY_OPTIONS);
+  add(1, 'AIR', 0);
+  add(2, 'TAP', 0);
+  add(3, 'AIR', 0);
+  add(4, 'TAP', 450);
+  expect(b.popups.map(p => p.tickId)).toEqual([1, 4, 3]);
+  add(5, 'TAP', 450);
+  add(6, 'TAP', 450);
+  expect(b.popups.map(p => p.tickId)).toEqual([5, 4, 6]);
+});

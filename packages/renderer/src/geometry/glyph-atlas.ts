@@ -1,3 +1,4 @@
+import { EffectSlots } from './effect-slots.js';
 import {
   JUDGE_POS_Z_OFFSETS,
   SPACE,
@@ -467,7 +468,7 @@ export class GlyphQuadBatcher {
 
   // Pre-allocated ring buffer of active 3D judge popups + zero-GC seen-tick dedup ring
   public readonly popups: ActiveJudgePopup[];
-  private popupCursor = 0;
+  private readonly popupSlots: EffectSlots;
   private readonly seenTickIds = new Int32Array(SEEN_TICK_RING_SIZE);
   private seenTickCursor = 0;
   private lastIngestMs = -1e9;
@@ -479,6 +480,7 @@ export class GlyphQuadBatcher {
     this.indices = new Uint32Array(maxQuads * 6);
     this.seenTickIds.fill(-1);
     this.popups = [];
+    this.popupSlots = new EffectSlots(Math.min(24, Math.max(0, maxPopups)));
     for (let i = 0; i < Math.min(24, maxPopups); i++) {
       this.popups.push({
         active: false,
@@ -504,7 +506,7 @@ export class GlyphQuadBatcher {
     for (let i = 0; i < this.popups.length; i++) {
       this.popups[i].active = false;
     }
-    this.popupCursor = 0;
+    this.popupSlots.reset();
     this.seenTickIds.fill(-1);
     this.seenTickCursor = 0;
     this.lastIngestMs = -1e9;
@@ -546,11 +548,13 @@ export class GlyphQuadBatcher {
       this.seenTickCursor = (this.seenTickCursor + 1) & (SEEN_TICK_RING_SIZE - 1);
 
       const newWorldX = SPACE.FIELD_X_MIN + (ev.lane + ev.width * 0.5) * SPACE.LANE_WIDTH;
-      const targetSlot = this.popups[this.popupCursor];
-      this.popupCursor = (this.popupCursor + 1) % this.popups.length;
-
+      if (!this.popups.length) continue;
+      const start = curMs + (delayFrames * 1000) / 60;
+      const air = ev.category === 'AIR' || ev.category === 'AIR_ACTION';
+      const duration = (air ? AIR_TEXT_FRAMES : JUDGE_TEXT_FRAMES) * 1000 / 60;
+      const targetSlot = this.popups[this.popupSlots.acquire(start, duration)];
       targetSlot.active = true;
-      targetSlot.startMs = curMs + (delayFrames * 1000) / 60;
+      targetSlot.startMs = start;
       targetSlot.worldX = newWorldX;
       targetSlot.worldZ = worldZ + judgeTextZ(ev, notes?.[ev.noteId], ticks?.[ev.tickId]);
       targetSlot.grade = ev.grade;

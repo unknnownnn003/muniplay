@@ -225,3 +225,23 @@ it('evicts the oldest Bomb and Reaction independently on the 25th hit', () => {
   pool.emit(batcher, EffectLayer.FRONT, 2);
   expect(batcher.vertexCount).toBe(32 * 4);
 });
+
+it('uses the hole after a shorter Bomb or Reaction expires in the middle of a full list', () => {
+  const sheet = { cols: 1, sequence: [0, 0, 0, 0], worldSize: 20, yOffset: 0 } as FlipbookSheetMeta;
+  const reactions = new FlipbookPool([sheet, { ...sheet, sequence: [0] }]);
+  const fx = library({ tap_critical: [[QUAD]], tap_justice: [[{ ...QUAD, start: 0 }]] });
+  const pool = new EffectPool();
+  const batcher = new EffectBatcher(256);
+  for (let x = 0; x < 25; x++) {
+    const f = x === 24 ? 2 : 0;
+    const key = x === 1 ? 1 : 0;
+    reactions.spawn(key, f, x, 0, -65);
+    pool.spawn(fx.tap[key], EffectLayer.FRONT, f, 0, x, 0, -65);
+  }
+  expect(reactions.update(2)).toBe(24);
+  expect(reactions.instanceData[0]).toBe(0);
+  batcher.begin(Float32Array.from(IDENTITY));
+  pool.emit(batcher, EffectLayer.FRONT, 2);
+  expect(batcher.vertexCount).toBe(23 * 4);
+  expect(batcher.vertices[0]).toBe(0);
+});

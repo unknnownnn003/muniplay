@@ -1,3 +1,4 @@
+import { EffectSlots } from '../geometry/effect-slots.js';
 import type { ExTapDirection } from '@muniplay/core';
 import type {
   EffectEmitterData,
@@ -440,11 +441,11 @@ export class EffectPool {
   private readonly data = new Float32Array(MAX_EFFECTS * 4);
   private readonly seeds = new Int32Array(MAX_EFFECTS);
   private readonly scales = new Float32Array(MAX_EFFECTS);
-  private readonly cursors = new Uint8Array(LIMITS.length);
+  private readonly slots = new EffectSlots(MAX_EFFECTS);
 
   reset(): void {
     this.effects.fill(null);
-    this.cursors.fill(0);
+    this.slots.reset();
   }
 
   spawn(
@@ -459,8 +460,7 @@ export class EffectPool {
   ): void {
     if (!effect) return;
     const group = effect.pool ?? BOMB;
-    const i = STARTS[group] + this.cursors[group];
-    this.cursors[group] = (this.cursors[group] + 1) % LIMITS[group];
+    const i = this.slots.acquire(startFrame, effect.frames, STARTS[group], LIMITS[group]);
     this.effects[i] = effect;
     this.layers[i] = layer;
     this.seeds[i] = seed;
@@ -493,18 +493,17 @@ export class FlipbookPool {
   /** start frame, x, y, z */
   private readonly data = new Float32Array(MAX_FLIPBOOKS * 4);
   private readonly mirrored = new Uint8Array(MAX_FLIPBOOKS);
-  private cursor = 0;
+  private readonly slots = new EffectSlots(MAX_FLIPBOOKS);
 
   constructor(private readonly sheets: readonly FlipbookSheetMeta[]) {}
 
   reset(): void {
     this.sheetIndex.fill(-1);
-    this.cursor = 0;
+    this.slots.reset();
   }
 
   spawn(sheet: number, startFrame: number, x: number, y: number, z: number, mirrored = false): void {
-    const i = this.cursor;
-    this.cursor = (i + 1) % MAX_FLIPBOOKS;
+    const i = this.slots.acquire(startFrame, this.sheets[sheet].sequence.length);
     this.sheetIndex[i] = sheet;
     this.mirrored[i] = mirrored ? 1 : 0;
     this.data[i * 4] = startFrame;
