@@ -1,11 +1,11 @@
 import { expect, it, vi } from 'vitest';
 import {
-  JUDGE_RANGE_BOUNDS, JUDGE_RANGE_TINTS, JudgeRangeKind, MS_PER_FRAME, SPACE, SimulationEngine,
+  JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, MS_PER_FRAME, SPACE, SimulationEngine,
   buildJudgeRanges, buildSoflanPrefixTable,
   calcPosXEdge, calcPosZ, getEffectiveDeltaFrame, getPlayFrame, parseC2s, resolveSpeedValue,
 } from '@muniplay/core';
 import { Canvas2DFallbackRenderer, DEFAULT_JUDGE_RANGE_CONFIG, WebGL2FieldRenderer, type RenderFrameState } from '../src/index.js';
-import { JUDGE_BAND_FLOATS, JudgeBandPart, JudgeRangeGeometry } from '../src/geometry/judge-ranges.js';
+import { BAND_COLORS, JUDGE_BAND_FLOATS, JudgeBandGap, JudgeBandPart, JudgeRangeGeometry } from '../src/geometry/judge-ranges.js';
 
 const enabled = { ...DEFAULT_JUDGE_RANGE_CONFIG, enabled: true };
 const tap = 'TAP\t1\t0\t4\t4';
@@ -24,10 +24,8 @@ function collect(bands: JudgeRangeGeometry, f: RenderFrameState, zMin: number = 
     Array.from(bands.data.subarray(i * JUDGE_BAND_FLOATS, (i + 1) * JUDGE_BAND_FLOATS)));
 }
 
-function strongestFills(parts: number[][]): number[][] {
-  const fills = parts.filter(b => b[6] === JudgeBandPart.FILL);
-  const strongest = Math.max(...fills.map(b => b[7]));
-  return fills.filter(b => b[7] === strongest);
+function heavenColumns(parts: number[][]): number[][] {
+  return parts.filter(b => b[6] === JudgeBandPart.FILL && BAND_COLORS[b[5]] === JUDGE_GRADE_COLORS.heaven);
 }
 
 it('tracks the mirrored note timeline and splits a band at the soflan reversal', () => {
@@ -43,7 +41,7 @@ it('tracks the mirrored note timeline and splits a band at the soflan reversal',
   const batch = new JudgeRangeGeometry();
   batch.configure(mirrored, table, enabled);
   const state = frame(sim, 1940);
-  const visible = strongestFills(collect(batch, state));
+  const visible = heavenColumns(collect(batch, state));
   expect(visible).toHaveLength(3);
   const nowMs = getPlayFrame(state.curFrame, state.options) * MS_PER_FRAME;
   const speed = resolveSpeedValue(state.options.speed);
@@ -51,8 +49,8 @@ it('tracks the mirrored note timeline and splits a band at the soflan reversal',
   const edges = [2000 + table.bounds[4], 1995, 2005, 2000 + table.bounds[5]];
   for (let i = 0; i < 3; i++) {
     const [x0, x1, z0, z1] = visible[i];
-    expect(x0).toBeCloseTo(calcPosXEdge(8) + 0.28, 5);
-    expect(x1).toBeCloseTo(calcPosXEdge(12) - 0.28, 5);
+    expect(x0).toBeCloseTo(calcPosXEdge(8), 5);
+    expect(x1).toBeCloseTo(calcPosXEdge(12), 5);
     expect(z0).toBeCloseTo(Math.min(z(edges[i]), z(edges[i + 1])), 4);
     expect(z1).toBeCloseTo(Math.max(z(edges[i]), z(edges[i + 1])), 4);
   }
@@ -66,15 +64,15 @@ it('does not bridge a discontinuous DCM reversal and clips the bands at the wall
   const batch = new JudgeRangeGeometry();
   batch.configure(chart, table, enabled);
   const state = frame(sim, 1930);
-  const visible = strongestFills(collect(batch, state));
+  const visible = heavenColumns(collect(batch, state));
   expect(visible).toHaveLength(2);
   expect(visible[0][3]).toBeLessThan(SPACE.Z_JUDGE);
   expect(visible[1][2]).toBeGreaterThan(SPACE.Z_JUDGE);
-  const clipped = strongestFills(collect(batch, state, SPACE.Z_JUDGE));
+  const clipped = heavenColumns(collect(batch, state, SPACE.Z_JUDGE));
   expect(clipped).toEqual([visible[1]]);
 });
 
-it('keeps simultaneous neighbours distinct and draws only true outer edges and shifted centres above fills', () => {
+it('uses the grade palette and full-width end caps on simultaneous neighbours', () => {
   const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nTAP\t1\t0\t8\t4\nAIR\t1\t0\t4\t4\tTAP\tDEF');
   const sim = new SimulationEngine(chart, { mode: 'play', playOptions: { offsetB: 0.8, judgePreset: 'normal' } });
   const table = buildJudgeRanges(chart, sim.getOptions());
@@ -85,38 +83,41 @@ it('keeps simultaneous neighbours distinct and draws only true outer edges and s
   const state = frame(sim, 1880);
   batch.configure(chart, table, enabled);
   const parts = collect(batch, state);
-  const centres = parts.filter(b => b[6] === JudgeBandPart.CENTRE);
   const fills = parts.filter(b => b[6] === JudgeBandPart.FILL);
-  expect(parts.slice(0, fills.length)).toEqual(fills);
-  expect(centres).toHaveLength(3);
-  const [left, right] = centres.filter(b => b[4] < 1).sort((a, b) => a[0] - b[0]);
-  expect(right[0] - left[1]).toBeGreaterThan(0.5);
+  const surfaces = parts.filter(b => b[6] !== JudgeBandPart.EDGE);
+  expect(parts.slice(0, surfaces.length)).toEqual(surfaces);
+  const [right, left] = heavenColumns(parts);
+  expect(right[0]).toBe(left[1]);
   expect(right[7]).toBe(left[7]);
   const nowMs = getPlayFrame(state.curFrame, state.options) * MS_PER_FRAME;
   const zAt = (time: number) => calcPosZ((time - nowMs) / MS_PER_FRAME, resolveSpeedValue(state.options.speed));
-  expect(left[2]).toBeCloseTo(zAt(2000 + 0.8 * MS_PER_FRAME), 3);
-  expect(centres.find(b => b[4] > 1)?.[2]).toBeCloseTo(left[2], 5);
-
+  expect(left[2]).toBeCloseTo(zAt(2000 + table.bounds[5]), 4);
+  expect(left[3]).toBeCloseTo(zAt(2000 + table.bounds[4]), 4);
   const edges = parts.filter(b => b[6] === JudgeBandPart.EDGE && b[0] === left[0] && b[4] < 1);
   expect(edges).toHaveLength(2);
   for (const bound of [table.bounds[0], table.bounds[JUDGE_RANGE_BOUNDS - 1]]) {
     expect(edges.some(b => Math.abs(b[2] - zAt(2000 + bound)) < 1e-4)).toBe(true);
   }
-  expect(edges[0][3]).toBe(edges[1][2]);
-  expect(edges[1][3]).toBe(edges[0][2]);
-  expect(edges[0][7]).toBeCloseTo(0.80, 2);
+  expect(edges.every(b => b[2] === b[3])).toBe(true);
+  const [farCap, nearCap] = edges.sort((a, b) => a[2] - b[2]);
+  expect(nearCap[7]).toBeCloseTo(0.495, 5);
+  expect(farCap[7]).toBeCloseTo(0.378, 5);
+  expect(edges.every(b => b[0] === calcPosXEdge(4) && b[1] === calcPosXEdge(8))).toBe(true);
   const ground = fills.filter(b => b[0] === left[0] && b[4] < 1).sort((a, b) => b[2] - a[2]);
-  const groundAlphas = ground.map(b => b[7]);
-  expect(groundAlphas[0]).toBeCloseTo(0.072, 2);
-  expect(groundAlphas[1]).toBeCloseTo(0.165, 2);
-  expect(groundAlphas[2]).toBeCloseTo(0.308, 2);
-  expect(groundAlphas[3]).toBeCloseTo(0.468, 2);
-  expect(groundAlphas).toEqual(groundAlphas.slice().reverse());
-  expect(Math.max(...ground.map(b => b[3]))).toBeCloseTo(zAt(2000 + table.bounds[1]), 4);
-  expect(Math.min(...ground.map(b => b[2]))).toBeCloseTo(zAt(2000 + table.bounds[JUDGE_RANGE_BOUNDS - 2]), 4);
+  const { miss, attack, justice, critical, heaven } = JUDGE_GRADE_COLORS;
+  expect(ground.map(b => BAND_COLORS[b[5]])).toEqual([
+    miss, attack, justice, critical, heaven, critical, justice, attack, miss,
+  ]);
+  const alphas = [0.5, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.5];
+  ground.forEach((b, i) => expect(b[7]).toBeCloseTo(alphas[i], 5));
+  expect(ground.map(b => b[8])).toEqual([
+    JudgeBandGap.START, 3, 3, 3, 3, 3, 3, 3, JudgeBandGap.END,
+  ]);
+  expect(ground[0][3]).toBeCloseTo(zAt(2000 + table.bounds[0]), 4);
+  expect(ground[8][2]).toBeCloseTo(zAt(2000 + table.bounds[JUDGE_RANGE_BOUNDS - 1]), 4);
 });
 
-it('frames the Air motion window with a faint best window and gives Mine a uniform contact window', () => {
+it('segments both Air strips by grade and draws a red Mine column', () => {
   const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nAIR\t1\t0\t4\t4\tTAP\tDEF\nMNE\t1\t0\t10\t4');
   const sim = new SimulationEngine(chart, { mode: 'play', playOptions: { offsetB: 0.5 } });
   const table = buildJudgeRanges(chart, sim.getOptions());
@@ -126,34 +127,43 @@ it('frames the Air motion window with a faint best window and gives Mine a unifo
   const parts = collect(batch, state);
   const playMs = getPlayFrame(state.curFrame, state.options) * MS_PER_FRAME;
   const zAt = (time: number) => calcPosZ((time - playMs) / MS_PER_FRAME, resolveSpeedValue(state.options.speed));
-  const rows = [
-    { kind: JudgeRangeKind.AIR, tint: 1, fast: 4, late: 5, alpha: 0.14, centreCount: 1 },
-    { kind: JudgeRangeKind.MINE, tint: 2, fast: 0, late: 9, alpha: 0.28, centreCount: 0 },
+  const zBound = (i: number, k: number) => zAt(table.targetMs[i] + table.bounds[i * JUDGE_RANGE_BOUNDS + k]);
+  const air = table.kind.indexOf(JudgeRangeKind.AIR);
+  const airParts = parts.filter(b => b[4] > 1);
+  expect(airParts.every(b => b[6] === JudgeBandPart.AIR_BOTH)).toBe(true);
+  const sides = airParts.sort((a, b) => b[2] - a[2]);
+  const airColors = [
+    JUDGE_GRADE_COLORS.miss, JUDGE_GRADE_COLORS.attack, JUDGE_GRADE_COLORS.justice, JUDGE_GRADE_COLORS.critical,
+    JUDGE_GRADE_COLORS.heaven, JUDGE_GRADE_COLORS.critical, JUDGE_GRADE_COLORS.justice, JUDGE_GRADE_COLORS.attack,
+    JUDGE_GRADE_COLORS.miss,
   ];
-  for (const { kind, tint, fast, late, alpha, centreCount } of rows) {
-    const i = table.kind.indexOf(kind);
-    const zBound = (k: number) => zAt(table.targetMs[i] + table.bounds[i * JUDGE_RANGE_BOUNDS + k]);
-    const matching = parts.filter(b => b[5] === tint);
-    const fills = matching.filter(b => b[6] === JudgeBandPart.FILL);
-    const caps = matching.filter(b => b[6] === JudgeBandPart.EDGE).sort((a, b) => a[2] - b[2]);
-    expect(fills).toHaveLength(1);
-    expect(fills[0][2]).toBeCloseTo(zBound(late), 4);
-    expect(fills[0][3]).toBeCloseTo(zBound(fast), 4);
-    expect(fills[0][7]).toBeCloseTo(alpha, 2);
-    expect(caps).toHaveLength(2);
-    expect(caps[0][2]).toBeCloseTo(zBound(JUDGE_RANGE_BOUNDS - 1), 4);
-    expect(caps[1][2]).toBeCloseTo(zBound(0), 4);
-    const sides = matching.filter(b => b[6] === JudgeBandPart.SIDES);
-    if (kind === JudgeRangeKind.AIR) {
-      expect(caps[0][7]).toBeCloseTo(0.60, 2);
-      expect(Math.min(...sides.map(b => b[2]))).toBeCloseTo(caps[0][2], 4);
-      expect(Math.max(...sides.map(b => b[3]))).toBeCloseTo(caps[1][2], 4);
-      expect(sides.every(b => b[7] > fills[0][7] && b[7] < caps[0][7])).toBe(true);
-    } else {
-      expect(sides).toHaveLength(0);
+  const strips = airColors.flatMap((color, i) => {
+    const from = zBound(air, i);
+    const to = zBound(air, i + 1);
+    if (from <= to) return [];
+    if (from > SPACE.Z_JUDGE && to < SPACE.Z_JUDGE) {
+      return [{ color, from, to: SPACE.Z_JUDGE }, { color, from: SPACE.Z_JUDGE, to }];
     }
-    expect(matching.filter(b => b[6] === JudgeBandPart.CENTRE)).toHaveLength(centreCount);
-  }
+    return [{ color, from, to }];
+  });
+  expect(sides.map(b => BAND_COLORS[b[5]])).toEqual(strips.map(strip => strip.color));
+  sides.forEach((b, i) => {
+    expect(b[2]).toBeCloseTo(strips[i].to, 4);
+    expect(b[3]).toBeCloseTo(strips[i].from, 4);
+  });
+
+  const mine = table.kind.indexOf(JudgeRangeKind.MINE);
+  const mineParts = parts.filter(b => b[0] > 0);
+  const red = mineParts.filter(b => b[6] === JudgeBandPart.FILL);
+  expect(red).toHaveLength(1);
+  expect(BAND_COLORS[red[0][5]]).toBe(JUDGE_GRADE_COLORS.mine);
+  expect(red[0][2]).toBeCloseTo(zBound(mine, 9), 4);
+  expect(red[0][3]).toBeCloseTo(zBound(mine, 0), 4);
+  expect(red[0][7]).toBeCloseTo(0.90, 5);
+  const caps = mineParts.filter(b => b[6] === JudgeBandPart.EDGE).sort((a, b) => a[2] - b[2]);
+  expect(caps).toHaveLength(2);
+  expect(caps[0][2]).toBeCloseTo(zBound(mine, 9), 4);
+  expect(caps[1][2]).toBeCloseTo(zBound(mine, 0), 4);
 });
 
 it('fades on the offset play clock independently of scroll speed, soflan and DCM', () => {
@@ -172,37 +182,183 @@ it('fades on the offset play clock independently of scroll speed, soflan and DCM
   batch.configure(chart, table, enabled);
   warpedBatch.configure(warped, buildJudgeRanges(warped, altered.getOptions()), enabled);
   const centre = table.centreMs![0];
-  const stroke = (geometry: JudgeRangeGeometry, sim: SimulationEngine, playMs: number) =>
-    collect(geometry, frame(sim, playMs + sim.getOptions().offsetA * MS_PER_FRAME)).find(b => b[6] === JudgeBandPart.CENTRE);
-  const near = stroke(batch, base, centre - 100)!;
-  const mid = stroke(batch, base, centre - 410)!;
-  const far = stroke(batch, base, centre - 685)!;
-  expect(mid[7]).toBeGreaterThan(0);
+  const column = (geometry: JudgeRangeGeometry, sim: SimulationEngine, playMs: number) =>
+    heavenColumns(collect(geometry, frame(sim, playMs + sim.getOptions().offsetA * MS_PER_FRAME)))[0];
+  const near = column(batch, base, centre - 100)!;
+  const mid = column(batch, base, centre - 325)!;
+  const far = column(batch, base, centre - 445)!;
+  expect(column(batch, base, centre - 200)?.[7]).toBeCloseTo(near[7], 6);
+  expect(mid[7]).toBeCloseTo(0.5 * near[7], 6);
   expect(mid[7]).toBeLessThan(near[7]);
   expect(far[7]).toBeGreaterThan(0);
   expect(far[7]).toBeLessThan(mid[7] * 0.01);
-  expect(stroke(batch, base, centre - 710)).toBeUndefined();
-  const moved = stroke(warpedBatch, altered, centre - 410)!;
+  expect(column(batch, base, centre - 451)).toBeUndefined();
+  const moved = column(warpedBatch, altered, centre - 325)!;
   expect(moved[2]).not.toBeCloseTo(mid[2], 3);
   expect(moved[7]).toBeCloseTo(mid[7], 6);
 });
 
-it('softens later ranges on shared lanes and releases them as the earlier window ends', () => {
-  const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nTAP\t1\t12\t4\t4\nTAP\t1\t12\t8\t4');
+it('only colors the first pending window per lane and hands off smoothly after a real hit', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nTAP\t1\t16\t4\t4\nTAP\t1\t16\t8\t4');
   const sim = new SimulationEngine(chart, { mode: 'play' });
   const table = buildJudgeRanges(chart, sim.getOptions());
   const batch = new JudgeRangeGeometry();
   batch.configure(chart, table, enabled);
-  const end = table.targetMs[0] + table.bounds[JUDGE_RANGE_BOUNDS - 1];
-  const centresAt = (time: number) => collect(batch, frame(sim, time)).filter(b => b[6] === JudgeBandPart.CENTRE);
-  const [next, neighbour] = centresAt(1940).filter(b => b[2] < calcPosZ(6, resolveSpeedValue(sim.getOptions().speed)))
-    .sort((a, b) => a[0] - b[0]);
-  expect(next[7]).toBeLessThan(0.35 * neighbour[7]);
-  const earlyRelease = centresAt(end - 20).find(b => b[0] === next[0] && b[2] < SPACE.Z_JUDGE)!;
-  const [after, afterNeighbour] = centresAt(end + 1).sort((a, b) => a[0] - b[0]);
-  expect(earlyRelease[7]).toBeGreaterThan(next[7]);
-  expect(earlyRelease[7]).toBeLessThan(after[7]);
-  expect(after[7]).toBe(afterNeighbour[7]);
+  const left = calcPosXEdge(4);
+  const right = calcPosXEdge(8);
+  const before = heavenColumns(collect(batch, frame(sim, 1940))).sort((a, b) => b[0] - a[0]);
+  expect(before).toHaveLength(2);
+  const [other, first] = before;
+  expect(first[0]).toBeCloseTo(left, 5);
+  expect(other[0]).toBeCloseTo(right, 5);
+  expect(first[7]).toBe(other[7]);
+  expect(first[2]).toBeCloseTo(calcPosZ((2000 + table.bounds[5] - 1940) / MS_PER_FRAME, resolveSpeedValue(sim.getOptions().speed)), 4);
+
+  const hitFrame = 119;
+  const event = sim.step(hitFrame, { frame: hitFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} }).judgeEvents;
+  expect(event.map(e => e.tickId)).toEqual([chart.judgeTicks[0].id]);
+  const hitMs = event[0].frame * MS_PER_FRAME;
+  const at = (elapsed: number) => collect(batch, { ...frame(sim, hitMs + elapsed), recentJudges: event });
+  const sharedFills = (parts: number[][]) => parts.filter(b => b[6] === JudgeBandPart.FILL && b[0] < 0);
+  const independentFills = (parts: number[][]) => parts.filter(b => b[6] === JudgeBandPart.FILL && b[0] >= 0);
+  const peak = (fills: number[][]) => Math.max(...fills.map(b => b[7]));
+  expect(sharedFills(at(0))).toHaveLength(0);
+  expect(peak(sharedFills(at(1)))).toBeGreaterThan(0);
+  expect(peak(sharedFills(at(1)))).toBeLessThan(0.002);
+  expect(peak(sharedFills(at(35)))).toBeCloseTo(0.45, 5);
+  expect(peak(sharedFills(at(69)))).toBeCloseTo(0.899454, 5);
+  expect(peak(sharedFills(at(70)))).toBeCloseTo(0.9, 5);
+  for (const sample of [0, 1, 35, 70]) {
+    expect(peak(independentFills(at(sample)))).toBeCloseTo(0.9, 5);
+  }
+  const middle = at(35);
+  at(70);
+  expect(at(35)).toEqual(middle);
+});
+
+it.each([1, 4])('keeps the whole column centered when an earlier %s-lane note overlaps', width => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t' + width + '\nTAP\t1\t16\t4\t6');
+  const sim = new SimulationEngine(chart, { mode: 'play' });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, table, enabled);
+  const wide = (parts: number[][]) => parts.filter(b => b[1] === calcPosXEdge(10));
+  const initial = collect(batch, frame(sim, 1960));
+  if (width === 1) {
+    expect(heavenColumns(wide(initial))[0][7]).toBeCloseTo(0.9, 5);
+    expect(wide(initial).every(b => b[0] === calcPosXEdge(4))).toBe(true);
+  } else {
+    expect(wide(initial)).toHaveLength(0);
+    expect(initial.every(b => b[0] === calcPosXEdge(4) && b[1] === calcPosXEdge(8))).toBe(true);
+    expect(initial.length).toBeGreaterThan(0);
+  }
+  const hitFrame = 119;
+  const hit = sim.step(hitFrame, { frame: hitFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} }).judgeEvents;
+  expect(hit).toHaveLength(1);
+  const handoff = collect(batch, { ...frame(sim, hitFrame * MS_PER_FRAME + 35), recentJudges: hit });
+  expect(handoff.every(b => b[0] === calcPosXEdge(4) && b[1] === calcPosXEdge(10))).toBe(true);
+  expect(heavenColumns(handoff)[0][7]).toBeCloseTo(width === 1 ? 0.9 : 0.45, 5);
+});
+
+it('keeps a tapped Flick from flashing the next same-lane range before the slash judges', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nFLK\t1\t0\t4\t4\tL\nTAP\t1\t16\t4\t4');
+  const sim = new SimulationEngine(chart, { mode: 'play' });
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, buildJudgeRanges(chart, sim.getOptions()), enabled);
+  const tapFrame = 119;
+  const tapped = sim.step(tapFrame, { frame: tapFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} });
+  expect(tapped.judgeEvents).toHaveLength(0);
+  expect(sim.isJudgeRangePending(0)).toBe(false);
+  expect(collect(batch, frame(sim, tapFrame * MS_PER_FRAME))).toHaveLength(0);
+
+  const slashFrame = 120;
+  const slashed = sim.step(slashFrame, { frame: slashFrame, touch: { lanesMask: 32, pressMask: 0 }, air: {} });
+  expect(slashed.judgeEvents.map(event => event.flickMotion)).toEqual(['R']);
+  const at = (elapsed: number) =>
+    collect(batch, { ...frame(sim, slashFrame * MS_PER_FRAME + elapsed), recentJudges: slashed.judgeEvents });
+  expect(at(0)).toHaveLength(0);
+  expect(heavenColumns(at(35))[0][7]).toBeCloseTo(0.45, 5);
+  expect(heavenColumns(at(70))[0][7]).toBeCloseTo(0.9, 5);
+});
+
+it('shows the transport state on a seek or repeated paused frame without a previous draw', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nTAP\t1\t16\t4\t4');
+  const sim = new SimulationEngine(chart, { mode: 'autoplay' });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const rendered = new JudgeRangeGeometry();
+  const fresh = new JudgeRangeGeometry();
+  for (const batch of [rendered, fresh]) batch.configure(chart, table, enabled);
+  sim.seek(1950 / MS_PER_FRAME);
+  const before = collect(rendered, frame(sim, 1950));
+  const time = 2010;
+  sim.seek(time / MS_PER_FRAME);
+  expect(sim.isJudgeRangePending(0)).toBe(false);
+  expect(sim.isJudgeRangePending(1)).toBe(true);
+  const after = collect(fresh, frame(sim, time));
+  expect(after).toEqual(collect(rendered, frame(sim, time)));
+  expect(after).toEqual(collect(rendered, frame(sim, time)));
+  expect(heavenColumns(after)[0][7]).toBeCloseTo(0.9, 5);
+  const cap = after.filter(b => b[6] === JudgeBandPart.EDGE).sort((a, b) => a[2] - b[2])[0];
+  expect(cap[2]).toBeCloseTo(calcPosZ((table.targetMs[1] + table.bounds[19] - time) / MS_PER_FRAME,
+    resolveSpeedValue(sim.getOptions().speed)), 4);
+  sim.seek(1950 / MS_PER_FRAME);
+  expect(collect(rendered, frame(sim, 1950))).toEqual(before);
+});
+
+it('only colors the first Air on shared lanes and keeps a parallel Air visible', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nAIR\t1\t0\t4\t4\tTAP\tDEF' +
+    '\nTAP\t1\t16\t4\t4\nAIR\t1\t16\t4\t4\tTAP\tDEF\nTAP\t1\t16\t8\t4\nAIR\t1\t16\t8\t4\tTAP\tDEF');
+  const sim = new SimulationEngine(chart, { mode: 'play' });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, table, enabled);
+  const air = collect(batch, frame(sim, 1950))
+    .filter(b => b[6] === JudgeBandPart.AIR_BOTH && BAND_COLORS[b[5]] === JUDGE_GRADE_COLORS.heaven);
+  expect(air).toHaveLength(2);
+  const [first, parallel] = air.sort((a, b) => a[0] - b[0]);
+  expect(first[2]).toBeGreaterThan(parallel[2]);
+  expect(first[7]).toBeCloseTo(0.9, 5);
+  expect(parallel[7]).toBe(first[7]);
+});
+
+it('merges adjacent equal Air windows and updates the outer edges as members resolve', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t8\t2\nAIR\t1\t0\t8\t2\tTAP\tDEF' +
+    '\nTAP\t1\t0\t4\t2\nAIR\t1\t0\t4\t2\tTAP\tDEF' +
+    '\nTAP\t1\t0\t6\t2\nAIR\t1\t0\t6\t2\tTAP\tDEF');
+  const sim = new SimulationEngine(chart, { mode: 'play' });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const batch = new JudgeRangeGeometry();
+  const airOnly = { ...enabled, ground: false };
+  batch.configure(chart, table, airOnly);
+  const bars = (time: number, resolveLane = -1) => collect(batch, {
+    ...frame(sim, time),
+    judgeRangeState: { isJudgeRangePending: tick => chart.judgeTicks[tick].lane !== resolveLane },
+  });
+  const best = (parts: number[][]) => parts.filter(b => BAND_COLORS[b[5]] === JUDGE_GRADE_COLORS.heaven);
+  expect(bars(1549)).toHaveLength(0);
+  expect(bars(1560).length).toBeGreaterThan(0);
+  const merged = best(bars(1950));
+  expect(merged).toHaveLength(1);
+  expect(merged[0][0]).toBeCloseTo(calcPosXEdge(4) + 0.45, 5);
+  expect(merged[0][1]).toBeCloseTo(calcPosXEdge(10) - 0.45, 5);
+  expect(bars(1950).every(b => b[6] === JudgeBandPart.AIR_BOTH)).toBe(true);
+  const shorter = best(bars(1950, 4));
+  expect(shorter).toHaveLength(1);
+  expect(shorter[0][0]).toBeCloseTo(calcPosXEdge(6) + 0.45, 5);
+  expect(shorter[0][1]).toBe(merged[0][1]);
+  expect(best(bars(1950, 6))).toHaveLength(2);
+  expect(best(bars(1950))).toEqual(merged);
+
+  const right = table.lane.findIndex((lane, i) => lane === 8 && table.kind[i] === JudgeRangeKind.AIR);
+  const middle = table.lane.findIndex((lane, i) => lane === 6 && table.kind[i] === JudgeRangeKind.AIR);
+  table.lane[right] -= 0.5;
+  table.width[right] += 0.5;
+  table.width[middle] -= 0.5;
+  batch.configure(chart, { ...table }, airOnly);
+  expect(best(bars(1950))).toEqual(merged);
+
+  table.bounds[right * JUDGE_RANGE_BOUNDS] -= 10;
+  expect(best(bars(1950))).toHaveLength(2);
 });
 
 it('filters coincident Air independently and removes resolved/expired bands across seeks', () => {
@@ -265,62 +421,99 @@ it('submits one GPU batch with reusable storage only while enabled', () => {
   renderer.dispose();
 });
 
-it('draws tinted Canvas2D fills and thin caps under the field foreground, and skips opacity zero', () => {
-  const operations: { css: string; alpha: number; stroke: boolean; strokeYs?: number[] }[] = [];
-  let pathYs: number[] = [];
-  const groundTint = `rgb(${JUDGE_RANGE_TINTS.ground.map(c => Math.round(c * 255)).join(',')})`;
+it('paints projected Canvas2D grade gaps and Air strips under the field foreground', () => {
+  const operations: { css: string; alpha: number; stroke: boolean; points: number[][]; width?: number }[] = [];
+  let points: number[][] = [];
+  const css = (rgb: readonly number[]) => 'rgb(' + rgb.map(c => Math.round(c * 255)).join(',') + ')';
+  const palette = BAND_COLORS.map(css);
+  const heaven = css(JUDGE_GRADE_COLORS.heaven);
   const ctx = new Proxy({
-    fillStyle: '', strokeStyle: '', globalAlpha: 1,
+    fillStyle: '', strokeStyle: '', globalAlpha: 1, lineWidth: 1,
     save() { savedAlpha = this.globalAlpha; },
     restore() { this.globalAlpha = savedAlpha; },
-    beginPath() { pathYs = []; },
-    moveTo(_x: number, y: number) { pathYs.push(y); },
-    lineTo(_x: number, y: number) { pathYs.push(y); },
-    fill() { operations.push({ css: this.fillStyle, alpha: this.globalAlpha, stroke: false }); },
-    stroke() { operations.push({ css: this.strokeStyle, alpha: this.globalAlpha, stroke: true, strokeYs: pathYs }); },
+    beginPath() { points = []; },
+    moveTo(x: number, y: number) { points.push([x, y]); },
+    lineTo(x: number, y: number) { points.push([x, y]); },
+    fill() { operations.push({ css: this.fillStyle, alpha: this.globalAlpha, stroke: false, points }); },
+    stroke() { operations.push({ css: this.strokeStyle, alpha: this.globalAlpha, stroke: true, points, width: this.lineWidth }); },
   }, { get: (target, prop: keyof typeof target) => target[prop] ?? (() => {}) });
   let savedAlpha = 1;
   const canvas = { width: 1280, height: 720, getContext: () => ctx } as unknown as HTMLCanvasElement;
   const renderer = new Canvas2DFallbackRenderer({ canvas, quality: 'minimal' });
-  const chart = parseC2s('BPM\t0\t0\t120\n' + tap);
+  renderer.resize(1280, 720, 1);
+  const chart = parseC2s('BPM\t0\t0\t120\n' + tap + '\nAIR\t1\t0\t4\t4\tTAP\tDEF');
   const sim = new SimulationEngine(chart, { mode: 'play' });
-  const state = frame(sim, 1940);
+  const state = frame(sim, 1900);
   renderer.setChart(chart);
   const table = buildJudgeRanges(chart, sim.getOptions());
   renderer.setJudgeRanges(table, { ...enabled, opacity: 0 });
   renderer.render(state);
   const baseline = operations.splice(0);
-  expect(baseline.some(op => op.css === groundTint)).toBe(false);
-  renderer.setJudgeRanges(table, { ...enabled, opacity: 1 });
+  expect(baseline.some(op => op.css === heaven)).toBe(false);
+
+  renderer.setJudgeRanges(table, { ...enabled, air: false, opacity: 1 });
   renderer.render(state);
-  const rangeStart = operations.findIndex(op => op.css === groundTint);
-  const ranges = operations.filter(op => op.css === groundTint);
-  const fills = ranges.filter(op => !op.stroke);
-  const strokes = ranges.filter(op => op.stroke);
-  expect(fills.length).toBeGreaterThan(0);
-  expect(Math.max(...fills.map(op => op.alpha))).toBeCloseTo(0.85, 5);
-  expect(strokes).toHaveLength(3);
-  expect(strokes[0].alpha).toBe(1);
-  expect(operations.slice(rangeStart, rangeStart + ranges.length)).toEqual([...fills, ...strokes]);
-  expect(rangeStart).toBe(2);
-  expect(operations.filter(op => op.css !== groundTint)).toEqual(baseline);
-  const [tip, end] = strokes[0].strokeYs!;
-  expect(Math.abs(tip - end)).toBeCloseTo(14, 5);
-  renderer.resize(320, 180, 1);
-  renderer.setJudgeRanges(table, enabled);
+  const rangeStart = 2;
+  const ground = operations.slice(rangeStart, operations.length - baseline.length + rangeStart);
+  expect(operations.slice(0, rangeStart).concat(operations.slice(rangeStart + ground.length))).toEqual(baseline);
+  const fills = ground.filter(op => !op.stroke && op.css !== '#000').sort((a, b) => a.points[0][1] - b.points[0][1]);
+  const strokes = ground.filter(op => op.stroke);
+  expect(ground.slice(-2)).toEqual(strokes);
+  expect(strokes.map(op => op.width)).toEqual([1, 1]);
+  expect(strokes.every(op => op.points.length === 2 && op.points[0][1] === op.points[1][1])).toBe(true);
+  expect(strokes.map(op => op.css)).toEqual(Array(2).fill(palette[6]));
+  expect(fills.find(op => op.css === heaven)?.alpha).toBeCloseTo(1, 5);
+  expect(new Set(fills.map(op => op.css)).size).toBeGreaterThan(2);
+  for (let i = 1; i < fills.length; i++) {
+    const gap = fills[i].css === fills[i - 1].css ? 0 : 1;
+    expect(fills[i].points[0][1] - fills[i - 1].points[2][1]).toBeCloseTo(gap, 4);
+  }
+
+  const farCap = strokes.reduce((a, b) => a.points[0][1] < b.points[0][1] ? a : b);
+  const widthOf = (points: number[][]) => points[1][0] - points[0][0];
+  expect(widthOf(fills[0].points)).toBeCloseTo(widthOf(farCap.points) * 0.4, 5);
+  expect((fills[0].points[0][0] + fills[0].points[1][0]) * 0.5)
+    .toBeCloseTo((farCap.points[0][0] + farCap.points[1][0]) * 0.5, 5);
+  const outlines = ground.filter(op => op.css === '#000');
+  expect(outlines).toHaveLength(fills.length);
+  for (const outline of outlines) {
+    expect(outline.points).toHaveLength(8);
+    expect(widthOf(outline.points)).toBeCloseTo(1, 5);
+    expect(widthOf(outline.points.slice(4))).toBeCloseTo(1, 5);
+  }
+
   operations.length = 0;
-  renderer.render({ ...state, options: { ...state.options, speed: 1 } });
-  const resizedStrokes = operations.filter(op => op.css === groundTint && op.stroke);
-  expect(resizedStrokes[2].alpha).toBeGreaterThan(resizedStrokes[0].alpha);
-  const [farCap, nearCap] = resizedStrokes.map(op => op.strokeYs!);
-  const capHeight = Math.abs(farCap[1] - nearCap[1]);
-  expect(capHeight).toBeGreaterThan(0);
-  expect(capHeight).toBeLessThan(56);
-  expect(farCap[0] - farCap[1]).toBeCloseTo((nearCap[1] - farCap[1]) * 0.25, 5);
-  expect(nearCap[0] - nearCap[1]).toBeCloseTo((farCap[1] - nearCap[1]) * 0.25, 5);
+  renderer.setJudgeRanges(table, { ...enabled, ground: false });
+  renderer.render(state);
+  const airFills = operations.filter(op => op.css === heaven && !op.stroke);
+  expect(airFills).toHaveLength(1);
+  const [sides] = airFills;
+  expect(sides.alpha).toBeCloseTo(0.9, 5);
+  expect(sides.points).toHaveLength(8);
+  const width = sides.points[5][0] - sides.points[0][0];
+  const strip = Math.min(7, Math.max(1.25, width * 0.05));
+  expect(widthOf(sides.points)).toBeCloseTo(strip, 4);
+  expect(widthOf(sides.points.slice(4))).toBeCloseTo(strip, 4);
+
+  for (const [noteWidth, viewWidth] of [[12, 1280], [1, 320]]) {
+    const sizedChart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t' + noteWidth);
+    const sizedSim = new SimulationEngine(sizedChart, { mode: 'play' });
+    renderer.resize(viewWidth, viewWidth * 9 / 16, 1);
+    renderer.setChart(sizedChart);
+    renderer.setJudgeRanges(buildJudgeRanges(sizedChart, sizedSim.getOptions()), enabled);
+    operations.length = 0;
+    renderer.render(frame(sizedSim, 1900));
+    const colors = operations.filter(op => !op.stroke && palette.slice(0, 5).includes(op.css));
+    const far = colors.sort((a, b) => a.points[0][1] - b.points[0][1])[0];
+    const cap = operations.filter(op => op.stroke && op.css === palette[6])
+      .sort((a, b) => a.points[0][1] - b.points[0][1])[0];
+    const width = widthOf(cap.points);
+    const expected = noteWidth === 12 ? width * (2 / 12) : Math.min(4, width - 2);
+    expect(widthOf(far.points)).toBeCloseTo(expected, 5);
+  }
   renderer.setChart(null);
   operations.length = 0;
   renderer.render(state);
-  expect(operations.some(op => op.css === groundTint)).toBe(false);
+  expect(operations.some(op => palette.slice(0, 6).includes(op.css))).toBe(false);
   renderer.dispose();
 });
