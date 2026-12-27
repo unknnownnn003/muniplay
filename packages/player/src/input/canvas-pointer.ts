@@ -45,6 +45,9 @@ interface ActiveTouch {
   suppressed: boolean;
 }
 
+/** A finger whose AIR height has not changed for this long gives way to the next one that moves. */
+const AIR_OWNER_REST_MS = 80;
+
 const TOUCH_EVENTS = ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const;
 
 function newTouch(): ActiveTouch {
@@ -71,6 +74,12 @@ export class CanvasPointerAdapter {
   private readonly samples: PointerTouchSample[] = [];
   private readonly stats = { current: 0, peak: 0, interruptions: 0 };
   private touchCount = 0;
+  /** The finger whose height drives the beams. Merging all of them would hide a swipe behind a resting finger. */
+  private airOwner: ActiveTouch | null = null;
+  private airMovedMs = 0;
+  /** Beam the new owner starts from, or -1 without a handover. */
+  private airHandover = -1;
+  private airZone = 0;
   private cancelReported = false;
   private readonly usesTouchEvents: boolean;
   private attached = false;
@@ -141,6 +150,7 @@ export class CanvasPointerAdapter {
     if (this.testSurface) this.detachSurface(this.testSurface);
     this.pointers.clear();
     this.touchCount = 0;
+    this.resetAir();
     this.cancelReported = false;
     this.publishStats();
     this.hub.clearSlot(this.slotId);
@@ -153,6 +163,13 @@ export class CanvasPointerAdapter {
 
   clearTouches(): void {
     for (let i = 0; i < this.touchCount; i++) this.touches[i].suppressed = true;
+    this.resetAir();
+  }
+
+  private resetAir(): void {
+    this.airOwner = null;
+    this.airHandover = -1;
+    this.airZone = 0;
   }
 
   private touchKind(target: EventTarget | null): 0 | 1 | 2 {
@@ -191,6 +208,7 @@ export class CanvasPointerAdapter {
 
   private removeTouch(index: number): void {
     const removed = this.touches[index];
+    if (removed === this.airOwner) this.airOwner = null;
     this.touches[index] = this.touches[--this.touchCount];
     this.touches[this.touchCount] = removed;
   }
@@ -231,7 +249,7 @@ export class CanvasPointerAdapter {
       if (index < 0 || p.x !== touch.clientX || p.y !== touch.clientY) {
         if (p.kind === 1 && !p.suppressed) {
           rect ??= this.element.getBoundingClientRect();
-          changed = this.updateTouch(p, touch.clientX, touch.clientY, rect, index < 0) || changed;
+          changed = this.updateTouch(p, touch.clientX, touch.clientY, rect, index < 0, ev.timeStamp) || changed;
         }
         p.x = touch.clientX;
         p.y = touch.clientY;
@@ -243,12 +261,19 @@ export class CanvasPointerAdapter {
     if (changed) this.flushTouch(ev.timeStamp);
   };
 
-  private updateTouch(p: ActiveTouch, x: number, y: number, rect: DOMRect, start: boolean): boolean {
+  private updateTouch(p: ActiveTouch, x: number, y: number, rect: DOMRect, start: boolean, nowMs: number): boolean {
     const hit = (this.unprojectTouch ?? this.unprojectPointer)(
       (x - rect.left) / (rect.width || 1), (y - rect.top) / (rect.height || 1),
     );
     let changed = p.airZone !== hit.airZone;
-    p.airZone = hit.airZone;
+    if (changed) {
+      if (p !== this.airOwner && (!this.airOwner || nowMs - this.airMovedMs >= AIR_OWNER_REST_MS)) {
+        this.airOwner = p;
+        this.airHandover = p.airZone;
+      }
+      if (p === this.airOwner) this.airMovedMs = nowMs;
+      p.airZone = hit.airZone;
+    }
 
     const dx = Math.abs(x - p.anchorX);
     const dy = Math.abs(y - p.anchorY);
@@ -295,7 +320,7 @@ export class CanvasPointerAdapter {
       this.cancelReported = false;
       const p = this.addTouch(ev.pointerId, kind as 1 | 2);
       if (kind === 1) {
-        this.updateTouch(p, ev.clientX, ev.clientY, this.element.getBoundingClientRect(), true);
+        this.updateTouch(p, ev.clientX, ev.clientY, this.element.getBoundingClientRect(), true, ev.timeStamp);
         this.flushTouch(ev.timeStamp);
       }
       this.publishStats();
@@ -331,7 +356,7 @@ export class CanvasPointerAdapter {
       if (p.kind !== 1 || p.suppressed) return;
       for (let i = 0; i < (samples?.length || 1); i++) {
         const sample = samples?.[i] ?? ev;
-        if (this.updateTouch(p, sample.clientX, sample.clientY, rect, false)) {
+        if (this.updateTouch(p, sample.clientX, sample.clientY, rect, false, sample.timeStamp || ev.timeStamp)) {
           this.flushTouch(sample.timeStamp || ev.timeStamp);
         }
       }
@@ -416,9 +441,42 @@ export class CanvasPointerAdapter {
       const p = this.touches[i];
       if (!p.sample || p.suppressed) continue;
       groundMask |= p.sweptMask;
-      if (p.airZone >= 1 && p.airZone <= 6) airMask |= (1 << p.airZone) - 1;
       this.samples.push(p.sample);
     }
-    this.hub.setPointerState(this.slotId, groundMask >>> 0, airMask, timestamp, this.samples);
+    groundMask >>>= 0;
+
+    if (this.airHandover >= 0) {
+      if (this.airZone > 0) this.placeHand(this.airHandover, groundMask, airMask, timestamp);
+      this.airHandover = -1;
+    }
+    this.airZone = this.airOwner?.airZone ?? 0;
+    this.hub.setPointerState(this.slotId, groundMask, airMask | ((1 << this.airZone) - 1), timestamp, this.samples);
+    if (this.airZone > 0) return;
+
+    // A finger still resting in the air keeps an AIR-HOLD going.
+    this.airOwner = null;
+    for (let i = 0; i < this.touchCount; i++) {
+      const p = this.touches[i];
+      if (!p.suppressed && p.airZone > (this.airOwner?.airZone ?? 0)) this.airOwner = p;
+    }
+    if (this.airOwner) {
+      this.airMovedMs = -Infinity;
+      this.airZone = this.airOwner.airZone;
+      this.placeHand(this.airZone, groundMask, airMask, timestamp);
+    }
+  }
+
+  /**
+   * Moves the sensed hand to another finger without that counting as motion. Core drops height steps
+   * over 50, so the path goes through the top beam (205), and two samples without the lower beams
+   * free those that it disabled for being held.
+   */
+  private placeHand(zone: number, groundMask: number, airMask: number, timestamp: number): void {
+    const send = (mask: number) =>
+      this.hub.setSlotState(this.slotId, groundMask, airMask | mask, undefined, timestamp, this.samples);
+    send(0b100000);
+    send(0b100000);
+    if (zone === 0) send(0b001111);
+    send((1 << zone) - 1);
   }
 }

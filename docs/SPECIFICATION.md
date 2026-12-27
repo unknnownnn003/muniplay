@@ -107,7 +107,7 @@ The runtime reads the footer into +0x174 (0x11fbb05–0x11fbb24), then clears an
 
 ### Canvas touch input
 
-Touches reconcile against the surface's active contact list and map to the ground at `y = 0`, freezing the projected lane boundaries at `VISIBILITY_Z_MIN` beyond the visible field and limiting a resting fingertip to at most three columns. Vertical motion preserves the held ground sensors while AIR reads six projected beam thresholds scaled between the configured start height and range above the judge line, as percentages of the optical frame height.
+Touches reconcile against the surface's active contact list and map to the ground at `y = 0`, freezing the projected lane boundaries at `VISIBILITY_Z_MIN` beyond the visible field and limiting a resting fingertip to at most three columns. Vertical motion preserves the held ground sensors while AIR reads six projected beam thresholds scaled between the configured start height and range above the judge line, as percentages of the optical frame height. One finger drives the beams at a time: the last one whose beam changed, once the previous one has rested for 80 ms. A handover adds no height motion and frees disabled beams; a finger left in the air takes over again so that an AIR-HOLD continues.
 
 ### Solo skill and interruption state
 

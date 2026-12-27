@@ -39,7 +39,8 @@ function setup(notes: string[] = []) {
   function pointer(type: string, point: readonly [number, number], id = 1, pointerType = 'touch') {
     const target = point[0] >= left && point[0] <= left + width ? canvas : surface;
     const event = new MouseEvent(type, { bubbles: true, clientX: point[0], clientY: point[1] });
-    Object.defineProperties(event, { pointerId: { value: id }, pointerType: { value: pointerType } });
+    Object.defineProperties(event, { pointerId: { value: id }, pointerType: { value: pointerType },
+      timeStamp: { value: frame * 1000 / 60 } });
     target.dispatchEvent(event);
   }
 
@@ -281,5 +282,70 @@ it('reconciles all native contacts, ignores compatibility pointers and isolates 
   expect(send(testSurface, 'touchstart', testContacts, testContacts)).toBe(true);
   expect(player.getTouchContactStats().current).toBe(10);
   expect(hub.getLanesMask()).toBe(0);
+  player.destroy();
+});
+
+it.each([1, 3, 4, 6])('judges every AIR swipe while another finger rests at beam %i', (rest) => {
+  const { player, pointer, step, judgements } = setup([
+    'TAP\t1\t0\t8\t4', 'AIR\t1\t0\t8\t4\tTAP\tDEF',
+    'TAP\t1\t192\t8\t4', 'AIR\t1\t192\t8\t4\tTAP\tDEF',
+    'TAP\t2\t0\t8\t4', 'AIR\t2\t0\t8\t4\tTAP\tADW',
+  ]);
+  const air = player.getTouchAirOptions();
+  const at = (lane: number, beam: number) =>
+    [project(lane)[0], beam ? getTouchAirBeamY(air, beam) * height - 0.05 : project(lane)[1]] as const;
+  for (let frame = 0; frame <= 270; frame++) {
+    step(frame, () => {
+      if (frame === 10) pointer('pointerdown', at(2.5, 0));
+      if (frame > 10 && frame <= 10 + rest) pointer('pointermove', at(2.5, frame - 10));
+      for (const note of [120, 180, 240]) {
+        if (frame === note) pointer('pointerdown', at(9.5, 0), 2);
+        if (frame > note && frame <= note + 3) pointer('pointermove', at(9.5, frame - note), 2);
+        if (frame === note + 5) pointer('pointerup', at(9.5, 3), 2);
+      }
+    });
+  }
+  expect(judgements.filter(([kind]) => kind === 'AIR')).toHaveLength(3);
+  for (const [, grade] of judgements) expect(grade).toBeGreaterThanOrEqual(JudgeGrade.JUSTICE);
+  player.destroy();
+});
+
+it('does not turn a resting finger, a tap or a handover into an AIR swipe', () => {
+  const { player, pointer, step, judgements } = setup([
+    'TAP\t1\t0\t8\t4', 'AIR\t1\t0\t8\t4\tTAP\tDEF',
+  ]);
+  const beam = (lane: number, n: number) =>
+    [project(lane)[0], getTouchAirBeamY(player.getTouchAirOptions(), n) * height - 0.05] as const;
+  for (let frame = 0; frame <= 150; frame++) {
+    step(frame, () => {
+      if (frame === 10) pointer('pointerdown', beam(2.5, 4));
+      if (frame === 120) pointer('pointerdown', project(9.5), 2);
+      if (frame === 126) pointer('pointerup', project(9.5), 2);
+    });
+  }
+  expect(judgements.filter(([kind]) => kind === 'AIR').map(([, grade]) => grade)).toEqual([JudgeGrade.GUILTY]);
+  player.destroy();
+});
+
+it('keeps an AIR-HOLD on a resting finger while another one swipes', () => {
+  const { player, pointer, step, judgements } = setup([
+    'TAP\t1\t0\t0\t4', 'AHD\t1\t0\t0\t4\tTAP\t384\tDEF',
+    'TAP\t1\t192\t8\t4', 'AIR\t1\t192\t8\t4\tTAP\tDEF',
+  ]);
+  const air = player.getTouchAirOptions();
+  const at = (lane: number, beam: number) =>
+    [project(lane)[0], beam ? getTouchAirBeamY(air, beam) * height - 0.05 : project(lane)[1]] as const;
+  for (let frame = 60; frame <= 300; frame++) {
+    step(frame, () => {
+      if (frame === 120) pointer('pointerdown', at(1.5, 0));
+      if (frame > 120 && frame <= 124) pointer('pointermove', at(1.5, frame - 120));
+      if (frame === 180) pointer('pointerdown', at(9.5, 0), 2);
+      if (frame > 180 && frame <= 183) pointer('pointermove', at(9.5, frame - 180), 2);
+      if (frame === 186) pointer('pointerup', at(9.5, 3), 2);
+      if (frame > 239 && frame <= 243) pointer('pointermove', at(1.5, 243 - frame));
+    });
+  }
+  expect(judgements.map(([kind]) => kind)).toContain('AIR_HOLD_TICK');
+  for (const [, grade] of judgements) expect(grade).toBeGreaterThanOrEqual(JudgeGrade.JUSTICE_CRITICAL);
   player.destroy();
 });
