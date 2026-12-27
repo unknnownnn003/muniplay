@@ -1,7 +1,7 @@
 import { SPACE, type ChartData, type JudgeRangeTable } from '@muniplay/core';
 import {
   AIR_CAP_MIN_PX, AIR_CAP_PX, AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD, AIR_STRIP_MIN, BAND_COLORS,
-  JUDGE_BAND_FLOATS, JUDGE_FRAME_CAP_PX, JUDGE_FRAME_DIVIDER_HALF_PX, JUDGE_FRAME_FILL_ALPHA,
+  JUDGE_BAND_FLOATS, JUDGE_COLLAPSED_PX, JUDGE_FRAME_CAP_PX, JUDGE_FRAME_DIVIDER_HALF_PX, JUDGE_FRAME_FILL_ALPHA,
   JUDGE_FRAME_INSET_PX, JUDGE_FRAME_SHADE_ALPHA, JUDGE_FRAME_SIDE_PX,
   JudgeBandEdge, JudgeBandPart, JudgeRangeGeometry,
 } from '../geometry/judge-ranges.js';
@@ -16,6 +16,7 @@ layout(location=1) in vec4 aStyle;
 layout(location=2) in float aEdges;
 layout(location=3) in vec4 aClip;
 uniform mat4 uViewProj;
+uniform vec2 uPixel;
 out float vAcross;
 out float vY;
 flat out vec4 vMetrics;
@@ -27,6 +28,11 @@ void main() {
   float x = mix(aClip.x, aClip.y, float(gl_VertexID & 1));
   float z = mix(aClip.z, aClip.w, float(gl_VertexID >> 1));
   gl_Position = uViewProj * vec4(x, aStyle.x, z, 1.0);
+  vEdges = int(aEdges);
+  if ((vEdges & ${JudgeBandEdge.COLLAPSED}) != 0) {
+    float height = max(1.0, ${JUDGE_COLLAPSED_PX} * uPixel.y);
+    gl_Position.y += (float(gl_VertexID >> 1) - 0.5) * height * uPixel.x * gl_Position.w;
+  }
   float worldWidth = aBox.y - aBox.x;
   vAcross = (x - aBox.x) / worldWidth;
   vY = gl_Position.y;
@@ -37,7 +43,6 @@ void main() {
   vColor = int(aStyle.y);
   vPart = int(aStyle.z);
   vAlpha = aStyle.w;
-  vEdges = int(aEdges);
 }`;
 
 const FS = `#version 300 es
@@ -61,6 +66,10 @@ float lineCoverage(float width, float distance) {
 }
 
 void main() {
+  if (hasEdge(${JudgeBandEdge.COLLAPSED})) {
+    fragColor = vec4(palette[vColor], vAlpha);
+    return;
+  }
   float width = 1.0 / max(abs(dFdx(vAcross)), 0.00001);
   // Undo interpolation of clip-space w to recover screen-space y.
   float ndcY = vY * gl_FragCoord.w;

@@ -28,7 +28,7 @@ import {
   type SimulationSnapshot,
   type StepResult,
 } from '../types.js';
-import { LaneArbiter, selectHeadWindow } from './arbiter.js';
+import { judgeTargetFrame as frameAt, LaneArbiter, selectHeadWindow } from './arbiter.js';
 import {
   AirInputProcessor,
   type ExpandedFlickBounds,
@@ -90,10 +90,6 @@ class KeepHistory {
     this.consumed[id] = stamp;
     return miss;
   }
-}
-
-function frameAt(ms: number): number {
-  return Math.fround(Math.fround(ms) * Math.fround(0.06));
 }
 
 // Disabled ProgJudge entries still close a keep interval before the score
@@ -401,6 +397,7 @@ export class SimulationEngine {
   private readonly targetFrames: Float32Array;
   private flickTapGrade: Uint8Array;
   private flickTapSide: Uint8Array;
+  private readonly flickTapFrame: Float64Array;
   private flickExtrema: Float32Array;
   private flickEdge: Uint8Array;
 
@@ -550,6 +547,7 @@ export class SimulationEngine {
     this.targetFrames = Float32Array.from(this.chart.judgeTicks, t => frameAt(t.msec));
     this.flickTapGrade = new Uint8Array(tickCount);
     this.flickTapSide = new Uint8Array(tickCount);
+    this.flickTapFrame = new Float64Array(tickCount);
     this.flickExtrema = new Float32Array(tickCount * 6);
     this.flickEdge = new Uint8Array(tickCount * 3);
 
@@ -645,6 +643,11 @@ export class SimulationEngine {
 
   isJudgeRangePending(tickIndex: number): boolean {
     return this.tickState[tickIndex] === TICK_PENDING;
+  }
+
+  getJudgeRangeFlickTapFrame(tickIndex: number): number | undefined {
+    const frame = this.flickTapFrame[tickIndex];
+    return Number.isFinite(frame) ? frame : undefined;
   }
 
   getOptions(): PlayOptions {
@@ -791,6 +794,7 @@ export class SimulationEngine {
     this.actionStamp.fill(0);
     this.flickTapGrade.fill(0);
     this.flickTapSide.fill(0);
+    this.flickTapFrame.fill(NaN);
     this.flickExtrema.fill(Number.NaN);
     this.flickEdge.fill(0);
 
@@ -1329,6 +1333,7 @@ export class SimulationEngine {
           continue;
         }
         state = this.tickState[i] = TICK_FLICK_TAPPED;
+        this.flickTapFrame[i] = curFrame;
         this.flickTapGrade[i] = this.evalScratch.grade;
         this.flickTapSide[i] = encodeTimingSide(this.evalScratch.timingSide);
         this.pushSeEvent('TAP', curFrame, t.lane, this.evalScratch.grade, this.evalScratch.timingSide);

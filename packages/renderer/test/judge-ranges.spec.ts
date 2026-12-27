@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import {
   JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, MS_PER_FRAME, SPACE, SimulationEngine,
   buildJudgeRanges, buildSoflanPrefixTable,
-  calcPosXEdge, calcPosZ, getEffectiveDeltaFrame, getPlayFrame, parseC2s, resolveSpeedValue,
+  calcPosXEdge, calcPosZ, getEffectiveDeltaFrame, getPlayFrame, judgeTargetFrame, parseC2s, resolveSpeedValue,
 } from '@muniplay/core';
 import { Canvas2DFallbackRenderer, DEFAULT_JUDGE_RANGE_CONFIG, WebGL2FieldRenderer, type RenderFrameState } from '../src/index.js';
 import { BAND_COLORS, JUDGE_BAND_FLOATS, JudgeBandEdge, JudgeBandPart, JudgeRangeGeometry } from '../src/geometry/judge-ranges.js';
@@ -238,30 +238,49 @@ it('only colors the first pending window per lane and hands off smoothly after a
   expect(at(35)).toEqual(middle);
 });
 
-it.each([1, 4])('retains central lane priority when an earlier %s-lane note overlaps', width => {
+it.each([[0, 0], [1, 2]])('shows overlapping taps at ticks %s and %s in the same judge rank', (firstTick, nextTick) => {
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t' + firstTick + '\t4\t4\nTAP\t1\t' + nextTick + '\t6\t4');
+  const sim = new SimulationEngine(chart, { mode: 'play' });
+  const batch = new JudgeRangeGeometry();
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const rank = (row: number) => Math.trunc(judgeTargetFrame(table.targetMs[row]));
+  expect(rank(0)).toBe(rank(1));
+  batch.configure(chart, table, enabled);
+  const sample = Math.ceil(judgeTargetFrame(table.targetMs[1]));
+  const bands = heavenBands(collect(batch, frame(sim, sample * MS_PER_FRAME))).sort((a, b) => a[0] - b[0]);
+  expect(bands.map(b => b.slice(0, 2))).toEqual([
+    [calcPosXEdge(4), calcPosXEdge(8)], [calcPosXEdge(8), calcPosXEdge(10)],
+  ]);
+
+  const press = 1 << 9;
+  const hit = sim.step(sample, { frame: sample, touch: { lanesMask: press, pressMask: press }, air: {} });
+  expect(hit.judgeEvents.map(event => event.lane)).toEqual([6]);
+});
+
+it.each([
+  { width: 1, visible: true },
+  { width: 4, visible: false },
+])('uses the complete next frame when an earlier $width-lane tap partially overlaps it', ({ width, visible }) => {
   const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t' + width + '\nTAP\t1\t16\t4\t6');
   const sim = new SimulationEngine(chart, { mode: 'play' });
   const table = buildJudgeRanges(chart, sim.getOptions());
   const batch = new JudgeRangeGeometry();
   batch.configure(chart, table, enabled);
-  const wide = (parts: number[][]) => parts.filter(b => b[1] === calcPosXEdge(10));
-  const initial = collect(batch, frame(sim, 1960));
-  expect(initial.length).toBeGreaterThan(0);
-  if (width === 1) {
-    const [wideRow] = heavenBands(wide(initial));
-    expect(wideRow[7]).toBeCloseTo(0.9, 5);
-    expect(wideRow[0]).toBe(calcPosXEdge(4));
-  } else {
-    expect(wide(initial)).toHaveLength(0);
-    expect(initial.every(b => b[0] === calcPosXEdge(4) && b[1] === calcPosXEdge(8))).toBe(true);
-  }
-  const hitFrame = 119;
-  const hit = sim.step(hitFrame, { frame: hitFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} }).judgeEvents;
+  const fullWidth = [calcPosXEdge(4), calcPosXEdge(10)];
+  const spans = (parts: number[][]) => heavenBands(parts).map(b => b.slice(0, 2));
+  const first = [calcPosXEdge(4), calcPosXEdge(4 + width)];
+  const before = collect(batch, frame(sim, 1960));
+  expect(spans(before)).toEqual(visible ? [first, fullWidth] : [first]);
+
+  const tapFrame = 119;
+  const hit = sim.step(tapFrame, { frame: tapFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} }).judgeEvents;
   expect(hit).toHaveLength(1);
-  const handoff = collect(batch, { ...frame(sim, hitFrame * MS_PER_FRAME + 35), recentJudges: hit });
-  const wideRows = heavenBands(handoff).sort((a, b) => a[0] - b[0]);
-  expect(wideRows.map(b => b.slice(0, 2))).toEqual([[calcPosXEdge(4), calcPosXEdge(10)]]);
-  wideRows.forEach(b => expect(b[7]).toBeCloseTo(width === 1 ? 0.9 : 0.45, 5));
+  const at = (elapsed: number) => collect(batch, { ...frame(sim, tapFrame * MS_PER_FRAME + elapsed), recentJudges: hit });
+  expect(spans(at(0))).toEqual(visible ? [fullWidth] : []);
+  expect(spans(at(35))).toEqual([fullWidth]);
+  expect(heavenBands(at(35))[0][7]).toBeCloseTo(visible ? 0.9 : 0.45, 5);
+  expect(spans(at(70))).toEqual([fullWidth]);
+  expect(heavenBands(at(70))[0][7]).toBeCloseTo(0.9, 5);
 });
 
 it('joins lane-cut rows without an internal side, with a side at the step in the window', () => {
@@ -321,23 +340,44 @@ it('clips the far frame under the near frame while preserving its exposed grade 
   expect(exposedHeaven.every(b => b[5] === withoutMine[0][5] && b[7] === withoutMine[0][7])).toBe(true);
 });
 
-it('keeps a tapped Flick from flashing the next same-lane range before the slash judges', () => {
+it('hands off from the Flick press even without a slash and restores it on replay seek', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nFLK\t1\t0\t4\t4\tL\nTAP\t1\t16\t4\t4');
+  const sim = new SimulationEngine(chart, { mode: 'play', playOptions: { offsetA: 1 } });
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, buildJudgeRanges(chart, sim.getOptions()), enabled);
+  const tapFrame = 120;
+  const tapped = sim.step(tapFrame, { frame: tapFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} });
+  expect(tapped.judgeEvents).toHaveLength(0);
+  expect(collect(batch, frame(sim, tapFrame * MS_PER_FRAME))).toHaveLength(0);
+
+  const holdFrame = tapFrame + 2.1;
+  const held = sim.step(holdFrame, { frame: holdFrame, touch: { lanesMask: 16, pressMask: 0 }, air: {} });
+  expect(held.judgeEvents).toHaveLength(0);
+  const half = heavenBands(collect(batch, frame(sim, holdFrame * MS_PER_FRAME)));
+  expect(half).toHaveLength(1);
+  expect(half[0][7]).toBeCloseTo(0.45, 5);
+
+  const replay = new SimulationEngine(chart, { mode: 'replay', replay: sim.exportReplay() });
+  replay.seek(holdFrame);
+  expect(heavenBands(collect(batch, frame(replay, holdFrame * MS_PER_FRAME)))).toEqual(half);
+  sim.seek(tapFrame - 1);
+  expect(sim.isJudgeRangePending(0)).toBe(true);
+  expect(heavenBands(collect(batch, frame(sim, (tapFrame - 1) * MS_PER_FRAME)))).not.toHaveLength(0);
+});
+
+it('keeps the handoff from the Flick press when the slash judgement arrives', () => {
   const chart = parseC2s('BPM\t0\t0\t120\nFLK\t1\t0\t4\t4\tL\nTAP\t1\t16\t4\t4');
   const sim = new SimulationEngine(chart, { mode: 'play' });
   const batch = new JudgeRangeGeometry();
   batch.configure(chart, buildJudgeRanges(chart, sim.getOptions()), enabled);
   const tapFrame = 119;
-  const tapped = sim.step(tapFrame, { frame: tapFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} });
-  expect(tapped.judgeEvents).toHaveLength(0);
-  expect(sim.isJudgeRangePending(0)).toBe(false);
-  expect(collect(batch, frame(sim, tapFrame * MS_PER_FRAME))).toHaveLength(0);
+  sim.step(tapFrame, { frame: tapFrame, touch: { lanesMask: 16, pressMask: 16 }, air: {} });
 
   const slashFrame = 120;
   const slashed = sim.step(slashFrame, { frame: slashFrame, touch: { lanesMask: 32, pressMask: 0 }, air: {} });
   expect(slashed.judgeEvents.map(event => event.flickMotion)).toEqual(['R']);
   const at = (elapsed: number) =>
-    collect(batch, { ...frame(sim, slashFrame * MS_PER_FRAME + elapsed), recentJudges: slashed.judgeEvents });
-  expect(at(0)).toHaveLength(0);
+    collect(batch, { ...frame(sim, tapFrame * MS_PER_FRAME + elapsed), recentJudges: slashed.judgeEvents });
   expect(heavenBands(at(35))[0][7]).toBeCloseTo(0.45, 5);
   expect(heavenBands(at(70))[0][7]).toBeCloseTo(0.9, 5);
 });
@@ -409,6 +449,35 @@ it('waits for the earliest pending Air even if a later Crush window fades in ear
   });
   expect(caps(crush)).toHaveLength(2);
   expect(crush.every(b => b[0] === calcPosXEdge(10))).toBe(true);
+});
+
+it('shows a later Tap down window that opens and expires while a Flick up is pending', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nFLK\t1\t0\t4\t4\tL\nAIR\t1\t0\t4\t4\tFLK\tDEF' +
+    '\nTAP\t1\t12\t10\t2\nADW\t1\t12\t10\t2\tTAP\tDEF');
+  const sim = new SimulationEngine(chart, { mode: 'play' });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, table, { ...enabled, ground: false, flick: false });
+  const up = table.kind.indexOf(JudgeRangeKind.AIR);
+  const down = table.kind.indexOf(JudgeRangeKind.AIR, up + 1);
+  const edge = (row: number, k: number) => table.targetMs[row] + table.bounds[row * JUDGE_RANGE_BOUNDS + k];
+  const open = edge(down, 0);
+  const close = edge(down, 9);
+  expect(close).toBeLessThan(edge(up, 9));
+  const at = (time: number) => collect(batch, frame(sim, time));
+  const showsLane = (time: number, lane: number) => {
+    const parts = at(time);
+    expect(parts.length).toBeGreaterThan(0);
+    expect(parts.every(b => b[0] === calcPosXEdge(lane))).toBe(true);
+    return Math.max(...parts.map(b => b[7]));
+  };
+  showsLane(open - 1, 4);
+  expect(showsLane(open + 35, 10)).toBeCloseTo(0.45, 5);
+  expect(showsLane(open + 70, 10)).toBeCloseTo(0.9, 5);
+  showsLane(close - 1, 10);
+  expect(showsLane(close + 30, 4)).toBeGreaterThan(0.8);
+  expect(sim.isJudgeRangePending(table.tickIndex[up])).toBe(true);
+  showsLane(open + 35, 10);
 });
 
 it('merges adjacent equal Air windows and updates the outer edges as members resolve', () => {
@@ -594,6 +663,54 @@ it('submits one GPU batch with reusable storage only while enabled', () => {
   expect(createProgram).not.toHaveBeenCalled();
   expect(createVertexArray).not.toHaveBeenCalled();
   expect(createBuffer).not.toHaveBeenCalled();
+  renderer.dispose();
+});
+
+it('draws a stopped judgement window as one visible centre-grade line in the same batch', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nSTP\t0\t336\t96\n' + tap);
+  const sim = new SimulationEngine(chart, { mode: 'play' });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const state = frame(sim, 1700);
+  const fills: { color: string; rect: number[] }[] = [];
+  const ctx = new Proxy({
+    fillStyle: '',
+    fillRect(...rect: number[]) { fills.push({ color: this.fillStyle, rect }); },
+  }, { get: (target, prop: keyof typeof target) => target[prop] ?? (() => {}) });
+  const canvas = { width: 1280, height: 720, getContext: () => ctx } as unknown as HTMLCanvasElement;
+  const canvas2d = new Canvas2DFallbackRenderer({ canvas, quality: 'minimal' });
+  canvas2d.resize(1280, 720, 1);
+  canvas2d.setChart(chart);
+  canvas2d.setJudgeRanges(table, enabled);
+  canvas2d.render(state);
+  const palette = BAND_COLORS.map(rgb => 'rgb(' + rgb.map(c => Math.round(c * 255)).join(',') + ')');
+  const strokes = fills.filter(fill => palette.includes(fill.color));
+  expect(strokes).toHaveLength(1);
+  const [{ color, rect: [x, y, w, h] }] = strokes;
+  expect(color).toBe(palette[BAND_COLORS.indexOf(JUDGE_GRADE_COLORS.heaven)]);
+  expect(h).toBeGreaterThanOrEqual(1);
+  expect(h).toBeLessThanOrEqual(2);
+  const view = canvas2d.getViewportPixels();
+  const camera = createCameraMatrices(view.aspect);
+  const z = calcPosZ(getEffectiveDeltaFrame(chart, 0, 1700, 2000), resolveSpeedValue(sim.getOptions().speed));
+  const left = projectWorldToScreen(calcPosXEdge(4), 0.015, z, view.width, view.height, camera.viewProj);
+  const right = projectWorldToScreen(calcPosXEdge(8), 0.015, z, view.width, view.height, camera.viewProj);
+  expect(x).toBeCloseTo(left.x + view.x, 4);
+  expect(y + h / 2).toBeCloseTo(left.y + view.y, 4);
+  expect(w).toBeCloseTo(right.x - left.x, 4);
+  canvas2d.dispose();
+
+  const drawArraysInstanced = vi.fn();
+  const gl = new Proxy({ drawArraysInstanced }, {
+    get: (target, prop: keyof typeof target) => target[prop] ?? (/^[A-Z]/.test(prop) ? 1 : () => true),
+  });
+  const renderer = new WebGL2FieldRenderer({ canvas }, gl as unknown as WebGL2RenderingContext);
+  renderer.setChart(chart);
+  renderer.render(state);
+  const baseline = drawArraysInstanced.mock.calls.length;
+  drawArraysInstanced.mockClear();
+  renderer.setJudgeRanges(table, enabled);
+  renderer.render(state);
+  expect(drawArraysInstanced.mock.calls).toHaveLength(baseline + 1);
   renderer.dispose();
 });
 

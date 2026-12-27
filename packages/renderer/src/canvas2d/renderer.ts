@@ -38,7 +38,7 @@ import {
 } from '../geometry/glyph-atlas.js';
 import {
   AIR_CAP_MIN_PX, AIR_CAP_PX, AIR_STRIP_FRACTION, AIR_STRIP_MAX_WORLD, AIR_STRIP_MIN, BAND_COLORS,
-  JUDGE_BAND_FLOATS, JUDGE_FRAME_CAP_PX, JUDGE_FRAME_DIVIDER_HALF_PX, JUDGE_FRAME_FILL_ALPHA,
+  JUDGE_BAND_FLOATS, JUDGE_COLLAPSED_PX, JUDGE_FRAME_CAP_PX, JUDGE_FRAME_DIVIDER_HALF_PX, JUDGE_FRAME_FILL_ALPHA,
   JUDGE_FRAME_INSET_PX, JUDGE_FRAME_SHADE_ALPHA, JUDGE_FRAME_SIDE_PX,
   JudgeBandEdge, JudgeBandPart, JudgeRangeGeometry,
 } from '../geometry/judge-ranges.js';
@@ -219,6 +219,14 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       const edges = data[i + 8];
       const a = this.proj(x0, y, z0, this.p0);
       const b = this.proj(x1, y, z0, this.p1);
+      if (edges & JudgeBandEdge.COLLAPSED) {
+        if (a.w <= 0) continue;
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = css;
+        ctx.fillRect(a.x, a.y - JUDGE_COLLAPSED_PX * 0.5, b.x - a.x, JUDGE_COLLAPSED_PX);
+        calls++;
+        continue;
+      }
       const c = this.proj(x0, y, z1, this.p2);
       const d = this.proj(x1, y, z1, this.p3);
       if (a.w <= 0 || c.w <= 0 || a.y === c.y) continue;

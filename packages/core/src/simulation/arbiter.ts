@@ -2,6 +2,10 @@ import type { JudgeTimingPreset, TapJudgeWindow } from '../constants.js';
 import type { JudgeTick } from '../types.js';
 import { selectTapWindow } from './judge.js';
 
+export function judgeTargetFrame(ms: number): number {
+  return Math.fround(Math.fround(ms) * Math.fround(0.06));
+}
+
 export function selectHeadWindow(t: JudgeTick, difficulty: number, preset: JudgeTimingPreset): TapJudgeWindow | null {
   switch (t.category) {
     case 'FLICK': return preset.FLICK.TAP;
@@ -39,7 +43,7 @@ export class LaneArbiter {
     this.offset = offset;
     const fast = this.fast = new Float32Array(16 * ticks.length);
     const late = this.late = new Float32Array(16 * ticks.length);
-    const frames = this.frames = Float32Array.from(ticks, t => Math.fround(t.msec) * Math.fround(0.06));
+    const frames = this.frames = Float32Array.from(ticks, t => judgeTargetFrame(t.msec));
     let maxFast = 0;
     for (let i = 0; i < ticks.length; i++) {
       const w = selectHeadWindow(ticks[i], difficulty, preset);

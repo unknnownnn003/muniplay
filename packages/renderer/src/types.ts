@@ -826,7 +826,10 @@ export interface RenderFrameState {
   options: PlayOptions;
   snapshot: SimulationSnapshot;
   recentJudges: readonly JudgeEvent[];
-  judgeRangeState?: { isJudgeRangePending(tickIndex: number): boolean };
+  judgeRangeState?: {
+    isJudgeRangePending(tickIndex: number): boolean;
+    getJudgeRangeFlickTapFrame?(tickIndex: number): number | undefined;
+  };
   input: RenderInputVisualState;
   stagePalette?: number;
   /** Whether GameSetup includes the opening skill window on this timeline. */
