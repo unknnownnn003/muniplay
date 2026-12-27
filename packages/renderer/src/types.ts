@@ -1,5 +1,5 @@
 import type { HudClipAtlas } from './hud/clip-atlas.js';
-import type { ChartData, JudgeEvent, PlayOptions, SimulationSnapshot } from '@muniplay/core';
+import type { ChartData, JudgeEvent, JudgeRangeTable, PlayOptions, SimulationSnapshot } from '@muniplay/core';
 import type { StageEmitterSpec } from './webgl2/stage-emitters.js';
 import type { StageTonemap } from './webgl2/stage-tonemap.js';
 
@@ -805,6 +805,15 @@ export interface RenderInputVisualState {
 /** Resolved rendering preset. Presentation only. */
 export type RenderQuality = 'high' | 'medium' | 'low' | 'minimal';
 
+export interface JudgeRangeConfig {
+  readonly enabled: boolean;
+  readonly ground: boolean;
+  readonly flick: boolean;
+  readonly air: boolean;
+  readonly mine: boolean;
+  readonly opacity: number;
+}
+
 export interface RenderFrameState {
   /** Defaults to high for standalone renderers. */
   quality?: RenderQuality;
@@ -817,6 +826,7 @@ export interface RenderFrameState {
   options: PlayOptions;
   snapshot: SimulationSnapshot;
   recentJudges: readonly JudgeEvent[];
+  judgeRangeState?: { isJudgeRangePending(tickIndex: number): boolean };
   input: RenderInputVisualState;
   stagePalette?: number;
   /** Whether GameSetup includes the opening skill window on this timeline. */
@@ -885,6 +895,8 @@ export interface OpticalViewport {
 export interface IFieldRenderer {
   readonly backend: 'webgl2' | 'canvas2d';
   setChart(chart: ChartIR | null): void;
+  /** Supplies ranges built for the current, already mirrored chart. */
+  setJudgeRanges?(table: JudgeRangeTable | null, config: JudgeRangeConfig): void;
   /** Explicit seek or restart, including sub-100 ms practice loops. */
   resetTimeline?(): void;
   /** Transfer CPU camera state when recreating a lost WebGL context. */

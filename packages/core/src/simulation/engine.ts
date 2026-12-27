@@ -28,11 +28,12 @@ import {
   type SimulationSnapshot,
   type StepResult,
 } from '../types.js';
-import { LaneArbiter } from './arbiter.js';
+import { LaneArbiter, selectHeadWindow } from './arbiter.js';
 import {
   AirInputProcessor,
   type ExpandedFlickBounds,
   type GradeEvaluation,
+  airWindowCentre,
   computeFlickCentroid,
   evaluateAirKeepGrade,
   evaluateAirWindow,
@@ -40,6 +41,7 @@ import {
   evaluateTapWindow,
   getExpandedFlickBounds,
   isRangeTouched,
+  selectAirMotion,
   selectAirWindow,
   selectTapWindow,
 } from './judge.js';
@@ -641,6 +643,10 @@ export class SimulationEngine {
     return this.chart;
   }
 
+  isJudgeRangePending(tickIndex: number): boolean {
+    return this.tickState[tickIndex] === TICK_PENDING;
+  }
+
   getOptions(): PlayOptions {
     return { ...this.options };
   }
@@ -950,8 +956,9 @@ export class SimulationEngine {
         const elapsed = Math.fround(play - this.targetFrames[i]);
         if (pastTail && elapsed < SCAN_FRAMES &&
             (t.category === 'AIR' || t.category === 'AIR_ACTION' || t.category === 'AIR_CRUSH_TICK')) {
-          const win = t.category === 'AIR_CRUSH_TICK' ? this.preset.AIR.LADDER : this.airMotion(t);
-          const centre = Math.fround(offset + this.preset.AIR.OFFSET + win.OFFSET);
+          const win = t.category === 'AIR_CRUSH_TICK' ? this.preset.AIR.LADDER
+            : selectAirMotion(this.preset, t, this.chart.notes[t.noteId]?.noteType);
+          const centre = airWindowCentre(this.preset, win, offset);
           if (elapsed < Math.fround(centre + win.LATE_MIS)) continue;
         }
         // Seeking into a body skips the head event. Retain the owner for subsequent input.
@@ -1161,12 +1168,6 @@ export class SimulationEngine {
     return z >= SPACE.VISIBILITY_Z_MIN && z <= SPACE.VISIBILITY_Z_MAX;
   }
 
-  private airMotion(t: JudgeTick) {
-    const down = t.airDirection === 'ADW' || t.airDirection === 'ADL' || t.airDirection === 'ADR';
-    return t.category === 'AIR'
-      ? selectAirWindow(this.preset, this.chart.notes[t.noteId]?.noteType, down) : this.preset.AIR.ACTION;
-  }
-
   private stepInteractive(
     curFrame: number,
     input?: FrameInputEvent,
@@ -1316,7 +1317,7 @@ export class SimulationEngine {
           continue;
         }
         if (!pressMask || !this.arbiter.accepts(i, pressMask, elapsed)) continue;
-        const win = t.category === 'FLICK' ? preset.FLICK.TAP : selectTapWindow(preset, difficulty, t.isEx);
+        const win = selectHeadWindow(t, difficulty, preset)!;
         if (!evaluateTapWindow(elapsed, win, this.evalScratch, offset)) continue;
         if (this.evalScratch.grade === JudgeGrade.JUSTICE_CRITICAL &&
             this.arbiter.promotesCritical(i, win, elapsed < offset)) {
@@ -1439,9 +1440,9 @@ export class SimulationEngine {
           if (this.actionStamp[t.noteId] === stepStamp) continue;
           this.actionStamp[t.noteId] = stepStamp;
         }
-        const motion = this.airMotion(t);
+        const motion = selectAirMotion(preset, t, notes[t.noteId]?.noteType);
         const win = t.category === 'AIR_CRUSH_TICK' ? preset.AIR.LADDER : motion;
-        const centre = Math.fround(offset + preset.AIR.OFFSET + win.OFFSET);
+        const centre = airWindowCentre(preset, win, offset);
         if (!evaluateAirWindow(elapsed, win, this.evalScratch, centre)) continue;
         this.airInput.markChecked();
         // c3be50 compares the saved and current priorities before reading the

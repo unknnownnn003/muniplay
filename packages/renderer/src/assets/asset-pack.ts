@@ -1,4 +1,6 @@
-import { paginateHudAtlas } from '../hud/clip-atlas.js';
+import { paginateHudAtlas, prepareHudAtlas, type HudClipAtlas } from '../hud/clip-atlas.js';
+import { prepareCanvasImage } from './canvas-image.js';
+
 import type {
   ArcadeGlyphsMetadata,
   AssetImageSource,
@@ -16,6 +18,8 @@ import type {
   StageSceneMetadata,
   UvcCurveBank,
 } from '../types.js';
+
+export { prepareCanvasImage } from './canvas-image.js';
 
 export const DEFAULT_STAGE_ID = '000012';
 
@@ -152,6 +156,62 @@ export async function loadAssetImage(url: string, signal?: AbortSignal): Promise
   }
 
   throw new Error('No image decoder available in this environment');
+}
+
+async function loadCanvasSource(url: string, signal?: AbortSignal): Promise<AssetImageSource> {
+  try {
+    return await loadAssetImage(url, signal);
+  } catch (error) {
+    if (signal?.aborted || typeof Image !== 'function') throw error;
+    // Canvas-only images can be used without CORS when no pixels are read back.
+    return new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      const finish = () => {
+        image.onload = image.onerror = null;
+        signal?.removeEventListener('abort', abort);
+      };
+      const abort = () => {
+        finish();
+        image.removeAttribute('src');
+        reject(new DOMException('Image loading aborted', 'AbortError'));
+      };
+      image.onload = () => { finish(); resolve(image); };
+      image.onerror = () => { finish(); reject(error); };
+      signal?.addEventListener('abort', abort, { once: true });
+      image.src = url;
+    });
+  }
+}
+
+export async function loadCanvasImage(url: string, signal?: AbortSignal): Promise<CanvasImageSource> {
+  const image = await loadCanvasSource(url, signal);
+  const surface = prepareCanvasImage(image);
+  if (surface !== image && 'close' in image) image.close();
+  return surface;
+}
+
+export async function loadCanvasAtlas(url: string, rects: ReadonlyArray<readonly number[]>,
+  signal?: AbortSignal): Promise<HudClipAtlas | null> {
+  const image = await loadCanvasSource(url, signal);
+  let atlas: HudClipAtlas | null = null;
+  try {
+    if (!signal?.aborted) atlas = await paginateHudAtlas(rects, image);
+  } finally {
+    if (!atlas?.pages.includes(image) && 'close' in image) image.close();
+  }
+  return atlas;
+}
+
+const avatarAtlases = new WeakMap<GameAssetPack, HudClipAtlas>();
+
+export function getHudAvatarAtlas(pack: GameAssetPack): HudClipAtlas | null {
+  const cached = avatarAtlases.get(pack);
+  if (cached) return cached;
+  const image = pack.hudTextures.avatar;
+  const rects = pack.hudLayout?.avatarSprites;
+  const atlas = image && rects ? prepareHudAtlas(rects, image) : null;
+  if (atlas) avatarAtlases.set(pack, atlas);
+  return atlas;
 }
 
 function mapWidthBucket7(laneWidth: number): string {
@@ -397,12 +457,18 @@ export async function loadGameAssetPack(
         : Promise.resolve(null),
     ]);
 
-    const hudEntries = Object.entries(manifest.hud?.textures ?? {}).filter(([key]) => key !== 'clips');
-    const [fieldImages, hudSettled] = await Promise.all([
+    const avatarSprites = hudLayout?.avatarSprites;
+    const avatarPath = manifest.hud?.textures.avatar;
+    const hudEntries = Object.entries(manifest.hud?.textures ?? {})
+      .filter(([key]) => key !== 'clips' && (key !== 'avatar' || !avatarSprites?.length));
+    const [fieldImages, hudSettled, avatarAtlas] = await Promise.all([
       loadFieldImages({ baseUrl: normalizedBase, manifest, notesAtlas, ribbons, flipbooks, fxSprites, arcadeGlyphs }),
       Promise.allSettled(hudEntries.map(async ([key, relPath]) => [
-        key, await loadAssetImage(resolveAssetUrl(normalizedBase, relPath)),
+        key, await loadCanvasImage(resolveAssetUrl(normalizedBase, relPath)),
       ] as const)),
+      avatarPath && avatarSprites?.length
+        ? loadCanvasAtlas(resolveAssetUrl(normalizedBase, avatarPath), avatarSprites).catch(() => null)
+        : null,
     ]);
 
     const hudTextures: Record<string, CanvasImageSource> = {};
@@ -433,6 +499,10 @@ export async function loadGameAssetPack(
       officialCharts: manifest.officialCharts ?? [],
     };
 
+    if (avatarAtlas) {
+      avatarAtlases.set(pack, avatarAtlas);
+      if (avatarAtlas.pages.length === 1 && avatarAtlas.rects === avatarSprites) hudTextures.avatar = avatarAtlas.pages[0];
+    }
     if (options.streamWebGL) streamingAssets.set(pack, {
       sceneEnabled: options.loadStageScenes !== false, uploaded: false, decoded: new Set(),
     });
@@ -455,15 +525,14 @@ export function loadHudClipPages(pack: GameAssetPack): Promise<boolean> {
   const path = pack.manifest?.hud?.textures.clips;
   if (!path) return Promise.resolve(false);
   const load = (async () => {
-    const image = await loadAssetImage(resolveAssetUrl(pack.baseUrl, path));
+    const url = resolveAssetUrl(pack.baseUrl, path);
     const sheet = pack.hudLayout?.clips;
-    const atlas = sheet ? await paginateHudAtlas(sheet.sprites, image) : null;
-    if (atlas) {
+    if (sheet) {
+      const atlas = await loadCanvasAtlas(url, sheet.sprites);
+      if (!atlas) return false;
       Object.assign(pack, { hudClipAtlas: atlas });
-      if ('close' in image) image.close();
-      else image.removeAttribute('src');
     } else {
-      pack.hudTextures.clips = image;
+      pack.hudTextures.clips = await loadCanvasImage(url);
     }
     return true;
   })().catch(() => false);

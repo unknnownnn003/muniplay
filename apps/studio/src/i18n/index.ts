@@ -1184,6 +1184,36 @@ export const DICTIONARIES: Record<StudioLocale, I18nDictionary> = {
   en: EN_DICT,
 };
 
+export const JUDGE_RANGE_COPY = {
+  'zh-CN': {
+    enabled: '判定区间',
+    ground: '地面',
+    flick: '划键',
+    air: '空中',
+    mine: '地雷',
+    opacity: '透明度',
+    legend: '判定颜色',
+  },
+  ja: {
+    enabled: '判定範囲',
+    ground: '地上',
+    flick: 'フリック',
+    air: 'エアー',
+    mine: '地雷',
+    opacity: '不透明度',
+    legend: '判定色',
+  },
+  en: {
+    enabled: 'Judgement ranges',
+    ground: 'Ground',
+    flick: 'Flick',
+    air: 'Air',
+    mine: 'Mine',
+    opacity: 'Opacity',
+    legend: 'Judgement colours',
+  },
+} as const;
+
 export type I18nKey = keyof I18nDictionary;
 
 export function t(
@@ -1234,3 +1264,56 @@ export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{
   { id: '000059', name: 'Genesis Of Destiny 【2】', lineColor: 'orange' },
   { id: '000009', name: 'CHUNITHM SUN', lineColor: 'skyblue' },
 ]);
+
+const OVERVIEW_TEXT_EN = {
+  title: 'Chart overview', close: 'Close', empty: 'Open a chart to see its notes here.',
+  zoomIn: 'Zoom in', zoomOut: 'Zoom out', fitHeight: 'Fit height', fit: 'Fit chart', columns: 'Measures per column',
+  follow: 'Follow playhead', png: 'Save PNG', saving: 'Saving…', failed: 'Could not save the chart image.',
+  rhythm: 'Note values', measures: 'Measure numbers', tempo: 'BPM & speed', lanes: 'Lane grid',
+  judge: 'Judge windows', density: 'Density', seek: 'Seek here',
+  artist: 'Artist', designer: 'Chart designer', difficulty: 'Difficulty', count: 'Notes',
+  position: 'Measure {bar} · beat {beat}', lane: 'Lane {lane} · width {width}',
+  intervals: 'Prev {prev} · next {next}', window: 'Judge window', early: 'Early', late: 'Late',
+  canvas: 'Chart. Drag or use arrow keys to pan. Control-wheel or plus and minus zoom. Enter selects the center.',
+  TAP: 'TAP', EXTAP: 'ExTAP', FLICK: 'FLICK', HOLD: 'HOLD', SLIDE: 'SLIDE', AIR: 'AIR',
+  AIR_HOLD: 'AIR HOLD', AIR_SLIDE: 'AIR SLIDE', AIR_CRUSH: 'AIR CRUSH', MINE: 'MINE',
+  AIR_UP: 'Up', AIR_DOWN: 'Down', AIR_LEFT: 'left', AIR_RIGHT: 'right',
+};
+
+type OverviewText = Record<keyof typeof OVERVIEW_TEXT_EN, string>;
+
+const OVERVIEW_TEXT: Record<StudioLocale | 'ja', OverviewText> = {
+  en: OVERVIEW_TEXT_EN,
+  'zh-CN': {
+    title: '谱面总览', close: '关闭', empty: '打开谱面后，可在这里查看音符。',
+    zoomIn: '放大', zoomOut: '缩小', fitHeight: '适应高度', fit: '适应屏幕', columns: '每列小节数',
+    follow: '跟随播放', png: '保存 PNG', saving: '正在保存…', failed: '无法保存谱面图片。',
+    rhythm: '音分', measures: '小节号', tempo: 'BPM 与变速', lanes: '轨道网格',
+    judge: '判定区间', density: '物量密度', seek: '跳到此处',
+    artist: '曲师', designer: '谱师', difficulty: '难度', count: '物量',
+    position: '第 {bar} 小节 · 第 {beat} 拍', lane: '轨道 {lane} · 宽度 {width}',
+    intervals: '上一刻 {prev} · 下一刻 {next}', window: '判定区间', early: '早', late: '晚',
+    canvas: '谱面。拖动或用方向键平移，按住 Ctrl 滚轮或按加减键缩放，回车选择中央位置。',
+    TAP: 'TAP', EXTAP: 'ExTAP', FLICK: 'FLICK', HOLD: 'HOLD', SLIDE: 'SLIDE', AIR: 'AIR',
+    AIR_HOLD: 'AIR HOLD', AIR_SLIDE: 'AIR SLIDE', AIR_CRUSH: 'AIR CRUSH', MINE: '地雷',
+    AIR_UP: '上', AIR_DOWN: '下', AIR_LEFT: '左', AIR_RIGHT: '右',
+  },
+  ja: {
+    title: '譜面全体', close: '閉じる', empty: '譜面を開くと、ここにノーツが表示されます。',
+    zoomIn: '拡大', zoomOut: '縮小', fitHeight: '高さに合わせる', fit: '画面に合わせる', columns: '1 列の小節数',
+    follow: '再生位置を追従', png: 'PNG を保存', saving: '保存中…', failed: '譜面画像を保存できませんでした。',
+    rhythm: '音価', measures: '小節番号', tempo: 'BPM と速度', lanes: 'レーンの目盛',
+    judge: '判定範囲', density: 'ノーツ密度', seek: 'ここへ移動',
+    artist: 'アーティスト', designer: '譜面制作者', difficulty: '難易度', count: 'ノーツ数',
+    position: '{bar} 小節目 · {beat} 拍目', lane: 'レーン {lane} · 幅 {width}',
+    intervals: '前 {prev} · 次 {next}', window: '判定範囲', early: '早', late: '遅',
+    canvas: '譜面。ドラッグまたは矢印キーで移動、Ctrl とホイールまたはプラスとマイナスで拡大縮小、Enter で中央を選択。',
+    TAP: 'TAP', EXTAP: 'ExTAP', FLICK: 'FLICK', HOLD: 'HOLD', SLIDE: 'SLIDE', AIR: 'AIR',
+    AIR_HOLD: 'AIR HOLD', AIR_SLIDE: 'AIR SLIDE', AIR_CRUSH: 'AIR CRUSH', MINE: '地雷',
+    AIR_UP: '上', AIR_DOWN: '下', AIR_LEFT: '左', AIR_RIGHT: '右',
+  },
+};
+
+export function chartOverviewText(locale: StudioLocale | 'ja'): OverviewText {
+  return OVERVIEW_TEXT[locale];
+}

@@ -1,0 +1,625 @@
+import {
+  JUDGE_RANGE_BOUNDS, chartTickAtMs, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction, resTickToMsec,
+} from '@muniplay/core';
+import type { MuniPlayer } from '@muniplay/player';
+import { chartOverviewText } from '../i18n/index.js';
+import type { StudioStore } from '../store.js';
+import { saveFile } from '../ui/save-file.js';
+import {
+  GRADE_COLORS, GRADE_LABELS, GRADES, INSET, LAYERS, NOTE_COLORS, TICK_HEIGHT,
+  drawOverview, hitOverview, overviewGrid, playheadBounds, type OverviewGrid,
+} from './chart-overview-draw.js';
+import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
+import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
+
+const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, judge: false, density: false };
+const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, width: 1, height: 1 };
+const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
+const signed = (value: number) => `${value > 0 ? '+' : ''}${compact(value)}`;
+type CopyKey = keyof ReturnType<typeof chartOverviewText>;
+
+function node<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  return element;
+}
+
+export class ChartOverview {
+  readonly element = node('dialog', 'chart-overview');
+  private readonly viewport = node('div', 'overview-viewport');
+  private readonly canvas = node('canvas', 'overview-canvas');
+  private readonly playhead = node('div', 'overview-playhead');
+  private readonly detail = node('aside', 'overview-detail');
+  private readonly legend = node('div', 'overview-judge-legend');
+  private readonly empty = node('p', 'overview-empty');
+  private readonly status = node('span', 'overview-status');
+  private readonly song = node('div', 'overview-song');
+  private readonly title = node('h2');
+  private readonly buttonCopy: Array<{ button: HTMLButtonElement; key: CopyKey; symbol?: string }> = [];
+  private readonly layers = { ...DEFAULT_LAYERS };
+  private readonly pointers = new Map<number, PointerEvent>();
+  private readonly releases: Array<() => void> = [];
+  private readonly resize = new ResizeObserver(() => this.resizeCanvas());
+  private readonly columnLabel = node('span');
+  private readonly columnSelect = node('select');
+  private readonly close: HTMLButtonElement;
+  private readonly followButton: HTMLButtonElement;
+  private readonly exportButton: HTMLButtonElement;
+  private readonly seekButton: HTMLButtonElement;
+  private model: OverviewModel | null = null;
+  private origin: HTMLElement | null = null;
+  private pinned: OverviewMark | undefined;
+  private inspected: OverviewMark | undefined;
+  private width = 0;
+  private height = 0;
+  private grid = EMPTY_GRID;
+  private scale = 1;
+  private x = 0;
+  private y = 0;
+  private measuresPerColumn = 2;
+  private columnsOverridden = false;
+  private layoutMode: 'height' | 'whole' = 'height';
+  private follow = false;
+  private fitOnResize = true;
+  private frame = 0;
+  private mediaMs = 0;
+  private tapX = 0;
+  private tapY = 0;
+  private moved = false;
+  private exporting = false;
+  private copy = chartOverviewText('en');
+
+  constructor(
+    private readonly player: MuniPlayer,
+    private readonly store: StudioStore,
+    private readonly metadataReady: () => boolean,
+  ) {
+    this.element.dataset.testid = 'chart-overview';
+    this.title.id = 'chart-overview-heading';
+    this.element.setAttribute('aria-labelledby', this.title.id);
+    this.canvas.tabIndex = 0;
+    this.playhead.hidden = true;
+    this.playhead.setAttribute('aria-hidden', 'true');
+    this.status.setAttribute('role', 'status');
+    const heading = node('header', 'overview-heading');
+    const labels = node('div');
+    labels.append(this.title, this.song);
+    this.close = this.button('close', () => this.dismiss(), '×');
+    heading.append(labels, this.close);
+
+    const actions = node('div', 'overview-controls');
+    const zoom = node('div', 'overview-control-group');
+    zoom.append(
+      this.button('zoomOut', () => this.zoom(1 / 1.35, this.width / 2, this.height / 2), '−'),
+      this.button('zoomIn', () => this.zoom(1.35, this.width / 2, this.height / 2), '+'),
+      this.button('fitHeight', () => this.fit('height')),
+      this.button('fit', () => this.fit('whole')),
+    );
+    const columns = node('label', 'overview-column-select');
+    const select = this.columnSelect;
+    for (const count of [1, 2, 3, 4, 6, 8, 12, 16]) {
+      const option = node('option');
+      option.value = option.textContent = String(count);
+      select.append(option);
+    }
+    select.value = String(this.measuresPerColumn);
+    select.addEventListener('change', () => {
+      const center = this.screenHit(this.width / 2, this.height / 2)?.resTick;
+      this.measuresPerColumn = Number(select.value);
+      this.columnsOverridden = true;
+      if (!this.model) return;
+      this.model.setColumns(this.measuresPerColumn);
+      if (this.fitOnResize) this.fit(this.layoutMode, center);
+      else {
+        this.updateGrid();
+        this.centerAt(center ?? this.currentTick());
+        this.constrain();
+        this.requestDraw();
+      }
+    });
+    columns.append(this.columnLabel, select);
+
+    const transport = node('div', 'overview-control-group');
+    this.followButton = this.button('follow', () => {
+      this.follow = !this.follow;
+      this.followButton.setAttribute('aria-pressed', String(this.follow));
+      this.updatePlayhead(true);
+    });
+    this.followButton.setAttribute('aria-pressed', 'false');
+    this.seekButton = this.button('seek', () => {
+      if (this.inspected) this.seek(this.inspected.resTick);
+    });
+    this.exportButton = this.button('png', () => void this.savePng());
+    transport.append(this.followButton, this.seekButton, this.exportButton);
+    actions.append(zoom, columns, transport, this.status);
+
+    const layers = node('div', 'overview-layers');
+    for (const layer of LAYERS) {
+      const button = this.button(layer, () => {
+        this.layers[layer] = !this.layers[layer];
+        button.setAttribute('aria-pressed', String(this.layers[layer]));
+        if (layer === 'judge') {
+          this.legend.hidden = !this.layers.judge;
+          if (this.layers.judge) this.updateRanges();
+        }
+        this.requestDraw();
+      });
+      button.setAttribute('aria-pressed', String(this.layers[layer]));
+      layers.append(button);
+    }
+    this.legend.hidden = true;
+    for (let i = GRADES.length - 1; i >= 0; i--) {
+      const item = node('span');
+      const swatch = node('i');
+      swatch.style.backgroundColor = GRADE_COLORS[GRADES[i]];
+      item.append(swatch, GRADE_LABELS[i]);
+      this.legend.append(item);
+    }
+    const layerControls = node('div');
+    layerControls.append(layers, this.legend);
+
+    this.viewport.append(this.canvas, this.playhead, this.empty, this.detail);
+    this.element.append(heading, actions, layerControls, this.viewport);
+    this.element.addEventListener('cancel', (event) => { event.preventDefault(); this.dismiss(); });
+    this.element.addEventListener('keydown', this.handleKey);
+    this.canvas.addEventListener('wheel', (event) => {
+      if (!this.model) return;
+      event.preventDefault();
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.height : 1;
+      if (!event.ctrlKey && !event.metaKey && (event.deltaX || this.layoutMode === 'height' || event.shiftKey)) {
+        this.pan(-(event.deltaX || event.deltaY) * unit, event.deltaX ? -event.deltaY * unit : 0);
+        return;
+      }
+      const { left, top } = this.canvas.getBoundingClientRect();
+      this.zoom(Math.exp(Math.max(-1, Math.min(1, -event.deltaY * unit / 420))), event.clientX - left, event.clientY - top);
+    }, { passive: false });
+    this.canvas.addEventListener('pointerdown', this.pointerDown);
+    this.canvas.addEventListener('pointermove', this.pointerMove);
+    this.canvas.addEventListener('pointerup', this.pointerUp);
+    this.canvas.addEventListener('pointercancel', this.pointerCancel);
+    this.canvas.addEventListener('lostpointercapture', this.pointerCancel);
+    this.viewport.addEventListener('pointerleave', () => this.inspect(this.pinned));
+  }
+
+  open(origin: HTMLElement): void {
+    if (this.element.open) return;
+    this.origin = origin;
+    // The panel covers the play field, so a manual run would only collect misses behind it.
+    if (this.player.getMode() === 'play') this.player.pause();
+    this.element.showModal();
+    this.close.focus();
+    this.layoutMode = 'height';
+    this.fitOnResize = true;
+    this.mediaMs = this.player.getAudioEngine().getMediaMs();
+    this.updateCopy();
+    this.refreshChart();
+    this.resize.observe(this.viewport);
+    this.releases.push(
+      this.player.on('snapshot', ({ curMs }) => this.updateTime(curMs)),
+      this.player.on('seek', ({ curMs }) => this.updateTime(curMs)),
+      this.player.on('load', () => this.refreshChart()),
+      this.player.on('modechange', () => this.syncPlayerOptions()),
+      this.player.on('optionschange', () => this.syncPlayerOptions()),
+      this.store.subscribe((next, prev) => {
+        if (next.locale !== prev.locale || next.activeChart !== prev.activeChart) {
+          this.updateCopy();
+          this.syncExport();
+        }
+      }),
+    );
+  }
+
+  private dismiss(): void {
+    this.element.close();
+    for (const release of this.releases.splice(0)) release();
+    this.resize.disconnect();
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    this.pointers.clear();
+    this.pinned = this.inspected = undefined;
+    this.model = null;
+    this.detail.replaceChildren();
+    this.canvas.width = this.canvas.height = 1;
+    this.origin?.focus();
+    this.origin = null;
+  }
+
+  private button(key: CopyKey, onClick: () => void, symbol?: string): HTMLButtonElement {
+    const button = node('button', 'btn');
+    button.type = 'button';
+    button.addEventListener('click', onClick);
+    this.buttonCopy.push({ button, key, symbol });
+    return button;
+  }
+
+  private updateCopy(): void {
+    const state = this.store.getState();
+    const copy = this.copy = chartOverviewText(state.locale);
+    this.title.textContent = copy.title;
+    const meta = state.activeChart;
+    this.song.textContent = `${meta.title} · ${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`;
+    this.columnLabel.textContent = copy.columns;
+    this.canvas.setAttribute('aria-label', copy.canvas);
+    this.legend.setAttribute('aria-label', copy.judge);
+    this.empty.textContent = copy.empty;
+    for (const { button, key, symbol } of this.buttonCopy) {
+      button.textContent = symbol ?? copy[key];
+      button.title = copy[key];
+      button.setAttribute('aria-label', copy[key]);
+    }
+    this.exportButton.textContent = this.exporting ? copy.saving : copy.png;
+    this.renderDetail();
+  }
+
+  private syncExport(): void {
+    this.exportButton.disabled = !this.model || this.exporting || !this.metadataReady();
+  }
+
+  private refreshChart(): void {
+    const chart = this.player.getChart();
+    if (!this.columnsOverridden) {
+      this.measuresPerColumn = this.viewport.clientHeight < 480 ? 1 : 2;
+      this.columnSelect.value = String(this.measuresPerColumn);
+    }
+    this.model = chart?.notes.length ? new OverviewModel(chart, this.measuresPerColumn) : null;
+    this.pinned = this.inspected = undefined;
+    this.empty.hidden = !!this.model;
+    this.canvas.tabIndex = this.model ? 0 : -1;
+    this.syncExport();
+    this.status.textContent = '';
+    this.mediaMs = this.player.getAudioEngine().getMediaMs();
+    if (this.layers.judge) this.updateRanges();
+    this.renderDetail();
+    this.fitOnResize = true;
+    this.resizeCanvas();
+  }
+
+  private updateRanges(): void {
+    this.model?.setRanges(this.player.getPlayOptions());
+  }
+
+  private syncPlayerOptions(): void {
+    if (this.model && this.model.chart !== this.player.getChart()) this.refreshChart();
+    else if (this.layers.judge || this.inspected) {
+      this.updateRanges();
+      this.renderDetail();
+      this.requestDraw();
+    }
+  }
+
+  private resizeCanvas(): void {
+    this.width = this.viewport.clientWidth;
+    this.height = this.viewport.clientHeight;
+    if (!this.width || !this.height || !this.element.open) return;
+    const bitmap = fitOverviewBitmap(this.width, this.height, Math.min(2, window.devicePixelRatio || 1), 4096, 5_000_000);
+    if (this.canvas.width !== bitmap.width) this.canvas.width = bitmap.width;
+    if (this.canvas.height !== bitmap.height) this.canvas.height = bitmap.height;
+    if (this.fitOnResize) this.fit(this.layoutMode);
+    else {
+      this.constrain();
+      this.requestDraw();
+    }
+  }
+
+  private updateGrid(): void {
+    this.grid = this.model
+      ? overviewGrid(this.model, this.layoutMode === 'whole' ? this.width / this.height : undefined)
+      : EMPTY_GRID;
+  }
+
+  private fitScale(): number {
+    const heightScale = this.height / this.grid.height;
+    const resolution = this.model?.chart.header.resolution;
+    const readingHeight = resolution ? this.measuresPerColumn * resolution * TICK_HEIGHT + 2 * INSET : this.grid.height;
+    return this.layoutMode === 'height'
+      ? this.height / Math.min(readingHeight, this.grid.height)
+      : Math.min(this.width / this.grid.width, heightScale);
+  }
+
+  private fit(mode: typeof this.layoutMode, tick = this.currentTick()): void {
+    if (!this.width || !this.height) return;
+    this.layoutMode = mode;
+    this.fitOnResize = true;
+    this.updateGrid();
+    this.scale = this.fitScale();
+    if (mode === 'height') {
+      this.centerAt(tick);
+      const columns = this.model?.columns;
+      const column = columns?.[findChartColumn(columns, tick)];
+      if (column && ((column.endTick - column.startTick) * TICK_HEIGHT + 2 * INSET) * this.scale <= this.height + 1) {
+        this.y = this.height - this.grid.height * this.scale;
+      }
+    }
+    this.constrain();
+    this.requestDraw();
+  }
+
+  private constrain(): void {
+    const w = this.grid.width * this.scale;
+    const h = this.grid.height * this.scale;
+    this.x = w <= this.width ? (this.width - w) / 2 : Math.max(this.width - w, Math.min(0, this.x));
+    this.y = h <= this.height ? (this.height - h) / 2 : Math.max(this.height - h, Math.min(0, this.y));
+  }
+
+  private zoom(factor: number, x: number, y: number, toX = x, toY = y): void {
+    if (!this.model) return;
+    const old = this.scale;
+    const min = this.fitScale() * (this.layoutMode === 'height' ? 0.75 : 1);
+    this.scale = Math.max(min, Math.min(Math.max(5, min), this.scale * factor));
+    this.x = toX - (x - this.x) * this.scale / old;
+    this.y = toY - (y - this.y) * this.scale / old;
+    this.fitOnResize = false;
+    this.constrain();
+    this.requestDraw();
+  }
+
+  private pan(dx: number, dy: number): void {
+    this.x += dx;
+    this.y += dy;
+    this.fitOnResize = false;
+    this.constrain();
+    this.requestDraw();
+  }
+
+  private requestDraw(): void {
+    if (!this.element.open || this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.draw();
+    });
+  }
+
+  private draw(): void {
+    if (!this.width || !this.height) return;
+    const ctx = this.canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    ctx.resetTransform();
+    ctx.fillStyle = '#0b0f17';
+    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    if (this.model) {
+      const rx = this.canvas.width / this.width;
+      const ry = this.canvas.height / this.height;
+      ctx.setTransform(rx * this.scale, 0, 0, ry * this.scale, rx * this.x, ry * this.y);
+      drawOverview(ctx, this.model, this.layers, this.grid, {
+        left: -this.x / this.scale, right: (this.width - this.x) / this.scale,
+        top: -this.y / this.scale, bottom: (this.height - this.y) / this.scale,
+        scale: this.scale,
+      });
+    }
+    this.updatePlayhead(false);
+  }
+
+  private updateTime(ms: number): void {
+    this.mediaMs = ms;
+    this.updatePlayhead(true);
+  }
+
+  private currentTick(): number {
+    const model = this.model;
+    if (!model) return 0;
+    return Math.max(0, Math.min(model.layout.endTick - 1, chartTickAtMs(model.chart, this.mediaMs)));
+  }
+
+  private centerAt(tick: number): void {
+    const columns = this.model?.columns;
+    if (!columns) return;
+    const index = findChartColumn(columns, tick);
+    const line = playheadBounds(columns[index], index, tick, this.grid);
+    this.x = this.width / 2 - (line.x + line.width / 2) * this.scale;
+    this.y = this.height / 2 - line.y * this.scale;
+  }
+
+  private updatePlayhead(canFollow: boolean): void {
+    const model = this.model;
+    if (!model) { this.playhead.hidden = true; return; }
+    const tick = chartTickAtMs(model.chart, this.mediaMs);
+    if (tick < 0 || tick >= model.layout.endTick) { this.playhead.hidden = true; return; }
+    const index = findChartColumn(model.columns, tick);
+    const line = playheadBounds(model.columns[index], index, tick, this.grid);
+    let left = this.x + line.x * this.scale;
+    let top = this.y + line.y * this.scale;
+    const width = line.width * this.scale;
+    if (canFollow && this.follow && !this.pointers.size) {
+      const center = left + width / 2;
+      if (center < this.width * 0.12 || center > this.width * 0.88 || top < this.height * 0.12 || top > this.height * 0.88) {
+        const oldX = this.x;
+        const oldY = this.y;
+        this.centerAt(tick);
+        this.constrain();
+        left += this.x - oldX;
+        top += this.y - oldY;
+        if (oldX !== this.x || oldY !== this.y) this.requestDraw();
+      }
+    }
+    this.playhead.hidden = false;
+    this.playhead.style.transform = `translate(${left}px, ${top}px)`;
+    this.playhead.style.width = `${width}px`;
+  }
+
+  private screenHit(x: number, y: number) {
+    return this.model ? hitOverview(this.model, (x - this.x) / this.scale, (y - this.y) / this.scale, this.grid, this.scale) : null;
+  }
+
+  private inspect(mark: OverviewMark | undefined): void {
+    if (mark === this.inspected) return;
+    this.inspected = mark;
+    if (mark?.tickIndex !== undefined && mark.tickIndex >= 0) this.updateRanges();
+    this.renderDetail();
+  }
+
+  private renderDetail(): void {
+    this.seekButton.disabled = !this.inspected;
+    this.detail.hidden = !this.inspected;
+    this.detail.dataset.pinned = String(!!this.pinned && this.pinned === this.inspected);
+    this.detail.replaceChildren();
+    const model = this.model;
+    const mark = this.inspected;
+    if (!model || !mark) return;
+    const { layout, chart } = model;
+    const copy = this.copy;
+    const ms = chart.judgeTicks[mark.tickIndex]?.msec ?? resTickToMsec(chart.bpmTable, mark.resTick, chart.header.resolution);
+    const bar = layout.measures[Math.min(firstIndex(layout.measures, mark.resTick + 1e-7, atMeasureEnd), layout.measures.length - 1)];
+    const beat = 1 + (mark.resTick - bar.startTick) * bar.denominator / chart.header.resolution;
+    const i = firstIndex(layout.moments, mark.resTick, atTick);
+    const prevTick = layout.moments[i - 1]?.resTick;
+    const nextTick = layout.moments[layout.moments[i]?.resTick === mark.resTick ? i + 1 : i]?.resTick;
+    const interval = (tick: number | undefined) => tick === undefined ? '—'
+      : formatNoteFraction(noteFraction(Math.abs(tick - mark.resTick), chart.header.resolution));
+    const type = node('strong');
+    const tick = chart.judgeTicks[mark.tickIndex];
+    const parent = tick && model.notesById.get(tick.noteId);
+    const combined = mark.kind === 'EXTAP' && (parent?.kind === 'HOLD' || parent?.kind === 'SLIDE');
+    const direction = mark.direction && mark.style === 'arrow'
+      ? (mark.direction.startsWith('AD') ? copy.AIR_DOWN : copy.AIR_UP) +
+        (mark.direction.endsWith('L') ? ` ${copy.AIR_LEFT}` : mark.direction.endsWith('R') ? ` ${copy.AIR_RIGHT}` : '')
+      : '';
+    type.textContent = [copy[mark.kind], combined ? copy[parent.kind] : '', direction].filter(Boolean).join(' · ');
+    type.style.color = NOTE_COLORS[mark.kind];
+    const lines = [
+      `${copy.position.replace('{bar}', String(bar.number)).replace('{beat}', compact(beat, 3))} · ${compact(ms)} ms`,
+      `${copy.lane.replace('{lane}', compact(mark.lane + 1)).replace('{width}', compact(mark.width))} · BPM ${compact(getBpmAtMsec(chart.bpmTable, ms))}`,
+      copy.intervals.replace('{prev}', interval(prevTick)).replace('{next}', interval(nextTick)),
+    ];
+    this.detail.append(type);
+    for (const text of lines) {
+      const line = node('div');
+      line.textContent = text;
+      this.detail.append(line);
+    }
+    if (!model.ranges) return;
+    const rows = model.rowsForMark(mark);
+    if (!rows?.length) return;
+    const table = node('table');
+    table.setAttribute('aria-label', copy.window);
+    const header = table.createTHead().insertRow();
+    for (const label of [copy.window, copy.early + ' (ms)', copy.late + ' (ms)']) {
+      const cell = node('th');
+      cell.scope = 'col';
+      cell.textContent = label;
+      header.append(cell);
+    }
+    const body = table.createTBody();
+    for (const row of rows) {
+      if (rows.length > 1) {
+        const span = body.insertRow().insertCell();
+        span.colSpan = 3;
+        span.textContent = copy.lane.replace('{lane}', compact(model.ranges.lane[row] + 1)).replace('{width}', compact(model.ranges.width[row]));
+      }
+      const first = row * JUDGE_RANGE_BOUNDS;
+      const b = model.ranges.bounds;
+      for (let j = 4; j >= 0; j--) {
+        const tr = body.insertRow();
+        const grade = tr.insertCell();
+        grade.textContent = GRADE_LABELS[j];
+        grade.style.color = GRADE_COLORS[GRADES[j]];
+        tr.insertCell().textContent = b[first + j] < b[first + j + 1] ? signed(b[first + j]) : '—';
+        tr.insertCell().textContent = b[first + 8 - j] < b[first + 9 - j] ? signed(b[first + 9 - j]) : '—';
+      }
+    }
+    this.detail.append(table);
+  }
+
+  private seek(tick: number): void {
+    const chart = this.model?.chart;
+    if (!chart) return;
+    const end = this.player.getAudioEngine().getDurationMs() || chart.finalMsec;
+    const ms = resTickToMsec(chart.bpmTable, tick, chart.header.resolution);
+    this.player.seek(Math.max(0, Math.min(end, ms)));
+  }
+
+  private activateAt(x: number, y: number): void {
+    const hit = this.screenHit(x, y);
+    this.pinned = hit?.mark;
+    this.inspect(this.pinned);
+    this.detail.dataset.pinned = String(!!this.pinned);
+    if (hit && !hit.mark) this.seek(hit.resTick);
+  }
+
+  private readonly handleKey = (event: KeyboardEvent): void => {
+    event.stopPropagation();
+    if (event.key === 'Escape') { event.preventDefault(); this.dismiss(); return; }
+    if (event.target !== this.canvas || event.ctrlKey || event.metaKey || event.altKey) return;
+    switch (event.key) {
+      case 'ArrowUp': this.pan(0, 64); break;
+      case 'ArrowDown': this.pan(0, -64); break;
+      case 'ArrowLeft': this.pan(64, 0); break;
+      case 'ArrowRight': this.pan(-64, 0); break;
+      case '=':
+      case '+': this.zoom(1.35, this.width / 2, this.height / 2); break;
+      case '-': this.zoom(1 / 1.35, this.width / 2, this.height / 2); break;
+      case 'Home': this.fit('height'); break;
+      case 'Enter': this.activateAt(this.width / 2, this.height / 2); break;
+      default: return;
+    }
+    event.preventDefault();
+  };
+
+  private readonly pointerDown = (event: PointerEvent): void => {
+    if (!this.model || event.button !== 0 || this.pointers.size >= 2) return;
+    if (this.pointers.size === 0) {
+      this.tapX = event.clientX;
+      this.tapY = event.clientY;
+      this.moved = false;
+    } else this.moved = true;
+    this.pointers.set(event.pointerId, event);
+    this.canvas.setPointerCapture(event.pointerId);
+  };
+
+  private readonly pointerMove = (event: PointerEvent): void => {
+    const previous = this.pointers.get(event.pointerId);
+    const { left, top } = this.canvas.getBoundingClientRect();
+    if (!previous) {
+      if (this.pointers.size === 0 && event.pointerType === 'mouse') {
+        this.inspect(this.screenHit(event.clientX - left, event.clientY - top)?.mark ?? this.pinned);
+      }
+      return;
+    }
+    this.pointers.set(event.pointerId, event);
+    if (this.pointers.size === 2) {
+      for (const other of this.pointers.values()) {
+        if (other === event) continue;
+        const oldDistance = Math.hypot(previous.clientX - other.clientX, previous.clientY - other.clientY);
+        const distance = Math.hypot(event.clientX - other.clientX, event.clientY - other.clientY);
+        const x = other.clientX / 2 - left;
+        const y = other.clientY / 2 - top;
+        this.zoom(distance / Math.max(1, oldDistance), x + previous.clientX / 2, y + previous.clientY / 2,
+          x + event.clientX / 2, y + event.clientY / 2);
+      }
+    } else {
+      if (!this.moved && Math.hypot(event.clientX - this.tapX, event.clientY - this.tapY) < 6) return;
+      this.pan(event.clientX - (this.moved ? previous.clientX : this.tapX), event.clientY - (this.moved ? previous.clientY : this.tapY));
+      this.moved = true;
+    }
+  };
+
+  private readonly pointerUp = (event: PointerEvent): void => {
+    if (!this.pointers.delete(event.pointerId) || this.moved) return;
+    const { left, top } = this.canvas.getBoundingClientRect();
+    this.activateAt(event.clientX - left, event.clientY - top);
+  };
+
+  private readonly pointerCancel = (event: PointerEvent): void => {
+    this.pointers.delete(event.pointerId);
+  };
+
+  private async savePng(): Promise<void> {
+    if (!this.model || this.exporting || !this.metadataReady()) return;
+    this.exporting = true;
+    this.exportButton.disabled = true;
+    this.status.textContent = '';
+    this.exportButton.textContent = this.copy.saving;
+    try {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      if (!this.model) return;
+      const meta = this.store.getState().activeChart;
+      const blob = await exportChartOverview(this.model, this.layers, meta, this.copy);
+      await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
+    } catch {
+      this.status.textContent = this.copy.failed;
+    } finally {
+      this.exporting = false;
+      this.syncExport();
+      this.exportButton.textContent = this.copy.png;
+    }
+  }
+}

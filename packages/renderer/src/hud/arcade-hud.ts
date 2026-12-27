@@ -1,4 +1,5 @@
-import { warmHudClipAtlas, type HudClipAtlas } from './clip-atlas.js';
+import { prepareHudAtlas, type HudClipAtlas } from './clip-atlas.js';
+import { getHudAvatarAtlas, prepareCanvasImage } from '../assets/asset-pack.js';
 import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, gaugeThresholdPoints, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
 import {
   AWARD_DELAY, READY_FRAMES, READY_OUT_FRAMES, setupFrames, playingHudStartFrame, gaugeDelay, resultDelay,
@@ -580,7 +581,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   /** Pre-allocated digit scratch buffer (zero per-frame heap allocation). */
   private readonly digitBuf = new Int8Array(16);
-  private warmedClipAtlas?: HudClipAtlas;
+  private hudTextures: Record<string, CanvasImageSource> = {};
+  private clipAtlas?: HudClipAtlas;
   private readonly gaugeScratch: ClearGaugeVisualState = {
     filledBoxes: 0,
     cellFrac: 0,
@@ -614,8 +616,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private stoppedClearAge = Infinity;
   private clearLight: CanvasImageSource | null = null;
   private gaugeGlow: CanvasImageSource | null = null;
-  private ratingStrip: CanvasImageSource | null = null;
-  private ratingStripTint: string | null = null;
+  private ratingStrips: Array<CanvasImageSource | null> = [];
 
   /** Cached gradient (created lazily once per context; zero per-frame allocation). */
   private jacketGrad: CanvasGradient | null = null;
@@ -671,7 +672,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       }
       const state = this.avatarState;
       if (!state) return;
-      const tex = this.assetPack?.hudTextures;
+      const tex = this.hudTextures;
       if (role === 'character' && tex) {
         const art = state.profile?.characterArt === undefined
           ? tex.chara_mate_main ?? tex.chara_main : state.profile.characterArt;
@@ -708,7 +709,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private readonly avatarParams: HudClipParams = {
     difficulty: 0, track: 1, norm: 0,
     paintRole: (ctx, role, node) => {
-      const tex = this.assetPack!.hudTextures;
+      const tex = this.hudTextures;
       const image = this.costume?.[role as keyof ArcadeHudAvatarTextures] ??
         (role === 'skin' ? tex.avatar_skin : role === 'wear' ? tex.avatar_wear :
           role === 'head' ? tex.avatar_head : null);
@@ -719,7 +720,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   };
   private avatarState: ArcadeHudFrameState | null = null;
   private readonly paintClipAvatar = (ctx: Canvas2DContext): void => {
-    const tex = this.assetPack?.hudTextures;
+    const tex = this.hudTextures;
     if (tex && this.avatarState) {
       // 0xd06a68 / 0xd06b3d enqueue a separate, non-looping avatar
       // on the clear layer. A seek must use the banner clock too.
@@ -759,6 +760,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d') as Canvas2DContext | null;
     this.assetPack = options?.assetPack ?? null;
+    this.prepareTextures();
     this.preparePack();
     if (options?.visible !== undefined) {
       this.visible = options.visible;
@@ -778,6 +780,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   setAssetPack(pack: GameAssetPack | null): void {
     this.assetPack = pack;
+    this.prepareTextures();
     this.resizeReducedLayers();
     this.preparePack();
     if (!this.visibleExplicit) {
@@ -846,9 +849,9 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     cache.header.resize(sx, sy);
     cache.name.resize(sx, sy);
     cache.credits.resize(sx, sy);
-    if (this.assetPack?.hudTextures.playing_00) {
+    if (this.hudTextures.playing_00) {
       cache.avatar.resize(Math.min(sx, 0.5), Math.min(sy, 0.5));
-      if (this.assetPack.hudTextures.playing_01) cache.character.resize(sx, sy);
+      if (this.hudTextures.playing_01) cache.character.resize(sx, sy);
       else cache.character.dispose();
     } else {
       cache.character.dispose();
@@ -884,7 +887,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
 
     const pack = this.assetPack;
-    const playing00 = pack?.hudTextures.playing_00;
+    const playing00 = this.hudTextures.playing_00;
 
     if (pack && playing00) {
       this.renderSurfboardHud(ctx, state, pack, playing00);
@@ -896,17 +899,17 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   renderResultHeader(ctx: Canvas2DContext, state: ArcadeHudFrameState): void {
-    const playing = this.assetPack?.hudTextures.playing_00;
+    const playing = this.hudTextures.playing_00;
     if (playing && this.assetPack) {
-      this.renderSurfboardHeader(ctx, state, playing, this.assetPack.hudTextures, true);
-      this.renderTopLeftNamePlate(ctx, state, this.assetPack.hudTextures);
+      this.renderSurfboardHeader(ctx, state, playing, this.hudTextures, true);
+      this.renderTopLeftNamePlate(ctx, state, this.hudTextures);
     } else {
       this.renderVectorFallbackHud(ctx, state, true);
     }
   }
 
   renderResultAvatar(ctx: Canvas2DContext, state: ArcadeHudFrameState, action: string, age: number): void {
-    const textures = this.assetPack?.hudTextures;
+    const textures = this.hudTextures;
     if (!textures || state.profile?.showCharacterWing === false) return;
     const clip = this.avatarClips[action];
     const idle = this.avatarClips.idle;
@@ -936,6 +939,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.reset();
     this.setReduced(false);
     this.assetPack = null;
+    this.prepareTextures();
     this.artContext = this.artSurface = this.avatarState = null;
     this.ctx = null;
     this.jacketGrad = null;
@@ -951,7 +955,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       const data = fonts?.[size];
       if (data) this.fonts[size] = new HudBitmapFont(data);
     }
-    const playing00 = this.assetPack?.hudTextures.playing_00;
+    const playing00 = this.hudTextures.playing_00;
     // C_gauge_eff_00 has ARGB (255, 255, 255, 93). The last channel tints blue.
     this.hideLight = playing00 ? hideSurface(playing00) : null;
     this.clearLight = playing00 ? clearSheet(playing00) : null;
@@ -962,10 +966,12 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.stockDigits = STOCK_NUMBER_COLORS.map((c) =>
       playing00 ? tintedCopy(playing00, 1186, 157, 189, 20, c) : null,
     );
-    this.ratingStrip = null;
-    this.ratingStripTint = null;
+    const common01 = this.hudTextures.common_01;
+    this.ratingStrips = RATING_TIERS.map(([, rowY, tint]) =>
+      common01 && tint ? tintedCopy(common01, RATING_ROW_X, rowY, RATING_ROW_W, RATING_ROW_H, tint) : null,
+    );
     this.setSkill(this.skill);
-    if (this.ctx && this.assetPack?.hudTextures.chara_mask && !this.artSurface) {
+    if (this.ctx && this.hudTextures.chara_mask && !this.artSurface) {
       this.artSurface = createSurface(1080, 1080);
       this.artContext = this.artSurface?.getContext('2d') as Canvas2DContext | null;
     }
@@ -973,22 +979,29 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     if (this.ctx && this.assetPack?.hudLayout?.clips) this.forcedText.set(this.ctx, 'ゲームを強制終了します', this.fonts[24]);
     this.avatarClips = {};
     const layout = this.assetPack?.hudLayout;
-    const atlas = this.assetPack?.hudTextures.avatar;
-    if (layout?.avatarMotions && layout.avatarSprites && atlas) {
+    const avatarAtlas = this.assetPack && getHudAvatarAtlas(this.assetPack);
+    const avatarImage = this.hudTextures.avatar;
+    if (layout?.avatarMotions && layout.avatarSprites && (avatarAtlas || avatarImage)) {
       for (const [name, pose] of Object.entries(layout.avatarMotions)) {
-        if (pose.clip) this.avatarClips[name] = new HudClip(pose.clip, layout.avatarSprites, atlas, null);
+        if (pose.clip) this.avatarClips[name] = new HudClip(pose.clip, avatarAtlas?.rects ?? layout.avatarSprites,
+          avatarImage, null, avatarAtlas ?? undefined);
       }
     }
-    const clipAtlas = this.assetPack?.hudClipAtlas;
-    if (clipAtlas && clipAtlas !== this.warmedClipAtlas && this.ctx?.getImageData) {
-      try {
-        warmHudClipAtlas(this.ctx, clipAtlas);
-      } catch {
-        // A host canvas may be tainted. Its draws still use bounded source pages.
-      }
+    this.clips = createHudClips(layout?.clips, this.hudTextures.clips, this.clipAtlas);
+  }
+
+  private prepareTextures(): void {
+    this.hudTextures = {};
+    this.clipAtlas = undefined;
+    if (!this.assetPack) return;
+    const { hudTextures, hudLayout, hudClipAtlas } = this.assetPack;
+    const avatarAtlas = getHudAvatarAtlas(this.assetPack);
+    this.clipAtlas = hudClipAtlas ?? (hudLayout?.clips && hudTextures.clips
+      ? prepareHudAtlas(hudLayout.clips.sprites, hudTextures.clips) ?? undefined : undefined);
+    for (const [key, image] of Object.entries(hudTextures)) {
+      if ((key === 'avatar' && avatarAtlas) || (key === 'clips' && this.clipAtlas)) continue;
+      this.hudTextures[key] = prepareCanvasImage(image);
     }
-    this.warmedClipAtlas = clipAtlas;
-    this.clips = createHudClips(this.assetPack?.hudLayout?.clips, this.assetPack?.hudTextures.clips, clipAtlas);
   }
 
   private clearCanvas(): void {
@@ -1040,7 +1053,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     playing00: CanvasImageSource,
   ): void {
     const { profile } = state;
-    const tex = pack.hudTextures;
+    const tex = this.hudTextures;
 
     if (this.renderCachedHeader(ctx, state, playing00)) {
       this.renderTopCenterPanel(ctx, state, playing00, tex);
@@ -1661,15 +1674,10 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     let tier = RATING_TIERS.length - 1;
     while (tier > 0 && rating >= RATING_TIERS[tier - 1][0]) tier--;
     const rowY = RATING_TIERS[tier][1];
-    const tint = RATING_TIERS[tier][2];
-    if (tint !== this.ratingStripTint) {
-      this.ratingStripTint = tint;
-      this.ratingStrip =
-        tint ? tintedCopy(common01, RATING_ROW_X, rowY, RATING_ROW_W, RATING_ROW_H, tint) : null;
-    }
-    const src = this.ratingStrip ?? common01;
-    const ox = this.ratingStrip ? 0 : RATING_ROW_X;
-    const oy = this.ratingStrip ? 0 : rowY;
+    const strip = this.ratingStrips[tier];
+    const src = strip ?? common01;
+    const ox = strip ? 0 : RATING_ROW_X;
+    const oy = strip ? 0 : rowY;
     ctx.drawImage(src, ox, oy, 68, 28, 148, 144, 68, 28);
     const len = this.fillHundredths(rating);
     let x = 212;

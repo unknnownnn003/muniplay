@@ -11,8 +11,11 @@ import {
 } from '@muniplay/core';
 import {
   DEFAULT_KEYBOARD_BINDINGS,
+  DEFAULT_JUDGE_RANGE_CONFIG,
   DEFAULT_TOUCH_AIR_OPTIONS,
   normalizeTouchAirOptions,
+  normalizeJudgeRangeConfig,
+  type JudgeRangeConfig,
   type TouchAirOptions,
   type FieldInfoMode,
   type KeyboardBindingConfig,
@@ -64,6 +67,7 @@ export interface StudioState {
   readonly hudFrameTheme: ArcadeHudFrameTheme;
   readonly playOptions: PlayOptions;
   readonly judgeDetail: JudgeDetailMatrix;
+  readonly judgeRanges: JudgeRangeConfig;
   readonly mode: SimulationMode;
   readonly stagePalette: number;
   readonly fieldInfoMode: FieldInfoMode;
@@ -107,6 +111,7 @@ interface PersistedPreferences {
   hudFrameTheme?: ArcadeHudFrameTheme;
   playOptions?: Partial<PlayOptions>;
   judgeDetail?: Partial<JudgeDetailMatrix>;
+  judgeRanges?: Partial<JudgeRangeConfig>;
   stagePalette?: number;
   fieldInfoMode?: FieldInfoMode;
   noteThicknessStep?: number;
@@ -233,6 +238,7 @@ function savePersisted(state: StudioState): void {
       hudFrameTheme: state.hudFrameTheme,
       playOptions: state.playOptions,
       judgeDetail: state.playOptions.judgeDetail,
+      judgeRanges: state.judgeRanges,
       stagePalette: state.stagePalette,
       fieldInfoMode: state.fieldInfoMode,
       noteThicknessStep: state.noteThicknessStep,
@@ -334,6 +340,7 @@ export class StudioStore {
       hudFrameTheme,
       playOptions,
       judgeDetail,
+      judgeRanges: normalizeJudgeRangeConfig(saved.judgeRanges),
       mode: 'autoplay',
       stagePalette,
       fieldInfoMode,
@@ -431,6 +438,11 @@ export class StudioStore {
     this.commit({ ...this.state, judgeDetail, playOptions }, true);
   }
 
+  setJudgeRanges(partial: Partial<JudgeRangeConfig>): void {
+    const judgeRanges = normalizeJudgeRangeConfig({ ...this.state.judgeRanges, ...partial });
+    this.commit({ ...this.state, judgeRanges }, true);
+  }
+
   resetPlayOptions(): void {
     const judgeDetail = ARCADE_JUDGE_DETAIL;
     this.commit(
@@ -445,6 +457,7 @@ export class StudioStore {
         hudFrameTheme: 'mate',
         playOptions: normalizePlayOptions({ ...DEFAULT_PLAY_OPTIONS, ...resolveJudgeDetailToPlayOptions(judgeDetail) }),
         judgeDetail,
+        judgeRanges: DEFAULT_JUDGE_RANGE_CONFIG,
         stagePalette: 0,
         fieldInfoMode: 'COMBO',
         noteThicknessStep: 0,

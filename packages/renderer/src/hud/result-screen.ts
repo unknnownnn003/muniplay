@@ -2,10 +2,10 @@ import {
   MS_PER_FRAME, SCORE_RANK_THRESHOLDS, resolveScoreRank, resultRecord,
   type SimulationSnapshot, type summarizeResultJudgements,
 } from '@muniplay/core';
-import { loadAssetImage } from '../assets/asset-pack.js';
-import type { AssetImageSource, GameAssetPack, HudClipSheet } from '../types.js';
+import { loadCanvasAtlas, prepareCanvasImage } from '../assets/asset-pack.js';
+import type { GameAssetPack, HudClipSheet } from '../types.js';
 import { HudClip, sampleClipTrack } from './clip-player.js';
-import { warmHudClipAtlas, type HudClipAtlas } from './clip-atlas.js';
+import type { HudClipAtlas } from './clip-atlas.js';
 import { createSurface } from './bitmap-font.js';
 import type { ArcadeHudFrameState, ArcadeHudSkill, ArcadeHudSongInfo, IArcadeHudRenderer } from './types.js';
 
@@ -74,11 +74,11 @@ interface ResultSheet extends HudClipSheet {
   scoreMask?: number[];
 }
 
-function closeImage(image: AssetImageSource | undefined): void {
+function closeImage(image: CanvasImageSource | undefined): void {
   if (image && 'close' in image) image.close();
 }
 
-function closeImages(images: AssetImageSource[]): void {
+function closeImages(images: CanvasImageSource[]): void {
   for (const image of images) closeImage(image);
   images.length = 0;
 }
@@ -139,8 +139,8 @@ const LARGE_FONT = '900 130px system-ui';
 export class ResultScreen {
   private readonly ctx: CanvasRenderingContext2D;
   private request: AbortController | null = null;
-  private images: AssetImageSource[] = [];
-  private loadingImages: AssetImageSource[] | null = null;
+  private images: CanvasImageSource[] = [];
+  private loadingImages: CanvasImageSource[] | null = null;
   private sheet: ResultSheet | null = null;
   private clips: Record<string, HudClip> | null = null;
   private labels = DEFAULT_LABELS;
@@ -151,6 +151,8 @@ export class ResultScreen {
   private start = 0;
   private frame = 0;
   private raf: number | null = null;
+  private lastPaintMs = NaN;
+  refreshHz = 0;
   private cueMask = 0;
   private clearFrame = 0;
   private judgesFrame = 0;
@@ -181,11 +183,12 @@ export class ResultScreen {
 
   show(data: ResultScreenData, pack: GameAssetPack | null, labels?: ResultLabels): void {
     this.hide();
-    this.data = data;
+    const jacket = prepareCanvasImage(data.song.jacketImage);
+    this.data = jacket === data.song.jacketImage ? data : { ...data, song: { ...data.song, jacketImage: jacket } };
     this.labels = labels ?? DEFAULT_LABELS;
-    this.character = data.character === undefined
+    this.character = prepareCanvasImage(data.character === undefined
       ? pack?.hudTextures.chara_mate_main ?? pack?.hudTextures.chara_main ?? null
-      : data.character;
+      : data.character);
     const s = data.snapshot;
     const rank = resolveScoreRank(s.score);
     this.rank = rank;
@@ -233,7 +236,7 @@ export class ResultScreen {
     }
     this.counting = Array.from({ length: RESULT_SCORE_ROLL_FRAMES + 1 },
       (_, i) => INTEGER.format(Math.floor(s.score * i / RESULT_SCORE_ROLL_FRAMES)));
-    this.start = performance.now();
+    this.lastPaintMs = this.start = performance.now();
     this.frame = 0;
     this.cueMask = 0;
     this.draw();
@@ -252,6 +255,7 @@ export class ResultScreen {
     this.request = null;
     if (this.raf !== null) cancelAnimationFrame(this.raf);
     this.raf = null;
+    this.refreshHz = 0;
     if (this.data) {
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
       this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -291,7 +295,7 @@ export class ResultScreen {
     if (!files?.length) return;
     const root = baseUrl.replace(/\/+$/, '');
     const resolve = (path: string) => (root ? root + '/' : '') + path.replace(/^\/+/, '');
-    const images: AssetImageSource[] = [];
+    const images: CanvasImageSource[] = [];
     this.loadingImages = images;
     let keep = false;
     try {
@@ -308,8 +312,13 @@ export class ResultScreen {
       if (data.snapshot.cleared) names.push(this.clearClip);
       if (this.awardClip) names.push(this.awardClip);
 
-      const needed = new Set<number>();
-      const need = (id: number) => needed.add(sheet.sprites[id][4]);
+      const needed = new Map<number, Set<number>>();
+      const need = (id: number) => {
+        const page = sheet.sprites[id][4];
+        let sprites = needed.get(page);
+        if (!sprites) needed.set(page, sprites = new Set());
+        sprites.add(id);
+      };
       for (const name of names) {
         for (const node of sheet.clips[name].nodes) {
           (node.s ?? node.frames)?.forEach(need);
@@ -321,27 +330,26 @@ export class ResultScreen {
       digits.forEach(need);
       for (const bar of Object.values(sheet.bars ?? {})) need(bar[0]);
       if (sheet.characterMask != null && this.character) need(sheet.characterMask);
-      const atlas: HudClipAtlas = {
-        pages: images,
-        rects: sheet.sprites,
-        pageBySprite: Uint16Array.from(sheet.sprites, rect => rect?.[4] ?? 0),
-      };
-      for (const page of needed) {
+      need(sheet.backgroundPlate);
+      const rects = sheet.sprites.slice();
+      const atlas: HudClipAtlas = { pages: images, rects, pageBySprite: new Uint16Array(rects.length) };
+      for (const [page, sprites] of needed) {
         if (request.signal.aborted) return;
-        const image = await loadAssetImage(resolve(files[page]), request.signal);
-        if (request.signal.aborted) {
-          closeImage(image);
-          return;
-        }
-        images[page] = image;
-        // Submit one page per loading task before the first asset-backed frame.
-        try {
-          warmHudClipAtlas(this.ctx, { ...atlas, pages: [image] });
-        } catch {
-          // A context without readback can still use the decoded page.
+        const ids = [...sprites];
+        const prepared = await loadCanvasAtlas(resolve(files[page]), ids.map(id => rects[id]), request.signal);
+        if (!prepared) return;
+        const offset = images.length;
+        images.push(...prepared.pages);
+        if (request.signal.aborted) return;
+        for (let i = 0; i < ids.length; i++) {
+          const id = ids[i];
+          const source = offset + prepared.pageBySprite[i];
+          atlas.pageBySprite[id] = source;
+          rects[id] = [...prepared.rects[i].slice(0, 4), source, ...rects[id].slice(5)];
         }
         await new Promise<void>(resolve => setTimeout(resolve, 0));
       }
+      sheet.sprites = rects;
       const clips = await compileResult(sheet, atlas, names, request.signal);
       if (request.signal.aborted) return;
       this.maskCharacter(sheet, images);
@@ -359,7 +367,7 @@ export class ResultScreen {
     }
   }
 
-  private maskCharacter(sheet: ResultSheet, pages: AssetImageSource[]): void {
+  private maskCharacter(sheet: ResultSheet, pages: CanvasImageSource[]): void {
     if (!this.character || sheet.characterMask == null) return;
     const r = sheet.sprites[sheet.characterMask];
     const surface = createSurface(1080, 1080);
@@ -386,6 +394,8 @@ export class ResultScreen {
     if (!this.data) return;
     if (frame !== this.frame) {
       this.frame = frame;
+      if (now > this.lastPaintMs) this.refreshHz = 1000 / (now - this.lastPaintMs);
+      this.lastPaintMs = now;
       this.draw();
     }
     this.raf = requestAnimationFrame(this.tick);

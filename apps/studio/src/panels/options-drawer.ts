@@ -3,6 +3,7 @@ import {
   FIELD_COLOR_TINTS,
   FIELD_WALL_Z_TABLE,
   JUDGE_POS_Z_OFFSETS,
+  JUDGE_RANGE_COLORS,
   JUDGE_TIMING_PRESETS,
   type JudgeAppendSeMode,
   type JudgePresetName,
@@ -15,6 +16,7 @@ import {
   resolveSpeedValue,
 } from '@muniplay/core';
 import {
+  DEFAULT_JUDGE_RANGE_CONFIG,
   DEFAULT_TOUCH_AIR_OPTIONS,
   TOUCH_AIR_LIMITS,
   type FieldInfoMode,
@@ -28,7 +30,7 @@ import {
   DEFAULT_PLAYER_NAME,
   PLAYER_NAME_MAX_LENGTH,
 } from '@muniplay/renderer';
-import { OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
+import { JUDGE_RANGE_COPY, OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
 import { EMPTY_CATALOG, resolveCatalogProfile, type StudioCatalog } from '../catalog.js';
 import {
   type JudgeTierDetail,
@@ -84,6 +86,74 @@ function speedToTableIndex(speed: SpeedOption): number {
 
 function rgbTupleCss(rgb: readonly [number, number, number]): string {
   return `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
+}
+
+function createJudgeRangeControls(store: StudioStore) {
+  const state = store.getState();
+  const copy = JUDGE_RANGE_COPY[state.locale];
+  const element = document.createElement('div');
+  element.className = 'judge-range-controls';
+  const toggle = createSwitch({
+    label: copy.enabled,
+    checked: state.judgeRanges.enabled,
+    onChange: enabled => store.setJudgeRanges({ enabled }),
+    testId: 'opt-judge-ranges',
+  });
+  const details = document.createElement('div');
+  const filters = document.createElement('div');
+  filters.className = 'judge-range-filters';
+  const types = (['ground', 'flick', 'air', 'mine'] as const).map(key => {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.dataset.testid = `opt-judge-ranges-${key}`;
+    input.addEventListener('change', () => store.setJudgeRanges({ [key]: input.checked }));
+    const text = document.createElement('span');
+    label.append(input, text);
+    filters.appendChild(label);
+    return { key, input, text };
+  });
+  const opacity = createSlider({
+    label: copy.opacity,
+    min: 0,
+    max: 100,
+    step: 5,
+    value: Math.round(state.judgeRanges.opacity * 100),
+    defaultValue: Math.round(DEFAULT_JUDGE_RANGE_CONFIG.opacity * 100),
+    onChange: value => store.setJudgeRanges({ opacity: value / 100 }),
+    formatValue: value => `${value}%`,
+    testId: 'opt-judge-ranges-opacity',
+  });
+  const legend = document.createElement('ul');
+  legend.className = 'judge-range-legend';
+  const labels = { heaven: 'JHV', critical: 'JC', justice: 'JUSTICE', attack: 'ATTACK', miss: 'MISS' };
+  for (const key of Object.keys(labels) as (keyof typeof labels)[]) {
+    const item = document.createElement('li');
+    item.style.setProperty('--judge-range-color', rgbTupleCss(JUDGE_RANGE_COLORS[key]));
+    item.textContent = labels[key];
+    legend.appendChild(item);
+  }
+  details.append(filters, opacity.element, legend);
+  element.append(toggle.element, details);
+  let locale: StudioLocale | undefined;
+  return {
+    element,
+    sync(next: StudioState): void {
+      if (locale !== next.locale) {
+        locale = next.locale;
+        const labels = JUDGE_RANGE_COPY[locale];
+        toggle.setCopy(labels.enabled);
+        opacity.setLabel(labels.opacity, t(locale, 'sliderResetTitle'));
+        legend.setAttribute('aria-label', labels.legend);
+        for (const { key, text } of types) text.textContent = labels[key];
+      }
+      const config = next.judgeRanges;
+      toggle.setChecked(config.enabled);
+      details.hidden = !config.enabled;
+      opacity.setValue(Math.round(config.opacity * 100));
+      for (const { key, input } of types) input.checked = config[key];
+    },
+  };
 }
 
 function getQualityOptions(locale: StudioLocale): ReadonlyArray<{ value: StudioQuality; label: string }> {
@@ -212,6 +282,7 @@ export class OptionsPanel {
   private readonly presetSelect: SelectControl<JudgePresetName>;
   private readonly windowTableHeadRow: HTMLTableRowElement;
   private readonly windowTableBody: HTMLTableSectionElement;
+  private readonly judgeRangeControls: ReturnType<typeof createJudgeRangeControls>;
 
   // Arcade Visual Controls
   private readonly qualitySelect: SelectControl<StudioQuality>;
@@ -430,6 +501,8 @@ export class OptionsPanel {
     timingSec.section.appendChild(this.offsetBSlider.element);
     timingSec.section.appendChild(this.presetSelect.element);
     timingSec.section.appendChild(table);
+    this.judgeRangeControls = createJudgeRangeControls(this.store);
+    timingSec.section.appendChild(this.judgeRangeControls.element);
     this.element.appendChild(timingSec.section);
 
     // =========================================================================
@@ -1018,6 +1091,7 @@ export class OptionsPanel {
     this.offsetBSlider.setValue(o.offsetB);
     this.presetSelect.setValue(o.judgePreset);
     this.renderWindowTable(o.judgePreset);
+    this.judgeRangeControls.sync(state);
 
     this.qualitySelect.setValue(state.quality);
     this.performance.setDebugOverlay(state.debugOverlay);

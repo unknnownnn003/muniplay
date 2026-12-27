@@ -65,6 +65,7 @@ import {
   loadSystemVoiceSource,
 } from './catalog.js';
 import { BestScores, localChartKey } from './best-scores.js';
+import { ChartOverview } from './panels/chart-overview.js';
 import { AnalyticsPanel } from './panels/analytics-panel.js';
 import { BottomDock } from './panels/bottom-dock.js';
 import { ControllerPanel } from './panels/controller-panel.js';
@@ -536,7 +537,20 @@ function bootstrapStudio(): void {
     }
   }
 
+  let chartOverview: ChartOverview | undefined;
+  // The chart loads before its title and difficulty reach the store.
+  let metadataPending = false;
+  store.subscribe((next, prev) => {
+    if (next.activeChart !== prev.activeChart) metadataPending = false;
+  });
   const headerBar = new HeaderBar(initialState, {
+    onOpenOverview: (origin) => {
+      if (!chartOverview) {
+        chartOverview = new ChartOverview(player, store, () => !metadataPending);
+        root.append(chartOverview.element);
+      }
+      chartOverview.open(origin);
+    },
     onModeChange: (mode) => {
       store.setMode(mode);
     },
@@ -840,6 +854,7 @@ function bootstrapStudio(): void {
 
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
   player = playerEl.player!;
+  player.on('load', () => { metadataPending = true; });
   syncDiagnostics();
 
   const best = new BestScores(player);
@@ -882,6 +897,10 @@ function bootstrapStudio(): void {
 
   // Apply persisted preferences onto the live player
   player.setPlayOptions(initialState.playOptions);
+  playerEl.setJudgeRanges(initialState.judgeRanges);
+  store.subscribe((next, prev) => {
+    if (next.judgeRanges !== prev.judgeRanges) playerEl.setJudgeRanges(next.judgeRanges);
+  });
   player.setStagePalette(initialState.stagePalette);
   player.setFieldInfoMode(initialState.fieldInfoMode);
   player.setNoteThickness(noteThicknessStepToMultiplier(initialState.noteThicknessStep));

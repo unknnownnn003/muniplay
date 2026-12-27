@@ -16,7 +16,7 @@ const RETRY_UPGRADE_MS = 15000;
 const MAX_RETRY_UPGRADE_MS = 240000;
 /** A device that never reaches 60 Hz must not pass its own slow pace off as the display's. */
 const SLOWEST_PERIOD_MS = 1000 / 60;
-/** Longer gaps are a suspended page, not a slow frame. */
+/** Restart cadence estimates across long gaps. */
 const STALL_MS = 1000;
 const SMOOTHING_MS = 150;
 
@@ -100,6 +100,41 @@ export class QualityController {
   }
 }
 
+const HUD_COST_SAMPLES = 5;
+const HUD_ENTER_MS = 24;
+const HUD_RECOVER_MS = 16;
+
+export class HudCadence {
+  private readonly costs = new Float64Array(HUD_COST_SAMPLES);
+  private readonly sorted = new Float64Array(HUD_COST_SAMPLES);
+  private count = 0;
+  private cursor = 0;
+  intervalMs = 0;
+
+  sample(costMs: number): void {
+    this.costs[this.cursor] = costMs;
+    this.cursor = (this.cursor + 1) % HUD_COST_SAMPLES;
+    this.count = Math.min(HUD_COST_SAMPLES, this.count + 1);
+    if (this.count < 3) return;
+
+    for (let i = 0; i < this.count; i++) {
+      const cost = this.costs[i];
+      let j = i;
+      while (j > 0 && this.sorted[j - 1] > cost) {
+        this.sorted[j] = this.sorted[j - 1];
+        j--;
+      }
+      this.sorted[j] = cost;
+    }
+    const median = (this.sorted[(this.count - 1) >> 1] + this.sorted[this.count >> 1]) / 2;
+    if (median > (this.intervalMs ? HUD_RECOVER_MS : HUD_ENTER_MS)) {
+      this.intervalMs = median * 4;
+    } else {
+      this.intervalMs = 0;
+    }
+  }
+}
+
 const FRAME_WINDOW = 120;
 
 export class FrameIntervals {
@@ -115,8 +150,8 @@ export class FrameIntervals {
   }
 
   add(ms: number): void {
+    if (!Number.isFinite(ms) || ms < 1) return;
     if (ms >= STALL_MS) this.reset();
-    if (ms < 1 || ms >= STALL_MS) return;
     this.sum += ms - this.intervals[this.cursor];
     this.intervals[this.cursor] = ms;
     this.cursor = (this.cursor + 1) % FRAME_WINDOW;

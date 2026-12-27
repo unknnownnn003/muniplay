@@ -7,6 +7,7 @@ import {
   createMuniPlayer,
   defineMuniPlayer,
 } from '../src/index.js';
+import type { IFieldRenderer, RenderFrameState } from '../src/renderer-bridge.js';
 
 const SAMPLE_C2S = [
   'VERSION\t1.13.00\t1.13.00',
@@ -32,6 +33,48 @@ const SAMPLE_C2S = [
 ].join('\n');
 
 describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
+  it('forwards the range overlay and refreshes its table only when judgement inputs change', async () => {
+    defineMuniPlayer();
+    const el = document.createElement('muni-player') as MuniPlayerElement;
+    const setJudgeRanges = vi.fn<NonNullable<IFieldRenderer['setJudgeRanges']>>();
+    const render = vi.fn<(state: RenderFrameState) => void>();
+    el.renderer = {
+      backend: 'canvas2d', setChart() {}, resize() {}, dispose() {}, setJudgeRanges, render,
+    } as unknown as IFieldRenderer;
+    el.setJudgeRanges({ enabled: true, flick: false });
+    document.body.appendChild(el);
+    try {
+      await el.player!.load(SAMPLE_C2S);
+      const initial = setJudgeRanges.mock.lastCall![0]!;
+      expect(initial.lane[0]).toBe(4);
+      expect(el.getJudgeRanges()).toMatchObject({ enabled: true, flick: false });
+      el.setJudgeRanges({ opacity: 0.4 });
+      expect(setJudgeRanges.mock.lastCall![0]).toBe(initial);
+      el.setPlayOptions({ speed: 8, offsetA: 0.7 });
+      expect(setJudgeRanges.mock.lastCall![0]).toBe(initial);
+      el.setPlayOptions({ offsetB: 1.2 });
+      const shifted = setJudgeRanges.mock.lastCall![0]!;
+      expect(shifted.bounds[0]).toBeGreaterThan(initial.bounds[0]);
+      el.setPlayOptions({ judgePreset: 'lv3' });
+      const tightened = setJudgeRanges.mock.lastCall![0]!;
+      expect(tightened.bounds[9] - tightened.bounds[0]).toBeLessThan(shifted.bounds[9] - shifted.bounds[0]);
+      el.setPlayOptions({ mirror: true });
+      expect(setJudgeRanges.mock.lastCall![0]!.lane[0]).toBe(8);
+
+      el.seek(1950);
+      expect(render.mock.lastCall![0].judgeRangeState?.isJudgeRangePending(0)).toBe(true);
+      el.player!.stepFrame(124);
+      expect(render.mock.lastCall![0].judgeRangeState?.isJudgeRangePending(0)).toBe(false);
+      await el.player!.load('BPM\t0\t0\t120\nTAP\t4\t0\t0\t2');
+      expect(setJudgeRanges.mock.lastCall![0]!.targetMs[0]).toBe(8000);
+      el.setJudgeRanges({ enabled: false });
+      expect(setJudgeRanges.mock.lastCall![0]).toBeNull();
+      expect(render.mock.lastCall![0].judgeRangeState).toBeUndefined();
+    } finally {
+      el.remove();
+    }
+  });
+
   it('registers idempotently via defineMuniPlayer and mounts Shadow DOM parts', () => {
     defineMuniPlayer();
     expect(customElements.get('muni-player')).toBe(MuniPlayerElement);

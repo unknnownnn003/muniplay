@@ -295,3 +295,62 @@ it('switches prepared tiers at a frame boundary and defers new targets until pau
     player.destroy();
   }
 });
+
+it('reports very slow frames and limits costly HUD draws while the field and clock keep updating', async () => {
+  vi.stubGlobal('HTMLCanvasElement', class extends EventTarget {});
+  vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Linux; Android 12; wv) Chrome/99.0.4844.88' });
+  vi.stubGlobal('requestAnimationFrame', () => 1);
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  let now = 0;
+  let cpuNow = 0;
+  let cost = 1398;
+  const render = vi.fn(() => { cpuNow += cost; });
+  const renderer = recordingRenderer();
+  const player = new MuniPlayer(new HTMLCanvasElement(), {
+    renderer, quality: 'high', mode: 'autoplay', arcadeHudVisible: true,
+    enableCanvasPointer: false, enableKeyboard: false,
+    hudRenderer: {
+      render, resize() {}, dispose() {}, reset() {}, setAssetPack() {}, setVisible() {}, isVisible: () => true,
+    },
+  });
+  try {
+    await player.load('BPM\t0\t0\t120\nTAP\t1\t0\t4\t1\nTAP\t60\t0\t2\t1');
+    const update = vi.spyOn(player.getAudioEngine(), 'update').mockImplementation(() => now);
+    vi.spyOn(performance, 'now').mockImplementation(() => cpuNow);
+    player['state'] = 'playing';
+    const tick = (ms: number) => {
+      now += ms;
+      cpuNow = now;
+      player['tickFrame'](now);
+    };
+    render.mockClear();
+    vi.mocked(renderer.render).mockClear();
+    for (let i = 0; i < 3; i++) tick(1400);
+    expect(render).toHaveBeenCalledTimes(3);
+    expect(player.getTelemetry()).toMatchObject({
+      chromiumMajor: 99, rafHz: 1000 / 1400, presentHz: 1000 / 1400, frameP95Ms: 1400, hudCpuMs: 1398,
+    });
+
+    for (let i = 0; i < 3; i++) tick(1400);
+    expect(render).toHaveBeenCalledTimes(3);
+    tick(1400);
+    expect(render).toHaveBeenCalledTimes(4);
+    expect(player.getTelemetry().hudHz).toBeCloseTo(1000 / 5600);
+    expect(renderer.render).toHaveBeenCalledTimes(7);
+    expect(update).toHaveBeenCalledTimes(7);
+    expect(player.getJudgeHistory()).toHaveLength(1);
+
+    player.seek(now);
+    expect(render).toHaveBeenCalledTimes(5);
+    const beforePause = render.mock.calls.length;
+    player.pause();
+    expect(render).toHaveBeenCalledTimes(beforePause + 1);
+    player['state'] = 'playing';
+    cost = 1;
+    for (let i = 0; i < 1200; i++) tick(1000 / 60);
+    expect(player.getTelemetry().hudHz).toBeCloseTo(60);
+    expect(player.getTelemetry().activeQuality).toBe('high');
+  } finally {
+    player.destroy();
+  }
+});

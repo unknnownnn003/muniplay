@@ -2,7 +2,7 @@ import type { JudgeTimingPreset, TapJudgeWindow } from '../constants.js';
 import type { JudgeTick } from '../types.js';
 import { selectTapWindow } from './judge.js';
 
-function headWindow(t: JudgeTick, difficulty: number, preset: JudgeTimingPreset): TapJudgeWindow | null {
+export function selectHeadWindow(t: JudgeTick, difficulty: number, preset: JudgeTimingPreset): TapJudgeWindow | null {
   switch (t.category) {
     case 'FLICK': return preset.FLICK.TAP;
     case 'TAP':
@@ -42,7 +42,7 @@ export class LaneArbiter {
     const frames = this.frames = Float32Array.from(ticks, t => Math.fround(t.msec) * Math.fround(0.06));
     let maxFast = 0;
     for (let i = 0; i < ticks.length; i++) {
-      const w = headWindow(ticks[i], difficulty, preset);
+      const w = selectHeadWindow(ticks[i], difficulty, preset);
       if (!w) continue;
       fast.fill(w.FAST_MIS, i * 16, i * 16 + 16);
       late.fill(w.LATE_MIS, i * 16, i * 16 + 16);
@@ -52,14 +52,14 @@ export class LaneArbiter {
     // 11f0f40..11f0fa3 uses target separation even when the first head was hit early.
     for (let i = 0; i < ticks.length; i++) {
       const a = ticks[i];
-      const aw = headWindow(a, difficulty, preset);
+      const aw = selectHeadWindow(a, difficulty, preset);
       if (!aw?.CUT) continue;
       for (let k = i + 1; k < ticks.length; k++) {
         const gap = Math.fround(frames[k] - frames[i]);
         if (gap >= aw.LATE_MIS + maxFast) break;
         const b = ticks[k];
         if (a.resTick === b.resTick) continue;
-        const bw = headWindow(b, difficulty, preset);
+        const bw = selectHeadWindow(b, difficulty, preset);
         if (!bw?.CUT || gap >= aw.LATE_MIS - bw.FAST_MIS) continue;
         const hi = Math.min(16, a.lane + a.width, b.lane + b.width);
         for (let l = Math.max(0, a.lane, b.lane); l < hi; l++) {
@@ -72,7 +72,7 @@ export class LaneArbiter {
     }
     for (let i = 0; i < ticks.length; i++) {
       const t = ticks[i];
-      if (!headWindow(t, difficulty, preset)?.MINIMALIZE) continue;
+      if (!selectHeadWindow(t, difficulty, preset)?.MINIMALIZE) continue;
       const lo = i * 16 + Math.max(0, t.lane);
       const hi = i * 16 + Math.min(16, t.lane + t.width);
       let f = -Infinity;
@@ -99,7 +99,7 @@ export class LaneArbiter {
     for (let i = start; i < end; i++) {
       if (state[i] !== 0) continue;
       const t = ticks[i];
-      if (!headWindow(t, this.difficulty, this.preset!)) continue;
+      if (!selectHeadWindow(t, this.difficulty, this.preset!)) continue;
       const d = Math.fround(playFrame - this.frames[i]);
       const rank = Math.trunc(this.frames[i]);
       if (rank < 0) continue;
@@ -134,6 +134,18 @@ export class LaneArbiter {
       ? Math.max(critical, this.fast[j]) - Math.max(justice, this.fast[j])
       : Math.min(justice, this.late[j]) - Math.min(critical, this.late[j]);
     return Math.fround(gap) < Math.fround(1e-5);
+  }
+
+  fastBoundary(tickIndex: number, lane: number): number {
+    return this.fast[tickIndex * 16 + lane];
+  }
+
+  lateBoundary(tickIndex: number, lane: number): number {
+    return this.late[tickIndex * 16 + lane];
+  }
+
+  targetFrame(tickIndex: number): number {
+    return this.frames[tickIndex];
   }
 
   expired(i: number, delta: number): boolean {

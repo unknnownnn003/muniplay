@@ -49,9 +49,10 @@ it('shares recent playback samples with the report and only writes changed overl
   vi.spyOn(performance, 'now').mockImplementation(() => now);
   const baseline = player.getTelemetry();
   let presentHz = 52;
+  let rafHz = 60;
   const telemetry = vi.spyOn(player, 'getTelemetry').mockImplementation(() => ({
-    ...baseline, rafHz: 60, presentHz, frameP95Ms: 20, longFrameRatio: 0.1,
-    cpuFrameMs: 4, hudCpuMs: 2,
+    ...baseline, rafHz, presentHz, frameP95Ms: 20, longFrameRatio: 0.1,
+    cpuFrameMs: 4, hudCpuMs: 2, hudWidth: 1280, hudHeight: 720, hudHz: 23, chromiumMajor: 99,
     renderer: {
       ...baseline.renderer, adapter: 'ARM Mali-G78', renderWidth: 960, renderHeight: 540,
       msaaSamples: 0, gpuFrameMs: null,
@@ -68,17 +69,21 @@ it('shares recent playback samples with the report and only writes changed overl
     return observer.takeRecords();
   };
   expect(update(0, 1)).toHaveLength(1);
-  expect(text.textContent).toContain('52/60 FPS/rAF P95 20.0ms · 10% PLL-2.5');
-  expect(text.textContent).toContain('4.0/2.0/--ms High 960×540 0× 2D Mali-G78');
+  expect(text.textContent?.split('\n')).toEqual([
+    '52/60 FPS/rAF · Chromium 99',
+    'C/H/G 4.0/2.0/--ms',
+    'HUD 1280×720 23Hz',
+  ]);
   expect(update(499, 2)).toHaveLength(0);
   expect(update(500, 3)).toHaveLength(0);
   expect(telemetry).toHaveBeenCalledTimes(1);
   expect(update(1, 4)).toHaveLength(0);
   expect(telemetry).toHaveBeenCalledTimes(2);
-  presentHz = 49;
-  expect(update(1000, 5)).toHaveLength(1);
+  presentHz = 0.71;
+  rafHz = 0.72;
+  expect(update(1400, 5)).toHaveLength(1);
   expect(overlay.firstElementChild!.firstChild).toBe(text);
-  expect(text.textContent).toContain('49/60 FPS');
+  expect(text.textContent).toContain('0.71/0.72 FPS');
 
   toggle.click();
   expect(overlay.hidden).toBe(true);
@@ -88,7 +93,7 @@ it('shares recent playback samples with the report and only writes changed overl
   expect(diagnostics.mock.calls).toEqual([[true], [false]]);
   presentHz = 46;
   expect(update(1000, 6)).toHaveLength(0);
-  expect(text.textContent).toContain('49/60 FPS');
+  expect(text.textContent).toContain('0.71/0.72 FPS');
   expect(intervals).not.toHaveBeenCalled();
   player.pause();
   const count = telemetry.mock.calls.length;
@@ -99,6 +104,7 @@ it('shares recent playback samples with the report and only writes changed overl
   report.closest('details')!.open = true;
   report.closest('details')!.dispatchEvent(new Event('toggle'));
   expect(report.value).toContain('Present rate  46.0 Hz');
+  expect(report.value).toContain('HUD resolution  1280×720 / 23.0 Hz');
   expect(report.value).toContain('Audio clock error  -2.50 ms');
   observer.disconnect();
 });

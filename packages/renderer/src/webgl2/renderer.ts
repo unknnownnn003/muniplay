@@ -16,6 +16,7 @@ import {
   type AirSlideSample,
   type ChartData,
   type JudgeEvent,
+  type JudgeRangeTable,
   type NoteData,
   type SlideSample,
 } from '@muniplay/core';
@@ -69,6 +70,7 @@ import type {
   FieldWallId,
   GameAssetPack,
   IFieldRenderer,
+  JudgeRangeConfig,
   OpticalViewport,
   PointerUnprojection,
   RenderFrameState,
@@ -93,6 +95,7 @@ import { FIELD_GEOMETRY } from './field-lines.js';
 import { getStagePalette } from './palettes.js';
 import { ARCADE_LAYOUT, ARCADE_VERTEX_FLOATS, ArcadeBatch, Material } from './arcade-batch.js';
 import { GpuTimer } from './gpu-timer.js';
+import { JudgeRangePass } from './judge-range-pass.js';
 import { RenderTarget } from './render-target.js';
 import { StageSceneRenderer, type BackEffects } from './stage-scene.js';
 import {
@@ -321,6 +324,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private readonly stageParticleVbo: WebGLBuffer;
 
   private readonly deckVao: WebGLVertexArrayObject;
+  private readonly judgeRangePass: JudgeRangePass;
   private readonly deckVbo: WebGLBuffer;
   private readonly wallVao: WebGLVertexArrayObject;
   private readonly wallVbo: WebGLBuffer;
@@ -476,6 +480,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     this.msaaSamples = maxSamples >= 2 ? Math.min(4, maxSamples) : 0;
 
     this.camera = createCameraMatrices();
+    this.judgeRangePass = new JudgeRangePass(gl);
+    this.resourceAllocCount += 3;
 
     // Compile all shader programs
     this.backdropProg = createShaderProgram(gl, BACKDROP_VS, BACKDROP_FS, 'backdrop');
@@ -1050,9 +1056,14 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   }
 
   setChart(chart: ChartIR | null): void {
+    if (chart !== this.chart) this.judgeRangePass.clearChart();
     this.chart = chart;
     this.prepareArcadeNotes();
     this.resetTimeline();
+  }
+
+  setJudgeRanges(table: JudgeRangeTable | null, config: JudgeRangeConfig): void {
+    this.judgeRangePass.configure(this.chart, table, config);
   }
 
   resetTimeline(): void {
@@ -1925,6 +1936,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (division) gl.bindSampler(0, null);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     drawCalls++;
+    drawCalls += this.judgeRangePass.draw(state, visualFrame, speedValue,
+      wallEnabled ? Math.max(SPACE.VISIBILITY_Z_MIN, wallZ) : SPACE.VISIBILITY_Z_MIN,
+      this.camera.viewProj, vp.height, this.viewport.height);
 
     // =========================================================================
     // PASS 4: Barlines & Beat Subdivisions ('barline_<color>' at Y=0.03, Z_half=1.45)
@@ -2982,6 +2996,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     this.lowTarget?.dispose();
     this.minimalTarget?.dispose();
     this.stageSceneRenderer.dispose();
+    this.judgeRangePass.dispose();
     gl.deleteProgram(this.backdropProg);
     gl.deleteProgram(this.stageParticleProg);
     gl.deleteProgram(this.deckProg);

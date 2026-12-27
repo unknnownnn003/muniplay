@@ -16,6 +16,7 @@ import {
 } from '@muniplay/renderer';
 
 export { computeOpticalViewport };
+export { DEFAULT_JUDGE_RANGE_CONFIG, normalizeJudgeRangeConfig } from '@muniplay/renderer';
 
 export type {
   ArcadeHudFrameState,
@@ -31,6 +32,7 @@ export type {
   GameAssetManifest,
   GameAssetPack,
   IFieldRenderer,
+  JudgeRangeConfig,
   OfficialChartDifficultyMeta,
   OfficialChartManifestEntry,
   OfficialChartMeta,

@@ -39,6 +39,9 @@ function formatMetrics(telemetry: StudioTelemetry, locale: StudioLocale, overlay
   const missing = overlay ? '--' : t(locale, 'performanceUnknown');
   const number = (value: number | null | undefined, digits: number, unit = '') =>
     typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(digits)}${unit}` : missing;
+  const rate = (value: number | undefined, unit = overlay ? '' : ' Hz') =>
+    value !== undefined && value > 0 && value < 0.01 ? value.toPrecision(2) + unit
+      : number(value, value !== undefined && value > 0 && value < 10 ? 2 : overlay ? 0 : 1, unit);
   const size = (w?: number, h?: number) => w !== undefined && h !== undefined ? `${w}×${h}` : missing;
   const qualityLabel = (value: StudioQuality) => t(locale, QUALITY_LABELS[value]);
   const timeUnit = overlay ? '' : ' ms';
@@ -47,8 +50,10 @@ function formatMetrics(telemetry: StudioTelemetry, locale: StudioLocale, overlay
     active: qualityLabel(telemetry.activeQuality),
     internalSize: size(renderer.renderWidth, renderer.renderHeight),
     msaa: number(renderer.msaaSamples, 0),
-    raf: number(telemetry.rafHz, overlay ? 0 : 1, overlay ? '' : ' Hz'),
-    present: number(telemetry.presentHz, overlay ? 0 : 1, overlay ? '' : ' Hz'),
+    raf: rate(telemetry.rafHz),
+    present: rate(telemetry.presentHz),
+    hudSize: size(telemetry.hudWidth, telemetry.hudHeight),
+    hudRate: rate(telemetry.hudHz, overlay ? 'Hz' : ' Hz'),
     p95: number(telemetry.frameP95Ms, 1, timeUnit),
     longFrames: number(
       telemetry.longFrameRatio === undefined ? undefined : telemetry.longFrameRatio * 100,
@@ -57,13 +62,6 @@ function formatMetrics(telemetry: StudioTelemetry, locale: StudioLocale, overlay
       .map(value => number(value, overlay ? 1 : 2, timeUnit)).join(overlay ? '/' : ' / '),
     clock: number(telemetry.clock.lastPhaseErrorMs, overlay ? 1 : 2, timeUnit),
   };
-}
-
-function shortAdapter(adapter: string | undefined, limit: number): string {
-  if (!adapter) return '--';
-  const name = /^ANGLE \([^,]+,\s*([^,]+)/.exec(adapter)?.[1] ?? adapter;
-  return name.replace(/\s*\((?:R|TM)\)/gi, '')
-    .replace(/^(?:NVIDIA|Qualcomm|ARM|Intel|AMD|Apple)\s+/i, '').trim().slice(0, limit);
 }
 
 interface PerformancePanelOptions {
@@ -165,10 +163,10 @@ export class PerformancePanel {
     const padding = 4;
     const barWidth = Math.min(420, area.width - padding * 2);
     const stackedWidth = 224;
-    const stackedHeight = 56;
+    const stackedHeight = 39;
     const compactHeight = 29;
     const sideWidth = 144;
-    const sideHeight = 68;
+    const sideHeight = 36;
     const candidates = [
       { x: area.left + padding, y: area.top + padding, width: stackedWidth, height: stackedHeight,
         fits: frame.left - area.left >= stackedWidth + padding * 2, layout: 'stacked' },
@@ -190,13 +188,15 @@ export class PerformancePanel {
     )) ?? {
       x: cornerX,
       y: Math.max(area.top, frame.top) + padding,
-      width: Math.max(0, frame.left + frame.width * 0.30 - cornerX),
+      width: Math.max(0, Math.min(frame.right - padding, area.right - padding,
+        Math.max(cornerX + 224, frame.left + frame.width * 0.30)) - cornerX),
       layout: 'corner',
     };
     if (this.overlayBox.dataset.layout !== placement.layout) this.overlayBox.dataset.layout = placement.layout;
     const style = this.overlayBox.style;
     style.left = `${placement.x - area.left}px`;
     style.top = `${placement.y - area.top}px`;
+    style.maxHeight = placement.layout === 'bar' ? '' : `${stackedHeight}px`;
     style.setProperty('--debug-width', `${placement.width}px`);
   }
 
@@ -222,14 +222,14 @@ export class PerformancePanel {
     const line = (key: I18nKey, value: string) => `${t(loc, key)}  ${value}`;
     return [
       line('performanceVersion', version),
-      line('performanceEngine', this.browser.engine ?? unknown),
+      line('performanceEngine', this.browser.engine ?? (telemetry.chromiumMajor ? `Chromium ${telemetry.chromiumMajor}` : unknown)),
       line('performanceDevice', this.browser.model ?? unknown),
       line('performanceGpu', renderer.adapter || unknown),
       line('performanceBackend', renderer.backend),
       line('performanceQuality', `${qualityLabel(quality)} / ${metrics.active}`),
       line('performanceCanvas', size(renderer.canvasWidth ?? canvasWidth, renderer.canvasHeight ?? canvasHeight)),
       line('performanceInternal', metrics.internalSize),
-      line('performanceHud', size(telemetry.hudWidth, telemetry.hudHeight)),
+      line('performanceHud', `${metrics.hudSize} / ${metrics.hudRate}`),
       line('performanceMsaa', metrics.msaa),
       line('performanceRaf', metrics.raf),
       line('performancePresent', metrics.present),
@@ -243,22 +243,14 @@ export class PerformancePanel {
 
   private renderOverlay(telemetry: StudioTelemetry): void {
     if (this.overlay.hidden) return;
-    const { present, raf, p95, longFrames, frameTime, active, internalSize, msaa, clock } =
+    const { present, raf, p95, longFrames, frameTime, hudSize, hudRate } =
       formatMetrics(telemetry, this.locale, true);
-    const { adapter, backend } = telemetry.renderer;
-    const layout = this.overlayBox.dataset.layout;
-    const fps = `${present}/${raf} FPS/rAF`;
-    const pacing = `P95 ${p95}ms · ${longFrames}`;
-    const quality = `${active} ${internalSize}`;
-    const backendShort = backend === 'webgl2' ? 'GL2' : '2D';
-    let text: string;
-    if (layout === 'stacked') {
-      text = `${fps} · ${pacing}\nCPU/HUD/GPU ${frameTime}ms · PLL ${clock}\n${quality} · MSAA ${msaa}\n${backend} ${shortAdapter(adapter, 22)}`;
-    } else if (layout === 'side') {
-      text = `${fps}\n${pacing}\nC/H/G ${frameTime}ms\n${quality}\n${msaa}× ${backendShort} ${shortAdapter(adapter, 13)}\nPLL ${clock}ms`;
-    } else {
-      text = `${fps} ${pacing} PLL${clock}\n${layout === 'bar' ? 'C/H/G ' : ''}${frameTime}ms ${quality} ${msaa}× ${backendShort} ${shortAdapter(adapter, 10)}`;
-    }
+    const engine = telemetry.chromiumMajor ? ` · Chromium ${telemetry.chromiumMajor}` : '';
+    const fps = `${present}/${raf} FPS/rAF${engine}`;
+    const hud = `HUD ${hudSize} ${hudRate}`;
+    const text = this.overlayBox.dataset.layout === 'bar'
+      ? `${fps} · P95 ${p95}ms · ${longFrames}\nC/H/G ${frameTime}ms · ${hud}`
+      : `${fps}\nC/H/G ${frameTime}ms\n${hud}`;
     if (this.overlayText.data !== text) this.overlayText.data = text;
   }
 
