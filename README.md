@@ -149,3 +149,9 @@ console.log(finalSnap.score); // 1010000
 ## Ground-Truth Mechanics Specification
 
 See [`docs/SPECIFICATION.md`](./docs/SPECIFICATION.md) for the complete mathematical and binary-verified specification of `.c2s` / `.sus` / `.ugc` parsing, 3D camera projection, scroll kinematics, `JudgeTiming` windows, `ProgJudge` tick generation, scoring, Clear Gauge weights, and Play Options.
+
+---
+
+## License
+
+The code in this repository is released under the [MIT License](./LICENSE). It does not cover CHUNITHM or any other game's assets, music or charts, which belong to their owners and are not included here. This is an unofficial project, not affiliated with or endorsed by SEGA.

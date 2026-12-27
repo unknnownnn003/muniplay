@@ -1,6 +1,7 @@
 {
   "name": "muniplay-monorepo",
-  "version": "0.1.0",
+  "version": "0.1.2",
+  "license": "MIT",
   "private": true,
   "description": "MuniPlay — High-precision CHUNITHM chart rendering and gameplay simulation engine & SDK",
   "type": "module",
