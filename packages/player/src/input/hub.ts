@@ -1,11 +1,7 @@
-import type { FrameInputEvent } from '@muniplay/core';
+import { TouchStrokeFlags, type FrameInputEvent, type TouchPointer } from '@muniplay/core';
 import type { RenderInputVisualState } from '../renderer-bridge.js';
 
-export interface PointerTouchSample {
-  readonly id: number;
-  readonly lane: number;
-  readonly pressed: boolean;
-}
+export interface PointerTouchSample extends TouchPointer {}
 
 export interface InputSlotState {
   groundMask: number;
@@ -13,6 +9,9 @@ export interface InputSlotState {
   groundPressure: Float32Array;
   hasCustomPressure: boolean;
   pointers: PointerTouchSample[];
+  touchStroke?: number;
+  strokeBaseMask?: number;
+  nativePointer?: boolean;
 }
 
 export interface InputHubOptions {
@@ -84,6 +83,10 @@ export class InputHub {
   private mergedGroundMask = 0;
   private mergedLanesMask = 0;
   private mergedAirMask = 0;
+  private mergedTouchStroke = 0;
+  private mergedStrokeBaseMask?: number;
+  private strokeSlot?: string;
+  private nativeInput = false;
   private readonly mergedPressure = new Float32Array(32);
   private readonly mergedPointers: PointerTouchSample[] = [];
   private readonly visualStateScratch: RenderInputVisualState;
@@ -132,11 +135,16 @@ export class InputHub {
   /** Unregisters an adapter slot and recomputes merged masks. */
   unregisterAdapter(slotId: string): void {
     if (!this.slots.delete(slotId)) return;
+    if (this.strokeSlot === slotId) this.strokeSlot = undefined;
     this.recomputeMerged(defaultPerfNow(), true);
   }
 
   hasAdapter(slotId: string): boolean {
     return this.slots.has(slotId);
+  }
+
+  enableTouchStrokeClock(slotId: string): void {
+    this.strokeSlot = slotId;
   }
 
   getAdapterIds(): string[] {
@@ -148,14 +156,18 @@ export class InputHub {
   setPointerState(
     slotId: string, groundMask: number, airMask: number,
     timestampPerfMs: number, pointers: readonly PointerTouchSample[],
+    newContacts = 0, flick = 0,
+    strokeBaseMask?: number, strokeFromMs?: number, strokeUntilMs?: number, nativePointer = false, reportStarts = true,
   ): void {
     const prev = this.slots.get(slotId)?.airMask ?? 0;
     // Cumulative masks 0/1 and 15/31/63 can be over 50 units apart.
     // Cross height 110 in both directions, including on a top-edge release.
     if ((prev <= 1 && airMask >= 15) || (prev >= 15 && airMask <= 1)) {
-      this.setSlotState(slotId, groundMask, 0b000111, undefined, timestampPerfMs, pointers);
+      this.setSlotState(slotId, groundMask, 0b000111, undefined, timestampPerfMs, pointers, 0,
+        flick, strokeBaseMask, undefined, undefined, nativePointer);
     }
-    this.setSlotState(slotId, groundMask, airMask, undefined, timestampPerfMs, pointers);
+    this.setSlotState(slotId, groundMask, airMask, undefined, timestampPerfMs, pointers, newContacts, flick,
+      strokeBaseMask, strokeFromMs, strokeUntilMs, nativePointer, reportStarts);
   }
 
   /**
@@ -169,6 +181,13 @@ export class InputHub {
     groundPressure?: Float32Array | ArrayLike<number>,
     timestampPerfMs = defaultPerfNow(),
     pointers?: readonly PointerTouchSample[],
+    newContacts = 0,
+    flick = 0,
+    strokeBaseMask?: number,
+    strokeFromMs?: number,
+    strokeUntilMs?: number,
+    nativePointer = false,
+    reportStarts = true,
   ): void {
     let slot = this.slots.get(slotId);
     if (!slot) {
@@ -178,6 +197,9 @@ export class InputHub {
 
     slot.groundMask = groundMask >>> 0;
     slot.airMask = airMask & 0x3f;
+    if (flick || slot.touchStroke) slot.touchStroke = flick;
+    slot.strokeBaseMask = strokeBaseMask;
+    slot.nativePointer = nativePointer;
 
     if (groundPressure) {
       slot.hasCustomPressure = true;
@@ -201,16 +223,19 @@ export class InputHub {
       }
     }
 
-    this.recomputeMerged(timestampPerfMs, true);
+    this.recomputeMerged(timestampPerfMs, true, newContacts, strokeFromMs, strokeUntilMs, reportStarts && slotId === this.strokeSlot);
   }
 
   /** Clears a single adapter slot without affecting other adapters. */
   clearSlot(slotId: string, timestampPerfMs = defaultPerfNow()): void {
     const slot = this.slots.get(slotId);
     if (!slot) return;
-    if (slot.groundMask === 0 && slot.airMask === 0 && slot.pointers.length === 0) return;
+    if (slot.groundMask === 0 && slot.airMask === 0 && slot.pointers.length === 0 && !slot.touchStroke && !slot.nativePointer) return;
     slot.groundMask = 0;
     slot.airMask = 0;
+    if (slot.touchStroke) slot.touchStroke = 0;
+    slot.strokeBaseMask = undefined;
+    slot.nativePointer = false;
     slot.hasCustomPressure = false;
     slot.groundPressure.fill(0);
     slot.pointers.length = 0;
@@ -219,9 +244,13 @@ export class InputHub {
 
   /** Releases all adapter slots immediately (e.g. window blur / pause / stop). */
   releaseAll(timestampPerfMs = defaultPerfNow()): void {
+    this.nativeInput = false;
     for (const slot of this.slots.values()) {
       slot.groundMask = 0;
       slot.airMask = 0;
+      if (slot.touchStroke) slot.touchStroke = 0;
+      slot.strokeBaseMask = undefined;
+      slot.nativePointer = false;
       slot.hasCustomPressure = false;
       slot.groundPressure.fill(0);
       slot.pointers.length = 0;
@@ -312,7 +341,13 @@ export class InputHub {
   sampleCurrentState(curFrame: number): FrameInputEvent {
     if (this.eventQueue.length && this.eventQueue[0].frame > curFrame) {
       const held = this.lastConsumed;
-      return {
+      const air: FrameInputEvent['air'] = { irMask: held?.air.irMask ?? 0 };
+      const previous = held?.air.touchStroke ?? 0;
+      const clock = this.strokeSlot && !(previous & TouchStrokeFlags.NativeHeld)
+        ? TouchStrokeFlags.Clock | TouchStrokeFlags.Poll : 0;
+      const flick = (previous & ~(TouchStrokeFlags.Clock | TouchStrokeFlags.NativeHeld)) | clock;
+      if (flick) air.touchStroke = flick;
+      const result = {
         frame: curFrame,
         touch: {
           groundMask: held?.touch.groundMask ?? 0,
@@ -320,10 +355,14 @@ export class InputHub {
           pressMask: 0,
           pointers: held?.touch.pointers?.slice(),
         },
-        air: { irMask: held?.air.irMask ?? 0 },
-      };
+        air,
+      } satisfies FrameInputEvent;
+      return this.withStrokeBase(result, held?.touch.strokeBaseMask);
     }
-    return {
+    const clock = this.strokeSlot && !this.nativeInput ? TouchStrokeFlags.Clock | TouchStrokeFlags.Poll : 0;
+    const air: FrameInputEvent['air'] = { irMask: this.mergedAirMask & 0x3f };
+    if (this.mergedTouchStroke || clock) air.touchStroke = this.mergedTouchStroke | clock;
+    const result = {
       frame: curFrame,
       touch: {
         groundMask: this.mergedGroundMask,
@@ -331,12 +370,15 @@ export class InputHub {
         pressMask: 0,
         pointers: this.mergedPointers.length > 0 ? this.mergedPointers.slice() : undefined,
       },
-      air: {
-        irMask: this.mergedAirMask & 0x3f,
-      },
-    };
+      air,
+    } satisfies FrameInputEvent;
+    return this.withStrokeBase(result, this.mergedStrokeBaseMask);
   }
 
+  private withStrokeBase(event: FrameInputEvent, mask?: number): FrameInputEvent {
+    if (mask !== undefined) event.touch.strokeBaseMask = mask;
+    return event;
+  }
   /**
    * Samples the current merged `FrameInputEvent` at `curFrame`, incorporating any
    * rising-edge taps latched since the previous sample so sub-frame taps are never missed.
@@ -359,6 +401,7 @@ export class InputHub {
     const lanesMask = groundMaskToLanesMask(groundMask);
     const pressMask = this.latchedPressMask;
     const airMask = (this.mergedAirMask | this.latchedAirMask) & 0x3f;
+    const flick = this.mergedTouchStroke;
 
     // Prune only events <= curFrame so future sub-frame events remain queued for the next rAF
     let drop = 0;
@@ -392,6 +435,8 @@ export class InputHub {
       this.latchedAirMask = remAir & 0x3f;
     }
 
+    const air: FrameInputEvent['air'] = { irMask: airMask };
+    if (flick) air.touchStroke = flick;
     return {
       frame: curFrame,
       touch: {
@@ -400,21 +445,30 @@ export class InputHub {
         pressMask,
         pointers: this.mergedPointers.length > 0 ? this.mergedPointers.slice() : undefined,
       },
-      air: {
-        irMask: airMask,
-      },
+      air,
     };
   }
 
-  private recomputeMerged(timestampPerfMs: number, enqueueEvent: boolean): void {
+  private recomputeMerged(timestampPerfMs: number, enqueueEvent: boolean, newContacts = 0,
+    strokeFromMs?: number, strokeUntilMs?: number, strokeSample = false): void {
     let groundMask = 0;
     let airMask = 0;
+    let flick = 0;
+    let strokeBaseMask = 0;
+    let dualProjection = false;
+    let nativeHeld = false;
+    let strokeStarts = 0;
     this.mergedPressure.fill(0);
     this.mergedPointers.length = 0;
 
+    const strokeSlot = this.strokeSlot === undefined ? undefined : this.slots.get(this.strokeSlot);
     for (const slot of this.slots.values()) {
       groundMask = (groundMask | slot.groundMask) >>> 0;
       airMask |= slot.airMask & 0x3f;
+      flick |= slot.touchStroke ?? 0;
+      dualProjection ||= slot.strokeBaseMask !== undefined;
+      strokeBaseMask |= slot.strokeBaseMask ?? slot.groundMask;
+      nativeHeld ||= slot.nativePointer === true || (slot !== strokeSlot && (slot.groundMask | slot.airMask) !== 0);
 
       if (slot.hasCustomPressure) {
         for (let i = 0; i < 32; i++) {
@@ -432,17 +486,24 @@ export class InputHub {
       }
 
       for (let i = 0; i < slot.pointers.length; i++) {
-        this.mergedPointers.push(slot.pointers[i]);
+        const pointer = slot.pointers[i];
+        const stroke = pointer.stroke;
+        if (strokeSample && stroke && stroke.startedMs === timestampPerfMs) strokeStarts |= 1 << stroke.index;
+        this.mergedPointers.push(pointer);
       }
     }
 
     const lanesMask = groundMaskToLanesMask(groundMask);
     // c52295..c524d6 detects rising edges before folding the two rows.
-    const pressMask = groundMaskToLanesMask(groundMask & ~this.mergedGroundMask);
+    const pressMask = groundMaskToLanesMask((groundMask & ~this.mergedGroundMask) | newContacts);
 
     this.mergedGroundMask = groundMask;
     this.mergedLanesMask = lanesMask;
     this.mergedAirMask = airMask;
+    this.mergedTouchStroke = flick;
+    this.mergedStrokeBaseMask = dualProjection ? strokeBaseMask >>> 0 : undefined;
+    const nativeWasHeld = this.nativeInput;
+    this.nativeInput = nativeHeld;
 
     if (enqueueEvent) {
       this.latchedPressMask |= pressMask;
@@ -450,7 +511,15 @@ export class InputHub {
       this.latchedAirMask |= airMask;
 
       const frame = this.perfTimeToFrameFn(timestampPerfMs);
-      this.eventQueue.push({
+      const air: FrameInputEvent['air'] = { irMask: airMask };
+      const clock = this.strokeSlot && !nativeHeld && !nativeWasHeld ? TouchStrokeFlags.Clock : 0;
+      const native = this.strokeSlot && nativeHeld ? TouchStrokeFlags.NativeHeld : 0;
+      if (flick || clock || native) air.touchStroke = flick | clock | native;
+      if (strokeFromMs !== undefined && strokeUntilMs !== undefined) {
+        air.strokeFrom = this.perfTimeToFrameFn(strokeFromMs);
+        air.strokeUntil = this.perfTimeToFrameFn(strokeUntilMs);
+      }
+      const event = this.withStrokeBase({
         frame,
         touch: {
           groundMask,
@@ -458,10 +527,22 @@ export class InputHub {
           pressMask,
           pointers: this.mergedPointers.length > 0 ? this.mergedPointers.slice() : undefined,
         },
-        air: {
-          irMask: airMask,
-        },
-      });
+        air,
+      }, this.mergedStrokeBaseMask);
+      if (strokeStarts) event.touch.strokeStarts = strokeStarts >>> 0;
+      const previous = this.eventQueue.at(-1);
+      const previousStarts = previous?.touch.strokeStarts ?? 0;
+      if (previous && previousStarts && (strokeStarts & previousStarts) === (previousStarts | 0) &&
+          previous.frame === frame && previous.air.irMask === airMask) {
+        event.touch.pressMask |= previous.touch.pressMask;
+        if (previous.air.strokeFrom !== undefined) {
+          air.strokeFrom = Math.min(air.strokeFrom ?? Infinity, previous.air.strokeFrom);
+          air.strokeUntil = Math.max(air.strokeUntil ?? -Infinity, previous.air.strokeUntil!);
+        }
+        this.eventQueue[this.eventQueue.length - 1] = event;
+      } else {
+        this.eventQueue.push(event);
+      }
       if (this.eventQueue.length > this.maxQueueLength) {
         this.eventQueue.shift();
       }

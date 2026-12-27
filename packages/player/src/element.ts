@@ -321,6 +321,8 @@ export class MuniPlayerElement extends BaseHTMLElement {
   canvasTouchSurface?: HTMLElement;
   /** Optional diagnostics surface. Set before connecting the element. */
   canvasTouchTestSurface?: HTMLElement;
+  /** Opt into canvas touch strokes before connecting the element. */
+  touchStroke?: MuniPlayerOptions['touchStroke'];
   private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
 
   constructor() {
@@ -851,6 +853,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
       canvasTouchSurface: this.canvasTouchSurface,
       canvasTouchTestSurface: this.canvasTouchTestSurface,
       touchAirOptions: this.touchAirOptions,
+      touchStroke: this.touchStroke,
       assetPack: this.pendingAssetPack,
       arcadeHudVisible: this.pendingArcadeHudVisible,
       hudSongInfo: this.pendingHudSongInfo,

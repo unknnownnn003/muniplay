@@ -1,11 +1,43 @@
 import { replayOptions } from '../options.js';
-import type { ChartData, ReplayData, ReplayVerificationResult } from '../types.js';
+import type { ChartData, FrameInputEvent, ReplayData, ReplayVerificationResult } from '../types.js';
 import { verifyReplay } from './engine.js';
 
 export { verifyReplay };
 
 export function serializeReplay(replay: ReplayData): string {
   return JSON.stringify(replay);
+}
+
+function optionalUint(value: number | undefined, limit: number): number | undefined {
+  if (value === undefined) return value;
+  if (!Number.isInteger(value) || value < 0 || value > limit) throw new Error('Invalid stroke replay mask.');
+  return value;
+}
+
+function deserializeInput(ev: FrameInputEvent): FrameInputEvent {
+  const keep = optionalUint(ev.touch?.keepGroundMask, 0xffffffff);
+  const stroke = optionalUint(ev.air?.touchStroke, 0xffff);
+  const from = ev.air?.strokeFrom;
+  const until = ev.air?.strokeUntil;
+  if ((from !== undefined || until !== undefined) &&
+      (!Number.isFinite(from) || !Number.isFinite(until) || from! > until!)) {
+    throw new Error('Invalid stroke replay interval.');
+  }
+  return {
+    frame: Number(ev.frame) || 0,
+    touch: {
+      groundMask: ev.touch?.groundMask === undefined ? undefined : ev.touch.groundMask >>> 0,
+      lanesMask: Number(ev.touch?.lanesMask) || 0,
+      pressMask: Number(ev.touch?.pressMask) || 0,
+      ...(keep === undefined ? {} : { keepGroundMask: keep }),
+    },
+    air: {
+      irMask: ev.air?.irMask !== undefined ? Number(ev.air.irMask) : undefined,
+      height: ev.air?.height !== undefined ? Number(ev.air.height) : undefined,
+      ...(stroke === undefined ? {} : { touchStroke: stroke }),
+      ...(from === undefined ? {} : { strokeFrom: from, strokeUntil: until }),
+    },
+  };
 }
 
 export function deserializeReplay(json: string): ReplayData {
@@ -19,24 +51,27 @@ export function deserializeReplay(json: string): ReplayData {
         a => !Array.isArray(a) || a.some(item => !item || typeof item !== 'object')))) {
     throw new Error('Invalid recorded skill rules.');
   }
+  const coverage = parsed.strokeCoverage;
+  if (coverage !== undefined) {
+    if (!Array.isArray(coverage)) throw new Error('Invalid stroke replay coverage.');
+    let previous = -1;
+    for (const item of coverage) {
+      if (!item || !Number.isSafeInteger(item.sample) || item.sample < 0 ||
+          item.sample < previous || item.sample >= parsed.inputs.length ||
+          !Number.isSafeInteger(item.tick) || item.tick < 0 || item.tick > 0x7fffffff) {
+        throw new Error('Invalid stroke replay coverage.');
+      }
+      previous = item.sample;
+    }
+  }
   return {
     version: 1,
     skill: parsed.skill,
     gaugeConfig: parsed.gaugeConfig,
     chartId: typeof parsed.chartId === 'string' ? parsed.chartId : 'unknown',
     options: replayOptions(parsed.options),
-    inputs: parsed.inputs.map((ev) => ({
-      frame: Number(ev.frame) || 0,
-      touch: {
-        groundMask: ev.touch?.groundMask === undefined ? undefined : ev.touch.groundMask >>> 0,
-        lanesMask: Number(ev.touch?.lanesMask) || 0,
-        pressMask: Number(ev.touch?.pressMask) || 0,
-      },
-      air: {
-        irMask: ev.air?.irMask !== undefined ? Number(ev.air.irMask) : undefined,
-        height: ev.air?.height !== undefined ? Number(ev.air.height) : undefined,
-      },
-    })),
+    inputs: parsed.inputs.map(deserializeInput),
+    ...(coverage === undefined ? {} : { strokeCoverage: coverage.map(({ sample, tick }) => ({ sample, tick })) }),
     startFrame: Number.isFinite(parsed.startFrame) ? parsed.startFrame : undefined,
     scrollChanges: Array.isArray(parsed.scrollChanges) ? parsed.scrollChanges.map(change => {
       const { speed, applyDcm } = replayOptions(change);

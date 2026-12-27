@@ -92,6 +92,7 @@ export const TOUCH_AIR_LIMITS = {
 } as const;
 
 const touchJudgeY = projectFieldY(0);
+export { touchJudgeY as TOUCH_JUDGE_Y };
 const touchFarY = projectFieldY(0, SPACE.VISIBILITY_Z_MIN);
 const firstBeamY = projectFieldY(SPACE.AIR_HEIGHT_UNIT);
 const lastBeamY = projectFieldY(6 * SPACE.AIR_HEIGHT_UNIT);
