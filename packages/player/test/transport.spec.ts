@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { parseC2s } from '@muniplay/core';
+import { parseC2s, serializeReplay, verifySerializedReplay } from '@muniplay/core';
 import { WebGL2FieldRenderer, type GameAssetPack, type IFieldRenderer } from '@muniplay/renderer';
 import { MuniPlayer } from '../src/player.js';
 
@@ -94,4 +94,29 @@ it('restores a hit tap on a 50 ms rewind', async () => {
   expect(models.indexCount).toBe(0);
   player.seek(1950);
   expect(models.indexCount).toBe(6);
+});
+
+it.each(['seek', 'wrap'] as const)('replays a key held across a %s into a Hold without inventing fresh contact', async jump => {
+  const chart = parseC2s('BPM\t0\t0\t120\nHLD\t1\t0\t4\t1\t192');
+  const hub = await setup(chart);
+  hub.setSlotState('keys', 0x100, 0, undefined, 100);
+  if (jump === 'seek') player.seek(2200);
+  else player.getAudioEngine()['onLoopWrap']!(2200);
+  for (let f = 132; f <= 196; f++) tick(f * 1000 / 60);
+  const replay = player.exportReplay()!;
+  expect(replay.expectedScore).toBe(0);
+  const result = verifySerializedReplay(chart, serializeReplay(replay));
+  expect(result.actualScore).toBe(replay.expectedScore);
+  expect(result.valid).toBe(true);
+});
+
+it('remembers which row was free just before the first input after seek', async () => {
+  const hub = await setup(parseC2s('BPM\t0\t0\t120\nHLD\t1\t0\t4\t1\t192'));
+  hub.setSlotState('touch', 0x100, 0, undefined, 100);
+  player.seek(2200);
+  hub.setSlotState('touch', 0x300, 0, undefined, 132);
+  for (let f = 132; f <= 196; f++) tick(f * 1000 / 60);
+  const replay = player.exportReplay()!;
+  expect(replay.expectedCounts.jhv).toBeGreaterThan(0);
+  expect(player.verifyReplay(replay)?.valid).toBe(true);
 });

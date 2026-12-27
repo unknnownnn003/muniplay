@@ -68,3 +68,18 @@ it('does not add misses before a practice seek', () => {
   expect(replay.expectedCounts).toMatchObject({ jhv: 1, mis: 0 });
   expect(verifySerializedReplay(taps, serializeReplay(replay)).valid).toBe(true);
 });
+
+it.each(['speed', 'applyDcm'] as const)('replays Hold admission across a mid-run %s change', key => {
+  const c = chart('DCM\t1\t0\t384\t4\nHLD\t1\t0\t4\t1\t192');
+  const e = new SimulationEngine(c, { mode: 'play', playOptions: { speed: 6, applyDcm: false } });
+  for (let f = 0; f <= 196; f++) {
+    if (f === 110) e.updateOptions(key === 'speed' ? { speed: 'SONIC' } : { applyDcm: true });
+    e.step(f, sample(f, f >= 80 ? 16 : 0));
+  }
+  const replay = e.exportReplay();
+  expect(replay.expectedCounts.jhv).toBeGreaterThan(0);
+  expect(verifySerializedReplay(c, serializeReplay(replay)).actualScore).toBe(replay.expectedScore);
+  const p = new SimulationEngine(c, { mode: 'replay', replay });
+  expect(p.step(196).snapshot.score).toBe(replay.expectedScore);
+  expect(p.seek(196).score).toBe(replay.expectedScore);
+});

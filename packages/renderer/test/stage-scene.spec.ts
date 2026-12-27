@@ -556,6 +556,36 @@ describe('AFNC node clocks and lifetime', () => {
     expect(graph.world[35]).toBe(12);
   });
 
+  it('reuses the next timer deadline and avoids action iterators past frame 36000', () => {
+    const action: [number, number, number, number, number[]] = [0, 900, 0, 0, [0]];
+    const iter = vi.spyOn(action, Symbol.iterator);
+    let reads = 0;
+    const actions = new Proxy([action], { get(target, key, receiver) {
+      if (key === '0') reads++;
+      return Reflect.get(target, key, receiver);
+    } });
+    const graph = new StageGraph(tinyMeta([{ parent: -1, color, states: [0, 0, 36000, 0],
+      ops: [{ s: 0, k: 1, p: 0, v: [1, 0, 0, 0, 0, 0] }] }], {
+      timers: { through: 36000, lo: 0, hi: 0, machines: {
+        0: { node: 0, start: 36000, state: 0, valid: [0], fallback: -1, actions },
+      } },
+    }));
+    graph.evaluate(36001);
+    const first = reads;
+    for (let f = 36002; f < 36900; f++) graph.evaluate(f);
+    expect.soft(reads).toBe(first);
+    expect.soft(iter.mock.calls.length).toBe(0);
+    iter.mockRestore();
+    graph.evaluate(36900);
+    expect(graph.world[3]).toBe(900);
+    graph.evaluate(36901);
+    expect(graph.world[3]).toBe(0);
+    graph.evaluate(36002);
+    expect(graph.world[3]).toBe(2);
+    graph.evaluate(37802);
+    expect(graph.world[3]).toBe(0);
+  });
+
   it('continues all same-update commands beyond the baked prefix, holding the prior colour', () => {
     const meta = tinyMeta([{ parent: -1, color, states: [0, 0], colors: [0, 1].map(s => ({
       s, mask: 1, hold: true, keys: [1, 1, 1, 1, 2, 0, s, 1, 1, 1, 4, 0],
@@ -720,6 +750,25 @@ it('retains the last translation on a cumulative 106 cycle and on seek', () => {
   }
 });
 
+it.each(['mlaa', 'dof'] as const)('releases unfinished %s programs and allows retry of the same scene', kind => {
+  const { gl, counts } = createMockGl();
+  const r = new StageSceneRenderer(gl);
+  r.resize(320, 180, 4);
+  const scene = tinyScene({ post: kind === 'mlaa' ? { kind, size: 2, threshold: 0.1, beforeGlow: false }
+    : { kind, focus: null, nearRate: 1000, nearOffset: 0, farRate: 1000, farOffset: 0, divisor: 4, sky: 100000 } });
+  const base = counts.createProgram;
+  const failure = base + (kind === 'mlaa' ? 2 : 3);
+  gl.getProgramParameter = () => counts.createProgram !== failure;
+  expect(() => r.setScene(scene)).toThrow(/link error/);
+  expect.soft(counts.createProgram - counts.deleteProgram).toBe(base);
+  gl.getProgramParameter = () => true;
+  r.setScene(scene);
+  expect.soft(r['post']?.config.kind).toBe(kind);
+  r.dispose();
+  expect(counts.deleteProgram).toBe(counts.createProgram);
+  expect(counts.deleteTexture).toBe(counts.createTexture);
+});
+
 it('passes the perspective depth coefficients and signed near/far equations to DoF', () => {
   const { gl } = createMockGl();
   const r = new StageSceneRenderer(gl);
@@ -740,4 +789,30 @@ it('passes the perspective depth coefficients and signed near/far equations to D
   expect(a).toBeLessThan(0);
   expect(c).toBeGreaterThan(0);
   r.dispose();
+});
+
+it('keeps the legacy particle strip for v7 scenes without a live BasicParticle', () => {
+  const { gl } = createMockGl();
+  const field = new WebGL2FieldRenderer({ canvas: {} as HTMLCanvasElement }, gl);
+  const scene = tinyScene();
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const particles = { image: 'strip', view: identity, projection: identity, emitters: [{
+    rect: [0, 0, 1, 1], opacity: 1, additive: true,
+    record: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1],
+    emitter: { colors: [[0,1,1,1,1,1,1,1,1]], sizes: [[0,1,1]], velocity: [], drift: [], speed: [[0,1]],
+      shape: 2, extent: [0,0,0], max: 1, interval: 1, count: 1, emitFrames: -1, life: 1,
+      size: [1,1], height: null, rotation: [0,0,0,0], local: false },
+  }] };
+  const pack = { stages: { '000001': { particles } }, ribbons: { byName: {} },
+    stageImages: { strip: {} }, stageScenes: { '000001': scene } };
+  field['assetPack'] = pack as unknown as import('../src/types.js').GameAssetPack;
+  field.setStageId('1');
+  const strip = field['stageParticles'];
+  expect(strip).toBeTruthy();
+  expect(strip!.pack(0, new Float32Array(16))).toBe(1);
+  // A newer scene already owns the particles, including during hidden intervals.
+  scene.meta.sprites[0].emitter = { kind: 6001008 } as never;
+  field.setStageId('1');
+  expect(field['stageParticles']).toBeNull();
+  field.dispose();
 });

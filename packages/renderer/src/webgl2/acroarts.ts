@@ -596,6 +596,11 @@ export class StageParticles {
     });
   }
 
+  /** Legacy live scenes animate the strip through the current stage camera. */
+  setCamera(viewProjection: Float32Array): void {
+    this.viewProjection.set(viewProjection);
+  }
+
   /** Packs the particles alive at a time into `dst` and returns their count. */
   pack(timeSec: number, dst: Float32Array): number {
     const m = this.viewProjection;

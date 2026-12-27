@@ -458,7 +458,7 @@ export class MuniPlayer {
           this.sim.seek(this.lastSteppedFrame);
           this.renderer.resetTimeline?.();
           this.wasFinished = this.sim.getSnapshot().finished;
-          this.sim.seedHeldLanes(this.inputHub.getLanesMask());
+          this.sim.seedHeldLanes(this.inputHub.getLanesMask(), this.inputHub.getGroundMask());
           this.recentJudges.length = 0;
         }
       },
@@ -709,7 +709,7 @@ export class MuniPlayer {
       this.sim.seek(targetFrame);
       this.renderer.resetTimeline?.();
       this.lastSteppedFrame = targetFrame;
-      this.sim.seedHeldLanes(this.inputHub.getLanesMask());
+      this.sim.seedHeldLanes(this.inputHub.getLanesMask(), this.inputHub.getGroundMask());
       const snapshot = this.sim.getSnapshot();
       this.wasFinished = snapshot.finished;
       this.startCuePending = !!this.hudRenderer?.hasSkillIntro && targetFrame < SKILL_IN_FRAME;
@@ -779,7 +779,7 @@ export class MuniPlayer {
       }
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
-    this.sim?.seedHeldLanes(this.inputHub.getLanesMask());
+    this.sim?.seedHeldLanes(this.inputHub.getLanesMask(), this.inputHub.getGroundMask());
     this.emit('modechange', { mode });
   }
 
@@ -1478,6 +1478,7 @@ export class MuniPlayer {
   private readonly onContextRestored = (): void => {
     if (this.destroyed) return;
     this.contextLost = false;
+    const previous = this.renderer;
     try {
       this.renderer.dispose();
     } catch {
@@ -1487,6 +1488,7 @@ export class MuniPlayer {
       { canvas: this.canvas, ...this.rendererOptions },
       this.rendererFactory,
     );
+    this.renderer.restoreStageCamera?.(previous);
     this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);

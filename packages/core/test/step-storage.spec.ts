@@ -49,3 +49,11 @@ it.each(['play', 'autoplay'] as const)('does not scan distant notes per %s sampl
   e.step(5200.5);
   expect(reads).toBeLessThan(c.notes.length);
 });
+
+it('preallocates the whole JudgeEvent shape before a burst of first-use judgements', () => {
+  const e = new SimulationEngine(parseC2s('BPM\t0\t0\t120\nFLK\t1\t0\t4\t4\tL\nTAP\t1\t0\t0\t2'));
+  const pool = e['judgeEventPool'];
+  const shapes = pool.map(event => Object.keys(event));
+  expect(e.step(140).judgeEvents).toHaveLength(2);
+  expect(pool.map(event => Object.keys(event))).toEqual(shapes);
+});

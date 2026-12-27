@@ -243,10 +243,9 @@ class TimerTail {
   private readonly ids: number[];
   private readonly machines: Timers['machines'] = {};
   private readonly contacts: NonNullable<Timers['contacts']> = [];
-  private through: number;
+  private nextFrame: number;
 
   constructor(meta: StageSceneMetadata, timers: Timers) {
-    this.through = timers.through;
     this.random.lo = timers.lo;
     this.random.hi = timers.hi;
     this.ids = Object.keys(timers.machines).map(Number);
@@ -255,11 +254,13 @@ class TimerTail {
       if (m.node >= 0) this.histories[m.node] = meta.nodes[m.node].states?.slice();
     }
     for (const c of timers.contacts ?? []) this.contacts.push([...c]);
+    this.nextFrame = this.nextAfter(timers.through);
   }
 
   private dispatch(frame: number, source: number, low: number, high: number, targets: number[]): void {
     const state = low < 0 || low === high ? high : low + this.random.next(high - low + 1);
-    for (const id of targets) {
+    for (let i = 0; i < targets.length; i++) {
+      const id = targets[i];
       const m = this.machines[id];
       if (!m) continue;
       const next = m.valid.includes(state) ? state : m.fallback;
@@ -273,36 +274,44 @@ class TimerTail {
     }
   }
 
+  // Deadlines only change on a dispatch or contact. Keep the nearest one
+  // across frames, including reads of earlier poses for particle births.
+  private nextAfter(through: number): number {
+    let next = Infinity;
+    for (let i = 0; i < this.ids.length; i++) {
+      const m = this.machines[this.ids[i]];
+      for (let j = 0; j < m.actions.length; j++) {
+        const a = m.actions[j];
+        const due = m.start + a[1];
+        if (a[0] === m.state && due > through && due < next) next = due;
+      }
+    }
+    for (let i = 0; i < this.contacts.length; i++) next = Math.min(next, this.contacts[i][0]);
+    return next;
+  }
+
   advance(t: number): void {
     if (!Number.isFinite(t)) return;
     const end = Math.floor(t);
-    while (this.through < end) {
-      let frame = Infinity;
-      for (const id of this.ids) {
-        const m = this.machines[id];
-        for (const [state, delay] of m.actions) {
-          const due = m.start + delay;
-          if (state === m.state && due > this.through && due < frame) frame = due;
-        }
-      }
-      for (const c of this.contacts) frame = Math.min(frame, c[0]);
-      if (frame > end) {
-        this.through = end;
-        return;
-      }
-      for (const id of this.ids) {
+    while (this.nextFrame <= end) {
+      const frame = this.nextFrame;
+      for (let i = 0; i < this.ids.length; i++) {
+        const id = this.ids[i];
+        // Snapshot the state before the first command, even for self transitions.
         const { state, start, actions } = this.machines[id];
-        for (const [s, delay, low, high, targets] of actions) {
-          if (s === state && start + delay === frame) this.dispatch(frame, id, low, high, targets);
+        for (let j = 0; j < actions.length; j++) {
+          const a = actions[j];
+          if (a[0] === state && start + a[1] === frame) this.dispatch(frame, id, a[2], a[3], a[4]);
         }
       }
-      for (const c of this.contacts) {
+      for (let i = 0; i < this.contacts.length; i++) {
+        const c = this.contacts[i];
         if (c[0] !== frame) continue;
         c[0] += c[1];
         const m = this.machines[c[2]];
         if (m.state === c[3] && m.start <= frame) this.dispatch(frame, Infinity, c[4], c[5], c[6]);
       }
-      this.through = frame;
+      this.nextFrame = this.nextAfter(frame);
     }
   }
 }

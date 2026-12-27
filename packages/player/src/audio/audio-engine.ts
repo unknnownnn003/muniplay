@@ -53,15 +53,13 @@ export interface SePackManifest {
 const MIN_RATE = 0.25;
 const MAX_RATE = 2.0;
 
-/**
- * Shared attenuation of BGM and SE. At equal volume settings an SE sounds as loud against the song
- * as on the arcade headphone output, where song, guide tone and hits add up to more than full scale.
- */
-const MIX_HEADROOM = 0.6;
+// DspBusSetting_0, BusTable[4] Phone_1pass -> MasterOut, unity send.
+// The player's volume controls scale the full headphone setting.
+const PHONE_BUS_GAIN = 0.5;
 /** Default BGM and SE volume; keep them equal to preserve the arcade balance. */
 const DEFAULT_VOLUME = 0.85;
 
-/** Amplitude of a raw system voice line against the song (arcade cue volume after its limiter). */
+/** Movie-calibrated level for a raw system voice line relative to the song. */
 export const SYSTEM_VOICE_GAIN = 0.59;
 
 const DEFAULT_RELEASE_SEC = 0.005;
@@ -90,6 +88,7 @@ const MANIFEST_KEY_TO_SLOT: Readonly<Record<string, SeCueSlot>> = Object.freeze(
   airholdin: 'airHoldIn',
   aircrush: 'airCrush',
   flickattack: 'flickAttack',
+  flickjustice: 'flickJustice',
   count: 'count',
   skillstart: 'skillStart',
   skillstartdanger: 'skillStartDanger',
@@ -198,6 +197,8 @@ export function mapSeEventToCueSlot(ev: SeEvent): SeCueSlot | null {
     case 'EXTAP':
       return 'extap';
     case 'FLICK':
+      // 98 and 99 use identical pitch and waveform but different cue limits.
+      if (ev.grade === GRADE_JUSTICE) return 'flickJustice';
       return ev.grade === GRADE_ATTACK ? 'flickAttack' : 'flick';
     case 'AIR':
       if (
@@ -291,6 +292,7 @@ interface SeVoice {
   gain: GainNode;
   level: number;
   releaseSec: number;
+  startAt: number;
 }
 
 /** Loop state of `SimulationSnapshot` that drives the continuous voices. */
@@ -312,6 +314,9 @@ const NO_KEYS: ArrayLike<number> = [];
  * WebAudio BGM + CRI-model SE playback engine with PLL clock fusion, varispeed & pitch-preserved
  * practice modes, seamless A-B looping, monophonic cues, and procedural SE synthesis.
  */
+// chu.acf Category 0 -> GlobalAisac 14 (MusicAttackTime), GraphType 41.
+const MUSIC_ATTACK_SEC = 0.020;
+
 // chu.acf ReactTable[2], Voice (3) -> SE (2). Music (0) has a separate path.
 const VOICE_DUCK_SEC = 0.05;
 const VOICE_DUCK_GAIN = 0.9;
@@ -324,6 +329,7 @@ export class AudioEngine {
   private seGainNode: GainNode | null = null;
   private duckNode: GainNode | null = null;
   private systemVoice: SeVoice | null = null;
+  private voiceGeneration = 0;
 
   private bgmBuffer: AudioBuffer | null = null;
   private bgmSourceUrl: string | null = null;
@@ -536,10 +542,10 @@ export class AudioEngine {
   setBgmVolume(volume: number): void {
     this.bgmVolume = clamp(Number.isFinite(volume) ? volume : DEFAULT_VOLUME, 0, 1.5);
     if (this.bgmGainNode && this.ctx) {
-      this.bgmGainNode.gain.setTargetAtTime(this.bgmVolume * MIX_HEADROOM, this.ctx.currentTime, 0.01);
+      this.bgmGainNode.gain.setTargetAtTime(this.bgmVolume * PHONE_BUS_GAIN, this.ctx.currentTime, 0.01);
     }
     if (this.mediaEl && !this.mediaElNode) {
-      this.mediaEl.volume = clamp(this.bgmVolume * MIX_HEADROOM, 0, 1);
+      this.mediaEl.volume = clamp(this.bgmVolume * PHONE_BUS_GAIN, 0, 1);
     }
   }
 
@@ -547,7 +553,7 @@ export class AudioEngine {
     this.masterSeVolume = clamp(Number.isFinite(volume) ? volume : 1.0, 0, 1.5);
     if (this.masterSeVolume === 0) this.stopLoopVoices();
     if (this.seGainNode && this.ctx) {
-      this.seGainNode.gain.setTargetAtTime(this.masterSeVolume * MIX_HEADROOM, this.ctx.currentTime, 0.01);
+      this.seGainNode.gain.setTargetAtTime(this.masterSeVolume * PHONE_BUS_GAIN, this.ctx.currentTime, 0.01);
     }
   }
 
@@ -628,13 +634,13 @@ export class AudioEngine {
 
   pause(): number {
     this.playGeneration++;
+    this.stopLoopVoices();
+    this.stopResultVoices();
     if (!this.playing) return this.pausedMediaMs;
     const pos = this.clock.pause();
     this.pausedMediaMs = pos;
     this.playing = false;
     this.stopActiveBgmNodes();
-    this.stopLoopVoices();
-    this.stopResultVoices();
     return pos;
   }
 
@@ -653,14 +659,14 @@ export class AudioEngine {
     const target = Number.isFinite(mediaMs) ? mediaMs : 0;
     this.pausedMediaMs = target;
 
+    this.stopLoopVoices();
+    this.stopResultVoices();
     if (!this.playing) {
       this.clock.seek(target);
       return;
     }
 
     this.stopActiveBgmNodes();
-    this.stopLoopVoices();
-    this.stopResultVoices();
 
     if (this.pitchMode === 'preserve-pitch' && this.hasBgm() && typeof Audio !== 'undefined') {
       // Hold the seek target until play() resolves. The old provider is paused and
@@ -846,7 +852,8 @@ export class AudioEngine {
     source: string | ArrayBuffer,
     volume = SYSTEM_VOICE_GAIN,
   ): Promise<boolean> {
-    if (!source) return false;
+    if (!source || this.disposed) return false;
+    const generation = ++this.voiceGeneration;
     try {
       const ctx = this.ensureAudioContext();
       if (!ctx) return false;
@@ -865,10 +872,11 @@ export class AudioEngine {
           if (!resp.ok) return false;
           const ab = await resp.arrayBuffer();
           buffer = await ctx.decodeAudioData(ab);
+          if (generation !== this.voiceGeneration) return false;
           this.voiceBufferCache.set(source, buffer);
         }
       }
-      if (!buffer) return false;
+      if (!buffer || generation !== this.voiceGeneration) return false;
       return this.startSystemVoice({ buffer }, clamp(volume, 0, 1.5), 0);
     } catch {
       return false;
@@ -989,11 +997,11 @@ export class AudioEngine {
 
     const ctx = new Ctor({ latencyHint: 'interactive' });
     const bgmGain = ctx.createGain();
-    bgmGain.gain.value = this.bgmVolume * MIX_HEADROOM;
+    bgmGain.gain.value = this.bgmVolume * PHONE_BUS_GAIN;
     bgmGain.connect(ctx.destination);
 
     const seGain = ctx.createGain();
-    seGain.gain.value = this.masterSeVolume * MIX_HEADROOM;
+    seGain.gain.value = this.masterSeVolume * PHONE_BUS_GAIN;
     seGain.connect(ctx.destination);
     this.duckNode = ctx.createGain();
     this.duckNode.connect(seGain);
@@ -1016,22 +1024,10 @@ export class AudioEngine {
 
     this.applyBufferLoop(src, this.bgmBuffer.duration);
 
-    src.connect(this.bgmGainNode ?? ctx.destination);
-
-    const nowSec = ctx.currentTime;
-    const leadInSec = 0.01;
-    let startWhen = nowSec + leadInSec;
-    let audioPosSec = (targetMs + this.musicOffsetMs) / 1000;
-
-    if (audioPosSec < 0) {
-      // Negative pre-roll or negative waveOffsetMs: schedule audio start in the future
-      startWhen += -audioPosSec / this.playbackRate;
-      audioPosSec = 0;
-      src.start(startWhen, audioPosSec);
-      this.bufferSource = src;
-      this.clock.startAudioContext(targetMs, ctx, nowSec + leadInSec);
-      return;
-    }
+    const clockStart = ctx.currentTime + 0.01;
+    const position = (targetMs + this.musicOffsetMs) / 1000;
+    const startWhen = clockStart + Math.max(0, -position) / this.playbackRate;
+    const audioPosSec = Math.max(0, position);
 
     if (audioPosSec >= this.bgmBuffer.duration) {
       // Beyond BGM end: run on wall-clock
@@ -1039,9 +1035,21 @@ export class AudioEngine {
       return;
     }
 
+    const output = this.bgmGainNode ?? ctx.destination;
+    if (audioPosSec === 0) {
+      // Anchor the envelope to the first sample, independently of the PLL
+      // origin, pre-roll and the user's volume automation.
+      const attack = ctx.createGain();
+      attack.gain.setValueAtTime(0, startWhen);
+      attack.gain.linearRampToValueAtTime(1, startWhen + MUSIC_ATTACK_SEC);
+      src.connect(attack);
+      attack.connect(output);
+    } else {
+      src.connect(output);
+    }
     src.start(startWhen, audioPosSec);
     this.bufferSource = src;
-    this.clock.startAudioContext(targetMs, ctx, startWhen);
+    this.clock.startAudioContext(targetMs, ctx, clockStart);
   }
 
   private async startMediaElementPlayback(
@@ -1082,10 +1090,10 @@ export class AudioEngine {
         this.mediaElNode = this.ctx.createMediaElementSource(el);
         this.mediaElNode.connect(this.bgmGainNode ?? this.ctx.destination);
       } catch {
-        el.volume = clamp(this.bgmVolume * MIX_HEADROOM, 0, 1);
+        el.volume = clamp(this.bgmVolume * PHONE_BUS_GAIN, 0, 1);
       }
     } else if (!this.mediaElNode) {
-      el.volume = clamp(this.bgmVolume * MIX_HEADROOM, 0, 1);
+      el.volume = clamp(this.bgmVolume * PHONE_BUS_GAIN, 0, 1);
     }
 
     el.currentTime = Math.max(0, audioPosSec);
@@ -1158,6 +1166,12 @@ export class AudioEngine {
       return;
     }
     const group = voiceGroup(slot);
+    // Cue 102 has no CueLimit or limited category. Channel 17 resets
+    // controls, then starts another playback (0xb411da..0xb41202).
+    if (slot === 'count') {
+      this.startVoice(entry, level, false, -1, delaySec);
+      return;
+    }
     const previous = this.cueVoices.get(group);
     const voice = this.startVoice(entry, level, false, -1, delaySec);
     if (!voice) return;
@@ -1180,6 +1194,7 @@ export class AudioEngine {
     // Voice_System admits one cue, including the Studio preview.
     const voice = this.startVoice(entry, level, false, -1, delaySec, true);
     if (!voice) return false;
+    ++this.voiceGeneration; // A result cue supersedes any preview still decoding.
     if (this.systemVoice) this.releaseVoice(this.systemVoice);
     this.systemVoice = voice;
     const gain = this.duckNode?.gain;
@@ -1203,6 +1218,7 @@ export class AudioEngine {
   }
 
   private stopResultVoices(): void {
+    ++this.voiceGeneration;
     if (!this.systemVoice || !this.ctx) return;
     this.releaseVoice(this.systemVoice);
     this.systemVoice = null;
@@ -1237,16 +1253,20 @@ export class AudioEngine {
     const bus = systemVoice ? this.seGainNode : this.duckNode ?? this.seGainNode;
     source.connect(gain).connect(bus ?? ctx.destination);
     source.start(now);
-    return { key, source, gain, level, releaseSec: entry.releaseSec ?? DEFAULT_RELEASE_SEC };
+    return { key, source, gain, level, startAt: now, releaseSec: entry.releaseSec ?? DEFAULT_RELEASE_SEC };
   }
 
   private releaseVoice(voice: SeVoice): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    voice.gain.gain.setValueAtTime(voice.level, now);
-    voice.gain.gain.linearRampToValueAtTime(0, now + voice.releaseSec);
+    // A release envelope belongs only to a voice that has actually started.
+    const pending = now < voice.startAt;
+    if (!pending) {
+      voice.gain.gain.setValueAtTime(voice.level, now);
+      voice.gain.gain.linearRampToValueAtTime(0, now + voice.releaseSec);
+    }
     try {
-      voice.source.stop(now + voice.releaseSec);
+      voice.source.stop(pending ? now : now + voice.releaseSec);
     } catch {
       // already stopped
     }

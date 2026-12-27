@@ -827,6 +827,8 @@ export interface IFieldRenderer {
   setChart(chart: ChartIR | null): void;
   /** Explicit seek or restart, including sub-100 ms practice loops. */
   resetTimeline?(): void;
+  /** Transfer CPU camera state when recreating a lost WebGL context. */
+  restoreStageCamera?(previous: IFieldRenderer): void;
   setAssetPack?(pack: GameAssetPack | null): void;
   setStageId?(stageId: string | null): void;
   setFieldWallId?(wallId: FieldWallId): void;

@@ -20,6 +20,7 @@ export type SeCueSlot =
   | 'airHoldLoop'
   | 'airCrush'
   | 'flickAttack'
+  | 'flickJustice'
   | 'count'
   | 'holdHit'
   | 'slideHit'
@@ -104,6 +105,7 @@ export const CUE_SLOT_FALLBACK: Readonly<Partial<Record<SeCueSlot, SeCueSlot>>> 
   airHoldLoop: 'holdLoop',
   airCrush: 'airAction',
   flickAttack: 'flick',
+  flickJustice: 'flick',
   count: 'guideBar',
   holdHit: 'tap',
   slideHit: 'tap',
@@ -416,6 +418,7 @@ export function getCueOptionGain(slot: SeCueSlot, options: PlayOptions): number 
     case 'skillActionDanger':
       return resolveSeVolumeGain(options.skillSeVolume ?? 5);
     case 'flick':
+    case 'flickJustice':
     case 'flickAttack':
       return resolveSeVolumeGain(options.flickSeVolume);
     case 'tap':

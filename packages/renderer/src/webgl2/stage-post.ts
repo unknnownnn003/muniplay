@@ -223,8 +223,10 @@ export class StagePost {
 
   constructor(private gl: WebGL2RenderingContext, readonly config: Post, private format: number,
               fullscreen: string, composite: string, tone: string) {
+    const programs: WebGLProgram[] = [];
     const build = (vs: string, fs: string): Pass => {
       const program = createShaderProgram(gl, vs, HEADER + fs, config.kind);
+      programs.push(program);
       const u: Pass['u'] = {};
       for (const name of ['uImage','uBloom','uGlowing','uTone','uMono','uDepth','uPlanes','uCoc','uSize',
         'uDown','uHorizontal','uMedium','uLargeBlur','uColor','uMlaa','uAreas','uTexture','uGlowRect','uViewProj']) {
@@ -232,10 +234,11 @@ export class StagePost {
       }
       return { program, u };
     };
-    const dof = config.kind === 'dof';
-    this.prepare = build(fullscreen, tone + SOURCE + (dof ? DEPTH + GAUSS + DOWN : COPY));
-    if (dof) this.medium = build(fullscreen, GAUSS + MEDIUM);
-    this.finish = build(composite, (dof ? tone + SOURCE + DEPTH + DOF : config.kind === 'fxaa' ? FXAA : MLAA) + `
+    try {
+      const dof = config.kind === 'dof';
+      this.prepare = build(fullscreen, tone + SOURCE + (dof ? DEPTH + GAUSS + DOWN : COPY));
+      if (dof) this.medium = build(fullscreen, GAUSS + MEDIUM);
+      this.finish = build(composite, (dof ? tone + SOURCE + DEPTH + DOF : config.kind === 'fxaa' ? FXAA : MLAA) + `
 in vec2 vUv;
 flat in vec4 vRect;
 in vec3 vColor;
@@ -247,11 +250,16 @@ void main() {
   fragColor = vec4(resolve(gl_FragCoord.xy/vec2(textureSize(${dof ? 'uImage' : 'uColor'},0))),1);
 }
 `);
-    if (config.kind === 'mlaa') {
-      this.distance = [9,17,33,65,129][config.size];
-      const n = 5 * (this.distance + 1);
-      this.area = this.texture(gl.RG8, n, n, gl.NEAREST);
-      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,n,n,gl.RG,gl.UNSIGNED_BYTE,mlaaAreas(this.distance));
+      if (config.kind === 'mlaa') {
+        this.distance = [9,17,33,65,129][config.size];
+        const n = 5 * (this.distance + 1);
+        this.area = this.texture(gl.RG8, n, n, gl.NEAREST);
+        gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,n,n,gl.RG,gl.UNSIGNED_BYTE,mlaaAreas(this.distance));
+      }
+    } catch (error) {
+      for (const program of programs) gl.deleteProgram(program);
+      if (this.area) gl.deleteTexture(this.area);
+      throw error;
     }
   }
 

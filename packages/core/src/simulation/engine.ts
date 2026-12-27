@@ -143,6 +143,7 @@ function slideMask(areas: Float32Array, frame: number): number {
 }
 
 const MAX_SCORE = 1_010_000;
+const RECORD_STRIDE = 6;
 const TICK_PENDING = 0;
 const TICK_RESOLVED = 1;
 const TICK_FLICK_TAPPED = 2;
@@ -253,8 +254,10 @@ function isAirHoldNote(n: NoteData): boolean {
 
 /** Nominal frame of the first count-in; it sounds one frame earlier, like every guide tone. */
 const COUNT_IN_FIRST_FRAME = 2;
-/** Concurrent Hold / Slide loop voices (`SlideHold1..4` channels). */
-const MAX_HOLD_LOOP_VOICES = 4;
+// SoundCh 27..32 and 33..38 include both range markers (0xa9bc60, 0xa9bb60).
+const LOOP_CHANNELS = 6;
+// Seq command 79 on 47, 48 and 85. Each has its own FIFO (0x137b32d).
+const LOOP_CUE_LIMIT = 4;
 
 /** Sound cues that follow the chart instead of a judged tick, sorted by frame. */
 interface SeTimeline {
@@ -419,16 +422,14 @@ export class SimulationEngine {
   // Active scan cursor for O(active) per-frame work
   private activeScanStart = 0;
   private readonly seTimeline: SeTimeline;
-  private readonly holdLoopKeys = new Int32Array(MAX_HOLD_LOOP_VOICES).fill(-1);
-  private readonly holdLoopSlides = new Uint8Array(MAX_HOLD_LOOP_VOICES);
-  private readonly holdLoopLevels = new Float32Array(MAX_HOLD_LOOP_VOICES);
-  private readonly airHoldLoopKeys = new Int32Array(4).fill(-1);
+  private readonly holdLoopKeys = new Int32Array(LOOP_CHANNELS).fill(-1);
+  private readonly holdLoopSlides = new Uint8Array(LOOP_CHANNELS);
+  private readonly holdLoopLevels = new Float32Array(LOOP_CHANNELS);
+  private readonly airHoldLoopKeys = new Int32Array(LOOP_CUE_LIMIT).fill(-1);
   private readonly groundLoopStarted: Uint8Array;
   private readonly airLoopStarted: Uint8Array;
   private readonly airLoopEndTick: Int32Array;
   private readonly airHoldLoopLevels = new Float32Array(this.airHoldLoopKeys.length);
-  /** Per note: index of the first Hold/Slide with the same start, so a shared voice keeps its key. */
-  private readonly loopVoiceKeys: Int32Array;
   private countCursor = 0;
   private guideCursor = 0;
   private tailCursor = 0;
@@ -443,10 +444,13 @@ export class SimulationEngine {
   private airHoldLoopActive = false;
 
   // Replay buffers
-  // Five numeric fields per recorded sample, materialized as objects on export.
+  // Six numeric fields per recorded sample, materialized as objects on export.
   private readonly recordedInputs: number[] = [];
   private recordedLength = 0;
   private recordingStart?: number;
+  private startHeldRows = 0;
+  private readonly scrollChanges: NonNullable<ReplayData['scrollChanges']> = [];
+  private scrollCursor = 0;
   private replayData: ReplayData | null = null;
   private replayCursor = 0;
   // Reusable zero-GC scratch objects & output pools
@@ -510,12 +514,6 @@ export class SimulationEngine {
           t.resTick === this.chart.notes[t.noteId].airEndResTick) this.airLoopEndTick[t.noteId] = t.id;
     }
     this.groundLoopStarted = new Uint8Array(noteCount);
-    const firstWithStart = new Map<number, number>();
-    this.loopVoiceKeys = Int32Array.from(this.chart.notes, (n, i) => {
-      if (n.noteType !== 1 && n.noteType !== 2) return i;
-      if (!firstWithStart.has(n.msec)) firstWithStart.set(n.msec, i);
-      return firstWithStart.get(n.msec)!;
-    });
 
     let totalWeight = 0;
     let totalCounting = 0;
@@ -604,7 +602,7 @@ export class SimulationEngine {
     for (let i = 0; i < tickCount; i++) {
       this.judgeEventPool.push({
         tickId: 0, noteId: 0, category: 'TAP', grade: JudgeGrade.GUILTY, timingSide: 'NONE',
-        deltaFrame: 0, frame: 0, lane: 0, width: 0, height: 0,
+        deltaFrame: 0, frame: 0, lane: 0, width: 0, height: 0, flickMotion: undefined,
       });
     }
     const maxSe = tickCount * 3 + tl.countIn.length + tl.guide.length + tl.tailFrame.length;
@@ -629,7 +627,7 @@ export class SimulationEngine {
     this.recordingRate = playbackRate;
     if (!this.recordReplayEnabled) return;
     const frames = Math.ceil(this.chart.finalMsec / MS_PER_FRAME) + 120 + 45;
-    const capacity = Math.ceil(frames * 2 / Math.min(1, playbackRate)) * 6;
+    const capacity = Math.ceil(frames * 2 / Math.min(1, playbackRate)) * RECORD_STRIDE;
     const prev = this.recordedInputs.length;
     if (!(capacity > prev) || capacity > 0xffffffff) return;
     this.recordedInputs.length = capacity;
@@ -645,8 +643,15 @@ export class SimulationEngine {
   }
 
   /** The hub retained these held lanes across a transport jump. They are not new presses. */
-  seedHeldLanes(mask: number): void {
-    if (this.mode === 'play') this.prevTouchMask = mask & 0xffff;
+  seedHeldLanes(mask: number, groundMask?: number): void {
+    if (this.mode !== 'play') return;
+    this.prevTouchMask = mask & 0xffff;
+    if (this.keepStepCounter === 0) {
+      // A lane-only caller cannot distinguish rows. Preserve the old conservative seed.
+      this.startHeldRows = groundMask === undefined
+        ? (this.prevTouchMask | (this.prevTouchMask << 16)) >>> 0
+        : (rowLanes(groundMask) | (rowLanes(groundMask >>> 1) << 16)) >>> 0;
+    }
   }
 
   getMode(): SimulationMode {
@@ -687,6 +692,14 @@ export class SimulationEngine {
     this.options = normalizePlayOptions({ ...this.options, ...partial });
     this.preset = JUDGE_TIMING_PRESETS[this.options.judgePreset];
     this.airInput.setInputRate(this.options.inputRateHz);
+    const { speed, applyDcm } = this.options;
+    if (this.mode === 'play' && this.recordedLength && (speed !== prev.speed || applyDcm !== prev.applyDcm)) {
+      const changes = this.scrollChanges;
+      if (!changes.length) changes.push({ sample: 0, speed: prev.speed, applyDcm: prev.applyDcm });
+      const sample = this.recordedLength / RECORD_STRIDE;
+      if (changes[changes.length - 1].sample === sample) changes.pop();
+      changes.push({ sample, speed, applyDcm });
+    }
 
     if (this.options.mirror !== prev.mirror) {
       this.chart = this.options.mirror ? transformChartMirror(this.baseChart) : this.baseChart;
@@ -750,7 +763,7 @@ export class SimulationEngine {
       if (this.bodyStart[id] > frame) break;
       this.bodyCursor++;
       if (this.bodyEnd[id] < frame) continue;
-      // Preserve chart order for shared voices and the four-channel cap.
+      // Preserve chart order for the keep checks.
       let at = n++;
       while (at && ids[at - 1] > id) {
         ids[at] = ids[at - 1];
@@ -806,6 +819,7 @@ export class SimulationEngine {
     this.curFrame = -120;
     this.lastStepFrame = -120;
     this.prevTouchMask = 0;
+    this.startHeldRows = recording?.startHeldRows ?? 0;
     this.trackSkipped = false;
     this.snapshotScratch.finishFrame = undefined;
     this.holdLoopActive = false;
@@ -819,6 +833,7 @@ export class SimulationEngine {
     this.holdLoopLevels.fill(0);
     this.holdLoopKeys.fill(-1);
     this.recordedLength = 0;
+    this.scrollChanges.length = this.scrollCursor = 0;
     this.recordingStart = undefined;
     this.reserveRecording(this.recordingRate);
     this.replayCursor = 0;
@@ -930,8 +945,13 @@ export class SimulationEngine {
     if (this.mode === 'replay' && this.replayData) {
       // One display update may cover multiple samples, even identical timestamps.
       // Do not feed extra display samples into the motion or contact history.
-      const inputs = this.replayData.inputs;
+      const { inputs, scrollChanges } = this.replayData;
       while (this.replayCursor < inputs.length && inputs[this.replayCursor].frame <= curFrame) {
+        const change = scrollChanges?.[this.scrollCursor];
+        if (change && change.sample === this.replayCursor) {
+          this.updateOptions({ speed: change.speed, applyDcm: change.applyDcm });
+          this.scrollCursor++;
+        }
         const sample = inputs[this.replayCursor++];
         this.curFrame = sample.frame;
         this.advanceSample(sample.frame, sample);
@@ -1114,7 +1134,7 @@ export class SimulationEngine {
     const previous = this.checkedRows & rows;
     const shared = (previous | (previous >>> 16)) & 0xffff;
     const sharedRows = shared | (shared << 16);
-    const initialFree = this.keepStepCounter === 0 ? ~(this.prevTouchMask | (this.prevTouchMask << 16)) : 0;
+    const initialFree = this.keepStepCounter === 0 ? ~this.startHeldRows : 0;
     this.checkedRows = 0;
     this.prevTouchMask = lanesMask;
 
@@ -1407,26 +1427,75 @@ export class SimulationEngine {
   }
 
   private markLoopHead(tick: JudgeTick, at: number): void {
-    if (tick.category === 'AIR') this.airLoopStarted[tick.noteId] = 1;
+    const id = tick.noteId;
+    const note = this.chart.notes[id];
+    if (tick.category === 'AIR' && isAirHoldNote(note) && note.airEndMsec !== undefined) {
+      this.airLoopStarted[id] = 1;
+      this.acquireLoop(this.airHoldLoopKeys, id, at, true);
+    }
     if (tick.category !== 'HOLD_HEAD' && tick.category !== 'SLIDE_HEAD') return;
     // 0xc3a2b4 and 0xc34da0 use a plain Tap when at most six frames remain.
-    const end = Math.fround(frameAt(this.chart.notes[tick.noteId].endMsec) + Math.fround(this.options.offsetB));
-    if (Math.fround(end - at) > 6) this.groundLoopStarted[tick.noteId] = 1;
+    const end = Math.fround(frameAt(note.endMsec) + Math.fround(this.options.offsetB));
+    if (Math.fround(end - at) <= 6) return;
+    this.groundLoopStarted[id] = 1;
+    this.acquireLoop(this.holdLoopKeys, id, at, false);
+  }
+
+  // Keep request order across steps and seeks. Retiring a voice must not
+  // resurrect an older owner when a newer, shorter note ends.
+  private pruneLoops(keys: Int32Array, play: number, air: boolean): number {
+    const offset = Math.fround(this.options.offsetB);
+    const due = Math.fround(play - this.preset.KEEP.SEOFFSET);
+    let n = 0;
+    for (let k = 0; k < keys.length && keys[k] >= 0; k++) {
+      const id = keys[k];
+      const note = this.chart.notes[id];
+      if (air) {
+        const last = this.airLoopEndTick[id];
+        if (last >= 0 ? this.tickState[last] === TICK_RESOLVED :
+            play > Math.fround(frameAt(note.airEndMsec!) + offset)) continue;
+      } else if (due >= Math.fround(frameAt(note.endMsec) + offset)) continue;
+      keys[n++] = id;
+    }
+    keys.fill(-1, n);
+    return n;
+  }
+
+  private acquireLoop(keys: Int32Array, id: number, play: number, air: boolean): void {
+    let n = this.pruneLoops(keys, play, air);
+    if (keys.includes(id)) return;
+    // The game recycles the oldest channel first (0xa9ca9f..0xa9caeb).
+    // If it belongs to another cue, the new cue can still hit its own limit.
+    if (n === LOOP_CHANNELS) {
+      keys.copyWithin(0, 1, n);
+      keys[--n] = -1;
+    }
+    const notes = this.chart.notes;
+    let first = -1;
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+      if (!air && notes[keys[i]].noteType !== notes[id].noteType) continue;
+      if (first < 0) first = i;
+      count++;
+    }
+    if (count === LOOP_CUE_LIMIT) {
+      keys.copyWithin(first, first + 1, n);
+      n--;
+    }
+    keys[n] = id;
   }
 
   private updateActiveLoops(curFrame: number, inAirHoldBand: boolean): void {
     let holdActive = false;
     let slideActive = false;
     let airHoldActive = false;
-    let voices = 0;
-    let airVoices = 0;
     const keys = this.holdLoopKeys;
-    keys.fill(-1);
     this.holdLoopLevels.fill(0);
     this.holdLoopSlides.fill(0);
-    this.airHoldLoopKeys.fill(-1);
     this.airHoldLoopLevels.fill(0);
     if (this.scoreTracker.isSkillFailed()) {
+      keys.fill(-1);
+      this.airHoldLoopKeys.fill(-1);
       this.holdLoopActive = this.slideLoopActive = this.airHoldLoopActive = false;
       return;
     }
@@ -1446,19 +1515,6 @@ export class SimulationEngine {
           if (n.noteType === 1) holdActive = true;
           else slideActive = true;
         }
-        const key = this.loopVoiceKeys[i];
-        let v = 0;
-        while (v < voices && keys[v] !== key) v++;
-        if (v < keys.length) {
-          if (v === voices) {
-            keys[voices++] = key;
-            this.holdLoopSlides[v] = n.noteType === 2 ? 1 : 0;
-          }
-          // Keep the loop running through a lapse. 0xc3854a, 0xc32936.
-          // Re-entry restores gain immediately. The peak gap still grades the next tick.
-          const good = isAuto || (this.groundKeep.seen[i] !== 0 && this.groundKeep.gap[i] <= this.preset.KEEP.KEEP_JHV);
-          this.holdLoopLevels[v] = Math.max(this.holdLoopLevels[v], good ? 1 : 0.1);
-        }
       }
       if (
         isAirHoldNote(n) &&
@@ -1467,16 +1523,22 @@ export class SimulationEngine {
       ) {
         const end = Math.fround(frameAt(n.airEndMsec) + offset);
         if (play <= end && (isAuto || (this.noteAirArmed[i] === 1 && inAirHoldBand))) airHoldActive = true;
-        const last = this.airLoopEndTick[i];
-        if (last >= 0 ? this.tickState[last] === TICK_RESOLVED : play > end) continue;
-        // 0xc46476 / 0xc4a4cb set volume from the current gap. Keep the source
-        // advancing even at zero until the final keep or Action resolves.
-        if (airVoices < this.airHoldLoopKeys.length) {
-          const good = isAuto || (this.airKeep.seen[i] !== 0 && this.airKeep.gap[i] <= this.preset.AIRHOLD.KEEP_JHV);
-          this.airHoldLoopKeys[airVoices] = i;
-          this.airHoldLoopLevels[airVoices++] = good ? 1 : 0;
-        }
       }
+    }
+
+    // The touch flags above include notes whose audio was stolen.
+    const voices = this.pruneLoops(keys, play, false);
+    for (let v = 0; v < voices; v++) {
+      const i = keys[v];
+      this.holdLoopSlides[v] = notes[i].noteType === 2 ? 1 : 0;
+      const good = isAuto || (this.groundKeep.seen[i] !== 0 && this.groundKeep.gap[i] <= this.preset.KEEP.KEEP_JHV);
+      this.holdLoopLevels[v] = good ? 1 : 0.1;
+    }
+    const airVoices = this.pruneLoops(this.airHoldLoopKeys, play, true);
+    for (let v = 0; v < airVoices; v++) {
+      const i = this.airHoldLoopKeys[v];
+      const good = isAuto || (this.airKeep.seen[i] !== 0 && this.airKeep.gap[i] <= this.preset.AIRHOLD.KEEP_JHV);
+      this.airHoldLoopLevels[v] = good ? 1 : 0;
     }
 
     this.holdLoopActive = holdActive;
@@ -1650,8 +1712,8 @@ export class SimulationEngine {
       skill: this.scoreTracker.getSkill(),
       gaugeConfig: this.scoreTracker.getGaugeConfig(),
       options: { ...this.options },
-      inputs: Array.from({ length: this.recordedLength / 6 }, (_, i) => {
-        const p = i * 6;
+      inputs: Array.from({ length: this.recordedLength / RECORD_STRIDE }, (_, i) => {
+        const p = i * RECORD_STRIDE;
         const data = this.recordedInputs;
         return {
           frame: data[p],
@@ -1666,6 +1728,8 @@ export class SimulationEngine {
         };
       }),
       startFrame: this.recordingStart,
+      startHeldRows: this.startHeldRows || undefined,
+      scrollChanges: this.scrollChanges.length ? this.scrollChanges.map(change => ({ ...change })) : undefined,
       expectedScore: this.snapshotScratch.score,
       expectedMaxCombo: this.snapshotScratch.maxCombo,
       expectedCounts: { ...this.countsScratch },

@@ -73,8 +73,8 @@ describe('SimulationEngine: Autoplay, Scoring, Gauge, & SE Cues', () => {
     expect(seen.get('AIR_HOLD_IN')).toHaveLength(1);
     expect(seen.has('AIR')).toBe(false);
     expect(seen.get('AIR_ACTION')).toHaveLength(1);
-    // Hold and Slide that start together share one loop voice
-    expect(maxLoops).toBe(1);
+    // Independent action targets 47 and 48, even at equal timestamps.
+    expect(maxLoops).toBe(2);
 
     // Seeking past the count-in does not replay it
     engine.seek(at(2.5));
@@ -583,7 +583,7 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
   });
 });
 
-describe('Shared hold loop voice', () => {
+describe('Long-note loop owners', () => {
   it('starts at judgement, excludes short bodies and stops at the tail cue', () => {
     const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t0\t4\t384', 'HLD\t1\t0\t8\t4\t12']));
     const eng = new SimulationEngine(chart, { mode: 'play' });
@@ -642,7 +642,7 @@ describe('Shared hold loop voice', () => {
     expect(keys(200)).toEqual([1]);
   });
 
-  it('keeps its key when the first of two simultaneous holds ends', () => {
+  it('retires only the shorter simultaneous hold', () => {
     const chart = parseC2s(
       ['VERSION\t1.13.00\t1.13.00', 'BPM_DEF\t120.000\t120.000\t120.000\t120.000', 'RESOLUTION\t384',
         'PROGJUDGE_BPM\t240.000', 'PROGJUDGE_AER\t0.999', 'BPM\t0\t0\t120.000', 'MET\t0\t0\t4\t4',
@@ -653,7 +653,10 @@ describe('Shared hold loop voice', () => {
     let late = -1;
     for (let f = 0; f <= 320; f++) {
       const { snapshot } = engine.step(f);
-      if (f === 200) early = snapshot.holdLoopKeys![0];
+      if (f === 200) {
+        expect(snapshot.holdLoopKeys![0]).toBe(0);
+        early = snapshot.holdLoopKeys![1];
+      }
       if (f === 300) late = snapshot.holdLoopKeys![0];
     }
     expect(early).toBeGreaterThanOrEqual(0);

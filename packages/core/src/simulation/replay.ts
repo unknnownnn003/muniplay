@@ -38,6 +38,11 @@ export function deserializeReplay(json: string): ReplayData {
       },
     })),
     startFrame: Number.isFinite(parsed.startFrame) ? parsed.startFrame : undefined,
+    scrollChanges: Array.isArray(parsed.scrollChanges) ? parsed.scrollChanges.map(change => {
+      const { speed, applyDcm } = replayOptions(change);
+      return { sample: change.sample, speed, applyDcm };
+    }) : undefined,
+    startHeldRows: parsed.startHeldRows === undefined ? undefined : parsed.startHeldRows >>> 0,
     expectedScore: Number(parsed.expectedScore) || 0,
     expectedMaxCombo: Number(parsed.expectedMaxCombo) || 0,
     expectedCounts: {

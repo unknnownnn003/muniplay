@@ -1127,8 +1127,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (deck) this.upload2DImage(this.texDeck, deck, field?.deckMipmaps ?? true);
 
     const particles = entry?.particles;
-    // A live scene draws these emitters itself; the strip only animates a still backdrop.
-    const strip = particles && !pack.stageScenes?.[stageId] && pack.stageImages[particles.image];
+    // Older v7 scenes still rely on the strip, even alongside other emitter types.
+    const liveParticles = pack.stageScenes?.[stageId]?.meta.sprites.some(s => s.emitter?.kind === 6001008);
+    const strip = particles && !liveParticles && pack.stageImages[particles.image];
     this.stageParticles = strip ? new StageParticles(particles) : null;
     if (strip) this.upload2DImage(this.texStageParticles, strip, false);
   }
@@ -1162,6 +1163,12 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     computeOpticalViewport(w, h, this.aspectMode, this.viewport);
     updateCameraMatrices(this.camera, this.viewport.aspect, this.viewport);
     this.rebuildMsaaFbo();
+  }
+
+  restoreStageCamera(previous: IFieldRenderer): void {
+    if (previous instanceof WebGL2FieldRenderer) {
+      this.stageSceneRenderer.copyCamera(previous.stageSceneRenderer);
+    }
   }
 
   getViewportPixels(): OpticalViewport {
@@ -1545,6 +1552,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     // =========================================================================
     gl.enable(gl.BLEND);
     if (pack) {
+      if (liveStageCalls > 0) this.stageParticles?.setCamera(this.stageSceneRenderer.viewProj);
       const particleCount = this.stageParticles?.pack(timeSec, this.stageParticleData) ?? 0;
       if (particleCount > 0) {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);

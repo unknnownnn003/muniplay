@@ -519,6 +519,10 @@ export interface ReplayData {
   inputs: FrameInputEvent[];
   /** Practice seek origin, in media frames. */
   startFrame?: number;
+  /** Held sensors before the first sample, one 16-bit lane mask per row (upper first). */
+  startHeldRows?: number;
+  /** Hold visibility depends on scroll settings. Indexed by input, even at equal timestamps. */
+  scrollChanges?: { sample: number; speed: PlayOptions['speed']; applyDcm: boolean }[];
   expectedScore: number;
   expectedMaxCombo: number;
   expectedCounts: JudgeGradeCounts;

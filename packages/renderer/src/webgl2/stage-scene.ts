@@ -863,16 +863,28 @@ export class StageSceneRenderer {
   }
 
   setScene(scene: StageSceneAsset | null): void {
-    this.scene = scene ?? null;
     if (!scene) {
+      this.scene = null;
       this.releaseScene();
       this.tonemap?.dispose();
       this.tonemap = null;
       return;
     }
     if (scene === this.uploaded) return;
-    this.upload(scene);
-    if (scene.meta.post) this.post = new StagePost(this.gl, scene.meta.post, this.colorFormat, FILTER_VS, COMPOSITE_VS, TONE);
+    // Compile before replacing the current scene. A failed pass must not mark
+    // this scene as uploaded or prevent a subsequent retry.
+    const post = scene.meta.post
+      ? new StagePost(this.gl, scene.meta.post, this.colorFormat, FILTER_VS, COMPOSITE_VS, TONE) : null;
+    try {
+      this.upload(scene);
+    } catch (error) {
+      post?.dispose();
+      this.scene = null;
+      this.releaseScene();
+      throw error;
+    }
+    this.scene = scene;
+    this.post = post;
     if (this.width > 0) this.allocateScene();
     if (!scene.meta.tonemap) {
       this.tonemap?.dispose();
@@ -1136,6 +1148,14 @@ export class StageSceneRenderer {
     this.emitters?.dispose();
     this.emitters = null;
     this.uploaded = null;
+  }
+
+  copyCamera(previous: StageSceneRenderer): void {
+    this.camPos.set(previous.camPos);
+    this.camTarget.set(previous.camTarget);
+    this.camFov = previous.camFov;
+    this.camNear = previous.camNear;
+    this.camFar = previous.camFar;
   }
 
   private computeCamera(meta: StageSceneMetadata, world: Float64Array, aspect: number): void {
