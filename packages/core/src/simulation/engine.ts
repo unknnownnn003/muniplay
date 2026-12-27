@@ -27,6 +27,9 @@ import {
   type SimulationMode,
   type SimulationSnapshot,
   type StepResult,
+  type StrokeFootprint,
+  type TouchPointer,
+  TouchStrokeFlags,
 } from '../types.js';
 import { LaneArbiter, selectHeadWindow } from './arbiter.js';
 import {
@@ -145,7 +148,11 @@ function slideMask(areas: Float32Array, frame: number): number {
 }
 
 const MAX_SCORE = 1_010_000;
-const RECORD_STRIDE = 6;
+const RECORD_STRIDE = 10;
+function stableStrokeFlags(flags = 0): number {
+  return flags & ~(TouchStrokeFlags.Clock | TouchStrokeFlags.Poll | TouchStrokeFlags.NativeHeld);
+}
+const STROKE_TAIL_REACH = 5;
 const SEEK_GRACE = 10;
 const SCAN_FRAMES = 36;
 const TICK_PENDING = 0;
@@ -396,6 +403,7 @@ export class SimulationEngine {
   // Pre-allocated per-tick state arrays
   private tickState: Uint8Array;
   private readonly airBest: Uint8Array;
+  private readonly strokeAirBest: Uint8Array;
   private readonly actionStamp: Uint32Array;
   private readonly mineContact: Float32Array;
   private readonly targetFrames: Float32Array;
@@ -432,6 +440,30 @@ export class SimulationEngine {
   private readonly airHoldLoopKeys = new Int32Array(LOOP_CUE_LIMIT).fill(-1);
   private readonly groundLoopStarted: Uint8Array;
   private readonly airLoopStarted: Uint8Array;
+  private readonly strokeAirStart: Float32Array;
+  private strokeFrom = Infinity;
+  private strokeUntil = -Infinity;
+  private strokeLastMove = -Infinity;
+  private strokeMotionPolicy = 0;
+  private readonly strokeGenerations = new Float64Array(32);
+  private readonly strokeUseFixed = new Uint8Array(32);
+  private readonly strokeSnap = new Float64Array(32);
+  private readonly strokeLanding = new Float64Array(32);
+  private readonly strokeMoved = new Float64Array(32);
+  private readonly strokeKeepArmed: Uint8Array;
+  private readonly coveragePress: Uint32Array;
+  private readonly recordedCoverage: Int32Array;
+  private coverageStamp = 0;
+  private replayCoverageCursor = 0;
+  private prevKeepGround?: number;
+  private prevRawGround = 0;
+  private readonly strokeGroundInput: FrameInputEvent = {
+    frame: 0, touch: { groundMask: 0, lanesMask: 0, pressMask: 0 }, air: {},
+  };
+  private strokeGridFrame = Number.NaN;
+  private readonly strokeGridInput: FrameInputEvent = {
+    frame: 0, touch: { groundMask: 0, lanesMask: 0, pressMask: 0 }, air: {},
+  };
   private readonly airLoopEndTick: Int32Array;
   private readonly airHoldLoopLevels = new Float32Array(this.airHoldLoopKeys.length);
   private countCursor = 0;
@@ -448,7 +480,7 @@ export class SimulationEngine {
   private airHoldLoopActive = false;
 
   // Replay buffers
-  // Six numeric fields per recorded sample, materialized as objects on export.
+  // Numeric replay samples, materialized as objects on export.
   private readonly recordedInputs: number[] = [];
   private recordedLength = 0;
   private recordingStart?: number;
@@ -513,6 +545,8 @@ export class SimulationEngine {
     this.bodyEnd = new Float64Array(noteCount);
     this.activeBodies = new Uint32Array(noteCount);
     this.airLoopStarted = new Uint8Array(noteCount);
+    this.strokeAirStart = new Float32Array(noteCount);
+    this.strokeKeepArmed = new Uint8Array(noteCount);
     this.airLoopEndTick = new Int32Array(noteCount).fill(-1);
     for (const t of this.chart.judgeTicks) {
       if ((t.category === 'AIR_ACTION' || t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') &&
@@ -544,6 +578,9 @@ export class SimulationEngine {
     this.configureJudgement();
     this.tickState = new Uint8Array(tickCount);
     this.airBest = new Uint8Array(tickCount);
+    this.strokeAirBest = new Uint8Array(tickCount);
+    this.coveragePress = new Uint32Array(tickCount);
+    this.recordedCoverage = new Int32Array(tickCount);
     this.actionStamp = new Uint32Array(noteCount);
     this.mineContact = new Float32Array(noteCount);
     // c41400 uses mulss by 0.06f, not a double-precision division.
@@ -626,13 +663,24 @@ export class SimulationEngine {
     this.reset();
   }
 
-  /** Reserve a full 120 Hz recording outside step, including at practice speed. */
+  /** Budget steady samples plus input and sweep snapshots, including at practice speed. */
   reserveRecording(playbackRate: number): void {
     if (!(playbackRate > 0) || !Number.isFinite(playbackRate)) return;
     this.recordingRate = playbackRate;
     if (!this.recordReplayEnabled) return;
     const frames = Math.ceil(this.chart.finalMsec / MS_PER_FRAME) + 120 + 45;
-    const capacity = Math.ceil(frames * 2 / Math.min(1, playbackRate)) * RECORD_STRIDE;
+    this.reserveRecordingCapacity(Math.ceil(frames * 4 / Math.min(1, playbackRate)) * RECORD_STRIDE);
+  }
+
+  /** Preflight an event batch before stepping, so dense input can grow the recording off the hot path. */
+  reserveInputSamples(samples: number): void {
+    if (!this.recordReplayEnabled || !Number.isSafeInteger(samples) || samples <= 0) return;
+    const required = this.recordedLength + samples * RECORD_STRIDE;
+    if (required <= this.recordedInputs.length) return;
+    this.reserveRecordingCapacity(Math.max(required, Math.ceil(this.recordedInputs.length * 1.5)));
+  }
+
+  private reserveRecordingCapacity(capacity: number): void {
     const prev = this.recordedInputs.length;
     if (!(capacity > prev) || capacity > 0xffffffff) return;
     this.recordedInputs.length = capacity;
@@ -655,6 +703,7 @@ export class SimulationEngine {
   seedHeldLanes(mask: number, groundMask?: number): void {
     if (this.mode !== 'play') return;
     this.prevTouchMask = mask & 0xffff;
+    this.prevRawGround = groundMask ?? 0;
     if (this.keepStepCounter === 0) {
       // A lane-only caller cannot distinguish rows. Preserve the old conservative seed.
       this.startHeldRows = groundMask === undefined
@@ -788,6 +837,7 @@ export class SimulationEngine {
     this.tickState.fill(TICK_PENDING);
     this.mineContact.fill(0);
     this.airBest.fill(0);
+    this.strokeAirBest.fill(0);
     this.actionStamp.fill(0);
     this.flickTapGrade.fill(0);
     this.flickTapSide.fill(0);
@@ -835,6 +885,23 @@ export class SimulationEngine {
     this.slideLoopActive = false;
     this.airHoldLoopActive = false;
     this.airLoopStarted.fill(0);
+    this.strokeAirStart.fill(Infinity);
+    this.strokeFrom = Infinity;
+    this.strokeUntil = -Infinity;
+    this.strokeLastMove = -Infinity;
+    this.strokeMotionPolicy = 0;
+    this.strokeGenerations.fill(0);
+    this.strokeKeepArmed.fill(0);
+    this.coveragePress.fill(0);
+    this.recordedCoverage.fill(-1);
+    this.coverageStamp = 0;
+    this.replayCoverageCursor = 0;
+    this.prevKeepGround = undefined;
+    this.prevRawGround = 0;
+    this.strokeGridFrame = Number.NaN;
+    this.strokeGridInput.touch.lanesMask = this.strokeGridInput.touch.groundMask = 0;
+    this.strokeGridInput.touch.keepGroundMask = undefined;
+    this.strokeGridInput.air.touchStroke = undefined;
     this.groundLoopStarted.fill(0);
     this.airHoldLoopKeys.fill(-1);
     this.airHoldLoopLevels.fill(0);
@@ -1011,8 +1078,12 @@ export class SimulationEngine {
       if (!this.scoreTracker.isSkillFailed() && this.replayCursor === inputs.length && this.lastStepFrame < curFrame) {
         this.advanceSample(curFrame);
       }
+    } else if (this.mode === 'play' && input && ((input.air.touchStroke ?? 0) & TouchStrokeFlags.Clock)) {
+      this.stepTouchStrokeClock(curFrame, input);
     } else {
+      this.strokeGridFrame = Number.NaN;
       this.advanceSample(curFrame, input);
+      this.strokeGridInput.air.touchStroke = stableStrokeFlags(input?.air.touchStroke);
     }
     this.curFrame = curFrame;
     this.syncSnapshot();
@@ -1021,6 +1092,46 @@ export class SimulationEngine {
     this.stepResultScratch.judgeEvents = this.stepJudgeCount ? this.judgeEvents : this.emptyEvents;
     this.stepResultScratch.seEvents = this.stepSeCount ? this.seEvents : this.emptyEvents;
     return this.stepResultScratch;
+  }
+
+  /**
+   * Drive steady touch state on the same 60 Hz grid for all display rates.
+   * Event samples still use their acquisition time and precede a tied poll.
+   */
+  private stepTouchStrokeClock(frame: number, input: FrameInputEvent): void {
+    const held = this.strokeGridInput;
+    const flick = input.air.touchStroke ?? 0;
+    const isPoll = (flick & TouchStrokeFlags.Poll) !== 0;
+    if (Number.isNaN(this.strokeGridFrame)) {
+      this.strokeGridFrame = Math.floor(Math.max(this.lastStepFrame, -120)) + 1;
+      if (this.keepStepCounter) {
+        held.touch.lanesMask = this.prevTouchMask;
+        held.touch.groundMask = this.prevRawGround;
+        held.touch.keepGroundMask = this.prevKeepGround;
+      }
+    }
+    while (this.strokeGridFrame < frame || isPoll && this.strokeGridFrame === frame) {
+      const at = this.strokeGridFrame;
+      this.strokeGridFrame++;
+      held.frame = this.curFrame = at;
+      this.advanceSample(at, held);
+      if (this.scoreTracker.isSkillFailed()) return;
+    }
+    if (!isPoll) {
+      this.curFrame = frame;
+      this.advanceSample(frame, input);
+      if (this.strokeGridFrame === frame) this.strokeGridFrame++;
+    }
+    if (!isPoll) {
+      held.touch.groundMask = this.prevRawGround;
+      held.touch.lanesMask = this.prevTouchMask;
+      held.touch.keepGroundMask = this.prevKeepGround;
+    } else if (input.touch.strokeBaseMask === undefined) {
+      held.touch.groundMask = input.touch.groundMask;
+      held.touch.lanesMask = input.touch.lanesMask;
+      held.touch.keepGroundMask = undefined;
+    }
+    held.air.touchStroke = stableStrokeFlags(flick);
   }
 
   // Compare play - SEOFFSET against target + B in that order (0xc38091, 0xc382aa).
@@ -1130,9 +1241,24 @@ export class SimulationEngine {
     if (this.mode === 'autoplay') {
       this.stepAutoplay(curFrame);
     } else {
+      this.coverageStamp = (this.coverageStamp + 1) >>> 0;
+      if (this.coverageStamp === 0) {
+        this.coveragePress.fill(0);
+        this.coverageStamp = 1;
+      }
+      if (this.mode === 'play' && input?.touch.strokeBaseMask !== undefined) {
+        input = this.resolveStrokeGround(curFrame, input);
+      } else if (this.mode === 'replay') {
+        const coverage = this.replayData?.strokeCoverage;
+        const sample = this.replayCursor - 1;
+        while (coverage && coverage[this.replayCoverageCursor]?.sample === sample) {
+          this.coveragePress[coverage[this.replayCoverageCursor++].tick] = this.coverageStamp;
+        }
+      }
       if (this.mode === 'play' && this.recordReplayEnabled) {
         const effPressMask =
-          input ? input.touch.pressMask || (input.touch.lanesMask & ~this.prevTouchMask) : 0;
+          input === this.strokeGroundInput ? input.touch.pressMask :
+            input ? input.touch.pressMask || (input.touch.lanesMask & ~this.prevTouchMask) : 0;
         const data = this.recordedInputs;
         let p = this.recordedLength;
         data[p++] = curFrame;
@@ -1141,6 +1267,11 @@ export class SimulationEngine {
         data[p++] = input?.air.irMask ?? Number.NaN;
         data[p++] = input?.air.height ?? Number.NaN;
         data[p++] = input?.touch.groundMask ?? Number.NaN;
+        const flick = stableStrokeFlags(input?.air.touchStroke);
+        data[p++] = flick || Number.NaN;
+        data[p++] = input?.air.strokeFrom ?? Number.NaN;
+        data[p++] = input?.air.strokeUntil ?? Number.NaN;
+        data[p++] = input?.touch.keepGroundMask ?? Number.NaN;
         this.recordedLength = p;
       }
       this.stepInteractive(curFrame, input);
@@ -1152,6 +1283,272 @@ export class SimulationEngine {
     if (!this.trackSkipped && !this.scoreTracker.isSkillFailed() && this.scoreTracker.isTrackSkipped(this.options.trackSkip, this.options.trackSkipBestScore)) {
       this.trackSkipped = true;
     }
+  }
+
+  private resolveStrokeGround(frame: number, input: FrameInputEvent): FrameInputEvent {
+    const touch = input.touch;
+    let mask = touch.strokeBaseMask!;
+    let keep = mask;
+    let wide = false;
+    let presses = 0;
+    let inheritedContacts = 0;
+    const flags = input.air.touchStroke ?? 0;
+    const fixedFirst = (flags & TouchStrokeFlags.FixedFirst) !== 0;
+    const play = getPlayFrame(frame, this.options);
+    const offset = Math.fround(this.options.offsetB);
+    const fall = Math.fround(getPlayFrame(input.frame, this.options) - offset);
+    const pointers = touch.pointers;
+    const starts = touch.strokeStarts ?? 0;
+    let headStart = -1;
+    let headEnd = 0;
+    for (let i = 0; i < (pointers?.length ?? 0); i++) {
+      const stroke = pointers![i].stroke;
+      if (!stroke) continue;
+      const slot = stroke.index;
+      const fresh = this.strokeGenerations[slot] !== stroke.generation;
+      const landed = fresh && (starts & (1 << slot)) !== 0;
+      if (fresh) {
+        this.strokeGenerations[slot] = stroke.generation;
+        this.strokeUseFixed[slot] = Number(fixedFirst);
+      }
+      if (landed) {
+        if (headStart < 0) {
+          headStart = this.strokeHeadStart(play);
+          headEnd = headStart;
+          const limit = Math.fround(play - offset) + SCAN_FRAMES;
+          const ticks = this.chart.judgeTicks;
+          while (headEnd < ticks.length && ticks[headEnd].frame <= limit) headEnd++;
+          this.arbiter.prepare(play, this.tickState, headStart, headEnd);
+        }
+        const visible = rowLanes(stroke.visible | stroke.visible >>> 1);
+        const fixed = rowLanes(stroke.fixed | stroke.fixed >>> 1);
+        if (visible === fixed || (flags & TouchStrokeFlags.LegacyProjectionPriority)) {
+          const eligible = visible === fixed ? 0 : this.strokeHeads(visible, fixed, play);
+          this.strokeUseFixed[slot] = Number(fixedFirst ? eligible !== 1 : eligible === 2);
+        } else {
+          const a = this.nearestStrokeHead(visible, play, fall, headStart, headEnd);
+          const b = this.nearestStrokeHead(fixed, play, fall, headStart, headEnd);
+          const visibleError = a < 0 ? Infinity : Math.abs(this.targetFrames[a] - fall);
+          const fixedError = b < 0 ? Infinity : Math.abs(this.targetFrames[b] - fall);
+          const tied = a >= 0 && b >= 0 && Math.abs(visibleError - fixedError) <= (stroke.tieFrames ?? 0);
+          const ticks = this.chart.judgeTicks;
+          let useFixed = a === b || tied ? fixedFirst : fixedError < visibleError;
+          if (tied && ticks[a].resTick === ticks[b].resTick &&
+              ((starts & (starts - 1)) !== 0)) {
+            useFixed = this.shareStrokeChord(pointers!, starts, i, a, b, useFixed, play, fall, headStart, headEnd);
+          }
+          this.strokeUseFixed[slot] = Number(useFixed);
+          const pressBoth = (flags & TouchStrokeFlags.BothOnProjectionTie) ||
+            ((flags & TouchStrokeFlags.NearProjectionTie) && stroke.projectionsOverlap);
+          if (tied && pressBoth && ticks[a].resTick === ticks[b].resTick) {
+            const other = useFixed ? visible & ~fixed : fixed & ~visible;
+            const time = ticks[a].resTick;
+            for (let j = headStart; j < headEnd; j++) {
+              if (ticks[j].resTick === time && this.coverageAccepts(j, other, play)) {
+                this.coveragePress[j] = this.coverageStamp;
+              }
+            }
+          }
+        }
+      }
+      const chosen = this.strokeUseFixed[slot] ? stroke.fixed : stroke.visible;
+      const footprint = this.strokeUseFixed[slot] ? stroke.fixedFootprint : stroke.visibleFootprint;
+      mask |= chosen;
+      keep |= chosen;
+      if (fresh) {
+        this.strokeSnap[slot] = this.strokeMoved[slot] = 0;
+        if (footprint) this.strokeLanding[slot] = footprint.lane;
+        if (!landed) inheritedContacts |= chosen;
+      }
+      if (landed) {
+        presses |= chosen;
+        if (footprint?.extra && !(flags & TouchStrokeFlags.NoCoverageHeads)) {
+          this.strokeSnap[slot] = this.coverStrokeHeads(footprint, chosen, stroke.row ?? 0, play, headStart, headEnd, flags);
+        }
+      }
+      if (footprint?.extra && !(flags & TouchStrokeFlags.NoCoverageKeep)) {
+        wide = true;
+        const { lane, radius, extra } = footprint;
+        this.strokeMoved[slot] = Math.max(this.strokeMoved[slot], Math.abs(lane - this.strokeLanding[slot]));
+        const shift = this.strokeSnap[slot] * Math.max(0, 1 - this.strokeMoved[slot] / extra);
+        const lo = Math.max(0, Math.floor(lane - radius - extra + Math.max(0, shift)));
+        const hi = Math.min(15, Math.floor(lane + radius + extra + Math.min(0, shift)));
+        for (let l = lo; l <= hi; l++) keep |= 1 << (2 * l + (stroke.row ?? 0));
+      }
+    }
+    presses |= mask & ~this.prevRawGround & ~inheritedContacts;
+    const effective = this.strokeGroundInput;
+    effective.frame = input.frame;
+    effective.touch.groundMask = mask >>> 0;
+    effective.touch.lanesMask = rowLanes(mask | mask >>> 1);
+    effective.touch.pressMask = rowLanes(presses | presses >>> 1);
+    effective.touch.keepGroundMask = wide ? keep >>> 0 : undefined;
+    effective.air = input.air;
+    return effective;
+  }
+
+  private nearestStrokeHead(lanes: number, play: number, fall: number, start: number, end: number): number {
+    let nearest = -1;
+    let error = Infinity;
+    for (let i = start; i < end; i++) {
+      const distance = Math.abs(this.targetFrames[i] - fall);
+      if (distance >= error || !this.coverageAccepts(i, lanes, play)) continue;
+      nearest = i;
+      error = distance;
+    }
+    return nearest;
+  }
+
+  /** Resolve a tied chord without letting the DOM contact order reserve its heads. */
+  private shareStrokeChord(pointers: readonly TouchPointer[], starts: number, contact: number, a: number, b: number,
+    fixed: boolean, play: number, fall: number, start: number, end: number): boolean {
+    const primary = fixed ? b : a;
+    const alternative = fixed ? a : b;
+    let primaryClaimed = false, alternativeClaimed = false, earlierPeer = false;
+    for (let i = 0; i < pointers.length; i++) {
+      if (i === contact) continue;
+      const peer = pointers[i].stroke;
+      if (!peer || !(starts & (1 << peer.index))) continue;
+      const visible = rowLanes(peer.visible | peer.visible >>> 1);
+      const fixedLanes = rowLanes(peer.fixed | peer.fixed >>> 1);
+      const left = this.nearestStrokeHead(visible, play, fall, start, end);
+      const right = visible === fixedLanes ? left : this.nearestStrokeHead(fixedLanes, play, fall, start, end);
+      const leftError = left < 0 ? Infinity : Math.abs(this.targetFrames[left] - fall);
+      const rightError = right < 0 ? Infinity : Math.abs(this.targetFrames[right] - fall);
+      if (left >= 0 && right >= 0 && left !== right && Math.abs(leftError - rightError) <= (peer.tieFrames ?? 0)) {
+        if (left === a && right === b && pointers[i].id < pointers[contact].id) earlierPeer = true;
+        continue;
+      }
+      const lanes = rightError < leftError ? fixedLanes : visible;
+      primaryClaimed ||= this.coverageAccepts(primary, lanes, play);
+      alternativeClaimed ||= this.coverageAccepts(alternative, lanes, play);
+    }
+    return (primaryClaimed || earlierPeer) && !alternativeClaimed ? !fixed : fixed;
+  }
+
+  /** Bit 0 marks an eligible visible head, bit 1 an eligible fixed head. */
+  private strokeHeads(visible: number, fixed: number, play: number): number {
+    const ticks = this.chart.judgeTicks;
+    const start = this.strokeHeadStart(play);
+    let eligible = 0;
+    const union = visible | fixed;
+    for (let i = start; i < ticks.length && ticks[i].frame <= play + SCAN_FRAMES; i++) {
+      const tick = ticks[i];
+      if (this.tickState[i] !== TICK_PENDING || !selectHeadWindow(tick, this.chart.header.difficulty, this.preset)) continue;
+      const elapsed = Math.fround(play - this.targetFrames[i]);
+      for (let lane = Math.max(0, tick.lane); lane < Math.min(16, tick.lane + tick.width); lane++) {
+        const bit = 1 << lane;
+        if ((union & bit) && elapsed >= this.arbiter.fastBoundary(i, lane) && elapsed < this.arbiter.lateBoundary(i, lane)) {
+          if (visible & bit) eligible |= 1;
+          if (fixed & bit) eligible |= 2;
+          if (eligible === 3) return eligible;
+        }
+      }
+    }
+    return eligible;
+  }
+
+  private strokeHeadStart(play: number): number {
+    const ticks = this.chart.judgeTicks;
+    const { TAP, EXT, FLICK } = this.preset;
+    const late = Math.max(TAP.EASY.LATE_MIS, TAP.HARD.LATE_MIS, EXT.EASY.LATE_MIS, EXT.HARD.LATE_MIS, FLICK.TAP.LATE_MIS);
+    const earliest = play - late - this.options.offsetB - 1;
+    // Long checkers can pin activeScanStart. Seek directly to the local head window.
+    let lo = this.activeScanStart;
+    let hi = ticks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.targetFrames[mid] < earliest) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  private coverageAccepts(i: number, lanes: number, play: number): boolean {
+    return this.tickState[i] === TICK_PENDING &&
+      selectHeadWindow(this.chart.judgeTicks[i], this.chart.header.difficulty, this.preset) !== null &&
+      this.arbiter.accepts(i, lanes, Math.fround(play - this.targetFrames[i]));
+  }
+
+  private coverStrokeHeads(footprint: StrokeFootprint, raw: number, row: 0 | 1, play: number,
+    start: number, end: number, flags: number): number {
+    const { lane, radius, extra } = footprint;
+    const basic = rowLanes(raw >>> row);
+    const min = Math.max(0, Math.floor(lane - radius - extra));
+    const max = Math.min(15, Math.floor(lane + radius + extra));
+    const expansion = ((1 << (max + 1)) - (1 << min)) & ~basic;
+    if (!expansion) return 0;
+    const ticks = this.chart.judgeTicks;
+    let hasBasic = false;
+    // Any basic hit keeps its normal decision. Extra heads use its exact chart time.
+    for (let first = start; first < end;) {
+      let next = first + 1;
+      while (next < end && ticks[next].resTick === ticks[first].resTick) next++;
+      let anchor = first;
+      while (anchor < next && !this.coverageAccepts(anchor, basic, play)) anchor++;
+      if (anchor < next) {
+        hasBasic = true;
+        if (!(flags & TouchStrokeFlags.NoCoverageChord)) {
+          for (let i = first; i < next; i++) {
+            if (!this.coverageAccepts(i, basic, play) && this.coverageAccepts(i, expansion, play)) {
+              this.coveragePress[i] = this.coverageStamp;
+            }
+          }
+        }
+      }
+      first = next;
+    }
+    if (hasBasic || (flags & TouchStrokeFlags.NoCoverageSnap)) return 0;
+
+    let left = -1, right = -1;
+    let leftDistance = Infinity, rightDistance = Infinity;
+    const center = Math.fround(play - Math.fround(this.options.offsetB));
+    for (let i = start; i < end; i++) {
+      if (!this.coverageAccepts(i, expansion, play)) continue;
+      const tick = ticks[i];
+      const distance = lane - radius - tick.lane - tick.width;
+      if (distance >= 0) {
+        if (distance > extra || distance >= leftDistance) continue;
+        left = i; leftDistance = distance;
+      } else {
+        const gap = Math.max(0, tick.lane - lane - radius);
+        if (gap > extra || gap >= rightDistance) continue;
+        right = i; rightDistance = gap;
+      }
+    }
+    const limit = Math.min(leftDistance, rightDistance) + (footprint.snapTieLanes ?? 0);
+    if (!Number.isFinite(limit)) return 0;
+    let selected = -1;
+    let bestTime = Infinity;
+    let bestGap = Infinity;
+    let signedGap = 0;
+    for (let i = start; i < end; i++) {
+      if (!this.coverageAccepts(i, expansion, play)) continue;
+      const tick = ticks[i];
+      const distance = lane - radius - tick.lane - tick.width;
+      const gap = distance >= 0 ? distance : Math.max(0, tick.lane - lane - radius);
+      if (gap > extra || gap > limit) continue;
+      const time = Math.abs(this.targetFrames[i] - center);
+      if (time > bestTime || (time === bestTime && gap >= bestGap)) continue;
+      selected = i;
+      bestTime = time;
+      bestGap = gap;
+      signedGap = distance >= 0 ? -1 : 1;
+    }
+    if (selected < 0) return 0;
+    this.coveragePress[selected] = this.coverageStamp;
+    if (!(flags & TouchStrokeFlags.NoCoverageChord)) {
+      const at = ticks[selected].resTick;
+      for (let i = start; i < end; i++) {
+        if (ticks[i].resTick !== at || !this.coverageAccepts(i, expansion, play)) continue;
+        const tick = ticks[i];
+        const blockedLeft = left >= 0 && ticks[left].resTick !== at &&
+          lane - radius - tick.lane - tick.width > leftDistance;
+        const blockedRight = right >= 0 && ticks[right].resTick !== at && tick.lane - lane - radius > rightDistance;
+        if (!blockedLeft && !blockedRight) this.coveragePress[i] = this.coverageStamp;
+      }
+    }
+    return signedGap * Math.min(extra, bestGap + 0.001);
   }
 
   // dd7265..dd72bd, b428c0. The manager adds visible notes after the
@@ -1176,19 +1573,23 @@ export class SimulationEngine {
     const offset = Math.fround(this.options.offsetB);
     const judgeFrame = Math.fround(playFrame - offset);
     const lanesMask = input?.touch.lanesMask ?? 0;
-    const pressMask = this.mode === 'replay'
+    const pressMask = this.mode === 'replay' || input === this.strokeGroundInput
       ? input?.touch.pressMask ?? 0
       : input ? input.touch.pressMask || (lanesMask & ~this.prevTouchMask) : 0;
     const airIrMask = input?.air.irMask;
     const airHeightInput = input?.air.height;
     const rawGround = input?.touch.groundMask;
     const rows = rawGround === undefined ? lanesMask : rowLanes(rawGround) | (rowLanes(rawGround >>> 1) << 16);
-    const previous = this.checkedRows & rows;
+    const keepGround = input?.touch.keepGroundMask;
+    const keepRows = keepGround === undefined ? rows : rowLanes(keepGround) | (rowLanes(keepGround >>> 1) << 16);
+    const previous = this.checkedRows & (rows | keepRows);
     const shared = (previous | (previous >>> 16)) & 0xffff;
     const sharedRows = shared | (shared << 16);
     const initialFree = this.keepStepCounter === 0 ? ~this.startHeldRows : 0;
     this.checkedRows = 0;
     this.prevTouchMask = lanesMask;
+    this.prevRawGround = rawGround ?? 0;
+    this.prevKeepGround = keepGround;
 
     // Push Air IR input sample
     const airHeight = this.airInput.push(airIrMask, airHeightInput, this.preset.AIR.DIS_LOG, this.preset.AIR.DIS_LIMIT);
@@ -1216,6 +1617,21 @@ export class SimulationEngine {
     const airKeepOffset = preset.AIRHOLD.OFFSET; // -0.5
     const ahDown = preset.AIRHOLD.HEIGHT_DOWN;
     const ahUp = preset.AIRHOLD.HEIGHT_UP;
+    const flick = input?.air.touchStroke ?? 0;
+    const touchStroke = (flick & TouchStrokeFlags.Enabled) !== 0;
+    const reportedFrom = input?.air.strokeFrom;
+    const reportedUntil = input?.air.strokeUntil;
+    if (touchStroke && reportedFrom !== undefined && reportedUntil !== undefined) {
+      const from = getPlayFrame(reportedFrom, this.options);
+      const until = getPlayFrame(reportedUntil, this.options);
+      this.strokeFrom = from > this.strokeUntil ? from : Math.min(from, this.strokeFrom);
+      this.strokeUntil = Math.max(until, this.strokeUntil);
+      this.strokeLastMove = playFrame;
+      this.strokeMotionPolicy = flick & (TouchStrokeFlags.AutoKeep | TouchStrokeFlags.UnboundedTail);
+    }
+    const recoverStroke = (flick & (TouchStrokeFlags.Recover | TouchStrokeFlags.AutoKeep)) ===
+      (TouchStrokeFlags.Recover | TouchStrokeFlags.AutoKeep) &&
+      playFrame >= this.strokeFrom && playFrame <= this.strokeUntil;
     const inAirHoldBand = airHeight >= ahDown && airHeight <= ahUp;
     const action = this.airInput.hasTriggeredMotion('ANY', preset.AIR.ACTION);
     const airFrame = Math.fround(playFrame - airKeepOffset);
@@ -1242,6 +1658,7 @@ export class SimulationEngine {
             airFrame <= end + offset + 1) {
           if (!inAirHoldBand || action) this.noteAirArmed[i] = 1;
           if (airFrame >= origin) {
+            if (recoverStroke && this.strokeAirStart[i] === Infinity) this.strokeAirStart[i] = airFrame;
             this.airInput.markChecked();
             const time = Math.min(Math.fround(airFrame - origin), Math.fround(end - start + airKeepOffset));
             this.airKeep.sample(i, time, inAirHoldBand && this.noteAirArmed[i] === 1);
@@ -1279,10 +1696,11 @@ export class SimulationEngine {
       }
       // c4dee6..c4df69. Normally a free sample arms that sensor.
       // A continuing, previously accepted contact arms the occupied rows instead.
-      const eligible = (sharedRows & rows) | (~sharedRows & ~rows);
+      const contactRows = this.strokeKeepArmed[i] ? keepRows : rows;
+      const eligible = (sharedRows & contactRows) | (~sharedRows & ~contactRows);
       const armed = (this.armedRows[i] | initialFree | eligible) & (trigger | (trigger << 16));
       this.armedRows[i] = armed;
-      const accepted = armed & rows & (area | (area << 16));
+      const accepted = armed & contactRows & (area | (area << 16));
       if (areas || playFrame >= origin) this.checkedRows |= accepted;
       if (playFrame < origin) continue;
       const held = accepted !== 0;
@@ -1316,9 +1734,18 @@ export class SimulationEngine {
           this.resolveTick(i, t, JudgeGrade.GUILTY, 'LATE', delta, curFrame);
           continue;
         }
-        if (!pressMask || !this.arbiter.accepts(i, pressMask, elapsed)) continue;
+        const covered = this.coveragePress[i] === this.coverageStamp;
+        if (!covered && (!pressMask || !this.arbiter.accepts(i, pressMask, elapsed))) continue;
         const win = selectHeadWindow(t, difficulty, preset)!;
         if (!evaluateTapWindow(elapsed, win, this.evalScratch, offset)) continue;
+        if (covered && this.mode === 'play' && this.recordReplayEnabled) {
+          this.recordedCoverage[i] = this.recordedLength / RECORD_STRIDE - 1;
+        }
+        if (keepGround !== undefined && (t.category === 'HOLD_HEAD' || t.category === 'SLIDE_HEAD') &&
+            isRangeTouched((keepRows | keepRows >>> 16) & 0xffff, t.lane, t.lane + t.width)) {
+          this.strokeKeepArmed[t.noteId] = 1;
+          this.armedRows[t.noteId] |= keepRows;
+        }
         if (this.evalScratch.grade === JudgeGrade.JUSTICE_CRITICAL &&
             this.arbiter.promotesCritical(i, win, elapsed < offset)) {
           this.evalScratch.grade = JudgeGrade.JUSTICE_HEAVEN;
@@ -1428,7 +1855,9 @@ export class SimulationEngine {
       if (t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') {
         const id = t.noteId;
         if (airFrame >= Math.fround(this.targetFrames[i] + offset) && this.airKeep.consumed[id] !== stepStamp) {
-          const grade = evaluateAirKeepGrade(this.airKeep.seen[id] === 1, this.airKeep.consume(id, stepStamp), preset);
+          const gap = this.airKeep.consume(id, stepStamp);
+          const grade = this.strokeAirStart[id] <= Math.fround(this.targetFrames[i] + offset)
+            ? JudgeGrade.JUSTICE_HEAVEN : evaluateAirKeepGrade(this.airKeep.seen[id] === 1, gap, preset);
           this.resolveTick(i, t, grade, 'NONE', 0, curFrame);
         }
         continue;
@@ -1443,6 +1872,16 @@ export class SimulationEngine {
         const motion = selectAirMotion(preset, t, notes[t.noteId]?.noteType);
         const win = t.category === 'AIR_CRUSH_TICK' ? preset.AIR.LADDER : motion;
         const centre = airWindowCentre(preset, win, offset);
+        const buffered = this.strokeFrom <= this.targetFrames[i] + Math.fround(centre + win.LATE_MIS) &&
+          this.strokeUntil >= this.targetFrames[i] + Math.fround(centre + win.FAST_MIS);
+        const strokeCandidate = touchStroke || buffered || this.strokeAirBest[i] !== 0;
+        const nativeMotion = strokeCandidate ? this.airInput.hasTriggeredMotion('ANY', motion) : undefined;
+        if (strokeCandidate && !nativeMotion) {
+          if (elapsed > Math.fround(centre + win.FAST_MIS)) this.airInput.markChecked();
+          const horizon = (this.strokeMotionPolicy & TouchStrokeFlags.UnboundedTail) ? Infinity : this.strokeLastMove + STROKE_TAIL_REACH;
+          this.judgeStrokeAir(i, t, curFrame, elapsed, centre, win, delta, playFrame, horizon);
+          continue;
+        }
         if (!evaluateAirWindow(elapsed, win, this.evalScratch, centre)) continue;
         this.airInput.markChecked();
         // c3be50 compares the saved and current priorities before reading the
@@ -1452,8 +1891,11 @@ export class SimulationEngine {
           : grade * 2 + (this.evalScratch.timingSide === 'FAST' ? 4 : 3);
         const previous = this.airBest[i];
         const better = previous > rank;
-        const triggered = this.airInput.hasTriggeredMotion('ANY', motion);
-        if (!better && triggered) this.airBest[i] = rank;
+        const trigger = nativeMotion ?? this.airInput.hasTriggeredMotion('ANY', motion);
+        if (!better && trigger) {
+          this.airBest[i] = rank;
+          this.strokeAirBest[i] = 0;
+        }
         if (elapsed < centre) continue;
         if (this.airBest[i] === 11) {
           this.resolveTick(i, t, JudgeGrade.JUSTICE_HEAVEN, 'NONE', delta, curFrame);
@@ -1462,7 +1904,7 @@ export class SimulationEngine {
         } else if (better) {
           // Only a pre-centre (FAST) result can still be pending here.
           this.resolveTick(i, t, (previous - 4) / 2 as JudgeGrade, 'FAST', delta, curFrame);
-        } else if (triggered) {
+        } else if (trigger) {
           this.resolveTick(i, t, grade, this.evalScratch.timingSide, delta, curFrame);
         }
       }
@@ -1474,6 +1916,44 @@ export class SimulationEngine {
     }
 
     this.updateActiveLoops(curFrame, inAirHoldBand);
+  }
+
+  private judgeStrokeAir(i: number, tick: JudgeTick, frame: number, elapsed: number, centre: number,
+    win: ReturnType<typeof selectAirWindow> | JudgeTimingPreset['AIR']['LADDER'], delta: number, play: number,
+    tailHorizon: number): void {
+    const target = this.targetFrames[i];
+    const from = Math.fround(this.strokeFrom - target);
+    // Actual movement still uses the full window. A synthetic tail cannot supply
+    // an additional early edge for a more distant centre.
+    const until = target + centre <= tailHorizon ? this.strokeUntil : this.strokeLastMove;
+    const to = Math.fround(Math.min(play, until) - target);
+    const lowGradeDue = elapsed >= Math.fround(centre + win.LATE_JUS);
+    const justiceRank = JudgeGrade.JUSTICE * 2 + 3;
+    let best = this.airBest[i];
+    if (from <= to && evaluateAirWindow(Math.max(from, Math.min(to, centre)), win, this.evalScratch, centre) &&
+        this.evalScratch.grade !== JudgeGrade.GUILTY) {
+      const { grade, timingSide } = this.evalScratch;
+      const rank = grade === JudgeGrade.JUSTICE_HEAVEN ? 11 : grade * 2 + (timingSide === 'FAST' ? 4 : 3);
+      if ((this.strokeMotionPolicy & TouchStrokeFlags.AutoKeep) &&
+          tick.category === 'AIR' && isAirHoldNote(this.chart.notes[tick.noteId])) {
+        this.strokeAirStart[tick.noteId] = Math.min(this.strokeAirStart[tick.noteId], Math.fround(play - this.preset.AIRHOLD.OFFSET));
+      }
+      if (elapsed >= centre && rank >= best && (grade >= JudgeGrade.JUSTICE || lowGradeDue)) {
+        this.resolveTick(i, tick, grade, timingSide, delta, frame);
+        return;
+      }
+      if (rank >= best) {
+        best = this.airBest[i] = rank;
+        this.strokeAirBest[i] = 1;
+      }
+    }
+    if (elapsed < centre) return;
+    if (best && (best >= justiceRank || lowGradeDue)) {
+      const grade = best === 11 ? JudgeGrade.JUSTICE_HEAVEN : ((best - 3) >> 1) as JudgeGrade;
+      this.resolveTick(i, tick, grade, best === 11 ? 'NONE' : best % 2 ? 'LATE' : 'FAST', delta, frame);
+    } else if (elapsed >= Math.fround(centre + win.LATE_MIS)) {
+      this.resolveTick(i, tick, JudgeGrade.GUILTY, 'LATE', delta, frame);
+    }
   }
 
   private markLoopHead(tick: JudgeTick, at: number): void {
@@ -1572,7 +2052,8 @@ export class SimulationEngine {
         this.airLoopStarted[i]
       ) {
         const end = Math.fround(frameAt(n.airEndMsec) + offset);
-        if (play <= end && (isAuto || (this.noteAirArmed[i] === 1 && inAirHoldBand))) airHoldActive = true;
+        const flickHeld = this.strokeAirStart[i] !== Infinity;
+        if (play <= end && (isAuto || flickHeld || (this.noteAirArmed[i] === 1 && inAirHoldBand))) airHoldActive = true;
       }
     }
 
@@ -1587,7 +2068,8 @@ export class SimulationEngine {
     const airVoices = this.pruneLoops(this.airHoldLoopKeys, play, true);
     for (let v = 0; v < airVoices; v++) {
       const i = this.airHoldLoopKeys[v];
-      const good = isAuto || (this.airKeep.seen[i] !== 0 && this.airKeep.gap[i] <= this.preset.AIRHOLD.KEEP_JHV);
+      const good = isAuto || this.strokeAirStart[i] !== Infinity ||
+        (this.airKeep.seen[i] !== 0 && this.airKeep.gap[i] <= this.preset.AIRHOLD.KEEP_JHV);
       this.airHoldLoopLevels[v] = good ? 1 : 0;
     }
 
@@ -1764,6 +2246,12 @@ export class SimulationEngine {
   /** Exports a deterministic ReplayData recording of the current session. */
   exportReplay(): ReplayData {
     this.syncSnapshot();
+    const strokeCoverage: NonNullable<ReplayData['strokeCoverage']> = [];
+    for (let tick = 0; tick < this.recordedCoverage.length; tick++) {
+      const sample = this.recordedCoverage[tick];
+      if (sample >= 0) strokeCoverage.push({ sample, tick });
+    }
+    strokeCoverage.sort((a, b) => a.sample - b.sample);
     return {
       version: 1,
       chartId: this.chartId,
@@ -1778,16 +2266,20 @@ export class SimulationEngine {
           touch: {
             lanesMask: data[p + 1], pressMask: data[p + 2],
             groundMask: Number.isNaN(data[p + 5]) ? undefined : data[p + 5],
+            ...(Number.isNaN(data[p + 9]) ? {} : { keepGroundMask: data[p + 9] }),
           },
           air: {
             irMask: Number.isNaN(data[p + 3]) ? undefined : data[p + 3],
             height: Number.isNaN(data[p + 4]) ? undefined : data[p + 4],
+            ...(Number.isNaN(data[p + 6]) ? {} : { touchStroke: data[p + 6] }),
+            ...(Number.isNaN(data[p + 7]) ? {} : { strokeFrom: data[p + 7], strokeUntil: data[p + 8] }),
           },
         };
       }),
       startFrame: this.recordingStart,
       startHeldRows: this.startHeldRows || undefined,
       scrollChanges: this.scrollChanges.length ? this.scrollChanges.map(change => ({ ...change })) : undefined,
+      ...(strokeCoverage.length ? { strokeCoverage } : {}),
       expectedScore: this.snapshotScratch.score,
       expectedMaxCombo: this.snapshotScratch.maxCombo,
       expectedCounts: { ...this.countsScratch },

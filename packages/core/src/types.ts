@@ -415,6 +415,34 @@ export interface JudgeEvent {
   height: number;
 }
 
+export interface StrokeFootprint {
+  /** Projected lane coordinate and half-widths, in lane units. */
+  readonly lane: number;
+  readonly radius: number;
+  readonly extra: number;
+  /** Projected distance for a 0.3 mm physical snap tie. */
+  readonly snapTieLanes?: number;
+}
+
+export interface TouchPointer {
+  readonly id: number;
+  readonly lane: number;
+  readonly pressed: boolean;
+  readonly stroke?: {
+    readonly index: number;
+    readonly generation: number;
+    readonly startedMs?: number;
+    readonly visible: number;
+    readonly fixed: number;
+    readonly visibleFootprint?: StrokeFootprint;
+    readonly fixedFootprint?: StrokeFootprint;
+    readonly row?: 0 | 1;
+    /** Maximum difference between the two timing errors, in media frames. */
+    readonly tieFrames?: number;
+    readonly projectionsOverlap?: boolean;
+  };
+}
+
 export interface TouchInputState {
   /** Bitmask of 16 ground lanes currently touched (bit i = lane i, 0..15). */
   lanesMask: number;
@@ -423,7 +451,13 @@ export interface TouchInputState {
   /** Bitmask of lanes with a fresh rising-edge press on this step. */
   pressMask: number;
   /** Optional continuous pointer positions (lane units 0..16) for accurate flick velocity. */
-  pointers?: ReadonlyArray<{ id: number; lane: number; pressed: boolean }>;
+  pointers?: readonly TouchPointer[];
+  /** Ground bits from other adapters, before selecting each stroke projection. */
+  strokeBaseMask?: number;
+  /** Stroke slots explicitly placed on the glass by this event. */
+  strokeStarts?: number;
+  /** Contacts used only by ground HOLD and SLIDE checks. */
+  keepGroundMask?: number;
 }
 
 export interface AirSensorInputState {
@@ -431,6 +465,29 @@ export interface AirSensorInputState {
   irMask?: number;
   /** Optional explicit normalized hand height (0..255, active range 65..215). */
   height?: number;
+  /** Screen gesture and sustain flags. Physical IR is evaluated independently. */
+  touchStroke?: number;
+  /** Media-frame interval reported by a qualifying touch stroke. */
+  strokeFrom?: number;
+  strokeUntil?: number;
+}
+
+export enum TouchStrokeFlags {
+  AutoKeep = 1,
+  Clock = 2,
+  Poll = 4,
+  Enabled = 8,
+  Recover = 16,
+  FixedFirst = 32,
+  UnboundedTail = 64,
+  NoCoverageHeads = 128,
+  NoCoverageKeep = 256,
+  NoCoverageSnap = 512,
+  NoCoverageChord = 1024,
+  BothOnProjectionTie = 2048,
+  LegacyProjectionPriority = 4096,
+  NearProjectionTie = 8192,
+  NativeHeld = 16384,
 }
 
 export interface FrameInputEvent {
@@ -523,6 +580,8 @@ export interface ReplayData {
   startHeldRows?: number;
   /** Hold visibility depends on scroll settings. Indexed by input, even at equal timestamps. */
   scrollChanges?: { sample: number; speed: PlayOptions['speed']; applyDcm: boolean }[];
+  /** Resolved supplemental touch presses, in sample order. */
+  strokeCoverage?: { sample: number; tick: number }[];
   expectedScore: number;
   expectedMaxCombo: number;
   expectedCounts: JudgeGradeCounts;

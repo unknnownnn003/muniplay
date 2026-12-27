@@ -45,6 +45,7 @@ import {
   KeyboardAdapter,
   type KeyboardBindingConfig,
   type TouchContactStats,
+  type TouchStrokeOptions,
 } from './input/index.js';
 import {
   type ArcadeHudFrameState,
@@ -70,6 +71,7 @@ import {
   normalizeJudgeRangeConfig,
   normalizeTouchAirOptions,
   unprojectCameraRay,
+  TOUCH_JUDGE_Y,
   computeOpticalViewport,
   createFieldRendererSync,
 } from './renderer-bridge.js';
@@ -183,6 +185,8 @@ export interface MuniPlayerOptions {
   /** Optional surface for touch diagnostics, with no gameplay output. */
   canvasTouchTestSurface?: HTMLElement;
   touchAirOptions?: Partial<TouchAirOptions>;
+  /** Opt into continuous AIR strokes and touch-only ground projection. */
+  touchStroke?: boolean | Pick<TouchStrokeOptions, 'cssPxPerMm' | 'coverageMm'>;
   /** Optional 2D overlay canvas locked to the 16:9 optical viewport for `ArcadeHudRenderer`. */
   hudCanvas?: HTMLCanvasElement;
   /** Optional pre-created 2D HUD renderer instance (useful for custom overlays or testing). */
@@ -612,6 +616,12 @@ export class MuniPlayer {
         unprojectPointer: (nx, ny) => this.renderer.unprojectPointer(nx, ny),
         touchSurface: options?.canvasTouchSurface,
         touchTestSurface: options?.canvasTouchTestSurface,
+        touchStroke: options?.touchStroke,
+        unprojectTouchFixed: nx => {
+          const vp = this.touchViewport;
+          return unprojectCameraRay((nx * this.canvas.width - vp.x) / vp.width,
+            TOUCH_JUDGE_Y, vp.aspect, true, this.touchHit);
+        },
         onTouchContactsChange: stats => this.emit('touchcontactschange', stats),
         unprojectTouch: (nx, ny) => {
           const vp = this.touchViewport;
@@ -1734,6 +1744,7 @@ export class MuniPlayer {
       // Drain sub-frame timestamped events in play mode, then step steady-state curFrame
       if (this.mode === 'play') {
         const queued = this.inputHub.drainEvents(curFrame);
+        this.sim.reserveInputSamples(queued.length + Math.ceil(Math.max(0, curFrame - this.lastSteppedFrame)) + 2);
         for (let i = 0; i < queued.length; i++) {
           const ev = queued[i];
           const clampedFrame = Math.max(this.lastSteppedFrame, Math.min(curFrame, ev.frame));
