@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildSkillRuntime, BUILTIN_SKILLS, DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
 import { ArcadeHudRenderer, INTRO_FRAMES } from '../src/hud/arcade-hud.js';
-import { createHudClips, sampleClipTrack } from '../src/hud/clip-player.js';
+import { createHudClips, HudClip, sampleClipTrack } from '../src/hud/clip-player.js';
 import type { ArcadeHudFrameState } from '../src/hud/types.js';
 import type { GameAssetPack, HudClipNode, HudClipSheet } from '../src/types.js';
 
@@ -38,6 +38,29 @@ function sheet(nodes: HudClipNode[]): HudClipSheet {
 }
 
 describe('Surfride clip player', () => {
+  it.each([false, true])('keeps the skull wipe inside its mask sheet (padding=%s)', (padded) => {
+    const { ctx, draws } = createMockContext();
+    const scratch = createMockContext();
+    const surface = {} as CanvasImageSource;
+    const offset = padded ? 254 : 0;
+    const clip = new HudClip({ length: 40, nodes: [leaf({
+      w: 512, h: 512,
+      mask: [[-254 + offset, 0, 1 + offset, 128], [40 + offset, 106, 216 + offset, 128]],
+      maskSprite: 1,
+      glow: [{ s: 2, k: [0, 0.5, 1, 0, 0] }],
+      k: { m: [20, 0, 1, 0, 0, 40, 1, 1, 0, 0] },
+    })] }, [[1, 1, 320, 320], [500, 1, 512 + offset, 128], [400, 1, 320, 320]], IMAGE, { ctx: scratch.ctx, surface });
+    clip.draw(ctx, 20, PARAMS);
+    clip.draw(ctx, 40, PARAMS);
+    expect(scratch.draws.map(d => d.args.slice(0, 4))).toEqual([
+      [1, 1, 320, 320], [500, 1, 255, 128],
+      [400, 1, 320, 320], [500, 1, 255, 128],
+      [1, 1, 320, 320], [540 + offset, 107, 176, 22],
+      [400, 1, 320, 320], [540 + offset, 107, 176, 22],
+    ]);
+    expect(draws.map(d => d.args)).toEqual(Array(4).fill([0, 0, 320, 320, -5, -5, 512, 512]));
+  });
+
   it('samples hold, linear and Hermite keys and clamps outside the range', () => {
     const track = (mode: number, out = 0, into = 0) => Float64Array.from([10, 2, mode, 0, out, 20, 6, 0, into, 0]);
     expect(sampleClipTrack(track(1), 0)).toBe(2);
@@ -195,13 +218,47 @@ it('projects skill planes, binds selected art, restores the tile and keeps the e
   expect(sample(-1)).toBe(0);
   expect(sample(52)).toBe(1);
   expect(draws.find(d => d.img === IMAGE && d.matrix[4] === 5)?.matrix.slice(0, 4)).toEqual([1, 0.4, 0, 0.5]);
-  expect(draws.filter(d => d.img === icon && d.args[1] === 2014).map(d => d.args[0])).toEqual([30, 4, 30, 4]);
+  expect(draws.filter(d => d.img === icon && d.args[1] === 2014).map(d => d.args[0])).toEqual([30, 4]);
   expect(sample(200)).toBe(0);
   expect(sample(215)).toBe(0);
   delete (clips.clips as Record<string, unknown>).skillFront;
   hud.setAssetPack(pack as unknown as GameAssetPack);
   expect(hud.introLeadMs).toBeCloseTo(247 * 1000 / 60);
   expect(sample(52)).toBe(0);
+});
+
+it.each([[true, -227], [false, -247]] as const)('enters the card, icon and avatar after setup (skill=%s)', (skill, start) => {
+  const { ctx, draws } = createMockContext();
+  const moves: number[][] = [];
+  ctx.translate = (...position) => { moves.push(position); };
+  const clips = sheet([]);
+  clips.clips.skillBack = clips.clips.skillFront = { length: 200, nodes: [] };
+  const card = {}, icon = {}, avatar = {};
+  const hud = new ArcadeHudRenderer({ width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement, {
+    assetPack: { hudTextures: { playing_00: {}, playing_01: card, skill_data_00: icon, clips: IMAGE,
+      avatar_body: avatar, avatar_skin: {}, avatar_face: {} }, hudLayout: { clips } } as unknown as GameAssetPack,
+  });
+  const sample = (age: number) => {
+    draws.length = moves.length = 0;
+    ctx.globalAlpha = 1;
+    hud.render({
+      snapshot: { startSkillCount: skill ? 1 : 0, counts: {} },
+      curFrame: start + age, song: { title: '', artist: '', difficultyId: 0, level: 3 },
+      options: DEFAULT_PLAY_OPTIONS,
+    } as unknown as ArcadeHudFrameState);
+    return draws.filter(d => d.img === card || d.img === icon || d.img === avatar).map(d => d.img);
+  };
+  for (const age of [-250, -100, -26, -1]) expect(sample(age)).toEqual([]);
+  expect(sample(0)).toContain(card);
+  expect(moves).toContainEqual([-612, 0]);
+  expect(sample(10)).not.toContain(avatar);
+  expect(sample(15)).toContain(icon);
+  expect(moves).toContainEqual([8, 0]);
+  expect(sample(24)).toContain(avatar);
+  expect(moves).toContainEqual([41, 0]);
+  expect(sample(35)).toContain(avatar);
+  expect(moves).toContainEqual([170, 840]);
+  expect(sample(-1)).toEqual([]);
 });
 
 it('replaces the hand-drawn flash with each result clip at the correct boundary', () => {

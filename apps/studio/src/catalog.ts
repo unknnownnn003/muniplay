@@ -118,9 +118,9 @@ async function fetchJsonOrNull<T>(url: string): Promise<T | null> {
 const catalogImageCache = new Map<string, Promise<HTMLImageElement | null>>();
 
 /** Loads and caches a catalog PNG/JPG image (returns null cleanly on failure). */
-export function loadCatalogImage(url: string | null | undefined): Promise<HTMLImageElement | null> {
+export function loadCatalogImage(url: string | null | undefined, cache = true): Promise<HTMLImageElement | null> {
   if (!url || typeof Image !== 'function') return Promise.resolve(null);
-  const cached = catalogImageCache.get(url);
+  const cached = cache ? catalogImageCache.get(url) : undefined;
   if (cached) return cached;
   const promise = new Promise<HTMLImageElement | null>((resolve) => {
     const img = new Image();
@@ -130,7 +130,7 @@ export function loadCatalogImage(url: string | null | undefined): Promise<HTMLIm
     img.onerror = () => resolve(null);
     img.src = url;
   });
-  catalogImageCache.set(url, promise);
+  if (cache) catalogImageCache.set(url, promise);
   return promise;
 }
 

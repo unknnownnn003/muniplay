@@ -1,6 +1,7 @@
 import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, gaugeThresholdPoints, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
 import {
-  AWARD_DELAY, READY_FRAMES, READY_OUT_FRAMES, setupFrames, gaugeDelay, resultDelay, SKILL_APPLY, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
+  AWARD_DELAY, READY_FRAMES, READY_OUT_FRAMES, setupFrames, playingHudStartFrame, gaugeDelay, resultDelay,
+  INTERRUPT_OUT_FRAME, INTERRUPT_END_FRAME, SKILL_APPLY, SKILL_IN_FRAME, SKILL_WAIT, SKILL_WINDOW,
 } from './flow.js';
 import { AvatarMotion } from './avatar-motion.js';
 import { normalizePlayerName, toFullWidth } from './player-name.js';
@@ -295,10 +296,15 @@ export const INTRO_FRAMES = READY_FRAMES;
 const CARD_FILTER = Array.from({ length: 16 }, (_, i) => `brightness(${(190 + 65 * i / 15) / 255})`);
 const BUST_FILTER = Array.from({ length: 16 }, (_, i) =>
   `brightness(${(190 + 65 * i / 15) * (100 + 155 * i / 15) / 65025})`);
+// C_character_head COLOR runs from black to white during the first ten frames.
 const ART_FILTER = Array.from({ length: 11 }, (_, i) => `brightness(${i / 10})`);
-/** d0341d normal solo timer, followed by A_TrackSkip_out / A_skill_window_death_out. */
-export const INTERRUPT_OUT_FRAME = 3 * 60;
-export const INTERRUPT_END_FRAME = INTERRUPT_OUT_FRAME + 20;
+// Playing_01 entry keys, relative to each cast's settled position.
+const CHARACTER_IN_X = [0, -612, 1, 0, 0, 15, 8, 1, 0, 0, 20, 0, 1, 0, 0];
+const AVATAR_IN_X = [10, -358, 2, 0, 0, 24, 41, 2, 0, 0, 30, 0, 2, 0, 0];
+const AVATAR_IN_ALPHA = [10, 0, 2, 0, 0, 30, 1, 2, 0, 0];
+const AVATAR_LINK_X = [20, -28, 2, 0, 0, 25, 62, 2, 0, 0, 35, 0, 2, 0, 0];
+const AVATAR_IN_LENGTH = 35;
+export { INTERRUPT_OUT_FRAME, INTERRUPT_END_FRAME } from './flow.js';
 
 const DEG = Math.PI / 180;
 /** Advance of the thousands separator in unscaled digit pixels. */
@@ -641,6 +647,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
           this.lastArt = art;
         }
         if (this.skillAge < 10) ctx.filter = ART_FILTER[Math.floor(this.skillAge)];
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(this.lastArt === art && this.artSurface ? this.artSurface : art, -540, -540, 1080, 1080);
       } else if (role === 'skillIcon' && tex?.skill_data_00) {
         this.drawSkillIcon(ctx, tex.skill_data_00, state);
@@ -928,16 +935,25 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.renderTopCenterPanel(ctx, state, playing00, tex);
     this.renderTopRightSongCard(ctx, state, playing00);
     if (profile?.showCharacterWing !== false) {
-      this.renderCharacterCard(ctx, profile, tex, state);
-      const motions = pack.hudLayout?.avatarMotions;
       const skillWindow = !!state.snapshot.startSkillCount && !state.practice &&
         !!this.clips?.skillFront && !!this.clips.skillBack;
-      if (motions) this.avatarMotion.update(motions, state.curFrame, state.snapshot, skillWindow);
-      // Playing_01 continues A_Avatar_out behind Playing_00's dimmer.
-      // The foreground LINK_ref_Avatar_00 is a second instance.
-      const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
-      if (exit < 80 && (!motions || this.avatarMotion.currentAction)) {
-        this.renderAvatar(ctx, state.curFrame, tex, profile?.avatarTextures, exit);
+      const start = playingHudStartFrame(skillWindow);
+      const age = state.curFrame - start;
+      const motions = pack.hudLayout?.avatarMotions;
+      if (motions) this.avatarMotion.update(motions, state.curFrame, state.snapshot, start);
+      if (age >= 0) {
+        const entering = age < 20;
+        if (entering) {
+          ctx.save();
+          ctx.translate(sampleClipTrack(CHARACTER_IN_X, age), 0);
+        }
+        this.renderCharacterCard(ctx, profile, tex, state);
+        if (entering) ctx.restore();
+        // Playing_01 continues A_Avatar_out behind Playing_00's dimmer.
+        const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
+        if (age > 10 && exit < 80 && (!motions || this.avatarMotion.currentAction)) {
+          this.renderAvatar(ctx, state.curFrame, tex, profile?.avatarTextures, age, exit);
+        }
       }
     }
     this.renderCredits(ctx, profile, tex.common_01);
@@ -992,7 +1008,12 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         const clip = state.snapshot.trackSkipped
           ? (out ? this.clips?.skipOut : this.clips?.skipIn)
           : (out ? this.clips?.deathOut : this.clips?.deathIn);
-        clip?.draw(ctx, out ? age - INTERRUPT_OUT_FRAME : Math.min(age, clip.length), this.clipParams);
+        if (clip) {
+          ctx.save();
+          ctx.imageSmoothingQuality = 'high';
+          clip.draw(ctx, out ? age - INTERRUPT_OUT_FRAME : Math.min(age, clip.length), this.clipParams);
+          ctx.restore();
+        }
       }
       return;
     }
@@ -1546,7 +1567,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx: Canvas2DContext,
     curFrame: number,
     tex: Record<string, CanvasImageSource>,
-    avatarTextures?: {
+    avatarTextures: {
       skin?: CanvasImageSource | null;
       wear?: CanvasImageSource | null;
       head?: CanvasImageSource | null;
@@ -1554,12 +1575,18 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       item?: CanvasImageSource | null;
       front?: CanvasImageSource | null;
       back?: CanvasImageSource | null;
-    } | null,
+    } | null | undefined,
+    age: number,
     exit = -1,
   ): void {
     // L_Playing_Avatar/A_Avatar_out holds y and moves Avatar_POS from -790 to -1180.
-    const bob = exit < 0 ? computeAvatarBobOffset(curFrame) : 0;
-    if (exit > 70) {
+    const entering = age < AVATAR_IN_LENGTH;
+    const bob = exit < 0 && !entering ? computeAvatarBobOffset(age - AVATAR_IN_LENGTH) : 0;
+    if (entering) {
+      ctx.save();
+      ctx.translate(sampleClipTrack(AVATAR_IN_X, age), 0);
+      ctx.globalAlpha = sampleClipTrack(AVATAR_IN_ALPHA, age);
+    } else if (exit > 70) {
       const t = (exit - 70) / 10;
       ctx.save();
       ctx.translate(-390 * t * t * (3 - 2 * t), 0);
@@ -1567,11 +1594,11 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
     if (tex.playing_01) ctx.drawImage(tex.playing_01, 0, 34, 210, 72, 61, 984 + bob, 210, 72);
     ctx.save();
-    ctx.translate(170, 840 + bob);
+    ctx.translate(170 + (entering ? sampleClipTrack(AVATAR_LINK_X, age) : 0), 840 + bob);
     ctx.scale(0.7, 0.7);
     this.renderAvatarFigure(ctx, curFrame, tex, avatarTextures);
     ctx.restore();
-    if (exit > 70) ctx.restore();
+    if (entering || exit > 70) ctx.restore();
   }
 
   /** The avatar alone, around its own origin. */

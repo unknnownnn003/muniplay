@@ -646,7 +646,7 @@ it('keeps a field-info choice made before connection and follows later attribute
   }
 });
 
-it('holds the chart through the skip, resumes the shutter silently and cancels on seek', async () => {
+it('advances the field during a skip while holding the terminal snapshot', async () => {
   let tick: FrameRequestCallback;
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { tick = cb; return 1; });
   vi.stubGlobal('cancelAnimationFrame', () => {});
@@ -659,6 +659,13 @@ it('holds the chart through the skip, resumes the shutter silently and cancels o
     const audio = player.getAudioEngine();
     const play = vi.spyOn(audio, 'play');
     const cue = vi.spyOn(audio, 'playCue');
+    const frames: number[] = [];
+    const renderer = player.getRenderer();
+    const render = renderer.render.bind(renderer);
+    vi.spyOn(renderer, 'render').mockImplementation((state) => {
+      frames.push(state.curFrame);
+      render(state);
+    });
     const ended = vi.fn();
     player.on('ended', ended);
     await player.play();
@@ -666,7 +673,11 @@ it('holds the chart through the skip, resumes the shutter silently and cancels o
     audio.getClock().startWallClock(2300, now);
     tick!(now + 20);
     expect(player.getSnapshot()).toMatchObject({ trackSkipped: true, skillFailed: true, judgedCount: 1 });
+    const finish = player.getSnapshot().finishFrame!;
+    expect(frames.at(-1)).toBe(finish);
     tick!(now + 1020);
+    expect(frames.at(-1)).toBeCloseTo(finish + 60);
+    expect(player.getSnapshot()).toMatchObject({ finishFrame: finish, judgedCount: 1 });
     player.pause();
     await player.play();
     expect(play).toHaveBeenCalledTimes(1);
@@ -675,22 +686,24 @@ it('holds the chart through the skip, resumes the shutter silently and cancels o
     player.seek(0);
     expect(player.getSnapshot()).toMatchObject({ trackSkipped: false, skillFailed: false });
     expect(play).toHaveBeenCalledTimes(2);
+    expect(cue.mock.calls.filter(([name]) => name === 'trackSkip')).toHaveLength(1);
+    cue.mockClear();
     player.stop();
     await player.play();
     const t = performance.now();
     audio.getClock().startWallClock(2300, t);
     tick!(t);
     tick!(t + 2999);
-    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(1);
+    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(0);
     tick!(t + 3001);
-    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(2);
+    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(0);
     tick!(t + 3333);
     expect(ended).not.toHaveBeenCalled();
     tick!(t + 3334);
     expect(ended).toHaveBeenCalledOnce();
     expect(ended.mock.calls[0][0].snapshot.lamp).toBe('NONE');
-    expect(cue.mock.calls.filter(([name]) => name === 'trackSkip')).toHaveLength(2);
-    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(2);
+    expect(cue.mock.calls.filter(([name]) => name === 'trackSkip')).toHaveLength(1);
+    expect(cue.mock.calls.filter(([slot]) => slot === 'resultFailed')).toHaveLength(1);
     expect(cue.mock.calls.some(([name]) => name === 'resultSuccess' || name === 'skillPenalty')).toBe(false);
   } finally {
     player.destroy();

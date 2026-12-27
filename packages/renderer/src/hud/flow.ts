@@ -18,13 +18,17 @@ export function setupFrames(skillWindow: boolean): number {
   return skillWindow ? Math.max(SETUP_WAIT, SKILL_GROUP) : SETUP_WAIT;
 }
 
-// The avatar is requested after the skill group, before ReadyGo (d02bd1).
-export function avatarStartFrame(skillWindow: boolean): number {
+// Playing_01 enters state 2 at d02bd1 after the skill group, if present.
+// With an empty group the child can enter during the concurrent setup timer.
+export function playingHudStartFrame(skillWindow: boolean): number {
   return -READY_FRAMES - (skillWindow ? 0 : SETUP_WAIT);
 }
 
 export const SKILL_IN_FRAME = -READY_FRAMES - SKILL_GROUP + SKILL_WAIT;
 export const AWARD_DELAY = 2;
+// d0341d starts the solo timer. d0259d/d02685 request the 20-frame exit.
+export const INTERRUPT_OUT_FRAME = 3 * 60;
+export const INTERRUPT_END_FRAME = INTERRUPT_OUT_FRAME + 20;
 
 /** First A_game_success / failed update relative to the terminal judgement. */
 export function gaugeDelay(s: SimulationSnapshot, awardFrames?: number): number {
@@ -37,6 +41,6 @@ export function gaugeDelay(s: SimulationSnapshot, awardFrames?: number): number 
 
 /** Earliest solo result transition, relative to the terminal judgement. */
 export function resultDelay(s: SimulationSnapshot): number {
-  if (s.skillFailed) return 180;
+  if (s.skillFailed) return INTERRUPT_END_FRAME;
   return gaugeDelay(s) + (s.afterSkillCount ? SKILL_GROUP : s.cleared ? 70 : 40);
 }

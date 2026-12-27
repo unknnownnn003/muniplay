@@ -1,6 +1,6 @@
 import type { SimulationSnapshot } from '@muniplay/core';
 import type { HudLayoutMetadata } from '../types.js';
-import { AVATAR_PLAY_FRAME, avatarStartFrame } from './flow.js';
+import { AVATAR_PLAY_FRAME, playingHudStartFrame } from './flow.js';
 import { sampleClipTrack } from './clip-player.js';
 
 type Motions = NonNullable<HudLayoutMetadata['avatarMotions']>;
@@ -41,7 +41,9 @@ export class AvatarMotion {
     this.localFrame = 0;
   }
 
-  update(motions: Motions, frame: number, snapshot: SimulationSnapshot, skillWindow = !!snapshot.startSkillCount): void {
+  update(motions: Motions, frame: number, snapshot: SimulationSnapshot,
+    start = playingHudStartFrame(!!snapshot.startSkillCount),
+  ): void {
     if (frame < this.last) this.reset();
     const first = this.last === -Infinity;
     this.last = frame;
@@ -55,7 +57,6 @@ export class AvatarMotion {
     } else if (frame < AVATAR_PLAY_FRAME && motions.idle) {
       // d084fb queues slot 18 once. c5e01b..62 restores slot 0 on completion.
       // Absolute origins also work for a seek into either clip or an old pack.
-      const start = avatarStartFrame(skillWindow);
       if (frame < start) {
         this.action = '';
         this.localFrame = 0;

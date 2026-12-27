@@ -141,7 +141,6 @@ export interface I18nDictionary {
   readonly optProfileDefault: string;
   readonly openingTrackStart: string;
   readonly openingSkipHint: string;
-  readonly openingSkillReady: string;
   readonly loadSearchPlaceholder: string;
   readonly loadShowMore: string;
   readonly loadNoResults: string;
@@ -456,7 +455,6 @@ export const ZH_CN_DICT: I18nDictionary = {
   optProfileDefault: '默认',
   openingTrackStart: 'TRACK START',
   openingSkipHint: '点击 / 按任意键跳过开场演出',
-  openingSkillReady: '技能发动',
   loadSearchPlaceholder: '搜索曲名 / 曲师 / ID…',
   loadShowMore: '加载更多 ({count})',
   loadNoResults: '没有匹配的曲目',
@@ -771,7 +769,6 @@ export const EN_DICT: I18nDictionary = {
   optProfileDefault: 'Default',
   openingTrackStart: 'TRACK START',
   openingSkipHint: 'Click or press any key to skip the opening',
-  openingSkillReady: 'SKILL READY',
   loadSearchPlaceholder: 'Search title / artist / ID…',
   loadShowMore: 'Show more ({count})',
   loadNoResults: 'No matching songs',

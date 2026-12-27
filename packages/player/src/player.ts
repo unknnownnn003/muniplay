@@ -1442,8 +1442,9 @@ export class MuniPlayer {
       (!!f.snapshot.startSkillCount && !!this.hudRenderer?.hasSkillIntro && this.introLeadMs() > 0);
     f.fieldInfoMode = this.fieldInfoMode;
     f.noteThickness = this.noteThickness;
-    if (f.snapshot.skillFailed && f.snapshot.finishFrame !== undefined && !this.audio.getLoopRange()) {
-      f.curFrame = f.snapshot.finishFrame;
+    if (this.interruptMs >= 0 && f.snapshot.finishFrame !== undefined) {
+      // PlayFinish advances the chart presentation time (dda772, dd7760..dd77b8).
+      f.curFrame = f.snapshot.finishFrame + this.interruptMs / MS_PER_FRAME;
       f.curMs = f.curFrame * MS_PER_FRAME;
     }
     this.renderer.render(f);
@@ -1452,8 +1453,7 @@ export class MuniPlayer {
       const hf = this.hudFrameScratch;
       hf.practice = !!this.audio.getLoopRange();
       hf.resultAt = this.state === 'playing' || this.resultAt < Infinity ? this.resultAt : undefined;
-      hf.curFrame = this.interruptMs < 0 ? curMs / MS_PER_FRAME
-        : (f.snapshot.finishFrame ?? f.curFrame) + this.interruptMs / MS_PER_FRAME;
+      hf.curFrame = f.curFrame;
       hf.curMs = hf.curFrame * MS_PER_FRAME;
       hf.options = f.options;
       hf.snapshot = f.snapshot;

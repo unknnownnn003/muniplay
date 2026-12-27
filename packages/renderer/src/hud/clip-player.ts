@@ -192,7 +192,7 @@ export class HudClip {
           ctx.globalCompositeOperation = 'lighter';
           ctx.globalAlpha = outerAlpha * alpha * k;
           const r = this.rects[glows[g].sprite];
-          ctx.drawImage(this.image, r[0], r[1], r[2], r[3], -data.px!, -data.py!, data.w!, data.h!);
+          this.drawMaskedImage(ctx, data, r, -data.px!, -data.py!, values[Track.Width], data.h!);
         }
       }
       ctx.restore();
@@ -207,7 +207,6 @@ export class HudClip {
   ): void {
     const width = this.values[Track.Width];
     const crop = this.values[Track.Crop];
-    const maskBlend = this.values[Track.Mask];
     const sprites = data.s!;
     let index = data.frames ? Math.floor(frame) : Math.round(crop);
     if (data.role === 'difficulty') index = params.difficulty;
@@ -229,12 +228,20 @@ export class HudClip {
       ctx.drawImage(this.image, r[0], r[1], r[2], r[3], x, -r[3] / 2, r[2], r[3]);
       return;
     }
+    this.drawMaskedImage(ctx, data, r, x, y, width, h);
+  }
+
+  private drawMaskedImage(
+    ctx: Canvas2DContext, data: HudClipNode, r: readonly number[],
+    x: number, y: number, width: number, h: number,
+  ): void {
     if (!data.mask || !this.scratch) {
       ctx.drawImage(this.image, r[0], r[1], r[2], r[3], x, y, width, h);
       return;
     }
     // Wipe: the mask window slides from its first crop to its second
     const s = this.scratch.ctx;
+    const maskBlend = this.values[Track.Mask];
     const m = this.rects[data.maskSprite!];
     const from = data.mask[0];
     const to = data.mask[1];
@@ -242,11 +249,18 @@ export class HudClip {
     const t = from[1] + (to[1] - from[1]) * maskBlend;
     const w = from[2] + (to[2] - from[2]) * maskBlend - l;
     const mh = from[3] + (to[3] - from[3]) * maskBlend - t;
+    // Legacy packs lack padding for negative mask UVs. Keep the sampled
+    // rectangle within its own tile, even when an old animation seeks there.
+    const left = Math.max(0, Math.min(m[2] - w, l));
+    const top = Math.max(0, Math.min(m[3] - mh, t));
+    const scratchW = Math.max(r[2], Math.ceil(w));
+    const scratchH = Math.max(r[3], Math.ceil(mh));
     s.globalCompositeOperation = 'copy';
-    s.drawImage(this.image, r[0], r[1], r[2], r[3], 0, 0, width, h);
+    s.drawImage(this.image, r[0], r[1], r[2], r[3], 0, 0, scratchW, scratchH);
     s.globalCompositeOperation = 'destination-in';
-    s.drawImage(this.image, m[0] + l, m[1] + t, w, mh, 0, 0, width, h);
-    ctx.drawImage(this.scratch.surface, 0, 0, width, h, x, y, width, h);
+    s.drawImage(this.image, m[0] + left, m[1] + top, Math.min(m[2], w), Math.min(m[3], mh),
+      0, 0, scratchW, scratchH);
+    ctx.drawImage(this.scratch.surface, 0, 0, scratchW, scratchH, x, y, width, h);
   }
 }
 
@@ -268,12 +282,19 @@ export function createHudClips(
   for (const [, clip] of clips) {
     for (const n of clip.nodes) {
       if (!n.mask) continue;
-      maskW = Math.max(maskW, n.w ?? 0);
-      maskH = Math.max(maskH, n.h ?? 0);
+      for (const [left, top, right, bottom] of n.mask) {
+        maskW = Math.max(maskW, right - left);
+        maskH = Math.max(maskH, bottom - top);
+      }
+      for (const i of [...(n.s ?? n.frames ?? []), ...(n.glow ?? []).map(g => g.s)]) {
+        maskW = Math.max(maskW, sheet.sprites[i][2]);
+        maskH = Math.max(maskH, sheet.sprites[i][3]);
+      }
     }
   }
   const surface = maskW > 0 ? createSurface(maskW, maskH) : null;
   const ctx = (surface?.getContext('2d') ?? null) as Canvas2DContext | null;
+  if (ctx) ctx.imageSmoothingQuality = 'high';
   const scratch = surface && ctx ? { surface: surface as CanvasImageSource, ctx } : null;
   const out: Partial<Record<HudClipName, HudClip>> = {};
   for (const [name, clip] of clips) {

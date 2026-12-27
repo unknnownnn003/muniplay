@@ -312,14 +312,6 @@ function bootstrapStudio(): void {
           <span class="opening-stage"></span>
         </div>
       </div>
-      <div class="opening-chara">
-        <img class="opening-chara-art" alt="" />
-        <div class="opening-chara-meta">
-          <div class="opening-chara-name"></div>
-          <div class="opening-skill-name mono"></div>
-          <div class="opening-skill-desc"></div>
-        </div>
-      </div>
     </div>`;
   stageViewport.appendChild(playerEl);
   stageViewport.appendChild(openingOverlay);
@@ -784,8 +776,9 @@ function bootstrapStudio(): void {
       imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_icon.png`)) : Promise.resolve(null),
       loadCatalogImage(assetUrl(plate?.image)),
       trophyEntry?.image ? loadCatalogImage(assetUrl(trophyEntry.image)) : Promise.resolve(null),
-      mainArt ?? (imageId && imageId === ch?.defaultImageId
-        ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_art.png`)) : Promise.resolve(null)),
+      mainArt ?? (imageId ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_main.png`), false)
+        .then((full) => full ?? (imageId === ch?.defaultImageId
+          ? loadCatalogImage(assetUrl(`catalog/chara/${imageId}_art.png`)) : null)) : null),
     ]);
 
     const avatar: ArcadeHudAvatarTextures = {};
@@ -845,22 +838,17 @@ function bootstrapStudio(): void {
     const meta = st.activeChart;
     const assetUrl = (rel: string | null | undefined) =>
       rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : '';
-    const { character: ch, imageId } = resolveCatalogProfile(studioCatalog, st);
     const skillDef = studioCatalog.skills.find((sk) => sk.id === st.skillId);
     const hudSkill = mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never));
     const q = <T extends Element>(sel: string) => openingOverlay.querySelector<T>(sel);
     const jacketEl = q<HTMLImageElement>('.opening-jacket');
-    const artEl = q<HTMLImageElement>('.opening-chara-art');
     const kicker = q<HTMLDivElement>('.opening-kicker');
     const title = q<HTMLDivElement>('.opening-title');
     const artist = q<HTMLDivElement>('.opening-artist');
     const diff = q<HTMLSpanElement>('.opening-diff');
     const level = q<HTMLSpanElement>('.opening-level');
     const stage = q<HTMLSpanElement>('.opening-stage');
-    const charaName = q<HTMLDivElement>('.opening-chara-name');
-    const skillName = q<HTMLDivElement>('.opening-skill-name');
-    const skillDesc = q<HTMLDivElement>('.opening-skill-desc');
-    if (!jacketEl || !artEl || !kicker || !title || !artist || !diff || !level || !stage || !charaName || !skillName || !skillDesc) return;
+    if (!jacketEl || !kicker || !title || !artist || !diff || !level || !stage) return;
 
     const loc = st.locale;
     kicker.textContent = `${t(loc, 'openingTrackStart')} · TRACK ${meta.officialDiffId ?? 1}`;
@@ -872,16 +860,6 @@ function bootstrapStudio(): void {
     if (meta.jacketUrl) jacketEl.src = meta.jacketUrl;
     else jacketEl.removeAttribute('src');
     jacketEl.style.visibility = meta.jacketUrl ? 'visible' : 'hidden';
-    if (imageId) artEl.src = assetUrl(`catalog/chara/${imageId}_art.png`);
-    else artEl.removeAttribute('src');
-    artEl.style.visibility = imageId ? 'visible' : 'hidden';
-    charaName.textContent = ch?.name ?? '';
-    skillName.textContent =
-      st.skillId === '000000'
-        ? ''
-        : `${t(loc, 'openingSkillReady')} · ${skillDef?.name ?? st.skillId}${st.skillGrade > 1 ? ` G${st.skillGrade}` : ''}`;
-    skillDesc.textContent = skillDef?.description ?? '';
-
     openingOverlay.dataset.visible = 'true';
     if (openingTimer !== null) window.clearTimeout(openingTimer);
     openingTimer = window.setTimeout(() => {
