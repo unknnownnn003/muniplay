@@ -13,10 +13,15 @@ const DOWNGRADE_MS = 600;
 const UPGRADE_MS = 4500;
 const COOLDOWN_MS = 2000;
 const RETRY_UPGRADE_MS = 15000;
+/** A device that never reaches 60 Hz must not pass its own slow pace off as the display's. */
+const SLOWEST_PERIOD_MS = 1000 / 60;
+/** Longer gaps are a suspended page, not a slow frame. */
+const STALL_MS = 1000;
+const SMOOTHING_MS = 150;
 
 export class QualityController {
   private level = 2;
-  private periodMs = Infinity;
+  private periodMs = SLOWEST_PERIOD_MS;
   private cadenceSum = 0;
   private cadenceCount = 0;
   private load = 0;
@@ -39,14 +44,14 @@ export class QualityController {
   }
 
   resetCadence(): void {
-    this.periodMs = Infinity;
+    this.periodMs = SLOWEST_PERIOD_MS;
     this.cadenceCount = this.cadenceSum = 0;
     this.clearLoad();
   }
 
   sample(nowMs: number, intervalMs: number, cpuMs: number, gpuMs: number | null, ceiling = 2): void {
     if (this.preference !== 'auto' || intervalMs < 1) return;
-    if (intervalMs >= 250) {
+    if (intervalMs >= STALL_MS) {
       this.resetCadence();
       return;
     }
@@ -57,10 +62,9 @@ export class QualityController {
       this.periodMs = Math.min(this.periodMs, this.cadenceSum / this.cadenceCount);
       this.cadenceCount = this.cadenceSum = 0;
     }
-    if (!Number.isFinite(this.periodMs)) return;
     const missed = intervalMs > this.periodMs * 1.5;
     const work = Math.max(cpuMs, gpuMs ?? 0) / this.periodMs;
-    this.load += ((missed ? Math.max(1, work) : work) - this.load) * 0.1;
+    this.load += ((missed ? Math.max(1, work) : work) - this.load) * (1 - Math.exp(-intervalMs / SMOOTHING_MS));
 
     if (nowMs < this.nextChangeMs) return;
     this.overloadMs = this.load > OVER_BUDGET ? this.overloadMs + intervalMs : 0;

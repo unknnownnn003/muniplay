@@ -29,11 +29,20 @@ describe('automatic quality', () => {
     expect(quality.active).not.toBe('low');
   });
 
-  it('uses the observed budget on 30 Hz and can detect missed 120 Hz frames without GPU timing', () => {
+  it.each([5, 12, 30])('steps down within seconds on a device that only ever reaches %i fps', (fps) => {
     const quality = new QualityController('auto');
-    for (let i = 1; i <= 120; i++) quality.sample(i * 1000 / 30, 1000 / 30, 17, null);
-    expect(quality.active).toBe('high');
-    quality.resetCadence();
+    let now = 0;
+    const run = (ms: number) => { for (const end = now + ms; now < end;) quality.sample(now += 1000 / fps, 1000 / fps, 3, null); };
+    run(2000);
+    expect(quality.active).toBe('medium');
+    run(4000);
+    expect(quality.active).toBe('low');
+    run(60000);
+    expect(quality.active).toBe('low');
+  });
+
+  it('detects missed 120 Hz frames without GPU timing', () => {
+    const quality = new QualityController('auto');
     let now = 5000;
     for (let i = 0; i < 16; i++) quality.sample(now += 1000 / 120, 1000 / 120, 1, null);
     quality.sample(now += 1000, 1000, 1, null);

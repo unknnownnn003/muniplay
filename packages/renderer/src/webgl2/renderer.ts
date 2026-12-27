@@ -451,7 +451,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
     const adapter = debugInfo?.UNMASKED_RENDERER_WEBGL === undefined ? '' :
       String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL));
-    this.initialQuality = /intel.*(?:uhd|hd graphics)/i.test(adapter) ? 'low' :
+    this.initialQuality = /swiftshader|llvmpipe|basic render|intel.*(?:uhd|hd graphics)/i.test(adapter) ? 'low' :
       /intel.*iris/i.test(adapter) ? 'medium' : 'high';
     this.resourceAllocCount += this.gpuTimer.resourceCount;
     this.qualityPlan = options.quality ?? 'high';
