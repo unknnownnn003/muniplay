@@ -33,6 +33,22 @@ const SAMPLE_C2S = [
 ].join('\n');
 
 describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
+  it('forwards touch stroke settings before connection and while connected', () => {
+    defineMuniPlayer();
+    const el = document.createElement('muni-player') as MuniPlayerElement;
+    el.setTouchStrokeOptions({ cssPxPerMm: 4, minTravelMm: 3.5 });
+    document.body.appendChild(el);
+    try {
+      expect(el.player!.getTouchStrokeOptions()).toEqual({ cssPxPerMm: 4, minTravelMm: 3.5 });
+      el.touchStroke = false;
+      expect(el.player!.getTouchStrokeOptions()).toBe(false);
+      el.setTouchStrokeOptions({ coverageMm: 0 });
+      expect(el.getTouchStrokeOptions()).toEqual({ coverageMm: 0 });
+    } finally {
+      el.remove();
+    }
+  });
+
   it('forwards the range overlay and refreshes its table only when judgement inputs change', async () => {
     defineMuniPlayer();
     const el = document.createElement('muni-player') as MuniPlayerElement;

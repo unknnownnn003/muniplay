@@ -24,6 +24,21 @@ export interface I18nDictionary {
   readonly inpTouchTestTitle: string;
   readonly inpTouchTestPrompt: string;
   readonly inpTouchTestStats: string;
+  readonly optTouchJudgement: string;
+  readonly optTouchScheme: string;
+  readonly optTouchStroke: string;
+  readonly optTouchClassic: string;
+  readonly optTouchStrokeHelp: string;
+  readonly optTouchCoverage: string;
+  readonly optTouchTravel: string;
+  readonly optTouchCalibrate: string;
+  readonly optTouchEstimatedScale: string;
+  readonly optTouchCalibratedScale: string;
+  readonly optTouchCalibrationHelp: string;
+  readonly optTouchCalibrationWidth: string;
+  readonly optTouchCalibrationSave: string;
+  readonly optTouchCalibrationAuto: string;
+  readonly optTouchCalibrationCancel: string;
   readonly optTouchAirTitle: string;
   readonly optTouchAirStart: string;
   readonly optTouchAirRange: string;
@@ -417,6 +432,21 @@ export const ZH_CN_DICT: I18nDictionary = {
   inpTouchTestTitle: '触点自检',
   inpTouchTestPrompt: '在这里同时放下多根手指',
   inpTouchTestStats: '当前 {current} · 本次最多 {peak} · 被系统打断 {interruptions} 次',
+  optTouchJudgement: '触屏判定',
+  optTouchScheme: '方案',
+  optTouchStroke: '轻划',
+  optTouchClassic: '经典',
+  optTouchStrokeHelp: '轻点按键；竖着轻划出 AIR，划完可抬手；AIR 长条起跳后自动保持',
+  optTouchCoverage: '左右覆盖宽度（每侧）',
+  optTouchTravel: '划动距离',
+  optTouchCalibrate: '校准屏幕尺寸',
+  optTouchEstimatedScale: '估算 {scale} CSS px/mm',
+  optTouchCalibratedScale: '已校准 {scale} CSS px/mm',
+  optTouchCalibrationHelp: '将银行卡横放在屏幕上，调节滑杆，让横条两端与卡片的 85.6 mm 长边对齐，再保存。',
+  optTouchCalibrationWidth: '横条宽度',
+  optTouchCalibrationSave: '保存',
+  optTouchCalibrationAuto: '使用自动估算',
+  optTouchCalibrationCancel: '取消',
   optTouchAirTitle: '触摸 AIR（占 16:9 画框高度）',
   optTouchAirStart: 'AIR 起始高度',
   optTouchAirRange: 'AIR 判定范围',
@@ -810,6 +840,21 @@ export const EN_DICT: I18nDictionary = {
   inpTouchTestTitle: 'Multi-touch test',
   inpTouchTestPrompt: 'Place several fingers here at once',
   inpTouchTestStats: 'Active {current} · Peak {peak} · System interruptions {interruptions}',
+  optTouchJudgement: 'Touch judgement',
+  optTouchScheme: 'Scheme',
+  optTouchStroke: 'Stroke',
+  optTouchClassic: 'Classic',
+  optTouchStrokeHelp: 'Tap to hit notes. Flick vertically for AIR, then lift your finger. AIR holds keep automatically after takeoff.',
+  optTouchCoverage: 'Coverage per side',
+  optTouchTravel: 'Stroke travel',
+  optTouchCalibrate: 'Calibrate screen size',
+  optTouchEstimatedScale: 'Estimated {scale} CSS px/mm',
+  optTouchCalibratedScale: 'Calibrated {scale} CSS px/mm',
+  optTouchCalibrationHelp: 'Hold a bank card against the screen and adjust the slider until the bar matches the card’s 85.6 mm edge. Then save.',
+  optTouchCalibrationWidth: 'Bar width',
+  optTouchCalibrationSave: 'Save',
+  optTouchCalibrationAuto: 'Use automatic estimate',
+  optTouchCalibrationCancel: 'Cancel',
   optTouchAirTitle: 'Touch AIR (% of 16:9 frame height)',
   optTouchAirStart: 'AIR start height',
   optTouchAirRange: 'AIR detection range',

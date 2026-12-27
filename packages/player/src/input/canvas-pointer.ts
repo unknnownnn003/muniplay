@@ -4,6 +4,11 @@ import { type InputHub, type PointerTouchSample, rasterizeSweptLanesMask } from 
 import { TouchStrokeMotion, touchStrokeParameters, type TouchStrokeOptions } from './touch-stroke.js';
 export type { TouchStrokeOptions } from './touch-stroke.js';
 
+export function getTouchStrokeDeviceDefaults(screen?: Screen): { cssPxPerMm: number; coverageMm: number } {
+  const { travel, coverageMm } = touchStrokeParameters({ minTravelMm: 1 }, screen);
+  return { cssPxPerMm: travel, coverageMm };
+}
+
 export interface TouchContactStats {
   readonly current: number;
   readonly peak: number;
@@ -17,6 +22,7 @@ export interface CanvasPointerAdapterOptions {
   touchSurface?: HTMLElement;
   touchTestSurface?: HTMLElement;
   onTouchContactsChange?: (stats: TouchContactStats) => void;
+  onTouchStroke?: () => void;
   unprojectTouch?: (normX: number, normY: number) => TouchUnprojection;
   touchStroke?: boolean | TouchStrokeOptions;
   unprojectTouchFixed?: (normX: number) => TouchUnprojection;
@@ -63,11 +69,11 @@ const AIR_OWNER_REST_MS = 80;
 
 const TOUCH_EVENTS = ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const;
 
-function newTouch(stroke = false, index = 0): ActiveTouch {
+function newTouch(index: number): ActiveTouch {
   return {
     id: 0, kind: 1, x: 0, y: 0, anchorX: 0, anchorY: 0,
     airZone: 0, mask: 0, sweptMask: 0, sample: null, radius: 0, suppressed: false,
-    lane: 0, row: 0, stroke: stroke ? new TouchStrokeMotion() : undefined,
+    lane: 0, row: 0,
     index, generation: 0, fixedLane: 0, fixedRadius: 0, strokeSteady: null,
   };
 }
@@ -85,9 +91,10 @@ export class CanvasPointerAdapter {
   private readonly upwardAirDragThreshold: number;
   private readonly preventDefault: boolean;
   private readonly onTouchContactsChange?: (stats: TouchContactStats) => void;
+  private readonly onTouchStroke?: () => void;
   private readonly pointers = new Map<number, ActivePointer>();
   private readonly touches: ActiveTouch[];
-  private readonly stroke?: ReturnType<typeof touchStrokeParameters>;
+  private stroke?: ReturnType<typeof touchStrokeParameters>;
   private newContactMask = 0;
   private hasStrokeContact = false;
   private generation = 0;
@@ -119,7 +126,7 @@ export class CanvasPointerAdapter {
       const settings = options.touchStroke === true ? {} : options.touchStroke;
       this.stroke = touchStrokeParameters(settings, view?.screen);
     }
-    this.touches = Array.from({ length: 16 }, (_, index) => newTouch(this.stroke !== undefined, index));
+    this.touches = Array.from({ length: 16 }, (_, index) => newTouch(index));
     this.hub = hub;
     this.slotId = options.slotId ?? 'canvas-pointer';
     this.unprojectPointer = options.unprojectPointer;
@@ -128,12 +135,26 @@ export class CanvasPointerAdapter {
     this.upwardAirDragThreshold = options.upwardAirDragThreshold ?? 0.06;
     this.preventDefault = options.preventDefault ?? true;
     this.onTouchContactsChange = options.onTouchContactsChange;
+    this.onTouchStroke = options.onTouchStroke;
     this.hub.registerAdapter(this.slotId);
     if (this.stroke) this.hub.enableTouchStrokeClock(this.slotId);
   }
 
   setUnprojector(fn: (normX: number, normY: number) => PointerUnprojection): void {
     this.unprojectPointer = fn;
+  }
+
+  setTouchStrokeOptions(options: boolean | TouchStrokeOptions, timestamp = performance.now()): void {
+    if (!options && !this.stroke) return;
+    this.stroke = options ? touchStrokeParameters(options === true ? {} : options,
+      this.element.ownerDocument.defaultView?.screen) : undefined;
+    this.hub.setTouchStrokeClock(this.slotId, this.stroke !== undefined);
+    this.resetTouchInput(timestamp);
+  }
+
+  resetTouchInput(timestamp = performance.now()): void {
+    this.clearTouches();
+    this.flushToHub(timestamp, true, true);
   }
 
   getTouchContactStats(): TouchContactStats {
@@ -230,7 +251,7 @@ export class CanvasPointerAdapter {
 
   private addTouch(id: number, kind: 1 | 2): ActiveTouch {
     const i = this.touchCount++;
-    const contact = this.touches[i] ?? (this.touches[i] = newTouch(this.stroke !== undefined, i));
+    const contact = this.touches[i] ?? (this.touches[i] = newTouch(i));
     contact.id = id;
     contact.kind = kind;
     contact.sample = null;
@@ -348,7 +369,7 @@ export class CanvasPointerAdapter {
 
   private updateStrokeTouch(p: ActiveTouch, x: number, y: number, rect: DOMRect, start: boolean, nowMs: number): boolean {
     const settings = this.stroke!;
-    const motion = p.stroke!;
+    const motion = p.stroke ??= new TouchStrokeMotion();
     let fired = false;
     if (start) {
       this.hasStrokeContact = true;
@@ -576,7 +597,7 @@ export class CanvasPointerAdapter {
     if (swept) this.flushToHub(timestamp, !placement);
   }
 
-  private flushToHub(timestamp: number, reportStarts = true): void {
+  private flushToHub(timestamp: number, reportStarts = true, reset = false): void {
     let groundMask = 0;
     let airMask = 0;
     let strokeBaseMask = 0;
@@ -588,6 +609,11 @@ export class CanvasPointerAdapter {
         if (p.airZone >= 1 && p.airZone <= 6) airMask |= (1 << p.airZone) - 1;
         this.samples.push(p.sample);
       }
+    }
+    if (reset) {
+      this.hub.setSlotState(this.slotId, groundMask, airMask, undefined, timestamp, this.samples,
+        0, 0, undefined, undefined, undefined, this.pointers.size > 0);
+      return;
     }
     strokeBaseMask = groundMask;
     for (let i = 0; i < this.touchCount; i++) {
@@ -602,6 +628,7 @@ export class CanvasPointerAdapter {
     groundMask >>>= 0;
 
     if (this.stroke && this.hasStrokeContact) {
+      const recognized = this.strokeFrom !== Infinity;
       const flags = TouchStrokeFlags.Enabled |
         (this.stroke.autoKeep ? TouchStrokeFlags.AutoKeep : 0) |
         (this.stroke.recoverKeep ? TouchStrokeFlags.Recover : 0) |
@@ -621,6 +648,7 @@ export class CanvasPointerAdapter {
       this.newContactMask = 0;
       this.strokeFrom = Infinity;
       this.strokeUntil = -Infinity;
+      if (recognized) this.onTouchStroke?.();
       return;
     }
 

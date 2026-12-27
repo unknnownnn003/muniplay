@@ -321,9 +321,18 @@ export class MuniPlayerElement extends BaseHTMLElement {
   canvasTouchSurface?: HTMLElement;
   /** Optional diagnostics surface. Set before connecting the element. */
   canvasTouchTestSurface?: HTMLElement;
-  /** Opt into canvas touch strokes before connecting the element. */
-  touchStroke?: MuniPlayerOptions['touchStroke'];
+  private touchStrokeOptions?: MuniPlayerOptions['touchStroke'];
   private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
+
+  /** Opt into canvas touch strokes before or after connecting the element. */
+  get touchStroke(): MuniPlayerOptions['touchStroke'] {
+    return this.playerInstance?.getTouchStrokeOptions() ?? this.touchStrokeOptions;
+  }
+
+  set touchStroke(options: MuniPlayerOptions['touchStroke']) {
+    this.touchStrokeOptions = options;
+    this.playerInstance?.setTouchStrokeOptions(options ?? false);
+  }
 
   constructor() {
     super();
@@ -726,6 +735,14 @@ export class MuniPlayerElement extends BaseHTMLElement {
     return this.playerInstance?.getTouchAirOptions() ?? this.touchAirOptions;
   }
 
+  setTouchStrokeOptions(options: NonNullable<MuniPlayerOptions['touchStroke']>): void {
+    this.touchStroke = options;
+  }
+
+  getTouchStrokeOptions(): NonNullable<MuniPlayerOptions['touchStroke']> {
+    return this.touchStroke ?? false;
+  }
+
   setArcadeHudVisible(visible: boolean): void {
     this.pendingArcadeHudVisible = Boolean(visible);
     this.playerInstance?.setArcadeHudVisible(this.pendingArcadeHudVisible);
@@ -922,6 +939,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     forward('snapshot');
     forward('optionschange');
     forward('touchcontactschange');
+    forward('touchstroke');
     forward('modechange');
     forward('contextlost');
     forward('contextrestored');

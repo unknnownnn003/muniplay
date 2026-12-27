@@ -4,7 +4,7 @@ import {
 } from '@muniplay/core';
 import { expect, it } from 'vitest';
 import { CanvasPointerAdapter, InputHub } from '../src/input/index.js';
-import { TOUCH_JUDGE_Y, unprojectCameraRay } from '../src/renderer-bridge.js';
+import { DEFAULT_TOUCH_AIR_OPTIONS, TOUCH_JUDGE_Y, getTouchAirBeamY, unprojectCameraRay } from '../src/renderer-bridge.js';
 
 const width = 147, height = 68, scale = 5.74, aspect = 16 / 9;
 const opticalWidth = height * aspect;
@@ -238,4 +238,31 @@ it('restores the fixed touch clock as soon as native contacts are released', () 
     return r.hits;
   }
   expect(run(true)).toEqual(run(false));
+});
+
+it('switches schemes during a run and preserves AIR hold scoring and replay', () => {
+  const r = rig([tap(), airHold, 'TAP\t2\t0\t8\t1']);
+  r.step(1900);
+  r.fire('down', 1988, [[x(8.5), y]]);
+  r.fire('move', 1996, [[x(8.5), y - 4]]);
+  r.step(2010);
+
+  r.adapter.setTouchStrokeOptions(false, 2030);
+  expect(r.hub.getLanesMask()).toBe(0);
+  expect((r.hub.sampleCurrentState(2020 / MS_PER_FRAME).air.touchStroke ?? 0) & TouchStrokeFlags.Clock).toBeTruthy();
+  r.fire('move', 2040, [[x(8.5), y - 50]]);
+  expect(r.hub.getAirMask()).toBe(0);
+  r.step(2050);
+  expect(r.hub.sampleCurrentState(2050 / MS_PER_FRAME).air.touchStroke).toBeUndefined();
+  r.fire('up', 2060, [[x(8.5), y - 50]]);
+  for (let t = 2080; t < 4000; t += 20) r.step(t);
+  r.fire('down', 4000, [[x(8.5), y]]);
+  r.fire('move', 4000, [[x(8.5), getTouchAirBeamY(DEFAULT_TOUCH_AIR_OPTIONS, 6) * height - 1]]);
+  r.step(4000);
+  r.fire('up', 4010, [[x(8.5), y]]);
+  for (let t = 4020; t <= 4500; t += 20) r.step(t);
+
+  expect(r.hits.map(hit => hit.grade)).toEqual(r.chart.judgeTicks.map(() => JudgeGrade.JUSTICE_HEAVEN));
+  expect(r.sim.getSnapshot()).toMatchObject({ finished: true, score: 1_010_000 });
+  expect(verifySerializedReplay(r.chart, serializeReplay(r.sim.exportReplay())).valid).toBe(true);
 });

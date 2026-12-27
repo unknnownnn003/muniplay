@@ -154,6 +154,8 @@ function prepareHudProfile(profile: ArcadeHudPlayerProfile): ArcadeHudPlayerProf
   };
 }
 
+export type TouchStrokeConfig = boolean | Pick<TouchStrokeOptions, 'cssPxPerMm' | 'coverageMm' | 'minTravelMm'>;
+
 export interface MuniPlayerOptions {
   backend?: RendererBackendType;
   maxDpr?: number;
@@ -186,7 +188,7 @@ export interface MuniPlayerOptions {
   canvasTouchTestSurface?: HTMLElement;
   touchAirOptions?: Partial<TouchAirOptions>;
   /** Opt into continuous AIR strokes and touch-only ground projection. */
-  touchStroke?: boolean | Pick<TouchStrokeOptions, 'cssPxPerMm' | 'coverageMm'>;
+  touchStroke?: TouchStrokeConfig;
   /** Optional 2D overlay canvas locked to the 16:9 optical viewport for `ArcadeHudRenderer`. */
   hudCanvas?: HTMLCanvasElement;
   /** Optional pre-created 2D HUD renderer instance (useful for custom overlays or testing). */
@@ -230,6 +232,7 @@ export interface MuniPlayerEventMap {
   snapshot: SimulationSnapshot;
   optionschange: PlayOptions;
   touchcontactschange: TouchContactStats;
+  touchstroke: undefined;
   modechange: { mode: SimulationMode };
   contextlost: undefined;
   contextrestored: { backend: 'webgl2' | 'canvas2d' };
@@ -361,6 +364,7 @@ export class MuniPlayer {
   private readonly inputHub: InputHub;
   private readonly pointerAdapter: CanvasPointerAdapter | null;
   private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
+  private touchStrokeOptions: TouchStrokeConfig;
   private touchViewport = computeOpticalViewport(1, 1);
   private readonly touchHit: TouchUnprojection = { rawLane: 0, lane: -1, row: 0, airZone: 0 };
   private readonly keyboardAdapter: KeyboardAdapter | null;
@@ -607,6 +611,7 @@ export class MuniPlayer {
     });
 
     this.setTouchAirOptions(options?.touchAirOptions ?? {});
+    this.touchStrokeOptions = options?.touchStroke ?? false;
     this.inputHub = new InputHub({
       perfTimeToFrame: (ts) => this.audio.perfTimeToFrame(ts),
     });
@@ -616,13 +621,14 @@ export class MuniPlayer {
         unprojectPointer: (nx, ny) => this.renderer.unprojectPointer(nx, ny),
         touchSurface: options?.canvasTouchSurface,
         touchTestSurface: options?.canvasTouchTestSurface,
-        touchStroke: options?.touchStroke,
+        touchStroke: this.touchStrokeOptions,
         unprojectTouchFixed: nx => {
           const vp = this.touchViewport;
           return unprojectCameraRay((nx * this.canvas.width - vp.x) / vp.width,
             TOUCH_JUDGE_Y, vp.aspect, true, this.touchHit);
         },
         onTouchContactsChange: stats => this.emit('touchcontactschange', stats),
+        onTouchStroke: () => this.emit('touchstroke', undefined),
         unprojectTouch: (nx, ny) => {
           const vp = this.touchViewport;
           const x = (nx * this.canvas.width - vp.x) / vp.width;
@@ -1390,11 +1396,24 @@ export class MuniPlayer {
   }
 
   setTouchAirOptions(options: Partial<TouchAirOptions>): void {
-    this.touchAirOptions = normalizeTouchAirOptions({ ...this.touchAirOptions, ...options });
+    const next = normalizeTouchAirOptions({ ...this.touchAirOptions, ...options });
+    if (next.startPercent === this.touchAirOptions.startPercent && next.rangePercent === this.touchAirOptions.rangePercent) return;
+    this.touchAirOptions = next;
+    if (!this.touchStrokeOptions) this.pointerAdapter?.resetTouchInput();
   }
 
   getTouchAirOptions(): TouchAirOptions {
     return this.touchAirOptions;
+  }
+
+  /** Replace the stroke settings, or pass false to use touch AIR bands. */
+  setTouchStrokeOptions(options: TouchStrokeConfig): void {
+    this.touchStrokeOptions = options;
+    this.pointerAdapter?.setTouchStrokeOptions(options);
+  }
+
+  getTouchStrokeOptions(): TouchStrokeConfig {
+    return this.touchStrokeOptions;
   }
 
   /** Live touch totals for the lifetime of this player. */

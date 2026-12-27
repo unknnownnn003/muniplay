@@ -75,6 +75,39 @@ it('maps the judge line and ground below and keeps the start lane on a vertical 
   player.destroy();
 });
 
+it('releases only touch contacts when changing schemes and applies the new stroke distance', () => {
+  const { player, hub, pointer, step } = setup();
+  const start = project(8.5);
+  const move = [start[0], start[1] - 20] as const;
+  const recognized = vi.fn();
+  player.on('touchstroke', recognized);
+  hub.setSlotState('keyboard', 1, 1, undefined, 0);
+  pointer('pointerdown', project(3.5), 2, 'mouse');
+  pointer('pointerdown', start);
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3) | (1 << 8));
+
+  player.setTouchStrokeOptions({ coverageMm: 0, cssPxPerMm: 5, minTravelMm: 6 });
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3));
+  expect(hub.getAirMask()).toBe(1);
+  expect(hub.drainEvents().some(ev => ev.touch.pressMask & (1 << 8))).toBe(true);
+  step(1, () => pointer('pointermove', move));
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3));
+  step(2, () => pointer('pointerup', move));
+  step(3, () => pointer('pointerdown', start));
+  step(4, () => pointer('pointermove', move));
+  expect(recognized).not.toHaveBeenCalled();
+
+  player.setTouchStrokeOptions({ coverageMm: 0, cssPxPerMm: 5, minTravelMm: 3 });
+  step(5, () => pointer('pointerup', move));
+  step(6, () => pointer('pointerdown', start));
+  step(7, () => pointer('pointermove', move));
+  expect(recognized).toHaveBeenCalledTimes(1);
+  player.setTouchStrokeOptions(false);
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3));
+  expect(hub.getAirMask()).toBe(1);
+  player.destroy();
+});
+
 it('extends touch into both black bars and gives touch contacts a small lane overlap', () => {
   const { hub, player, pointer } = setup();
   const nearBoundary = project(5.9);

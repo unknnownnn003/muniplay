@@ -6,6 +6,7 @@ import {
   type ChartData,
   type ChartFormat,
   type FrameInputEvent,
+  JudgeGrade,
   MS_PER_FRAME,
   type PlayOptions,
   type ReplayData,
@@ -87,6 +88,7 @@ import {
 import {
   type ActiveChartMetadata,
   type DrawerTab,
+  type TouchJudgementOptions,
   StudioStore,
   noteThicknessStepToMultiplier,
 } from './store.js';
@@ -302,6 +304,10 @@ function bootstrapStudio(): void {
   if (touch?.matches) playerEl.setAttribute('fixed-frame', '');
   playerEl.canvasTouchSurface = stageViewport;
   playerEl.setTouchAirOptions(initialState.touchAirOptions);
+  const applyTouchJudgement = ({ scheme, coverageMm, minTravelMm, cssPxPerMm }: TouchJudgementOptions) => {
+    playerEl.setTouchStrokeOptions(scheme === 'stroke' ? { coverageMm, minTravelMm, cssPxPerMm } : false);
+  };
+  applyTouchJudgement(initialState.touchJudgement);
   playerEl.setAttribute('mode', initialState.mode);
   playerEl.setAttribute('quality', initialState.quality);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
@@ -341,6 +347,11 @@ function bootstrapStudio(): void {
   const airBands = Array.from({ length: 6 }, () => document.createElement('div'));
   airPreview.append(...airBands);
   let airPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  let strokeFlashTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearStrokeFlash = () => {
+    clearTimeout(strokeFlashTimer);
+    delete airPreview.dataset.stroke;
+  };
   const previewTouchAir = (mode: 'show' | 'hide' | 'flash') => {
     clearTimeout(airPreviewTimer);
     if (mode !== 'hide') {
@@ -1104,6 +1115,16 @@ function bootstrapStudio(): void {
   player.on('touchcontactschange', stats => {
     if (inputVisible) controllerPanel.updateTouchStats(stats);
   });
+  player.on('touchstroke', () => {
+    if (player.getMode() === 'replay' || player.isResultVisible()) return;
+    clearTimeout(strokeFlashTimer);
+    airPreview.dataset.stroke = 'true';
+    strokeFlashTimer = setTimeout(clearStrokeFlash, 100);
+  });
+  player.on('judge', hit => {
+    if (airPreview.dataset.stroke && hit.grade !== JudgeGrade.GUILTY &&
+        (hit.noteKind === 'AIR' || hit.noteKind === 'AIR_ACTION' || hit.noteKind === 'AIR_CRUSH_TICK')) clearStrokeFlash();
+  });
 
   const syncPausePosition = () => {
     if (!touch?.matches || !store.getState().theaterMode || player.getState() !== 'playing') return;
@@ -1199,6 +1220,11 @@ function bootstrapStudio(): void {
       optionsPanel.setQualityPending(!!telemetry.qualityPending);
     }
     if (next.touchAirOptions !== prev.touchAirOptions) playerEl.setTouchAirOptions(next.touchAirOptions);
+    if (next.touchJudgement !== prev.touchJudgement) {
+      applyTouchJudgement(next.touchJudgement);
+      clearStrokeFlash();
+      if (next.touchJudgement.scheme === 'stroke') previewTouchAir('hide');
+    }
 
     if (next.locale !== prev.locale) {
       applyShellLocale(next.locale);

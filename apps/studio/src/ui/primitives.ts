@@ -245,6 +245,7 @@ export function createSlider(props: {
   formatValue: (v: number) => string;
   formatSub?: (v: number) => string;
   onChange: (v: number) => void;
+  onReset?: () => void;
   testId?: string;
 }): SliderControl {
   const wrap = document.createElement('div');
@@ -293,7 +294,8 @@ export function createSlider(props: {
   function applyReset(): void {
     input.value = String(props.defaultValue);
     renderReadouts(props.defaultValue);
-    props.onChange(props.defaultValue);
+    if (props.onReset) props.onReset();
+    else props.onChange(props.defaultValue);
   }
 
   input.addEventListener('input', () => {

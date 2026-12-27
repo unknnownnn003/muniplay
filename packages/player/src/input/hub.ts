@@ -87,6 +87,7 @@ export class InputHub {
   private mergedStrokeBaseMask?: number;
   private strokeSlot?: string;
   private nativeInput = false;
+  private strokePoll = false;
   private readonly mergedPressure = new Float32Array(32);
   private readonly mergedPointers: PointerTouchSample[] = [];
   private readonly visualStateScratch: RenderInputVisualState;
@@ -98,6 +99,8 @@ export class InputHub {
 
   // Timestamped event queue
   private readonly eventQueue: FrameInputEvent[] = [];
+  // A future sample must not change the poll clock before it is consumed.
+  private readonly strokePollBefore = new WeakSet<FrameInputEvent>();
   // Live masks may already include samples newer than the rAF timestamp.
   private lastConsumed: FrameInputEvent | undefined;
 
@@ -144,7 +147,14 @@ export class InputHub {
   }
 
   enableTouchStrokeClock(slotId: string): void {
-    this.strokeSlot = slotId;
+    this.setTouchStrokeClock(slotId, true);
+    this.strokePoll = !this.nativeInput;
+  }
+
+  /** Change the clock for subsequent input from the touch adapter. */
+  setTouchStrokeClock(slotId: string, enabled: boolean): void {
+    if (enabled) this.strokeSlot = slotId;
+    else if (this.strokeSlot === slotId) this.strokeSlot = undefined;
   }
 
   getAdapterIds(): string[] {
@@ -343,7 +353,7 @@ export class InputHub {
       const held = this.lastConsumed;
       const air: FrameInputEvent['air'] = { irMask: held?.air.irMask ?? 0 };
       const previous = held?.air.touchStroke ?? 0;
-      const clock = this.strokeSlot && !(previous & TouchStrokeFlags.NativeHeld)
+      const clock = this.strokePollBefore.has(this.eventQueue[0])
         ? TouchStrokeFlags.Clock | TouchStrokeFlags.Poll : 0;
       const flick = (previous & ~(TouchStrokeFlags.Clock | TouchStrokeFlags.NativeHeld)) | clock;
       if (flick) air.touchStroke = flick;
@@ -359,7 +369,7 @@ export class InputHub {
       } satisfies FrameInputEvent;
       return this.withStrokeBase(result, held?.touch.strokeBaseMask);
     }
-    const clock = this.strokeSlot && !this.nativeInput ? TouchStrokeFlags.Clock | TouchStrokeFlags.Poll : 0;
+    const clock = this.strokePoll ? TouchStrokeFlags.Clock | TouchStrokeFlags.Poll : 0;
     const air: FrameInputEvent['air'] = { irMask: this.mergedAirMask & 0x3f };
     if (this.mergedTouchStroke || clock) air.touchStroke = this.mergedTouchStroke | clock;
     const result = {
@@ -504,6 +514,8 @@ export class InputHub {
     this.mergedStrokeBaseMask = dualProjection ? strokeBaseMask >>> 0 : undefined;
     const nativeWasHeld = this.nativeInput;
     this.nativeInput = nativeHeld;
+    const polledBefore = this.strokePoll;
+    this.strokePoll = this.strokeSlot !== undefined && !nativeHeld;
 
     if (enqueueEvent) {
       this.latchedPressMask |= pressMask;
@@ -534,6 +546,7 @@ export class InputHub {
       const previousStarts = previous?.touch.strokeStarts ?? 0;
       if (previous && previousStarts && (strokeStarts & previousStarts) === (previousStarts | 0) &&
           previous.frame === frame && previous.air.irMask === airMask) {
+        if (this.strokePollBefore.has(previous)) this.strokePollBefore.add(event);
         event.touch.pressMask |= previous.touch.pressMask;
         if (previous.air.strokeFrom !== undefined) {
           air.strokeFrom = Math.min(air.strokeFrom ?? Infinity, previous.air.strokeFrom);
@@ -541,6 +554,7 @@ export class InputHub {
         }
         this.eventQueue[this.eventQueue.length - 1] = event;
       } else {
+        if (polledBefore) this.strokePollBefore.add(event);
         this.eventQueue.push(event);
       }
       if (this.eventQueue.length > this.maxQueueLength) {

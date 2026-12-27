@@ -608,12 +608,29 @@ select {
   left: 50%;
   transform: translate(-50%, -50%);
   z-index: 25;
-  opacity: 0;
   pointer-events: none;
-  transition: opacity 240ms var(--ease-out);
 }
 
-.stage-air-preview[data-visible='true'] {
+.stage-air-preview[data-visible='true'] > div {
+  opacity: 1;
+  transition-duration: 0ms;
+}
+
+.stage-air-preview::after {
+  content: '';
+  position: absolute;
+  top: 64%;
+  left: 50%;
+  width: 28px;
+  height: 3px;
+  transform: translateX(-50%);
+  border-radius: 2px;
+  background: rgb(121 232 255 / 70%);
+  opacity: 0;
+  transition: opacity 140ms ease-out;
+}
+
+.stage-air-preview[data-stroke='true']::after {
   opacity: 1;
   transition-duration: 0ms;
 }
@@ -623,6 +640,8 @@ select {
   inset-inline: 0;
   border-top: 1px solid rgb(121 232 255 / 80%);
   background: rgb(55 206 243 / 17%);
+  opacity: 0;
+  transition: opacity 240ms var(--ease-out);
 }
 
 .stage-air-preview > div:first-child {
@@ -1226,6 +1245,58 @@ select {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--ink-tertiary);
+}
+
+.touch-judgement-controls:not([hidden]),
+.touch-calibration[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.touch-judgement-copy {
+  margin: 0;
+}
+
+.touch-calibration-row,
+.touch-calibration-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.touch-calibration-actions {
+  justify-content: flex-end;
+}
+
+.touch-calibration {
+  position: fixed;
+  inset: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  width: min(820px, calc(100% - 24px - var(--safe-left) - var(--safe-right)));
+  max-height: calc(100% - 24px - var(--safe-top) - var(--safe-bottom));
+  overflow: auto;
+  color: var(--ink-primary);
+}
+
+.touch-calibration:not([open]) {
+  display: none;
+}
+
+.touch-calibration::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+.touch-calibration-track {
+  display: flex;
+  justify-content: center;
+  margin: 12px 0;
+}
+
+.touch-calibration-bar {
+  height: 12px;
+  max-width: 100%;
+  background: var(--studio-accent);
 }
 
 /* Control Rows */
