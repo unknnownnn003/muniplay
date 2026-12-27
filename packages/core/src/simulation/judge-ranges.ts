@@ -22,6 +22,18 @@ export interface JudgeRangeTable {
   readonly bounds: Float32Array;
 }
 
+/** Hues of the game's own judgement text, so each window reads as the word the player will see. */
+export const JUDGE_GRADE_COLORS: Readonly<Record<
+  'heaven' | 'critical' | 'justice' | 'attack' | 'miss' | 'mine', readonly [number, number, number]
+>> = {
+  heaven: [1, 0.82, 0.92],
+  critical: [1, 0.79, 0.16],
+  justice: [0.95, 0.42, 0.12],
+  attack: [0.18, 0.72, 0.36],
+  miss: [0.55, 0.59, 0.68],
+  mine: [1, 0.3, 0.32],
+};
+
 /** Hue tells the input type; brightness alone tells the grade, so ranges read as one shape. */
 export const JUDGE_RANGE_TINTS: Readonly<Record<'ground' | 'air' | 'mine', readonly [number, number, number]>> = {
   ground: [0.66, 0.84, 1],
