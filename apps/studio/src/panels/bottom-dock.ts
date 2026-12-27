@@ -103,6 +103,8 @@ export class BottomDock {
   private touchDeckRightAirAdapter: VirtualTouchDeckAdapter | null = null;
   private chart: ChartData | null = null;
   private durationMs = 1000;
+  private timelineVisible = true;
+  private readoutVisible = true;
 
   constructor(initialState: StudioState, callbacks: BottomDockCallbacks) {
     this.locale = initialState.locale;
@@ -412,17 +414,29 @@ export class BottomDock {
 
   private lastPlaybackMs = -1;
 
+  setTimelineVisibility(visible: boolean, readout: boolean): void {
+    if (visible !== this.timelineVisible || readout !== this.readoutVisible) this.lastPlaybackMs = -1;
+    this.timelineVisible = visible;
+    this.readoutVisible = readout;
+    this.scrubber.setVisible(visible);
+  }
+
   updatePlaybackTime(curMs: number): void {
+    if (!this.timelineVisible) return;
     const clamped = Math.max(0, Number.isFinite(curMs) ? curMs : 0);
     if (this.lastPlaybackMs >= 0 && Math.abs(clamped - this.lastPlaybackMs) < 1) {
       return;
     }
     this.lastPlaybackMs = clamped;
     this.scrubber.setProgress(clamped);
-    this.timeEl.textContent = `${formatTimeMs(clamped)} / ${formatTimeMs(this.durationMs)}`;
+    if (!this.readoutVisible) return;
+    const time = `${formatTimeMs(clamped)} / ${formatTimeMs(this.durationMs)}`;
+    if (this.timeEl.textContent !== time) this.timeEl.textContent = time;
     const tel = sampleChartTelemetry(this.chart, clamped);
-    this.barTickEl.textContent = `${String(tel.bar).padStart(3, '0')}:${String(tel.tick).padStart(3, '0')}`;
-    this.bpmSflEl.textContent = `${Math.round(tel.bpm)} BPM · ${tel.sfl.toFixed(2)}x`;
+    const barTick = `${String(tel.bar).padStart(3, '0')}:${String(tel.tick).padStart(3, '0')}`;
+    if (this.barTickEl.textContent !== barTick) this.barTickEl.textContent = barTick;
+    const bpmSfl = `${Math.round(tel.bpm)} BPM · ${tel.sfl.toFixed(2)}x`;
+    if (this.bpmSflEl.textContent !== bpmSfl) this.bpmSflEl.textContent = bpmSfl;
   }
 
   private lastManualGround = 0;

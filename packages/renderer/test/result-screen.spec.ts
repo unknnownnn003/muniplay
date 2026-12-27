@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
+import { DEFAULT_PLAY_OPTIONS, parseC2s, SimulationEngine, summarizeResultJudgements, type SimulationSnapshot } from '@muniplay/core';
 import { ArcadeHudRenderer } from '../src/hud/arcade-hud.js';
 import { HudClip } from '../src/hud/clip-player.js';
-import { resultAvatarAction, resultScoreStart } from '../src/hud/result-screen.js';
+import { ResultScreen, resultAvatarAction, resultScoreStart } from '../src/hud/result-screen.js';
 import type { ArcadeHudFrameState } from '../src/hud/types.js';
 import type { GameAssetPack, HudClipNode } from '../src/types.js';
 
@@ -10,7 +10,7 @@ function context() {
   const drawImage = vi.fn();
   const clearRect = vi.fn();
   const target = {
-    drawImage, clearRect, globalAlpha: 1,
+    drawImage, clearRect, getImageData: vi.fn(), globalAlpha: 1,
     createLinearGradient: () => ({ addColorStop() {} }),
     measureText: () => ({ width: 16 }),
   };
@@ -87,4 +87,51 @@ describe('Mate result presentation', () => {
     expect(drawImage).toHaveBeenCalledWith(texture, 1682, 74, 216, 64, 856, 70, 216, 64);
     expect(drawImage.mock.calls.some(call => call[0] === effect)).toBe(false);
   });
+});
+
+it('loads and paints an oversized result page without readback or losing trimmed sprite placement', async () => {
+  const { ctx, drawImage } = context();
+  const canvas = { width: 1920, height: 1080, getContext: () => ctx } as unknown as HTMLCanvasElement;
+  const screen = new ResultScreen(canvas, () => {});
+  const source = { width: 3000, height: 3000, close: vi.fn() };
+  const chart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t1');
+  const snapshot = new SimulationEngine(chart).getSnapshot();
+  const names = ['failed', 'failedEffect', 'character', 'avatarPosition', 'scoreCard', 'score',
+    'rankCard', 'rank_d', 'combo', 'skill', 'judges', 'details'];
+  const clips = Object.fromEntries(names.map(name => [name, { length: 10, nodes: [] as HudClipNode[] }]));
+  clips.background = { length: 10, nodes: [cast] };
+  const sheet = {
+    clips, sprites: [[2600, 2300, 5, 8, 0, 2, 3, 10, 20]], backgroundPlate: 0,
+    scoreDigits: [Array(11).fill(0)], scoreWidth: 80, digitAdvance: 10, commaWidth: 5,
+  };
+  vi.stubGlobal('fetch', async (path: string) => path.endsWith('.json')
+    ? Response.json(sheet) : new Response(new Blob()));
+  vi.stubGlobal('createImageBitmap', async (_source: unknown, ...region: number[]) =>
+    region.length < 4 ? source : { width: region[2], height: region[3], close: vi.fn() });
+  vi.stubGlobal('requestAnimationFrame', () => 1);
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  vi.stubGlobal('OffscreenCanvas', class {
+    constructor(readonly width: number, readonly height: number) {}
+    getContext() { return { drawImage: vi.fn() }; }
+  });
+  try {
+    const pack = {
+      baseUrl: '/pack',
+      manifest: { result: { pages: ['result.png'], metadata: 'result.json' } },
+      hudTextures: {},
+    } as unknown as GameAssetPack;
+    screen.show({
+      snapshot, song: { title: 'Result test', artist: '', difficultyId: 4, level: 16 },
+      detail: summarizeResultJudgements(chart.judgeTicks, []),
+    }, pack);
+    await vi.waitFor(() => {
+      screen.redraw();
+      expect(drawImage).toHaveBeenCalledWith(expect.any(OffscreenCanvas), 4, 4, 5, 8, -6, -14, 10, 16);
+    });
+    expect(source.close).toHaveBeenCalledTimes(1);
+    expect(ctx.getImageData).not.toHaveBeenCalled();
+  } finally {
+    screen.hide();
+    vi.unstubAllGlobals();
+  }
 });

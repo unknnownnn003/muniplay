@@ -10,6 +10,7 @@ import {
 } from '@muniplay/core';
 import type { JudgeHistoryEntry } from '@muniplay/player';
 import { type StudioLocale, t } from '../i18n/index.js';
+import { saveFile } from '../ui/save-file.js';
 import { createButton, createSection, formatScore, setButtonLabel } from '../ui/primitives.js';
 
 export interface AnalyticsPanelCallbacks {
@@ -406,12 +407,7 @@ export class AnalyticsPanel {
     }
     const json = serializeReplay(replay);
     const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `muniplay-replay-${replay.chartId}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    void saveFile(`muniplay-replay-${replay.chartId}.json`, blob);
 
     this.verifyIdle = false;
     this.verifyBadgeEl.dataset.status = 'pass';

@@ -1,5 +1,5 @@
 import type { HudClipAtlas } from './hud/clip-atlas.js';
-import type { ChartData, JudgeEvent, PlayOptions, SimulationSnapshot } from '@muniplay/core';
+import type { ChartData, JudgeEvent, JudgeRangeTable, PlayOptions, SimulationSnapshot } from '@muniplay/core';
 import type { StageEmitterSpec } from './webgl2/stage-emitters.js';
 import type { StageTonemap } from './webgl2/stage-tonemap.js';
 
@@ -803,7 +803,16 @@ export interface RenderInputVisualState {
 }
 
 /** Resolved rendering preset. Presentation only. */
-export type RenderQuality = 'high' | 'medium' | 'low';
+export type RenderQuality = 'high' | 'medium' | 'low' | 'minimal';
+
+export interface JudgeRangeConfig {
+  readonly enabled: boolean;
+  readonly ground: boolean;
+  readonly flick: boolean;
+  readonly air: boolean;
+  readonly mine: boolean;
+  readonly opacity: number;
+}
 
 export interface RenderFrameState {
   /** Defaults to high for standalone renderers. */
@@ -817,6 +826,7 @@ export interface RenderFrameState {
   options: PlayOptions;
   snapshot: SimulationSnapshot;
   recentJudges: readonly JudgeEvent[];
+  judgeRangeState?: { isJudgeRangePending(tickIndex: number): boolean };
   input: RenderInputVisualState;
   stagePalette?: number;
   /** Whether GameSetup includes the opening skill window on this timeline. */
@@ -841,6 +851,9 @@ export interface RendererTelemetry {
   /** CPU submission time and bytes for the last frame's arcade triangle stream. */
   arcadeUploadMs?: number;
   arcadeUploadBytes?: number;
+  adapter?: string;
+  canvasWidth?: number;
+  canvasHeight?: number;
   /** Optical size before presentation scaling. */
   renderWidth?: number;
   renderHeight?: number;
@@ -882,6 +895,8 @@ export interface OpticalViewport {
 export interface IFieldRenderer {
   readonly backend: 'webgl2' | 'canvas2d';
   setChart(chart: ChartIR | null): void;
+  /** Supplies ranges built for the current, already mirrored chart. */
+  setJudgeRanges?(table: JudgeRangeTable | null, config: JudgeRangeConfig): void;
   /** Explicit seek or restart, including sub-100 ms practice loops. */
   resetTimeline?(): void;
   /** Transfer CPU camera state when recreating a lost WebGL context. */
@@ -892,10 +907,13 @@ export interface IFieldRenderer {
   resize(widthCssPx: number, heightCssPx: number, dpr?: number): void;
   /** Optical rectangle in canvas buffer pixels, measured from the top left. */
   getViewportPixels?(): Readonly<OpticalViewport>;
+  /** Consume time-sensitive visual state on a callback with no draw. */
+  advanceEffects?(state: RenderFrameState): void;
   render(state: RenderFrameState): void;
   unprojectPointer(normX: number, normY: number): PointerUnprojection;
   getTelemetry(): RendererTelemetry;
   getGpuFrameMs?(): number | null;
+  setGpuTiming?(enabled: boolean): void;
   /** Device hint for the auto controller's initial preset. */
   getInitialQuality?(): RenderQuality;
   /** Prepare targets at a layout or transport boundary. */

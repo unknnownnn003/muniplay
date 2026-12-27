@@ -61,6 +61,7 @@ export interface I18nDictionary {
   readonly packsChecking: string;
   readonly packsSaving: string;
   readonly packsInvalid: string;
+  readonly packsDeflateUnavailable: string;
   readonly packsDeleteFailed: string;
   readonly packsDone: string;
   readonly packsNotSaved: string;
@@ -162,6 +163,35 @@ export interface I18nDictionary {
   readonly optQualityHigh: string;
   readonly optQualityMedium: string;
   readonly optQualityLow: string;
+  readonly optQualityMinimal: string;
+  readonly optQualityPending: string;
+  readonly performanceTitle: string;
+  readonly performanceGpuTiming: string;
+  readonly performanceGpuTimingDesc: string;
+  readonly performanceDebugOverlay: string;
+  readonly performanceDebugOverlayDesc: string;
+  readonly performanceClockError: string;
+  readonly performanceNoSample: string;
+  readonly performanceCopy: string;
+  readonly performanceCopied: string;
+  readonly performanceCopyFailed: string;
+  readonly performanceUnknown: string;
+  readonly performanceVersion: string;
+  readonly performanceEngine: string;
+  readonly performanceDevice: string;
+  readonly performanceGpu: string;
+  readonly performanceBackend: string;
+  readonly performanceQuality: string;
+  readonly performanceCanvas: string;
+  readonly performanceInternal: string;
+  readonly performanceHud: string;
+  readonly performanceMsaa: string;
+  readonly performanceRaf: string;
+  readonly performancePresent: string;
+  readonly performanceP95: string;
+  readonly performanceLongFrames: string;
+  readonly performanceFrameTime: string;
+  readonly performanceViewport: string;
   readonly optArcadeHudLabel: string;
   readonly optArcadeHudDesc: string;
   readonly optArcadeWingLabel: string;
@@ -424,6 +454,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   packsChecking: '正在校验 {name}（{done}/{total} 首）…',
   packsSaving: '正在保存 {name}…',
   packsInvalid: '无法读取 {name}。请检查 ZIP 和 songs.json（如有）。',
+  packsDeflateUnavailable: '当前浏览器无法解压 {name}。请更新浏览器，或用「仅存储（不压缩）」方式重新打包 ZIP。',
   packsDeleteFailed: '无法删除曲包 {name}。',
   packsDone: '已导入 {count} 首，跳过 {skipped} 首。',
   packsNotSaved: '存储空间不足或无法保存，曲包仅在本次会话可用。',
@@ -520,11 +551,40 @@ export const ZH_CN_DICT: I18nDictionary = {
   optSecFieldTitle: '场地与舞台视觉',
   optSecFieldTag: '3D 舞台 / 挡板',
   optQualityLabel: '画质',
-  optQualityDesc: '自动按帧时间调整舞台效果与分辨率。Windows 用户可在「设置 → 系统 → 显示 → 图形」中为浏览器选择高性能 GPU。',
+  optQualityDesc: '自动按帧时间调节画质。低档上限 1280×720，极速档上限 960×540。两档均关闭抗锯齿并简化 HUD。',
   optQualityAuto: '自动',
   optQualityHigh: '高',
   optQualityMedium: '中',
   optQualityLow: '低',
+  optQualityMinimal: '极速',
+  optQualityPending: '暂停后生效',
+  performanceTitle: '性能信息',
+  performanceGpuTiming: 'GPU 计时',
+  performanceGpuTimingDesc: 'GPU 计时本身有少量开销。',
+  performanceDebugOverlay: '调试信息',
+  performanceDebugOverlayDesc: '游玩时显示帧率和渲染数据，并开启 GPU 计时。',
+  performanceClockError: '音频时钟误差',
+  performanceNoSample: '播放后可查看性能信息。',
+  performanceCopy: '复制性能信息',
+  performanceCopied: '已复制',
+  performanceCopyFailed: '复制失败，可手动选择文本复制。',
+  performanceUnknown: '未知',
+  performanceVersion: '应用版本',
+  performanceEngine: '浏览器内核',
+  performanceDevice: '设备型号',
+  performanceGpu: 'GPU',
+  performanceBackend: '渲染后端',
+  performanceQuality: '所选档 / 实际档',
+  performanceCanvas: '场地画布',
+  performanceInternal: '场地内部分辨率',
+  performanceHud: 'HUD 分辨率',
+  performanceMsaa: 'MSAA 样本数',
+  performanceRaf: 'rAF 频率',
+  performancePresent: '呈现频率',
+  performanceP95: '帧间隔 P95',
+  performanceLongFrames: '长帧占比',
+  performanceFrameTime: 'CPU / HUD / GPU 耗时',
+  performanceViewport: 'CSS 视口 / DPR',
   optArcadeHudLabel: '街机游玩界面 (Arcade HUD)',
   optArcadeHudDesc: '显示原版 1920×1080 街机顶部信息栏、血条与分数框',
   optArcadeWingLabel: '角色与企鹅伴侣',
@@ -787,6 +847,7 @@ export const EN_DICT: I18nDictionary = {
   packsChecking: 'Checking {name} ({done}/{total} songs)…',
   packsSaving: 'Saving {name}…',
   packsInvalid: 'Could not read {name}. Check the ZIP and songs.json, if included.',
+  packsDeflateUnavailable: 'This browser cannot decompress {name}. Update your browser or recreate the ZIP with Store (no compression).',
   packsDeleteFailed: 'Could not delete {name}.',
   packsDone: 'Imported {count} songs, skipped {skipped}.',
   packsNotSaved: 'Storage is full or unavailable. This pack is available for this session.',
@@ -883,11 +944,40 @@ export const EN_DICT: I18nDictionary = {
   optSecFieldTitle: 'Field & Stage Visuals',
   optSecFieldTag: 'STAGE / WALL',
   optQualityLabel: 'Graphics quality',
-  optQualityDesc: 'Auto adjusts stage effects and resolution based on frame times. On Windows, choose the high-performance GPU for your browser in Settings → System → Display → Graphics.',
+  optQualityDesc: 'Auto adjusts to frame times. Low caps resolution at 1280×720 and Fastest at 960×540. Both disable MSAA and simplify the HUD.',
   optQualityAuto: 'Auto',
   optQualityHigh: 'High',
   optQualityMedium: 'Medium',
   optQualityLow: 'Low',
+  optQualityMinimal: 'Fastest',
+  optQualityPending: 'Applies when paused',
+  performanceTitle: 'Performance info',
+  performanceGpuTiming: 'GPU timing',
+  performanceGpuTimingDesc: 'GPU timing adds a small amount of overhead.',
+  performanceDebugOverlay: 'Debug overlay',
+  performanceDebugOverlayDesc: 'Show frame rates and rendering metrics during play, with GPU timing enabled.',
+  performanceClockError: 'Audio clock error',
+  performanceNoSample: 'Play a chart to see performance info.',
+  performanceCopy: 'Copy performance info',
+  performanceCopied: 'Copied',
+  performanceCopyFailed: 'Copy failed. Select the text to copy it manually.',
+  performanceUnknown: 'Unknown',
+  performanceVersion: 'App version',
+  performanceEngine: 'Browser engine',
+  performanceDevice: 'Device model',
+  performanceGpu: 'GPU',
+  performanceBackend: 'Renderer',
+  performanceQuality: 'Selected / active quality',
+  performanceCanvas: 'Field canvas',
+  performanceInternal: 'Internal field resolution',
+  performanceHud: 'HUD resolution',
+  performanceMsaa: 'MSAA samples',
+  performanceRaf: 'rAF rate',
+  performancePresent: 'Present rate',
+  performanceP95: 'Frame interval P95',
+  performanceLongFrames: 'Long frames',
+  performanceFrameTime: 'CPU / HUD / GPU time',
+  performanceViewport: 'CSS viewport / DPR',
   optArcadeHudLabel: 'Arcade HUD',
   optArcadeHudDesc: 'Show authentic 1920×1080 Surfboard top bar, Clear Gauge & Score frame',
   optArcadeWingLabel: 'Character & Penguin Wing',
@@ -1094,6 +1184,36 @@ export const DICTIONARIES: Record<StudioLocale, I18nDictionary> = {
   en: EN_DICT,
 };
 
+export const JUDGE_RANGE_COPY = {
+  'zh-CN': {
+    enabled: '判定区间',
+    ground: '地面',
+    flick: '划键',
+    air: '空中',
+    mine: '地雷',
+    opacity: '透明度',
+    legend: '判定颜色',
+  },
+  ja: {
+    enabled: '判定範囲',
+    ground: '地上',
+    flick: 'フリック',
+    air: 'エアー',
+    mine: '地雷',
+    opacity: '不透明度',
+    legend: '判定色',
+  },
+  en: {
+    enabled: 'Judgement ranges',
+    ground: 'Ground',
+    flick: 'Flick',
+    air: 'Air',
+    mine: 'Mine',
+    opacity: 'Opacity',
+    legend: 'Judgement colours',
+  },
+} as const;
+
 export type I18nKey = keyof I18nDictionary;
 
 export function t(
@@ -1144,3 +1264,56 @@ export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{
   { id: '000059', name: 'Genesis Of Destiny 【2】', lineColor: 'orange' },
   { id: '000009', name: 'CHUNITHM SUN', lineColor: 'skyblue' },
 ]);
+
+const OVERVIEW_TEXT_EN = {
+  title: 'Chart overview', close: 'Close', empty: 'Open a chart to see its notes here.',
+  zoomIn: 'Zoom in', zoomOut: 'Zoom out', fitHeight: 'Fit height', fit: 'Fit chart', columns: 'Measures per column',
+  follow: 'Follow playhead', png: 'Save PNG', saving: 'Saving…', failed: 'Could not save the chart image.',
+  rhythm: 'Note values', measures: 'Measure numbers', tempo: 'BPM & speed', lanes: 'Lane grid',
+  judge: 'Judge windows', density: 'Density', seek: 'Seek here',
+  artist: 'Artist', designer: 'Chart designer', difficulty: 'Difficulty', count: 'Notes',
+  position: 'Measure {bar} · beat {beat}', lane: 'Lane {lane} · width {width}',
+  intervals: 'Prev {prev} · next {next}', window: 'Judge window', early: 'Early', late: 'Late',
+  canvas: 'Chart. Drag or use arrow keys to pan. Control-wheel or plus and minus zoom. Enter selects the center.',
+  TAP: 'TAP', EXTAP: 'ExTAP', FLICK: 'FLICK', HOLD: 'HOLD', SLIDE: 'SLIDE', AIR: 'AIR',
+  AIR_HOLD: 'AIR HOLD', AIR_SLIDE: 'AIR SLIDE', AIR_CRUSH: 'AIR CRUSH', MINE: 'MINE',
+  AIR_UP: 'Up', AIR_DOWN: 'Down', AIR_LEFT: 'left', AIR_RIGHT: 'right',
+};
+
+type OverviewText = Record<keyof typeof OVERVIEW_TEXT_EN, string>;
+
+const OVERVIEW_TEXT: Record<StudioLocale | 'ja', OverviewText> = {
+  en: OVERVIEW_TEXT_EN,
+  'zh-CN': {
+    title: '谱面总览', close: '关闭', empty: '打开谱面后，可在这里查看音符。',
+    zoomIn: '放大', zoomOut: '缩小', fitHeight: '适应高度', fit: '适应屏幕', columns: '每列小节数',
+    follow: '跟随播放', png: '保存 PNG', saving: '正在保存…', failed: '无法保存谱面图片。',
+    rhythm: '音分', measures: '小节号', tempo: 'BPM 与变速', lanes: '轨道网格',
+    judge: '判定区间', density: '物量密度', seek: '跳到此处',
+    artist: '曲师', designer: '谱师', difficulty: '难度', count: '物量',
+    position: '第 {bar} 小节 · 第 {beat} 拍', lane: '轨道 {lane} · 宽度 {width}',
+    intervals: '上一刻 {prev} · 下一刻 {next}', window: '判定区间', early: '早', late: '晚',
+    canvas: '谱面。拖动或用方向键平移，按住 Ctrl 滚轮或按加减键缩放，回车选择中央位置。',
+    TAP: 'TAP', EXTAP: 'ExTAP', FLICK: 'FLICK', HOLD: 'HOLD', SLIDE: 'SLIDE', AIR: 'AIR',
+    AIR_HOLD: 'AIR HOLD', AIR_SLIDE: 'AIR SLIDE', AIR_CRUSH: 'AIR CRUSH', MINE: '地雷',
+    AIR_UP: '上', AIR_DOWN: '下', AIR_LEFT: '左', AIR_RIGHT: '右',
+  },
+  ja: {
+    title: '譜面全体', close: '閉じる', empty: '譜面を開くと、ここにノーツが表示されます。',
+    zoomIn: '拡大', zoomOut: '縮小', fitHeight: '高さに合わせる', fit: '画面に合わせる', columns: '1 列の小節数',
+    follow: '再生位置を追従', png: 'PNG を保存', saving: '保存中…', failed: '譜面画像を保存できませんでした。',
+    rhythm: '音価', measures: '小節番号', tempo: 'BPM と速度', lanes: 'レーンの目盛',
+    judge: '判定範囲', density: 'ノーツ密度', seek: 'ここへ移動',
+    artist: 'アーティスト', designer: '譜面制作者', difficulty: '難易度', count: 'ノーツ数',
+    position: '{bar} 小節目 · {beat} 拍目', lane: 'レーン {lane} · 幅 {width}',
+    intervals: '前 {prev} · 次 {next}', window: '判定範囲', early: '早', late: '遅',
+    canvas: '譜面。ドラッグまたは矢印キーで移動、Ctrl とホイールまたはプラスとマイナスで拡大縮小、Enter で中央を選択。',
+    TAP: 'TAP', EXTAP: 'ExTAP', FLICK: 'FLICK', HOLD: 'HOLD', SLIDE: 'SLIDE', AIR: 'AIR',
+    AIR_HOLD: 'AIR HOLD', AIR_SLIDE: 'AIR SLIDE', AIR_CRUSH: 'AIR CRUSH', MINE: '地雷',
+    AIR_UP: '上', AIR_DOWN: '下', AIR_LEFT: '左', AIR_RIGHT: '右',
+  },
+};
+
+export function chartOverviewText(locale: StudioLocale | 'ja'): OverviewText {
+  return OVERVIEW_TEXT[locale];
+}

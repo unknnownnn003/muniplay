@@ -26,7 +26,9 @@ import {
   type PlayerTelemetry,
 } from './player.js';
 import {
+  DEFAULT_JUDGE_RANGE_CONFIG,
   DEFAULT_TOUCH_AIR_OPTIONS,
+  normalizeJudgeRangeConfig,
   normalizeTouchAirOptions,
   type TouchAirOptions,
   type ArcadeHudPlayerProfile,
@@ -36,6 +38,7 @@ import {
   type FieldWallId,
   type GameAssetPack,
   type IFieldRenderer,
+  type JudgeRangeConfig,
 } from './renderer-bridge.js';
 
 export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
@@ -305,7 +308,9 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private pendingAssetPack: GameAssetPack | null = null;
   private pendingFieldInfo?: FieldInfoMode;
   private quality: PlayerQuality = 'high';
+  private diagnostics = false;
   private pendingBestScore?: number;
+  private judgeRanges = DEFAULT_JUDGE_RANGE_CONFIG;
   private pendingArcadeHudVisible?: boolean;
   private pendingHudSongInfo?: Partial<ArcadeHudSongInfo>;
   private pendingHudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
@@ -482,7 +487,9 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
     const initOpts = this.buildInitialOptions();
     const player = new MuniPlayer(this.canvasEl, initOpts);
+    if (this.diagnostics) player.setDiagnostics(true);
     this.playerInstance = player;
+    if (this.judgeRanges !== DEFAULT_JUDGE_RANGE_CONFIG) player.setJudgeRanges(this.judgeRanges);
 
     this.touchDeckAdapter = new VirtualTouchDeckAdapter(this.deckGroundEl, player.getInputHub(), {
       groundElement: this.deckGroundEl,
@@ -650,6 +657,15 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.playerInstance?.setPlayOptions(partial);
   }
 
+  setJudgeRanges(config: Partial<JudgeRangeConfig>): void {
+    this.judgeRanges = normalizeJudgeRangeConfig({ ...this.getJudgeRanges(), ...config });
+    this.playerInstance?.setJudgeRanges(this.judgeRanges);
+  }
+
+  getJudgeRanges(): JudgeRangeConfig {
+    return this.playerInstance?.getJudgeRanges() ?? { ...this.judgeRanges };
+  }
+
   setQuality(quality: PlayerQuality): void {
     if (!isPlayerQuality(quality)) return;
     if (this.getAttribute('quality') === quality) this.playerInstance?.setQuality(quality);
@@ -764,6 +780,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
   getSnapshot(): SimulationSnapshot | null {
     return this.playerInstance?.getSnapshot() ?? null;
+  }
+
+  setDiagnostics(enabled: boolean): void {
+    this.diagnostics = enabled;
+    this.playerInstance?.setDiagnostics(enabled);
   }
 
   getTelemetry(): PlayerTelemetry | null {

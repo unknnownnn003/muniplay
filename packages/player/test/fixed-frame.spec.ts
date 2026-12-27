@@ -16,7 +16,7 @@ it.each([
   const player = new MuniPlayer(canvas, { fixedFrame: true, hudCanvas: hud, renderer });
   const frameWidth = Math.min(width, height * 16 / 9);
   const frameHeight = frameWidth * 9 / 16;
-  for (const [quality, maxWidth] of [['high', 3840], ['medium', 1920], ['low', 1280]] as const) {
+  for (const [quality, maxWidth] of [['high', 3840], ['medium', 1920], ['low', 1280], ['minimal', 960]] as const) {
     player.setQuality(quality);
     player.resize(frameWidth, frameHeight, dpr);
     const expected = Math.min(maxWidth, Math.floor(frameWidth * Math.min(2, dpr) / 16) * 16);

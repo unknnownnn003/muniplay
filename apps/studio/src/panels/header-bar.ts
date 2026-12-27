@@ -1,6 +1,6 @@
 import type { SimulationMode, SimulationSnapshot } from '@muniplay/core';
 import type { OfficialChartMeta } from '@muniplay/renderer';
-import { type StudioLocale, t } from '../i18n/index.js';
+import { chartOverviewText, type StudioLocale, t } from '../i18n/index.js';
 import { formatChartLevel } from '../official-charts.js';
 import type { SongPackControls } from '../song-pack/controls.js';
 import { LibraryJackets, searchLibrary } from '../song-pack/gallery.js';
@@ -17,6 +17,7 @@ import {
 } from '../ui/primitives.js';
 
 export interface HeaderBarCallbacks {
+  onOpenOverview: (origin: HTMLButtonElement) => void;
   onModeChange: (mode: SimulationMode) => void;
   onToggleDrawer: (tab: DrawerTab) => void;
   onToggleTheater: () => void;
@@ -52,6 +53,7 @@ export class HeaderBar {
   private readonly drawerButtons = new Map<DrawerTab, HTMLButtonElement>();
   private readonly localeBtn: HTMLButtonElement;
   private readonly theaterBtn: HTMLButtonElement;
+  private readonly overviewBtn: HTMLButtonElement;
 
   private locale: StudioLocale;
   private officialCatalog: OfficialChartMeta[] = [];
@@ -301,8 +303,24 @@ export class HeaderBar {
       },
     });
 
+    const overviewCopy = chartOverviewText(this.locale);
+    this.overviewBtn = createButton({
+      label: overviewCopy.title,
+      title: overviewCopy.title,
+      iconSvg: '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true" focusable="false"><rect x="2" y="3" width="14" height="12" rx="1.5"/><path d="M7 3v12m4-12v12M3.5 11h2m3-4h1m3 3h2"/></svg>',
+      variant: 'ghost',
+      className: 'overview-trigger',
+      testId: 'chart-overview-open',
+      onClick: () => {
+        this.setPopoverOpen(false);
+        callbacks.onOpenOverview(this.overviewBtn);
+      },
+    });
+    this.overviewBtn.setAttribute('aria-label', overviewCopy.title);
+    this.overviewBtn.setAttribute('aria-haspopup', 'dialog');
     right.appendChild(this.officialQuickWrap);
     right.appendChild(this.modeSegmented.element);
+    right.appendChild(this.overviewBtn);
     right.appendChild(drawerGroup);
     right.appendChild(this.localeBtn);
     right.appendChild(this.theaterBtn);
@@ -364,6 +382,9 @@ export class HeaderBar {
 
   private applyLocale(): void {
     const loc = this.locale;
+    const overviewCopy = chartOverviewText(loc);
+    setButtonLabel(this.overviewBtn, overviewCopy.title, overviewCopy.title);
+    this.overviewBtn.setAttribute('aria-label', overviewCopy.title);
     this.gaugeLblEl.textContent = t(loc, 'headerGaugeLabel');
     this.gaugeNotchEl.title = t(loc, 'headerGaugeBorderTitle');
     this.modeSegmented.setLabels(

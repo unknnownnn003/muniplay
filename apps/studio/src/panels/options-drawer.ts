@@ -3,6 +3,7 @@ import {
   FIELD_COLOR_TINTS,
   FIELD_WALL_Z_TABLE,
   JUDGE_POS_Z_OFFSETS,
+  JUDGE_RANGE_COLORS,
   JUDGE_TIMING_PRESETS,
   type JudgeAppendSeMode,
   type JudgePresetName,
@@ -15,10 +16,10 @@ import {
   resolveSpeedValue,
 } from '@muniplay/core';
 import {
+  DEFAULT_JUDGE_RANGE_CONFIG,
   DEFAULT_TOUCH_AIR_OPTIONS,
   TOUCH_AIR_LIMITS,
   type FieldInfoMode,
-  type PlayerQuality,
   SE_PRESETS,
   type SePresetId,
 } from '@muniplay/player';
@@ -29,12 +30,13 @@ import {
   DEFAULT_PLAYER_NAME,
   PLAYER_NAME_MAX_LENGTH,
 } from '@muniplay/renderer';
-import { OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
+import { JUDGE_RANGE_COPY, OFFICIAL_STAGE_OPTIONS, type StudioLocale, t } from '../i18n/index.js';
 import { EMPTY_CATALOG, resolveCatalogProfile, type StudioCatalog } from '../catalog.js';
 import {
   type JudgeTierDetail,
   type StudioState,
   type StudioStore,
+  type StudioQuality,
   noteThicknessStepToMultiplier,
 } from '../store.js';
 import {
@@ -50,10 +52,12 @@ import {
   createSwitch,
   setButtonLabel,
 } from '../ui/primitives.js';
+import { PerformancePanel, QUALITY_LABELS } from './performance-panel.js';
 
 export interface OptionsPanelCallbacks {
   onPreviewSe: (preset: SePresetId) => void;
   onTouchAirPreview?: (mode: 'show' | 'hide' | 'flash') => void;
+  onDiagnostics?: (enabled: boolean) => void;
 }
 
 type NoteSeKey = 'exTapSeVolume' | 'slideHoldSeVolume' | 'airSeVolume' | 'flickSeVolume' | 'skillSeVolume';
@@ -84,13 +88,78 @@ function rgbTupleCss(rgb: readonly [number, number, number]): string {
   return `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
 }
 
-function getQualityOptions(locale: StudioLocale): ReadonlyArray<{ value: PlayerQuality; label: string }> {
-  return [
-    { value: 'auto', label: t(locale, 'optQualityAuto') },
-    { value: 'high', label: t(locale, 'optQualityHigh') },
-    { value: 'medium', label: t(locale, 'optQualityMedium') },
-    { value: 'low', label: t(locale, 'optQualityLow') },
-  ];
+function createJudgeRangeControls(store: StudioStore) {
+  const state = store.getState();
+  const copy = JUDGE_RANGE_COPY[state.locale];
+  const element = document.createElement('div');
+  element.className = 'judge-range-controls';
+  const toggle = createSwitch({
+    label: copy.enabled,
+    checked: state.judgeRanges.enabled,
+    onChange: enabled => store.setJudgeRanges({ enabled }),
+    testId: 'opt-judge-ranges',
+  });
+  const details = document.createElement('div');
+  const filters = document.createElement('div');
+  filters.className = 'judge-range-filters';
+  const types = (['ground', 'flick', 'air', 'mine'] as const).map(key => {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.dataset.testid = `opt-judge-ranges-${key}`;
+    input.addEventListener('change', () => store.setJudgeRanges({ [key]: input.checked }));
+    const text = document.createElement('span');
+    label.append(input, text);
+    filters.appendChild(label);
+    return { key, input, text };
+  });
+  const opacity = createSlider({
+    label: copy.opacity,
+    min: 0,
+    max: 100,
+    step: 5,
+    value: Math.round(state.judgeRanges.opacity * 100),
+    defaultValue: Math.round(DEFAULT_JUDGE_RANGE_CONFIG.opacity * 100),
+    onChange: value => store.setJudgeRanges({ opacity: value / 100 }),
+    formatValue: value => `${value}%`,
+    testId: 'opt-judge-ranges-opacity',
+  });
+  const legend = document.createElement('ul');
+  legend.className = 'judge-range-legend';
+  const labels = { heaven: 'JHV', critical: 'JC', justice: 'JUSTICE', attack: 'ATTACK', miss: 'MISS' };
+  for (const key of Object.keys(labels) as (keyof typeof labels)[]) {
+    const item = document.createElement('li');
+    item.style.setProperty('--judge-range-color', rgbTupleCss(JUDGE_RANGE_COLORS[key]));
+    item.textContent = labels[key];
+    legend.appendChild(item);
+  }
+  details.append(filters, opacity.element, legend);
+  element.append(toggle.element, details);
+  let locale: StudioLocale | undefined;
+  return {
+    element,
+    sync(next: StudioState): void {
+      if (locale !== next.locale) {
+        locale = next.locale;
+        const labels = JUDGE_RANGE_COPY[locale];
+        toggle.setCopy(labels.enabled);
+        opacity.setLabel(labels.opacity, t(locale, 'sliderResetTitle'));
+        legend.setAttribute('aria-label', labels.legend);
+        for (const { key, text } of types) text.textContent = labels[key];
+      }
+      const config = next.judgeRanges;
+      toggle.setChecked(config.enabled);
+      details.hidden = !config.enabled;
+      opacity.setValue(Math.round(config.opacity * 100));
+      for (const { key, input } of types) input.checked = config[key];
+    },
+  };
+}
+
+function getQualityOptions(locale: StudioLocale): ReadonlyArray<{ value: StudioQuality; label: string }> {
+  return (Object.keys(QUALITY_LABELS) as StudioQuality[]).map(value => ({
+    value, label: t(locale, QUALITY_LABELS[value]),
+  }));
 }
 
 function getTrackSkipOptions(locale: StudioLocale): ReadonlyArray<{ value: TrackSkipMode; label: string }> {
@@ -213,9 +282,12 @@ export class OptionsPanel {
   private readonly presetSelect: SelectControl<JudgePresetName>;
   private readonly windowTableHeadRow: HTMLTableRowElement;
   private readonly windowTableBody: HTMLTableSectionElement;
+  private readonly judgeRangeControls: ReturnType<typeof createJudgeRangeControls>;
 
   // Arcade Visual Controls
-  private readonly qualitySelect: SelectControl<PlayerQuality>;
+  private readonly qualitySelect: SelectControl<StudioQuality>;
+  private readonly qualityNotice = document.createElement('div');
+  readonly performance: PerformancePanel;
   private readonly arcadeHudSwitch: SwitchControl;
   private readonly arcadeWingSwitch: SwitchControl;
   private readonly hudFrameThemeSelect: SelectControl<ArcadeHudFrameTheme>;
@@ -429,6 +501,8 @@ export class OptionsPanel {
     timingSec.section.appendChild(this.offsetBSlider.element);
     timingSec.section.appendChild(this.presetSelect.element);
     timingSec.section.appendChild(table);
+    this.judgeRangeControls = createJudgeRangeControls(this.store);
+    timingSec.section.appendChild(this.judgeRangeControls.element);
     this.element.appendChild(timingSec.section);
 
     // =========================================================================
@@ -440,7 +514,7 @@ export class OptionsPanel {
     );
     this.fieldSecHead = fieldSec;
 
-    this.qualitySelect = createSelect<PlayerQuality>({
+    this.qualitySelect = createSelect<StudioQuality>({
       label: t(this.locale, 'optQualityLabel'),
       description: t(this.locale, 'optQualityDesc'),
       options: getQualityOptions(this.locale),
@@ -587,7 +661,16 @@ export class OptionsPanel {
       palGrid.appendChild(btn);
     }
 
-    fieldSec.section.appendChild(this.qualitySelect.element);
+    this.qualityNotice.className = 'ctrl-desc';
+    this.qualityNotice.dataset.testid = 'quality-pending';
+    this.qualityNotice.setAttribute('role', 'status');
+    this.qualityNotice.hidden = true;
+    this.performance = new PerformancePanel(this.locale, {
+      debugOverlay: s.debugOverlay,
+      onDebugOverlay: enabled => this.store.setDebugOverlay(enabled),
+      onGpuTiming: enabled => this.callbacks.onDiagnostics?.(enabled),
+    });
+    fieldSec.section.append(this.qualitySelect.element, this.qualityNotice, this.performance.element);
     fieldSec.section.appendChild(this.arcadeHudSwitch.element);
     fieldSec.section.appendChild(this.arcadeWingSwitch.element);
     fieldSec.section.appendChild(this.hudFrameThemeSelect.element);
@@ -910,6 +993,8 @@ export class OptionsPanel {
     if (this.fieldSecHead.tagEl) this.fieldSecHead.tagEl.textContent = t(loc, 'optSecFieldTag');
     this.qualitySelect.setCopy(t(loc, 'optQualityLabel'), t(loc, 'optQualityDesc'));
     this.qualitySelect.setOptions(getQualityOptions(loc));
+    this.qualityNotice.textContent = t(loc, 'optQualityPending');
+    this.performance.setLocale(loc);
     this.arcadeHudSwitch.setCopy(t(loc, 'optArcadeHudLabel'), t(loc, 'optArcadeHudDesc'));
     this.arcadeWingSwitch.setCopy(t(loc, 'optArcadeWingLabel'), t(loc, 'optArcadeWingDesc'));
     this.hudFrameThemeSelect.setCopy(
@@ -984,6 +1069,10 @@ export class OptionsPanel {
     setButtonLabel(this.touchAirReset, t(loc, 'optTouchAirReset'));
   }
 
+  setQualityPending(pending: boolean): void {
+    if (this.qualityNotice.hidden === pending) this.qualityNotice.hidden = !pending;
+  }
+
   syncState(state: StudioState): void {
     if (state.locale !== this.locale) {
       this.locale = state.locale;
@@ -1002,8 +1091,10 @@ export class OptionsPanel {
     this.offsetBSlider.setValue(o.offsetB);
     this.presetSelect.setValue(o.judgePreset);
     this.renderWindowTable(o.judgePreset);
+    this.judgeRangeControls.sync(state);
 
     this.qualitySelect.setValue(state.quality);
+    this.performance.setDebugOverlay(state.debugOverlay);
     this.arcadeHudSwitch.setChecked(state.arcadeHudVisible);
     this.arcadeWingSwitch.setChecked(state.arcadeHudWingVisible);
     this.hudFrameThemeSelect.setValue(state.hudFrameTheme);

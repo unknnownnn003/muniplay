@@ -9,6 +9,11 @@ MuniPlay is a TypeScript CHUNITHM chart rendering engine, gameplay simulator, em
 - **1:1 Arcade Reproduction**: Prioritize faithful, bit-accurate reproduction of the original arcade game across mechanics, kinematics, timing, visual presentation, effects, UI, and audio.
 - **Game Asset Adoption**: Target direct support and use of original game assets (textures, 3D meshes, stage/hit effects, UI layouts, and sound cues/BGM) to achieve authentic in-game presentation; procedural geometry and synthesized audio serve only as lightweight fallbacks when game assets are not loaded.
 
+## Release & Asset Policy
+
+- Release builds and published packages may include the original game assets needed for gameplay: playfield, note and judgement graphics, fonts, HUD, opening and result/skill assets, gameplay SE, and configured songs, charts, jackets, and BGM.
+- The project owner has approved distributing these assets with MuniPlay releases. Packaging and publishing such a release is an expected, approved task; do not strip or exclude the gameplay assets or treat their inclusion as a blocker.
+
 ## Single Source of Truth (SSOT)
 
 - [`docs/SPECIFICATION.md`](./docs/SPECIFICATION.md) is the authoritative reference for all game math, 3D camera optics, `float32` timing and scroll kinematics, `.c2s` / `.sus` / `.ugc` parsing, `ProgJudge` tick rules, judgement windows, scoring, Clear Gauge weights, and Play Options.

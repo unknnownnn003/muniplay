@@ -1,3 +1,4 @@
+import { imageWidth } from '../assets/canvas-image.js';
 import {
   AIR_COLOR_PALETTE,
   FIELD_COLOR_TINTS,
@@ -14,6 +15,7 @@ import {
   sampleAirSlideStateInto,
   sampleSlideLaneWidthInto,
   type AirSlideSample,
+  type JudgeRangeTable,
   type SlideSample,
 } from '@muniplay/core';
 import {
@@ -34,6 +36,10 @@ import {
   evaluateJudgePopupDisplay,
   type JudgePopupDecision,
 } from '../geometry/glyph-atlas.js';
+import {
+  AIR_FILL_FACTOR, BAND_ALPHA, BAND_COLORS, CENTRE_WIDTH, EDGE_WIDTH, JUDGE_BAND_FLOATS,
+  JudgeBandPart, JudgeRangeGeometry, judgeRangeInk,
+} from '../geometry/judge-ranges.js';
 import { NOTE_Z_MAX, NOTE_Z_MIN } from '../geometry/note-mesh.js';
 import {
   RIBBON_FLAG,
@@ -57,8 +63,10 @@ import {
   DEFAULT_STAGE_ID,
   getNoteAtlasRect,
   loadStageBackdropImage,
+  prepareCanvasImage,
   resolveStageId,
 } from '../assets/asset-pack.js';
+import { prepareHudAtlas, type HudClipAtlas } from '../hud/clip-atlas.js';
 import type {
   AspectMode,
   ChartIR,
@@ -66,11 +74,14 @@ import type {
   FieldWallId,
   GameAssetPack,
   IFieldRenderer,
+  NoteAtlasRect,
+  JudgeRangeConfig,
   OpticalViewport,
   PointerUnprojection,
   ProjectedPoint,
   RenderFrameState,
   RendererTelemetry,
+  RenderQuality,
 } from '../types.js';
 import { getStagePalette } from '../webgl2/palettes.js';
 
@@ -88,11 +99,14 @@ function hexToCss(hex: number, alpha = 1.0): string {
   return alpha >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
 }
 
+const JUDGE_BAND_CSS = BAND_COLORS.map(rgb => rgbStr(rgb));
+
 /**
  * Clean Canvas2D fallback renderer projecting via the exact same `math.ts` 3D camera
  * matrices and `RibbonBatcher` when WebGL2 is unavailable or `backend: 'canvas2d'`.
  */
 export class Canvas2DFallbackRenderer implements IFieldRenderer {
+  private readonly judgeRangeGeometry = new JudgeRangeGeometry();
   public readonly backend = 'canvas2d' as const;
 
   private readonly canvas: HTMLCanvasElement | OffscreenCanvas;
@@ -103,8 +117,17 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
   private chart: ChartIR | null = null;
   private assetPack: GameAssetPack | null = null;
+  private stageBackdrop: CanvasImageSource | null = null;
+  private readonly wallSurfaces: Partial<Record<FieldWallId, CanvasImageSource>> = {};
+  private noteSurface: CanvasImageSource | null = null;
+  private noteAtlas: HudClipAtlas | null = null;
+  private readonly noteSpriteIds = new Map<NoteAtlasRect, number>();
   private stageId: string = DEFAULT_STAGE_ID;
   private fieldWallId: FieldWallId = '0001';
+  private qualityPlan: RenderQuality | 'auto';
+  private cssWidth = 1280;
+  private cssHeight = 720;
+  private dpr = 1;
   private bufferWidth = 1280;
   private bufferHeight = 720;
   private readonly viewport: OpticalViewport = { x: 0, y: 0, width: 1280, height: 720, aspect: 16 / 9 };
@@ -141,6 +164,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
   constructor(options: FieldRendererOptions) {
     this.canvas = options.canvas;
+    this.qualityPlan = options.quality ?? 'high';
     this.maxDpr = options.maxDpr ?? 2;
     this.aspectMode = options.aspectMode ?? 'locked-16-9';
     this.defaultStagePalette = options.stagePalette ?? 0;
@@ -162,20 +186,130 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
   }
 
   setChart(chart: ChartIR | null): void {
+    if (chart !== this.chart) this.judgeRangeGeometry.clearChart();
     this.chart = chart;
+    this.resetTimeline();
+  }
+
+  setJudgeRanges(table: JudgeRangeTable | null, config: JudgeRangeConfig): void {
+    this.judgeRangeGeometry.configure(table ? this.chart : null, table, config);
+  }
+
+  private drawJudgeRanges(state: RenderFrameState, visualFrame: number, speed: number, zMin: number): number {
+    const batch = this.judgeRangeGeometry;
+    batch.collect(state, visualFrame, speed, zMin);
+    if (!batch.count) return 0;
+    const ctx = this.ctx;
+    const data = batch.data;
+    const opacity = batch.config.opacity;
+    const ink = judgeRangeInk(opacity, false);
+    const centreInk = judgeRangeInk(opacity, true);
+    let calls = 0;
+    ctx.save();
+    for (let i = 0; i < batch.count * JUDGE_BAND_FLOATS; i += JUDGE_BAND_FLOATS) {
+      const x0 = data[i], x1 = data[i + 1], z0 = data[i + 2], z1 = data[i + 3];
+      const y = data[i + 4], grade = data[i + 5];
+      const part = data[i + 6];
+      const air = y > 0.03;
+      const css = JUDGE_BAND_CSS[grade];
+      if (part === JudgeBandPart.FILL) {
+        ctx.globalAlpha = Math.min(1, opacity * BAND_ALPHA[grade] * (air ? AIR_FILL_FACTOR : 1));
+        this.fillWorldQuad(x0, y, z0, x1, y, z0, x0, y, z1, x1, y, z1, css);
+        calls++;
+        if (air) {
+          const a = this.proj(x0, y, z0, this.p0);
+          const b = this.proj(x1, y, z0, this.p1);
+          const c = this.proj(x0, y, z1, this.p2);
+          const d = this.proj(x1, y, z1, this.p3);
+          if (a.w <= 0 || b.w <= 0 || c.w <= 0 || d.w <= 0) continue;
+          ctx.strokeStyle = css;
+          ctx.lineWidth = EDGE_WIDTH;
+          ctx.globalAlpha = ink * 0.72;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(c.x, c.y);
+          ctx.moveTo(b.x, b.y);
+          ctx.lineTo(d.x, d.y);
+          ctx.stroke();
+          calls++;
+        }
+        continue;
+      }
+      const centre = part === JudgeBandPart.CENTRE;
+      const left = this.proj(x0, y, z0, this.p0);
+      const right = this.proj(x1, y, z0, this.p1);
+      if (left.w <= 0 || right.w <= 0) continue;
+      const fade = centre ? 1 : Math.max(0, Math.min(1, (Math.abs(this.proj(x0, y, z1, this.p2).y - left.y) - 0.35) / 1.1));
+      ctx.globalAlpha = (centre ? centreInk : ink) * fade * (air ? 0.8 : 1);
+      ctx.strokeStyle = css;
+      ctx.lineWidth = centre ? CENTRE_WIDTH : EDGE_WIDTH;
+      ctx.beginPath();
+      ctx.moveTo(left.x, left.y);
+      ctx.lineTo(right.x, right.y);
+      ctx.stroke();
+      calls++;
+    }
+    ctx.restore();
+    return calls;
+  }
+
+  resetTimeline(): void {
     this.judgePopupBatcher.clearPopups();
   }
 
+  prepareQuality(quality: RenderQuality | 'auto'): void {
+    if (quality === this.qualityPlan) return;
+    const wasPlain = this.qualityPlan === 'low' || this.qualityPlan === 'minimal';
+    this.qualityPlan = quality;
+    this.resize(this.cssWidth, this.cssHeight, this.dpr);
+    if (wasPlain) this.setStageId(this.stageId);
+  }
+
+  supportsQuality(quality: RenderQuality): boolean {
+    return this.qualityPlan === 'auto' || this.qualityPlan === quality ||
+      ((this.qualityPlan === 'high' || this.qualityPlan === 'medium') && (quality === 'high' || quality === 'medium'));
+  }
+
   setAssetPack(pack: GameAssetPack | null): void {
-    this.assetPack = pack;
-    if (pack) {
-      this.setStageId(this.stageId);
+    if (this.assetPack !== pack) {
+      this.assetPack = pack;
+      this.noteSurface = null;
+      this.noteAtlas = null;
+      this.noteSpriteIds.clear();
+      for (const id of ['0001', '0002', '0003'] as const) {
+        this.wallSurfaces[id] = prepareCanvasImage(pack?.fieldWallImages?.[id]);
+      }
+      if (pack?.notesAtlasImage) {
+        const rects = Object.values(pack.notesAtlas?.rects ?? {});
+        // One full copy first: old Chromium converts the whole bitmap for every crop drawn from it.
+        const sheet = prepareCanvasImage(pack.notesAtlasImage);
+        this.noteAtlas = rects.length && imageWidth(sheet) === imageWidth(pack.notesAtlasImage)
+          ? prepareHudAtlas(rects.map(r => [r.x, r.y, r.w, r.h]), sheet) : null;
+        if (this.noteAtlas) {
+          for (let i = 0; i < rects.length; i++) this.noteSpriteIds.set(rects[i], i);
+        } else {
+          this.noteSurface = prepareCanvasImage(pack.notesAtlasImage);
+        }
+      }
     }
+    this.setStageId(this.stageId);
   }
 
   setStageId(stageId: string | null): void {
-    this.stageId = resolveStageId(null, stageId);
-    if (this.assetPack) void loadStageBackdropImage(this.assetPack, this.stageId);
+    const id = this.stageId = resolveStageId(null, stageId);
+    this.stageBackdrop = null;
+    const pack = this.assetPack;
+    if (!pack || this.qualityPlan === 'low' || this.qualityPlan === 'minimal') return;
+    this.prepareStageBackdrop(pack, id);
+    void loadStageBackdropImage(pack, id).then(() => {
+      if (!this.disposed && this.assetPack === pack && this.stageId === id) this.prepareStageBackdrop(pack, id);
+    });
+  }
+
+  private prepareStageBackdrop(pack: GameAssetPack, id: string): void {
+    const fallback = pack.manifest?.fallbackStageId ?? DEFAULT_STAGE_ID;
+    this.stageBackdrop = prepareCanvasImage(pack.stageImages?.[id] ?? pack.stageImages?.[fallback] ??
+      (pack.manifest?.fallbackStageId ? pack.stageScenes?.[fallback]?.textures.images[0] : null)) ?? null;
   }
 
   setFieldWallId(wallId: FieldWallId): void {
@@ -184,9 +318,16 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
   resize(widthCssPx: number, heightCssPx: number, dpr = 1): void {
     if (this.disposed) return;
+    this.cssWidth = widthCssPx;
+    this.cssHeight = heightCssPx;
+    this.dpr = dpr;
     const clampedDpr = Math.max(1, Math.min(this.maxDpr, Number.isFinite(dpr) ? dpr : 1));
-    const w = Math.max(1, Math.round(widthCssPx * clampedDpr));
-    const h = Math.max(1, Math.round(heightCssPx * clampedDpr));
+    const rawW = Math.max(1, Math.round(widthCssPx * clampedDpr));
+    const rawH = Math.max(1, Math.round(heightCssPx * clampedDpr));
+    const reduction = this.qualityPlan === 'low' ? Math.min(1, 1280 / rawW, 720 / rawH)
+      : this.qualityPlan === 'minimal' ? Math.min(1, 960 / rawW, 540 / rawH) : 1;
+    const w = Math.max(1, Math.round(rawW * reduction));
+    const h = Math.max(1, Math.round(rawH * reduction));
     if (this.canvas.width !== w) this.canvas.width = w;
     if (this.canvas.height !== h) this.canvas.height = h;
     this.bufferWidth = w;
@@ -216,6 +357,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       this.shadowBatcher.allocCount +
       this.groundRibbonBatcher.allocCount +
       this.airRibbonBatcher.allocCount;
+    this.telemetry.canvasWidth = this.bufferWidth;
+    this.telemetry.canvasHeight = this.bufferHeight;
     return { ...this.telemetry };
   }
 
@@ -299,8 +442,12 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     zMaxOff: number,
   ): boolean {
     const rect = getNoteAtlasRect(pack, family, width);
-    const img = pack.notesAtlasImage;
-    if (!rect || !img) return false;
+    if (!rect) return false;
+    const atlas = this.noteAtlas;
+    const id = this.noteSpriteIds.get(rect);
+    const crop = id === undefined ? undefined : atlas?.rects[id];
+    const img = atlas && id !== undefined ? atlas.pages[atlas.pageBySprite[id]] : this.noteSurface;
+    if (!img) return false;
     const xL = calcPosXEdge(lane);
     const xR = calcPosXEdge(lane + width);
     const nearL = this.proj(xL, 0.05, z + zMaxOff, this.p0);
@@ -316,9 +463,9 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     const dh = Math.max(2, maxY - minY);
     if (dw <= 0.5) return false;
     this.ctx.drawImage(
-      img as CanvasImageSource,
-      rect.x,
-      rect.y,
+      img,
+      crop?.[0] ?? rect.x,
+      crop?.[1] ?? rect.y,
       rect.w,
       rect.h,
       minX,
@@ -327,6 +474,12 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       dh,
     );
     return true;
+  }
+
+  advanceEffects(state: RenderFrameState): void {
+    if (this.disposed) return;
+    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, state.options,
+      this.chart?.notes, 0, this.chart?.judgeTicks);
   }
 
   render(state: RenderFrameState): void {
@@ -361,15 +514,12 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     // 1. Stage Backdrop (authentic stage image when assetPack loaded, else procedural gradient)
     const pack = this.assetPack;
     const canDrawImage = typeof (ctx as CanvasRenderingContext2D).drawImage === 'function';
-    const fallbackStage = pack?.manifest?.fallbackStageId ?? DEFAULT_STAGE_ID;
-    const stageImg = pack
-      ? (pack.stageImages[this.stageId] ?? pack.stageImages[fallbackStage] ??
-        (pack.manifest?.fallbackStageId ? pack.stageScenes?.[fallbackStage]?.textures.images[0] : null))
-      : null;
-    if (state.quality === 'low') {
+    const stageImg = this.stageBackdrop;
+    const quality = state.quality ?? this.qualityPlan;
+    if (quality === 'low' || quality === 'minimal') {
       // The canvas already has a solid background.
     } else if (stageImg && canDrawImage) {
-      ctx.drawImage(stageImg as CanvasImageSource, vp.x, vp.y, vp.width, vp.height);
+      ctx.drawImage(stageImg, vp.x, vp.y, vp.width, vp.height);
     } else {
       const grad = ctx.createLinearGradient(vp.x, vp.y, vp.x, vp.y + vp.height);
       grad.addColorStop(0, rgbStr(palette.skyTop));
@@ -392,6 +542,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       rgbStr(palette.deckBase, fieldColorTint, 0.94),
     );
     drawCalls += 2;
+    drawCalls += this.drawJudgeRanges(state, visualFrame, speedValue,
+      wallEnabled ? Math.max(SPACE.VISIBILITY_Z_MIN, wallZ) : SPACE.VISIBILITY_Z_MIN);
 
     // GuideLine dividers (OFF / 2 / 4 / 8 / 16)
     const divs = opts.guideLineDivision;
@@ -504,13 +656,13 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
 
     // FieldWall 3D shutter drawn BEFORE foreground barlines, ribbons, notes, and air stems
     if (wallEnabled) {
-      const wallImg = pack && canDrawImage ? (pack.fieldWallImages[this.fieldWallId] ?? pack.fieldWallImages['0001']) : null;
+      const wallImg = canDrawImage ? this.wallSurfaces[this.fieldWallId] ?? this.wallSurfaces['0001'] : null;
       if (wallImg) {
         const bl = this.proj(SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MIN, wallZ, this.p0);
         const br = this.proj(SPACE.FIELD_WALL_X_MAX, SPACE.FIELD_WALL_Y_MIN, wallZ, this.p1);
         const tl = this.proj(SPACE.FIELD_WALL_X_MIN, SPACE.FIELD_WALL_Y_MAX, wallZ, this.p2);
         if (bl.w > 0 && br.w > 0 && tl.w > 0) {
-          ctx.drawImage(wallImg as CanvasImageSource, tl.x, tl.y, br.x - bl.x, bl.y - tl.y);
+          ctx.drawImage(wallImg, tl.x, tl.y, br.x - bl.x, bl.y - tl.y);
         }
       } else {
         this.fillWorldQuad(
@@ -811,7 +963,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     }
 
     // 3D World-Z JudgePos Popups (shared GlyphQuadBatcher)
-    this.judgePopupBatcher.ingestJudges(state.recentJudges, state.curMs, opts, chart?.notes, 0, chart?.judgeTicks);
+    this.advanceEffects(state);
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -876,6 +1028,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
   }
 
   dispose(): void {
+    this.setAssetPack(null);
     this.disposed = true;
   }
 }

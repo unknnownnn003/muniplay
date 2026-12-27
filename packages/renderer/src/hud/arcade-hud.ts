@@ -1,4 +1,5 @@
-import { warmHudClipAtlas, type HudClipAtlas } from './clip-atlas.js';
+import { prepareHudAtlas, type HudClipAtlas } from './clip-atlas.js';
+import { getHudAvatarAtlas, prepareCanvasImage } from '../assets/asset-pack.js';
 import { GAUGE_BOX_CUMULATIVE, gaugeStockBoxes, gaugeThresholdPoints, type SimulationSnapshot, type SkillRuntime } from '@muniplay/core';
 import {
   AWARD_DELAY, READY_FRAMES, READY_OUT_FRAMES, setupFrames, playingHudStartFrame, gaugeDelay, resultDelay,
@@ -9,6 +10,7 @@ import { normalizePlayerName, toFullWidth } from './player-name.js';
 import type { GameAssetPack } from '../types.js';
 import { HudBitmapFont, HudTextField, createSurface } from './bitmap-font.js';
 import { sampleClipTrack, createHudClips, HudClip, type HudClipName, type HudClipParams } from './clip-player.js';
+import { HudLayer } from './reduced-cache.js';
 import type {
   ArcadeHudAvatarTextures,
   ArcadeHudFrameState,
@@ -305,12 +307,15 @@ const AVATAR_IN_X = [10, -358, 2, 0, 0, 24, 41, 2, 0, 0, 30, 0, 2, 0, 0];
 const AVATAR_IN_ALPHA = [10, 0, 2, 0, 0, 30, 1, 2, 0, 0];
 const AVATAR_LINK_X = [20, -28, 2, 0, 0, 25, 62, 2, 0, 0, 35, 0, 2, 0, 0];
 const AVATAR_IN_LENGTH = 35;
+const AVATAR_CACHE_FRAMES = 3.5;
+const REDUCED_CACHE_MAX_SCALE = 1280 / ARCADE_HUD_WIDTH;
 export { INTERRUPT_OUT_FRAME, INTERRUPT_END_FRAME } from './flow.js';
 
 const DEG = Math.PI / 180;
 /** Advance of the thousands separator in unscaled digit pixels. */
 const COMMA_ADVANCE = 12;
 
+const VEC_DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] as const;
 const VEC_JUDGE_LABELS: readonly string[] = ['JUSTICE CRITICAL :', 'JUSTICE :', 'ATTACK :', 'MISS :'];
 
 /** Width of the star strip per `starDifType` (A_WE_level_change, cast 15, track 11). */
@@ -524,6 +529,35 @@ function resolveDifficultyIndex(difficultyId: number, difficultyName?: string): 
   return idx >= 0 && idx < DIFFICULTY_NAMES.length ? idx : 3;
 }
 
+const HEADER_SONG_KEYS = [
+  'title', 'artist', 'difficultyId', 'difficultyName', 'level', 'levelDecimal', 'levelDisplay',
+  'trackNumber', 'jacketImage',
+] as const;
+const HEADER_OPTION_KEYS = ['speed', 'mirror'] as const;
+const WORLD_END_KEYS = ['tag', 'stars'] as const;
+const NAME_PLATE_KEYS = [
+  'playerName', 'playerLevel', 'rating', 'trophyText', 'trophyRarity', 'teamName', 'ticketName',
+  'characterIcon', 'nameplateImage', 'trophyImage',
+] as const;
+const CHARACTER_CARD_KEYS = ['characterBust', 'skill', 'frameTheme'] as const;
+const AVATAR_COSTUME_KEYS = ['skin', 'wear', 'head', 'face', 'item', 'back'] as const;
+const CREDIT_KEYS = ['credits'] as const;
+
+class ReducedHudCache {
+  readonly header = new HudLayer(0, 0, ARCADE_HUD_WIDTH, 182);
+  readonly name = new HudLayer(0, 0, 576, 228);
+  readonly character = new HudLayer(0, 220, 603, 303);
+  // Leave extra room for the translated entrance and combo effects.
+  readonly avatar = new HudLayer(-256, 280, 1024, 820);
+  readonly credits = new HudLayer(1472, 1008, 426, 64);
+  readonly layers = [this.header, this.name, this.character, this.avatar, this.credits];
+  skillLimit = false;
+  avatarSample = -Infinity;
+  avatarLastFrame = -Infinity;
+  avatarAction = '';
+  avatarStart = -Infinity;
+}
+
 /**
  * Pixel-exact 1920x1080 SEGA Surfboard 2D Arcade Gameplay HUD Renderer.
  *
@@ -538,6 +572,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private assetPack: GameAssetPack | null;
   private visible: boolean;
   private visibleExplicit: boolean;
+  private reduced: ReducedHudCache | null = null;
 
   private widthPx = 0;
   private heightPx = 0;
@@ -546,7 +581,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   /** Pre-allocated digit scratch buffer (zero per-frame heap allocation). */
   private readonly digitBuf = new Int8Array(16);
-  private warmedClipAtlas?: HudClipAtlas;
+  private hudTextures: Record<string, CanvasImageSource> = {};
+  private clipAtlas?: HudClipAtlas;
   private readonly gaugeScratch: ClearGaugeVisualState = {
     filledBoxes: 0,
     cellFrac: 0,
@@ -568,6 +604,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private readonly creditText = new HudTextField({ size: 18, color: '#ffffff', outline: true });
   private playerNameSource: string | null | undefined = null;
   private playerNameWide = '';
+  private teamNameSource = '';
+  private teamNameWide = '';
   private credits = -1;
   private creditString = '';
 
@@ -578,8 +616,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private stoppedClearAge = Infinity;
   private clearLight: CanvasImageSource | null = null;
   private gaugeGlow: CanvasImageSource | null = null;
-  private ratingStrip: CanvasImageSource | null = null;
-  private ratingStripTint: string | null = null;
+  private ratingStrips: Array<CanvasImageSource | null> = [];
 
   /** Cached gradient (created lazily once per context; zero per-frame allocation). */
   private jacketGrad: CanvasGradient | null = null;
@@ -616,6 +653,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   setSkill(skill: SkillRuntime | null): void {
     this.skill = skill;
+    this.reduced?.character.invalidate();
     if (!this.ctx) return;
     this.skillName.set(this.ctx, skill?.name ?? '', this.fonts[18]);
     const lines = skill?.description?.split('$n');
@@ -634,7 +672,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       }
       const state = this.avatarState;
       if (!state) return;
-      const tex = this.assetPack?.hudTextures;
+      const tex = this.hudTextures;
       if (role === 'character' && tex) {
         const art = state.profile?.characterArt === undefined
           ? tex.chara_mate_main ?? tex.chara_main : state.profile.characterArt;
@@ -671,7 +709,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   private readonly avatarParams: HudClipParams = {
     difficulty: 0, track: 1, norm: 0,
     paintRole: (ctx, role, node) => {
-      const tex = this.assetPack!.hudTextures;
+      const tex = this.hudTextures;
       const image = this.costume?.[role as keyof ArcadeHudAvatarTextures] ??
         (role === 'skin' ? tex.avatar_skin : role === 'wear' ? tex.avatar_wear :
           role === 'head' ? tex.avatar_head : null);
@@ -682,7 +720,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   };
   private avatarState: ArcadeHudFrameState | null = null;
   private readonly paintClipAvatar = (ctx: Canvas2DContext): void => {
-    const tex = this.assetPack?.hudTextures;
+    const tex = this.hudTextures;
     if (tex && this.avatarState) {
       // 0xd06a68 / 0xd06b3d enqueue a separate, non-looping avatar
       // on the clear layer. A seek must use the banner clock too.
@@ -698,6 +736,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
   };
 
+  private readonly vectorDigitWidths = new Float64Array(3);
   /** Vector-fallback string caches (updated only when values change -> zero steady-state allocs). */
   private lastVecScore = -1;
   private vecScoreStr = '0';
@@ -721,6 +760,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d') as Canvas2DContext | null;
     this.assetPack = options?.assetPack ?? null;
+    this.prepareTextures();
     this.preparePack();
     if (options?.visible !== undefined) {
       this.visible = options.visible;
@@ -740,6 +780,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   setAssetPack(pack: GameAssetPack | null): void {
     this.assetPack = pack;
+    this.prepareTextures();
+    this.resizeReducedLayers();
     this.preparePack();
     if (!this.visibleExplicit) {
       const nextVisible = pack !== null;
@@ -747,6 +789,17 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         this.clearCanvas();
       }
       this.visible = nextVisible;
+    }
+  }
+
+  setReduced(reduced: boolean): void {
+    const cache = this.reduced;
+    if (reduced && !cache) {
+      this.reduced = new ReducedHudCache();
+      this.resizeReducedLayers();
+    } else if (!reduced && cache) {
+      for (const layer of cache.layers) layer.dispose();
+      this.reduced = null;
     }
   }
 
@@ -779,8 +832,31 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.widthPx = w;
     this.heightPx = h;
 
-    this.scaleX = (safeCssW * safeDpr) / ARCADE_HUD_WIDTH;
-    this.scaleY = (safeCssH * safeDpr) / ARCADE_HUD_HEIGHT;
+    const scaleX = (safeCssW * safeDpr) / ARCADE_HUD_WIDTH;
+    const scaleY = (safeCssH * safeDpr) / ARCADE_HUD_HEIGHT;
+    if (scaleX !== this.scaleX || scaleY !== this.scaleY) {
+      this.scaleX = scaleX;
+      this.scaleY = scaleY;
+      this.resizeReducedLayers();
+    }
+  }
+
+  private resizeReducedLayers(): void {
+    const cache = this.reduced;
+    if (!cache || !this.ctx) return;
+    const sx = Math.min(this.scaleX, REDUCED_CACHE_MAX_SCALE);
+    const sy = Math.min(this.scaleY, REDUCED_CACHE_MAX_SCALE);
+    cache.header.resize(sx, sy);
+    cache.name.resize(sx, sy);
+    cache.credits.resize(sx, sy);
+    if (this.hudTextures.playing_00) {
+      cache.avatar.resize(Math.min(sx, 0.5), Math.min(sy, 0.5));
+      if (this.hudTextures.playing_01) cache.character.resize(sx, sy);
+      else cache.character.dispose();
+    } else {
+      cache.character.dispose();
+      cache.avatar.dispose();
+    }
   }
 
   render(state: ArcadeHudFrameState): void {
@@ -811,7 +887,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     }
 
     const pack = this.assetPack;
-    const playing00 = pack?.hudTextures.playing_00;
+    const playing00 = this.hudTextures.playing_00;
 
     if (pack && playing00) {
       this.renderSurfboardHud(ctx, state, pack, playing00);
@@ -823,17 +899,17 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   }
 
   renderResultHeader(ctx: Canvas2DContext, state: ArcadeHudFrameState): void {
-    const playing = this.assetPack?.hudTextures.playing_00;
+    const playing = this.hudTextures.playing_00;
     if (playing && this.assetPack) {
-      this.renderSurfboardHeader(ctx, state, playing, this.assetPack.hudTextures, true);
-      this.renderTopLeftNamePlate(ctx, state, this.assetPack.hudTextures);
+      this.renderSurfboardHeader(ctx, state, playing, this.hudTextures, true);
+      this.renderTopLeftNamePlate(ctx, state, this.hudTextures);
     } else {
       this.renderVectorFallbackHud(ctx, state, true);
     }
   }
 
   renderResultAvatar(ctx: Canvas2DContext, state: ArcadeHudFrameState, action: string, age: number): void {
-    const textures = this.assetPack?.hudTextures;
+    const textures = this.hudTextures;
     if (!textures || state.profile?.showCharacterWing === false) return;
     const clip = this.avatarClips[action];
     const idle = this.avatarClips.idle;
@@ -853,6 +929,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   reset(): void {
     this.avatarMotion.reset();
+    this.reduced?.avatar.invalidate();
     this.gaugeFrame = -Infinity;
     this.bannerStartFrame = -1;
     this.clearCanvas();
@@ -860,7 +937,9 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
   dispose(): void {
     this.reset();
+    this.setReduced(false);
     this.assetPack = null;
+    this.prepareTextures();
     this.artContext = this.artSurface = this.avatarState = null;
     this.ctx = null;
     this.jacketGrad = null;
@@ -876,7 +955,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       const data = fonts?.[size];
       if (data) this.fonts[size] = new HudBitmapFont(data);
     }
-    const playing00 = this.assetPack?.hudTextures.playing_00;
+    const playing00 = this.hudTextures.playing_00;
     // C_gauge_eff_00 has ARGB (255, 255, 255, 93). The last channel tints blue.
     this.hideLight = playing00 ? hideSurface(playing00) : null;
     this.clearLight = playing00 ? clearSheet(playing00) : null;
@@ -887,10 +966,12 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.stockDigits = STOCK_NUMBER_COLORS.map((c) =>
       playing00 ? tintedCopy(playing00, 1186, 157, 189, 20, c) : null,
     );
-    this.ratingStrip = null;
-    this.ratingStripTint = null;
+    const common01 = this.hudTextures.common_01;
+    this.ratingStrips = RATING_TIERS.map(([, rowY, tint]) =>
+      common01 && tint ? tintedCopy(common01, RATING_ROW_X, rowY, RATING_ROW_W, RATING_ROW_H, tint) : null,
+    );
     this.setSkill(this.skill);
-    if (this.ctx && this.assetPack?.hudTextures.chara_mask && !this.artSurface) {
+    if (this.ctx && this.hudTextures.chara_mask && !this.artSurface) {
       this.artSurface = createSurface(1080, 1080);
       this.artContext = this.artSurface?.getContext('2d') as Canvas2DContext | null;
     }
@@ -898,22 +979,29 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     if (this.ctx && this.assetPack?.hudLayout?.clips) this.forcedText.set(this.ctx, 'ゲームを強制終了します', this.fonts[24]);
     this.avatarClips = {};
     const layout = this.assetPack?.hudLayout;
-    const atlas = this.assetPack?.hudTextures.avatar;
-    if (layout?.avatarMotions && layout.avatarSprites && atlas) {
+    const avatarAtlas = this.assetPack && getHudAvatarAtlas(this.assetPack);
+    const avatarImage = this.hudTextures.avatar;
+    if (layout?.avatarMotions && layout.avatarSprites && (avatarAtlas || avatarImage)) {
       for (const [name, pose] of Object.entries(layout.avatarMotions)) {
-        if (pose.clip) this.avatarClips[name] = new HudClip(pose.clip, layout.avatarSprites, atlas, null);
+        if (pose.clip) this.avatarClips[name] = new HudClip(pose.clip, avatarAtlas?.rects ?? layout.avatarSprites,
+          avatarImage, null, avatarAtlas ?? undefined);
       }
     }
-    const clipAtlas = this.assetPack?.hudClipAtlas;
-    if (clipAtlas && clipAtlas !== this.warmedClipAtlas && this.ctx?.getImageData) {
-      try {
-        warmHudClipAtlas(this.ctx, clipAtlas);
-      } catch {
-        // A host canvas may be tainted. Its draws still use bounded source pages.
-      }
+    this.clips = createHudClips(layout?.clips, this.hudTextures.clips, this.clipAtlas);
+  }
+
+  private prepareTextures(): void {
+    this.hudTextures = {};
+    this.clipAtlas = undefined;
+    if (!this.assetPack) return;
+    const { hudTextures, hudLayout, hudClipAtlas } = this.assetPack;
+    const avatarAtlas = getHudAvatarAtlas(this.assetPack);
+    this.clipAtlas = hudClipAtlas ?? (hudLayout?.clips && hudTextures.clips
+      ? prepareHudAtlas(hudLayout.clips.sprites, hudTextures.clips) ?? undefined : undefined);
+    for (const [key, image] of Object.entries(hudTextures)) {
+      if ((key === 'avatar' && avatarAtlas) || (key === 'clips' && this.clipAtlas)) continue;
+      this.hudTextures[key] = prepareCanvasImage(image);
     }
-    this.warmedClipAtlas = clipAtlas;
-    this.clips = createHudClips(this.assetPack?.hudLayout?.clips, this.assetPack?.hudTextures.clips, clipAtlas);
   }
 
   private clearCanvas(): void {
@@ -965,9 +1053,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     playing00: CanvasImageSource,
   ): void {
     const { profile } = state;
-    const tex = pack.hudTextures;
+    const tex = this.hudTextures;
 
-    this.renderSurfboardHeader(ctx, state, playing00, tex);
+    if (this.renderCachedHeader(ctx, state, playing00)) {
+      this.renderTopCenterPanel(ctx, state, playing00, tex);
+    } else {
+      this.renderSurfboardHeader(ctx, state, playing00, tex);
+    }
     if (profile?.showCharacterWing !== false) {
       const skillWindow = !!state.snapshot.startSkillCount && !state.practice &&
         !!this.clips?.skillFront && !!this.clips.skillBack;
@@ -976,13 +1068,15 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       const motions = pack.hudLayout?.avatarMotions;
       if (motions) this.avatarMotion.update(motions, state.curFrame, state.snapshot, start);
       if (age >= 0) {
-        const entering = age < 20;
-        if (entering) {
-          ctx.save();
-          ctx.translate(sampleClipTrack(CHARACTER_IN_X, age), 0);
+        if (!this.renderCachedCharacter(ctx, state, tex, age)) {
+          const entering = age < 20;
+          if (entering) {
+            ctx.save();
+            ctx.translate(sampleClipTrack(CHARACTER_IN_X, age), 0);
+          }
+          this.renderCharacterCard(ctx, profile, tex, state);
+          if (entering) ctx.restore();
         }
-        this.renderCharacterCard(ctx, profile, tex, state);
-        if (entering) ctx.restore();
         // Playing_01 continues A_Avatar_out behind Playing_00's dimmer.
         const exit = state.snapshot.finished ? state.curFrame - this.bannerStartFrame : -1;
         if (age > 10 && exit < 80 && (!motions || this.avatarMotion.currentAction)) {
@@ -993,21 +1087,56 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.renderCredits(ctx, profile, tex.common_01);
     this.renderSequences(ctx, state);
     // The name plate stays above the end sequence's dimmer
-    this.renderTopLeftNamePlate(ctx, state, tex);
+    this.renderName(ctx, state, tex);
   }
 
   private renderSurfboardHeader(
     ctx: Canvas2DContext, state: ArcadeHudFrameState, playing00: CanvasImageSource,
     tex: Record<string, CanvasImageSource>, result = false,
   ): void {
-    const { song } = state;
+    this.renderSurfboardWings(ctx, state.song, playing00);
+    this.renderCenterBacking(ctx, playing00);
+    this.renderTopCenterPanel(ctx, state, playing00, tex, result);
+    this.renderTopRightSongCard(ctx, state, playing00);
+  }
+
+  private renderSurfboardWings(ctx: Canvas2DContext, song: ArcadeHudSongInfo, playing00: CanvasImageSource): void {
     // Top difficulty wings (the left one is squeezed from 598 to 586 px in the layout)
     const diffRowY = resolveDifficultyRowY(song.difficultyId, song.difficultyName);
     ctx.drawImage(playing00, 0, diffRowY, 598, 182, 0, 0, 586, 182);
     ctx.drawImage(playing00, 598, diffRowY, 586, 182, 1334, 0, 586, 182);
+  }
 
-    this.renderTopCenterPanel(ctx, state, playing00, tex, result);
-    this.renderTopRightSongCard(ctx, state, playing00);
+  private renderCenterBacking(ctx: Canvas2DContext, playing00: CanvasImageSource): void {
+    ctx.drawImage(playing00, 1186, 576, 16, 152, 568, 36, 16, 128);
+    ctx.drawImage(playing00, 1203, 576, 6, 152, 584, 36, 752, 128);
+    ctx.drawImage(playing00, 1210, 576, 16, 152, 1336, 36, 16, 128);
+    ctx.drawImage(playing00, 2, 1330, 764, 36, 578, 0, 764, 36);
+  }
+
+  private renderCachedHeader(ctx: Canvas2DContext, state: ArcadeHudFrameState, playing00?: CanvasImageSource): boolean {
+    const layer = this.reduced?.header;
+    if (!layer?.available) return false;
+    layer.watch(state.song, HEADER_SONG_KEYS);
+    layer.watch(state.options, HEADER_OPTION_KEYS, HEADER_SONG_KEYS.length);
+    layer.watch(state.song.worldsEnd, WORLD_END_KEYS, HEADER_SONG_KEYS.length + HEADER_OPTION_KEYS.length);
+    const work = layer.begin();
+    if (work) {
+      if (playing00) {
+        this.renderSurfboardWings(work, state.song, playing00);
+        this.renderCenterBacking(work, playing00);
+        this.renderTopRightSongCard(work, state, playing00, NaN);
+      } else {
+        const diffIdx = resolveDifficultyIndex(state.song.difficultyId, state.song.difficultyName);
+        this.renderVectorWings(work, diffIdx);
+        this.renderVectorSongCard(work, state, diffIdx, NaN);
+      }
+    }
+    layer.draw(ctx);
+    // The layer holds only text that fits. Longer text scrolls on top.
+    if (this.titleText.width * 0.9 > SONG_CARD_CLIP_WIDTH) this.renderTitle(ctx, state.song.title, state.curMs);
+    if (this.artistText.width > SONG_CARD_CLIP_WIDTH) this.renderArtist(ctx, state.song.artist, state.curMs);
+    return true;
   }
 
   /** Frame of the running ALL JUSTICE / FULL COMBO animation, or -1. */
@@ -1173,11 +1302,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   ): void {
     const { snapshot, song, profile } = state;
 
-    // Shadow (3-slice) and judge strip; labels whose count is zero are covered in black
-    ctx.drawImage(playing00, 1186, 576, 16, 152, 568, 36, 16, 128);
-    ctx.drawImage(playing00, 1203, 576, 6, 152, 584, 36, 752, 128);
-    ctx.drawImage(playing00, 1210, 576, 16, 152, 1336, 36, 16, 128);
-    ctx.drawImage(playing00, 2, 1330, 764, 36, 578, 0, 764, 36);
+    // Labels whose count is zero are covered in black.
     ctx.fillStyle = '#000000';
     for (let i = 0; i < 4; i++) {
       const count = this.judgeCount(snapshot.counts, i);
@@ -1390,8 +1515,9 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx: Canvas2DContext,
     state: ArcadeHudFrameState,
     playing00: CanvasImageSource,
+    marqueeMs = state.curMs,
   ): void {
-    const { options, song, curMs } = state;
+    const { options, song } = state;
 
     // Option bar; its values are tinted 0xC8, which on the black bar equals a 0xC8 alpha
     ctx.drawImage(playing00, 1187, 2, 489, 36, 1362, 0, 489, 36);
@@ -1435,7 +1561,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       if (hasLevelPlus(song)) ctx.drawImage(playing00, 1486, 80, 18, 18, 1820, 65, 18, 18);
     }
 
-    this.renderMarqueeMetadata(ctx, song.title, song.artist, curMs);
+    this.renderMarqueeMetadata(ctx, song.title, song.artist, marqueeMs);
   }
 
   private getDisplayPlayerName(name: string | undefined): string {
@@ -1450,8 +1576,9 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx: Canvas2DContext,
     state: ArcadeHudFrameState,
     tex: Record<string, CanvasImageSource>,
+    curMs = state.curMs,
   ): void {
-    const { profile, curMs } = state;
+    const { profile } = state;
     const common01 = tex.common_01;
     const nameplate = profile?.nameplateImage ?? tex.nameplate;
     if (nameplate) ctx.drawImage(nameplate, 0, 0, 576, 228, 0, 0, 576, 228);
@@ -1510,9 +1637,32 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
 
     if (profile?.teamName && tex.team_emblem) {
       ctx.drawImage(tex.team_emblem, 2, 2, 440, 52, 118, -1, 440, 52);
-      this.teamText.set(ctx, toFullWidth(profile.teamName), this.fonts[18]);
+      if (profile.teamName !== this.teamNameSource) {
+        this.teamNameSource = profile.teamName;
+        this.teamNameWide = toFullWidth(profile.teamName);
+      }
+      this.teamText.set(ctx, this.teamNameWide, this.fonts[18]);
       this.drawMarquee(ctx, this.teamText, 234, 8, 310, 32, 1, 18, false, curMs);
     }
+  }
+
+  private renderName(ctx: Canvas2DContext, state: ArcadeHudFrameState, tex?: Record<string, CanvasImageSource>): void {
+    const layer = this.reduced?.name;
+    if (!layer?.available) {
+      if (tex) this.renderTopLeftNamePlate(ctx, state, tex);
+      else this.renderVectorNamePlate(ctx, state.profile);
+      return;
+    }
+    layer.watch(state.profile, NAME_PLATE_KEYS);
+    const work = layer.begin();
+    if (work) {
+      if (tex) this.renderTopLeftNamePlate(work, state, tex, 0);
+      else {
+        work.textBaseline = 'middle';
+        this.renderVectorNamePlate(work, state.profile);
+      }
+    }
+    layer.draw(ctx);
   }
 
   private renderRating(ctx: Canvas2DContext, common01: CanvasImageSource, rating: number | undefined): void {
@@ -1524,15 +1674,10 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     let tier = RATING_TIERS.length - 1;
     while (tier > 0 && rating >= RATING_TIERS[tier - 1][0]) tier--;
     const rowY = RATING_TIERS[tier][1];
-    const tint = RATING_TIERS[tier][2];
-    if (tint !== this.ratingStripTint) {
-      this.ratingStripTint = tint;
-      this.ratingStrip =
-        tint ? tintedCopy(common01, RATING_ROW_X, rowY, RATING_ROW_W, RATING_ROW_H, tint) : null;
-    }
-    const src = this.ratingStrip ?? common01;
-    const ox = this.ratingStrip ? 0 : RATING_ROW_X;
-    const oy = this.ratingStrip ? 0 : rowY;
+    const strip = this.ratingStrips[tier];
+    const src = strip ?? common01;
+    const ox = strip ? 0 : RATING_ROW_X;
+    const oy = strip ? 0 : rowY;
     ctx.drawImage(src, ox, oy, 68, 28, 148, 144, 68, 28);
     const len = this.fillHundredths(rating);
     let x = 212;
@@ -1553,11 +1698,12 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     profile: ArcadeHudPlayerProfile | undefined,
     tex: Record<string, CanvasImageSource>,
     state: ArcadeHudFrameState,
+    simplified = false,
   ): void {
     const playing01 = tex.playing_01;
     if (!playing01) return;
 
-    const restore = this.skillAge < 0 ? 15 : Math.max(0, Math.floor(this.skillAge - SKILL_WINDOW));
+    const restore = simplified || this.skillAge < 0 ? 15 : Math.max(0, Math.floor(this.skillAge - SKILL_WINDOW));
     if (restore < 15) {
       ctx.save();
       ctx.filter = CARD_FILTER[restore];
@@ -1590,13 +1736,37 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.save();
       ctx.translate(526, 292);
       ctx.scale(0.54, 0.54);
-      this.drawSkillIcon(ctx, tex.skill_data_00, state);
+      this.drawSkillIcon(ctx, tex.skill_data_00, state, !simplified);
       ctx.restore();
     }
     if (restore < 15) ctx.restore();
   }
 
-  private drawSkillIcon(ctx: Canvas2DContext, sheet: CanvasImageSource, state: ArcadeHudFrameState): void {
+  private renderCachedCharacter(
+    ctx: Canvas2DContext, state: ArcadeHudFrameState, tex: Record<string, CanvasImageSource>, age: number,
+  ): boolean {
+    const cache = this.reduced;
+    if (!cache?.character.available) return false;
+    const layer = cache.character;
+    layer.watch(state.profile, CHARACTER_CARD_KEYS);
+    const remaining = state.snapshot.skillRemaining;
+    if (cache.skillLimit !== (remaining !== undefined)) {
+      cache.skillLimit = remaining !== undefined;
+      layer.refresh();
+    }
+    const work = layer.begin();
+    if (work) this.renderCharacterCard(work, state.profile, tex, state, true);
+    const x = age < 20 ? sampleClipTrack(CHARACTER_IN_X, age) : 0;
+    layer.draw(ctx, x);
+    if (tex.skill_data_00 && remaining !== undefined) {
+      this.drawSkillLimit(ctx, tex.skill_data_00, remaining, x + 526, 292, 0.54);
+    }
+    return true;
+  }
+
+  private drawSkillIcon(
+    ctx: Canvas2DContext, sheet: CanvasImageSource, state: ArcadeHudFrameState, drawLimit = true,
+  ): void {
     const skill = this.skill;
     const family = skill?.hudSkill ?? state.profile?.skill ?? 'none';
     const category = skill?.categoryId ?? -1;
@@ -1612,12 +1782,17 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
         ? 4 + version * 98 : SKILL_TAG_X[state.profile?.frameTheme ?? 'mate'];
       ctx.drawImage(sheet, tagX, 1910, 94, 94, 10, -104, 94, 94);
     }
-    // d0b530 caps the live DIS_NUM_limit value at 999. Its CNUM centre is (0,70).
-    if (remaining !== undefined) {
-      const len = this.fillIntDigits(Math.min(remaining, 999), 1, 3);
-      for (let i = 0; i < len; i++) {
-        ctx.drawImage(sheet, 4 + this.digitBuf[i] * 26, 2014, 22, 30, 22 * i - len * 11, 55, 22, 30);
-      }
+    if (drawLimit && remaining !== undefined) this.drawSkillLimit(ctx, sheet, remaining);
+  }
+
+  private drawSkillLimit(
+    ctx: Canvas2DContext, sheet: CanvasImageSource, remaining: number, x = 0, y = 0, scale = 1,
+  ): void {
+    // d0b530 caps the live DIS_NUM_limit value at 999.
+    const len = this.fillIntDigits(Math.min(remaining, 999), 1, 3);
+    for (let i = 0; i < len; i++) {
+      ctx.drawImage(sheet, 4 + this.digitBuf[i] * 26, 2014, 22, 30,
+        x + (22 * i - len * 11) * scale, y + 55 * scale, 22 * scale, 30 * scale);
     }
   }
 
@@ -1629,21 +1804,17 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx: Canvas2DContext,
     curFrame: number,
     tex: Record<string, CanvasImageSource>,
-    avatarTextures: {
-      skin?: CanvasImageSource | null;
-      wear?: CanvasImageSource | null;
-      head?: CanvasImageSource | null;
-      face?: CanvasImageSource | null;
-      item?: CanvasImageSource | null;
-      front?: CanvasImageSource | null;
-      back?: CanvasImageSource | null;
-    } | null | undefined,
+    avatarTextures: ArcadeHudPlayerProfile['avatarTextures'],
     age: number,
     exit = -1,
   ): void {
     // L_Playing_Avatar/A_Avatar_out holds y and moves Avatar_POS from -790 to -1180.
     const entering = age < AVATAR_IN_LENGTH;
     const bob = exit < 0 && !entering ? computeAvatarBobOffset(age - AVATAR_IN_LENGTH) : 0;
+    if (this.reduced?.avatar.available) {
+      this.renderCachedAvatar(ctx, this.reduced, curFrame, tex, avatarTextures, age, exit, bob);
+      return;
+    }
     if (entering) {
       ctx.save();
       ctx.translate(sampleClipTrack(AVATAR_IN_X, age), 0);
@@ -1654,13 +1825,56 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.translate(-390 * t * t * (3 - 2 * t), 0);
       ctx.globalAlpha = 1 - t;
     }
+    this.renderAvatarOnBoard(ctx, curFrame, tex, avatarTextures, bob,
+      entering ? sampleClipTrack(AVATAR_LINK_X, age) : 0);
+    if (entering || exit > 70) ctx.restore();
+  }
+
+  private renderAvatarOnBoard(
+    ctx: Canvas2DContext, curFrame: number, tex: Record<string, CanvasImageSource>,
+    avatarTextures: ArcadeHudPlayerProfile['avatarTextures'], bob: number, linkX: number,
+  ): void {
     if (tex.playing_01) ctx.drawImage(tex.playing_01, 0, 34, 210, 72, 61, 984 + bob, 210, 72);
     ctx.save();
-    ctx.translate(170 + (entering ? sampleClipTrack(AVATAR_LINK_X, age) : 0), 840 + bob);
+    ctx.translate(170 + linkX, 840 + bob);
     ctx.scale(0.7, 0.7);
     this.renderAvatarFigure(ctx, curFrame, tex, avatarTextures);
     ctx.restore();
-    if (entering || exit > 70) ctx.restore();
+  }
+
+  private renderCachedAvatar(
+    ctx: Canvas2DContext, cache: ReducedHudCache, frame: number, tex: Record<string, CanvasImageSource>,
+    costume: ArcadeHudPlayerProfile['avatarTextures'], age: number, exit: number, bob: number,
+  ): void {
+    const layer = cache.avatar;
+    const action = this.avatarMotion.currentAction;
+    const start = this.avatarMotion.startFrame;
+    layer.watch(costume, AVATAR_COSTUME_KEYS);
+    if (frame - cache.avatarSample >= AVATAR_CACHE_FRAMES || frame < cache.avatarLastFrame ||
+        action !== cache.avatarAction || start !== cache.avatarStart) {
+      layer.refresh();
+    }
+    cache.avatarLastFrame = frame;
+    const work = layer.begin();
+    if (work) {
+      cache.avatarSample = frame;
+      cache.avatarAction = action;
+      cache.avatarStart = start;
+      this.renderAvatarOnBoard(work, frame, tex, costume, 0, 0);
+    }
+
+    if (age < AVATAR_IN_LENGTH) {
+      ctx.globalAlpha = sampleClipTrack(AVATAR_IN_ALPHA, age);
+      layer.draw(ctx, sampleClipTrack(AVATAR_IN_X, age) + sampleClipTrack(AVATAR_LINK_X, age));
+      ctx.globalAlpha = 1;
+    } else if (exit > 70) {
+      const t = (exit - 70) / 10;
+      ctx.globalAlpha = 1 - t;
+      layer.draw(ctx, -390 * t * t * (3 - 2 * t));
+      ctx.globalAlpha = 1;
+    } else {
+      layer.draw(ctx, 0, bob);
+    }
   }
 
   /** The avatar alone, around its own origin. */
@@ -1755,6 +1969,20 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     profile: ArcadeHudPlayerProfile | undefined,
     common01: CanvasImageSource | undefined,
   ): void {
+    const layer = this.reduced?.credits;
+    if (!layer?.available) {
+      this.paintCredits(ctx, profile, common01);
+      return;
+    }
+    layer.watch(profile, CREDIT_KEYS);
+    const work = layer.begin();
+    if (work) this.paintCredits(work, profile, common01);
+    layer.draw(ctx);
+  }
+
+  private paintCredits(
+    ctx: Canvas2DContext, profile: ArcadeHudPlayerProfile | undefined, common01: CanvasImageSource | undefined,
+  ): void {
     const credits = profile?.credits ?? 0;
     if (credits !== this.credits) {
       this.credits = credits;
@@ -1818,13 +2046,21 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     artist: string,
     curMs: number,
   ): void {
+    this.renderTitle(ctx, title, curMs);
+    this.renderArtist(ctx, artist, curMs);
+  }
+
+  private renderTitle(ctx: Canvas2DContext, title: string, curMs: number): void {
     this.titleText.set(ctx, title, this.fonts[24]);
     this.drawMarquee(ctx, this.titleText, 1502, 113, SONG_CARD_CLIP_WIDTH, 141.7, 0.9, 24, false, curMs);
+  }
+
+  private renderArtist(ctx: Canvas2DContext, artist: string, curMs: number): void {
     this.artistText.set(ctx, artist, this.fonts[14]);
     this.drawMarquee(ctx, this.artistText, 1502, 148, SONG_CARD_CLIP_WIDTH, 163, 1, 14, false, curMs);
   }
 
-  /** Draws a text field in the box at `x`, scrolling it when it does not fit. */
+  /** Draws a text field in the box at `x`, scrolling it when it does not fit. A NaN time leaves such text out. */
   private drawMarquee(
     ctx: Canvas2DContext,
     field: HudTextField,
@@ -1842,6 +2078,7 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       field.draw(ctx, centered ? x + (boxW - w) * 0.5 : x + 3, baseline, scale);
       return;
     }
+    if (Number.isNaN(curMs)) return;
     const gap = MARQUEE_GAP_EM * size * scale;
     const offset = computeMarqueeOffset(w, boxW, gap, curMs);
     ctx.save();
@@ -1911,36 +2148,30 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
   // ============================================================================
 
   private renderVectorFallbackHud(ctx: Canvas2DContext, state: ArcadeHudFrameState, result = false): void {
-    const { snapshot, song, options, profile, curFrame, curMs } = state;
+    const { snapshot, song, profile, curFrame } = state;
     const diffIdx = resolveDifficultyIndex(song.difficultyId, song.difficultyName);
-    const diffColor = DIFFICULTY_COLORS[diffIdx];
-    const diffAccent = DIFFICULTY_ACCENTS[diffIdx];
-    const diffLabel = DIFFICULTY_NAMES[diffIdx];
-
-    // Refresh cached numeric strings only on value change (zero steady-state allocs)
-    for (let i = 0; i < 4; i++) {
-      const count = this.judgeCount(snapshot.counts, i);
-      if (count !== this.lastVecJudge[i]) {
-        this.lastVecJudge[i] = count;
-        this.vecJudge[i] = String(count);
+    const cachedHeader = !result && this.renderCachedHeader(ctx, state);
+    const digitWidths = cachedHeader ? this.getVectorDigitWidths(ctx) : null;
+    if (!digitWidths) {
+      // Refresh cached numeric strings only on value change (zero steady-state allocs)
+      for (let i = 0; i < 4; i++) {
+        const count = this.judgeCount(snapshot.counts, i);
+        if (count !== this.lastVecJudge[i]) {
+          this.lastVecJudge[i] = count;
+          this.vecJudge[i] = String(count);
+        }
       }
-    }
-    if (snapshot.maxCombo !== this.lastVecMaxCombo) {
-      this.lastVecMaxCombo = snapshot.maxCombo;
-      this.vecMaxComboStr = String(snapshot.maxCombo);
-    }
-    if (snapshot.score !== this.lastVecScore) {
-      this.lastVecScore = snapshot.score;
-      this.vecScoreStr = snapshot.score.toLocaleString('en-US');
-    }
+      if (snapshot.maxCombo !== this.lastVecMaxCombo) {
+        this.lastVecMaxCombo = snapshot.maxCombo;
+        this.vecMaxComboStr = String(snapshot.maxCombo);
+      }
+      if (snapshot.score !== this.lastVecScore) {
+        this.lastVecScore = snapshot.score;
+        this.vecScoreStr = snapshot.score.toLocaleString('en-US');
+      }
 
-    // 1. Top Difficulty Backing Wings
-    ctx.fillStyle = diffColor;
-    ctx.fillRect(0, 0, 586, 182);
-    ctx.fillRect(1334, 0, 586, 182);
-    ctx.fillStyle = '#111520';
-    ctx.fillRect(0, 174, 586, 8);
-    ctx.fillRect(1334, 174, 586, 8);
+    }
+    if (!cachedHeader) this.renderVectorWings(ctx, diffIdx);
 
     // 2. Top-Center Judge Breakdown, Recessed 2-State Gauge & 12 Stock Boxes
     ctx.fillStyle = '#0e121c';
@@ -1954,7 +2185,8 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.fillText(VEC_JUDGE_LABELS[i], JUDGE_COUNTER_X[i] - 36, 19);
       ctx.font = FONT_VEC_SMALL_NUM;
       ctx.textAlign = 'center';
-      ctx.fillText(this.vecJudge[i], JUDGE_COUNTER_X[i], 20);
+      if (digitWidths) this.drawVectorNumber(ctx, this.judgeCount(snapshot.counts, i), JUDGE_COUNTER_X[i], 20, digitWidths[0]);
+      else ctx.fillText(this.vecJudge[i], JUDGE_COUNTER_X[i], 20);
     }
 
     // Center frame backdrop
@@ -2000,8 +2232,13 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.font = FONT_VEC_NUM;
     ctx.textAlign = 'center';
     ctx.fillStyle = '#141824';
-    ctx.fillText(this.vecMaxComboStr, 905, 56);
-    ctx.fillText(this.vecScoreStr, 1150, 56);
+    if (digitWidths) {
+      this.drawVectorNumber(ctx, snapshot.maxCombo, 905, 56, digitWidths[1]);
+      this.drawVectorNumber(ctx, snapshot.score, 1150, 56, digitWidths[1], digitWidths[2]);
+    } else {
+      ctx.fillText(this.vecMaxComboStr, 905, 56);
+      ctx.fillText(this.vecScoreStr, 1150, 56);
+    }
 
     // CLEAR / FAILED text
     if (gaugeState.isCleared) {
@@ -2036,6 +2273,75 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
       ctx.strokeRect(cx - 16, by, 32, bh);
     }
 
+    if (!cachedHeader) this.renderVectorSongCard(ctx, state, diffIdx);
+    if (result) this.renderVectorNamePlate(ctx, profile);
+    else this.renderName(ctx, state);
+
+    if (result) return;
+
+    // 5. Optional Left-Wing Avatar Pedestal & Footer
+    if (profile?.showCharacterWing !== false) {
+      const bobY = computeAvatarBobOffset(curFrame);
+      ctx.fillStyle = '#173770';
+      ctx.fillRect(61, 1002, 210, 36);
+      ctx.font = FONT_VEC_LABEL;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffe04d';
+      ctx.fillText('YOUR AVATAR', 166, 1020);
+      ctx.fillStyle = '#33425c';
+      ctx.beginPath();
+      ctx.arc(166, 976 + bobY, 22, 0, TWO_PI);
+      ctx.fill();
+    }
+
+    this.renderCredits(ctx, profile, undefined);
+  }
+
+  private getVectorDigitWidths(ctx: Canvas2DContext): Float64Array {
+    const widths = this.vectorDigitWidths;
+    if (widths[0] === 0) {
+      ctx.font = FONT_VEC_SMALL_NUM;
+      widths[0] = ctx.measureText('0').width;
+      ctx.font = FONT_VEC_NUM;
+      widths[1] = ctx.measureText('0').width;
+      widths[2] = ctx.measureText(',').width;
+    }
+    return widths;
+  }
+
+  private drawVectorNumber(
+    ctx: Canvas2DContext, value: number, cx: number, y: number, digitWidth: number, commaWidth = 0,
+  ): void {
+    const len = this.fillIntDigits(value);
+    const commas = commaWidth ? Math.floor((len - 1) / 3) : 0;
+    let x = cx - ((len - 1) * digitWidth + commas * commaWidth) * 0.5;
+    for (let i = 0; i < len; i++, x += digitWidth) {
+      ctx.fillText(VEC_DIGITS[this.digitBuf[i]], x, y);
+      if (commas && i < len - 1 && (len - 1 - i) % 3 === 0) {
+        ctx.fillText(',', x + (digitWidth + commaWidth) * 0.5, y);
+        x += commaWidth;
+      }
+    }
+  }
+
+  private renderVectorWings(ctx: Canvas2DContext, diffIdx: number): void {
+    const diffColor = DIFFICULTY_COLORS[diffIdx];
+    // 1. Top Difficulty Backing Wings
+    ctx.fillStyle = diffColor;
+    ctx.fillRect(0, 0, 586, 182);
+    ctx.fillRect(1334, 0, 586, 182);
+    ctx.fillStyle = '#111520';
+    ctx.fillRect(0, 174, 586, 8);
+    ctx.fillRect(1334, 174, 586, 8);
+  }
+
+  private renderVectorSongCard(
+    ctx: Canvas2DContext, state: ArcadeHudFrameState, diffIdx: number, curMs = state.curMs,
+  ): void {
+    const { options, song } = state;
+    const diffColor = DIFFICULTY_COLORS[diffIdx];
+    const diffAccent = DIFFICULTY_ACCENTS[diffIdx];
+    const diffLabel = DIFFICULTY_NAMES[diffIdx];
     // 3. Top-Right Option Bar & Song Card
     ctx.fillStyle = '#111622';
     ctx.fillRect(1362, 0, 489, 36);
@@ -2100,7 +2406,9 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.fillText(song.worldsEnd?.tag ?? this.vecLevelStr, 1799, 93);
 
     this.renderMarqueeMetadata(ctx, song.title, song.artist, curMs);
+  }
 
+  private renderVectorNamePlate(ctx: Canvas2DContext, profile: ArcadeHudPlayerProfile | undefined): void {
     // 4. Top-Left Player NamePlate
     ctx.fillStyle = '#ffd633';
     ctx.fillRect(12, 8, 552, 166);
@@ -2144,24 +2452,5 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     ctx.fillText('RATING', 214, 146);
     ctx.fillStyle = '#ffffff';
     ctx.fillText(this.vecRatingStr, 294, 146);
-
-    if (result) return;
-
-    // 5. Optional Left-Wing Avatar Pedestal & Footer
-    if (profile?.showCharacterWing !== false) {
-      const bobY = computeAvatarBobOffset(curFrame);
-      ctx.fillStyle = '#173770';
-      ctx.fillRect(61, 1002, 210, 36);
-      ctx.font = FONT_VEC_LABEL;
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#ffe04d';
-      ctx.fillText('YOUR AVATAR', 166, 1020);
-      ctx.fillStyle = '#33425c';
-      ctx.beginPath();
-      ctx.arc(166, 976 + bobY, 22, 0, TWO_PI);
-      ctx.fill();
-    }
-
-    this.renderCredits(ctx, profile, undefined);
   }
 }

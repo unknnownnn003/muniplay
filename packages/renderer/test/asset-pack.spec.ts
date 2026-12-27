@@ -374,6 +374,7 @@ describe.skipIf(!hasAssets)('asset-pack: width buckets, UVC curves, ribbons and 
       getInternalformatParameter: () => null,
       createRenderbuffer: () => ({}),
       bindRenderbuffer: noop,
+      renderbufferStorage: noop,
       renderbufferStorageMultisample: noop,
       framebufferRenderbuffer: noop,
       deleteRenderbuffer: noop,

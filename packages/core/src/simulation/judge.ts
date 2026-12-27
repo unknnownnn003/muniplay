@@ -4,7 +4,7 @@ import type {
   JudgeTimingPreset,
   TapJudgeWindow,
 } from '../constants.js';
-import { JudgeGrade, type JudgeTimingSide, type SdhdNoteType } from '../types.js';
+import { JudgeGrade, type JudgeTick, type JudgeTimingSide, type SdhdNoteType } from '../types.js';
 
 export interface GradeEvaluation {
   grade: JudgeGrade;
@@ -70,6 +70,20 @@ export function selectAirWindow(
   if (parentType === 1 || parentType === 2) return isDown ? air.KEEPDOWN : air.KEEPUP;
   if (parentType === 4) return isDown ? air.FLICKDOWN : air.FLICKUP;
   return isDown ? air.TAPDOWN : air.TAPUP;
+}
+
+export function selectAirMotion(
+  preset: JudgeTimingPreset,
+  tick: JudgeTick,
+  parentType: SdhdNoteType | undefined,
+): AirMotionJudgeWindow {
+  if (tick.category !== 'AIR') return preset.AIR.ACTION;
+  const dir = tick.airDirection;
+  return selectAirWindow(preset, parentType, dir === 'ADW' || dir === 'ADL' || dir === 'ADR');
+}
+
+export function airWindowCentre(preset: JudgeTimingPreset, win: AirLadderJudgeWindow, offset: number): number {
+  return Math.fround(offset + preset.AIR.OFFSET + win.OFFSET);
 }
 
 /**

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BUILTIN_SKILLS, buildSkillRuntime, DEFAULT_PLAY_OPTIONS, type SimulationSnapshot } from '@muniplay/core';
 import {
   ArcadeHudRenderer,
@@ -37,7 +37,7 @@ interface MockCanvas2D {
   resetCounts(): void;
 }
 
-function createMockCanvas2D(width = 1920, height = 1080): MockCanvas2D {
+function createMockCanvas2D(width = 1920, height = 1080, operations?: string[]): MockCanvas2D {
   const drawCalls: DrawImageCall[] = [];
   const transforms: number[][] = [];
   const fillTexts: Array<{ text: string; x: number; y: number }> = [];
@@ -49,7 +49,7 @@ function createMockCanvas2D(width = 1920, height = 1080): MockCanvas2D {
     addColorStop: () => {},
   };
 
-  const ctx = {
+  const methods = {
     fillStyle: '',
     strokeStyle: '',
     lineWidth: 1,
@@ -95,6 +95,16 @@ function createMockCanvas2D(width = 1920, height = 1080): MockCanvas2D {
       return mockGradient;
     },
   } as unknown as CanvasRenderingContext2D;
+  const ctx = operations ? new Proxy(methods, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        operations.push(String(key));
+        return value.apply(target, args);
+      };
+    },
+  }) : methods;
 
   const canvas = {
     width,
@@ -118,6 +128,7 @@ function createMockCanvas2D(width = 1920, height = 1080): MockCanvas2D {
       return createGradientCount;
     },
     resetCounts() {
+      if (operations) operations.length = 0;
       drawCalls.length = 0;
       transforms.length = 0;
       fillTexts.length = 0;
@@ -218,6 +229,263 @@ function createBaseFrameState(overrides?: Partial<ArcadeHudFrameState>): ArcadeH
     ...overrides,
   };
 }
+
+function createHudCacheFrame(): ArcadeHudFrameState {
+  const state = createBaseFrameState();
+  state.song.title = 'A long scrollable song title with more than one line of text';
+  state.profile!.ticketName = 'A long ticket name';
+  state.profile!.avatarTextures = { item: {} as CanvasImageSource, back: {} as CanvasImageSource };
+  state.snapshot.skillRemaining = 12;
+  return state;
+}
+
+function mockOffscreenCanvases() {
+  const surfaces = new Map<unknown, { mock: MockCanvas2D; calls: string[] }>();
+  vi.stubGlobal('OffscreenCanvas', function (width: number, height: number) {
+    const calls: string[] = [];
+    const mock = createMockCanvas2D(width, height, calls);
+    surfaces.set(mock.canvas, { mock, calls });
+    return mock.canvas;
+  });
+  return surfaces;
+}
+
+describe('ArcadeHudRenderer reduced drawing', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('keeps the original full-quality Canvas2D call sequence', () => {
+    const calls: string[] = [];
+    const mock = createMockCanvas2D(1280, 720, calls);
+    const { pack } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(mock.canvas, { assetPack: pack });
+    const state = createHudCacheFrame();
+    hud.render(state);
+    mock.resetCounts();
+    hud.render(state);
+    const lines: string[] = [];
+    for (let i = 0; i < calls.length; i += 12) lines.push(calls.slice(i, i + 12).join(' '));
+    expect(lines.join('\n')).toMatchInlineSnapshot(`
+      "setTransform clearRect setTransform drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage
+      drawImage drawImage drawImage drawImage fillRect drawImage drawImage drawImage drawImage drawImage drawImage drawImage
+      drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage
+      drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage drawImage
+      drawImage drawImage drawImage drawImage fillRect beginPath arc arc fill fillRect fillRect beginPath
+      moveTo lineTo lineTo lineTo closePath fill drawImage drawImage drawImage drawImage save beginPath
+      rect clip save translate scale fillText restore save translate scale fillText restore
+      restore save translate scale fillText restore drawImage drawImage drawImage drawImage drawImage drawImage
+      drawImage drawImage drawImage drawImage drawImage drawImage drawImage save translate scale drawImage drawImage
+      drawImage restore drawImage save translate scale save translate rotate save drawImage restore
+      drawImage drawImage translate drawImage drawImage drawImage drawImage drawImage save translate rotate drawImage
+      translate rotate drawImage restore save translate rotate scale drawImage scale translate rotate
+      drawImage restore restore restore save translate scale strokeText fillText restore drawImage drawImage
+      drawImage drawImage drawImage drawImage drawImage save beginPath rect clip save translate scale
+      fillText restore restore drawImage save translate scale fillText restore save beginPath rect
+      clip translate save translate scale fillText restore restore drawImage drawImage drawImage drawImage
+      drawImage drawImage drawImage drawImage drawImage drawImage drawImage"
+    `);
+    const baseline = calls.slice();
+    mockOffscreenCanvases();
+    hud.setReduced(true);
+    hud.render(state);
+    hud.setReduced(false);
+    mock.resetCounts();
+    hud.render(state);
+    expect(calls).toEqual(baseline);
+    hud.dispose();
+  });
+
+  it('blits static layers, keeps live digits, and measures calls across the avatar cadence', () => {
+    const surfaces = mockOffscreenCanvases();
+    const calls: string[] = [];
+    const main = createMockCanvas2D(1280, 720, calls);
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(main.canvas, { assetPack: pack });
+    const state = createHudCacheFrame();
+    state.song.title = 'Short';
+    const counts = { full: [] as number[], reducedMain: [] as number[], reducedOffscreen: [] as number[] };
+    hud.render(state);
+    for (let i = 0; i < 4; i++) {
+      main.resetCounts();
+      state.curFrame++;
+      hud.render(state);
+      counts.full.push(calls.length);
+    }
+    hud.setReduced(true);
+    hud.render(state);
+    const allocated = surfaces.size;
+    const avatar = main.drawCalls.find(c => c.args.length === 4 && c.args[0] === -256)!.img;
+    for (let i = 0; i < 4; i++) {
+      main.resetCounts();
+      for (const { mock } of surfaces.values()) mock.resetCounts();
+      state.curFrame++;
+      state.curMs += 1000 / 60;
+      state.snapshot.score++;
+      state.snapshot.skillRemaining = 11 - i;
+      hud.render(state);
+      counts.reducedMain.push(calls.length);
+      counts.reducedOffscreen.push([...surfaces.values()].reduce((total, s) => total + s.calls.length, 0));
+      expect(main.drawCalls.filter(c => c.img === avatar)).toHaveLength(1);
+      const score = main.drawCalls.filter(c => c.img === tags.playing_00 && c.args[1] === 124);
+      expect(score.at(-1)?.args[0]).toBe(1186 + 25 * (state.snapshot.score % 10));
+      expect(main.drawCalls.filter(c => c.img === tags.skill_data_00 && c.args[1] === 2014)).toHaveLength(i < 2 ? 2 : 1);
+      expect(calls).not.toContain('save');
+      expect(calls).not.toContain('clip');
+      expect([...surfaces.values()].reduce((total, s) => total + s.mock.measureTextCount, main.measureTextCount)).toBe(0);
+      expect(surfaces.size).toBe(allocated);
+    }
+    expect(counts).toMatchInlineSnapshot(`
+      {
+        "full": [
+          201,
+          201,
+          201,
+          201,
+        ],
+        "reducedMain": [
+          46,
+          46,
+          45,
+          45,
+        ],
+        "reducedOffscreen": [
+          0,
+          0,
+          0,
+          52,
+        ],
+      }
+    `);
+    // A title that does not fit keeps scrolling over the cached card.
+    state.song.title = 'A long scrollable song title with more than one line of text';
+    hud.render(state);
+    main.resetCounts();
+    hud.render(state);
+    expect(calls).toContain('clip');
+    hud.dispose();
+  });
+
+  it('refreshes dependent layers, invalidates on resize or pack replacement, and releases surfaces', () => {
+    const surfaces = mockOffscreenCanvases();
+    const main = createMockCanvas2D(1280, 720);
+    const { pack, tags } = createMockAssetPack();
+    const hud = new ArcadeHudRenderer(main.canvas, { assetPack: pack });
+    hud.setReduced(true);
+    const state = createHudCacheFrame();
+    state.song.worldsEnd = { tag: '狂', stars: 1 };
+    hud.render(state);
+    const layerAt = (x: number, width: number) => {
+      const call = main.drawCalls.find(c => c.args.length === 4 && c.args[0] === x && c.args[2] === width)!;
+      return surfaces.get(call.img)!.mock;
+    };
+    const header = layerAt(0, 1920);
+    const name = layerAt(0, 576);
+    const character = layerAt(0, 603);
+    const avatar = layerAt(-256, 1024);
+    const credits = layerAt(1472, 426);
+    const layers = [header, name, character, avatar, credits];
+    function refreshes(...expected: MockCanvas2D[]) {
+      for (const layer of layers) layer.resetCounts();
+      hud.render(state);
+      expect(layers.filter(layer => layer.clearRectCount > 0)).toEqual(expected);
+    }
+    state.song.worldsEnd.stars = 7;
+    refreshes(header);
+    expect(header.drawCalls.find(c => c.img === tags.playing_00 && c.args[0] === 1590)?.args[2]).toBe(55);
+    const jacket = {} as CanvasImageSource;
+    state.song.jacketImage = jacket;
+    state.options.mirror = true;
+    refreshes(header);
+    expect(header.drawCalls.some(c => c.img === jacket)).toBe(true);
+    expect(header.drawCalls.some(c => c.img === tags.playing_00 && c.args[0] === 1187 && c.args[1] === 58)).toBe(true);
+    state.profile!.playerName = 'NEW';
+    refreshes(name);
+    expect(name.fillTexts.some(c => c.text === 'ＮＥＷ')).toBe(true);
+    const bust = {} as CanvasImageSource;
+    state.profile!.characterBust = bust;
+    refreshes(character);
+    expect(character.drawCalls.some(c => c.img === bust)).toBe(true);
+    const back = {} as CanvasImageSource;
+    state.profile!.avatarTextures!.back = back;
+    refreshes(avatar);
+    expect(avatar.drawCalls.some(c => c.img === back)).toBe(true);
+    state.profile!.credits = 3;
+    refreshes(credits);
+    expect(credits.fillTexts.some(c => c.text === 'CREDIT(S) : 3')).toBe(true);
+    refreshes();
+
+    hud.resize(960, 540);
+    refreshes(...layers);
+    expect(header.canvas.width).toBe(960);
+    expect(character.canvas.height).toBe(152);
+    hud.resize(960, 540);
+    refreshes();
+    const replacement = createMockAssetPack();
+    hud.setAssetPack(replacement.pack);
+    refreshes(...layers);
+    expect(header.drawCalls[0].img).toBe(replacement.tags.playing_00);
+    hud.dispose();
+    for (const layer of layers) expect([layer.canvas.width, layer.canvas.height]).toEqual([0, 0]);
+  });
+
+  it('keeps combo transitions and consecutive MISS restarts between timed avatar refreshes', () => {
+    const surfaces = mockOffscreenCanvases();
+    const main = createMockCanvas2D(1280, 720);
+    const { pack, tags } = createMockAssetPack();
+    const zero = [0, 0, 0, 0, 0, 0];
+    const pose = {
+      length: 420, x: zero, y: zero, roll: zero, knee: [0, 0, 120, 0, 0, 0],
+      kneeAngle: zero, crest: zero, foot0: zero, foot1: zero, arm0: zero, arm1: zero, faceX: zero, faceY: zero,
+    };
+    const hud = new ArcadeHudRenderer(main.canvas, { assetPack: {
+      ...pack, hudLayout: { designResolution: { width: 1920, height: 1080 }, textures: {}, avatarMotions: {
+        play04: pose,
+        play00: { ...pose, faceX: [0, 0, 224, 0, 0, 0] },
+        miss: { ...pose, length: 60, faceY: [0, 0, 0, 0, 0, 0, 3, 140, 0, 0, 0, 59, 0, 0, 0, 0] },
+      } },
+    } });
+    hud.setReduced(true);
+    const state = createBaseFrameState();
+    state.snapshot.combo = 0;
+    hud.render(state);
+    const avatar = surfaces.get(main.drawCalls.find(c => c.args.length === 4 && c.args[0] === -256)!.img)!.mock;
+    function draw(frame: number, combo: number, misses: number) {
+      avatar.resetCounts();
+      state.curFrame = frame;
+      state.snapshot.combo = combo;
+      state.snapshot.counts.mis = misses;
+      hud.render(state);
+      return avatar.drawCalls.find(c => c.img === tags.avatar_face)?.args.slice(0, 2);
+    }
+    expect(draw(601, 0, 1)).toBeUndefined();
+    expect(draw(602, 200, 1)).toEqual([224, 0]);
+    expect(draw(603, 0, 2)).toEqual([0, 0]);
+    expect(draw(604, 0, 3)).toEqual([0, 0]);
+    expect(draw(607, 0, 3)).toBeUndefined();
+    expect(draw(608, 0, 3)).toEqual([0, 140]);
+    expect(draw(662, 0, 3)).toEqual([0, 140]);
+    expect(draw(663, 0, 3)).toEqual([0, 0]);
+    expect(draw(664, 0, 3)).toBeUndefined();
+    expect(draw(601, 200, 1)).toEqual([224, 0]);
+    hud.dispose();
+  });
+
+  it('keeps fallback scores live without measuring text again', () => {
+    const surfaces = mockOffscreenCanvases();
+    const main = createMockCanvas2D(960, 540);
+    const hud = new ArcadeHudRenderer(main.canvas, { visible: true });
+    hud.setReduced(true);
+    const state = createHudCacheFrame();
+    hud.render(state);
+    main.resetCounts();
+    for (const { mock } of surfaces.values()) mock.resetCounts();
+    state.snapshot.score = 1_008_123;
+    hud.render(state);
+    expect(main.fillTexts.filter(call => call.y === 56).slice(-9).map(call => call.text).join('')).toBe('1,008,123');
+    expect(main.measureTextCount).toBe(0);
+    expect([...surfaces.values()].every(({ calls }) => calls.length === 0)).toBe(true);
+    hud.dispose();
+  });
+});
 
 describe('ArcadeHudRenderer: gauge box math, marquee scroll & difficulty/avatar helpers', () => {
   it('picks the Gauge.xml quota and fills stock boxes, then the main bar, up to it', () => {

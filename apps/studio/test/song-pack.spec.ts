@@ -1,7 +1,8 @@
 import { deflateRawSync, crc32 } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { indexSongPack, packChartKey } from '../src/song-pack/indexer.js';
 import { SongPackLibrary, type PackStorage, type StoredPack } from '../src/song-pack/library.js';
+import { ZipDeflateUnavailable } from '../src/song-pack/zip.js';
 
 interface Fixture {
   path: string | Buffer;
@@ -108,6 +109,22 @@ const sus = '#TITLE "雨帘电台"\n#ARTIST "Orbit Kite"\n#DIFFICULTY 2\n#PLAYLE
 const ugc = '@TITLE Paper Satellites\n@ARTIST Orbit Kite\n@DIFF 1\n@CONST 8.2\n';
 
 describe('ZIP song packs', () => {
+  it.each([undefined, class { constructor() { throw new TypeError('Unknown format'); } }])(
+    'imports stored ZIP entries when raw deflate is unavailable (%s)',
+    async (decoder) => {
+      vi.stubGlobal('DecompressionStream', decoder);
+      try {
+        const entry = { path: 'Track/0001_03.c2s', data: c2s };
+        const stored = await indexSongPack(makeZip('Stored.zip', [entry]));
+        expect(stored.songs).toHaveLength(1);
+        await expect(indexSongPack(makeZip('Deflated.zip', [{ ...entry, deflate: true }])))
+          .rejects.toBeInstanceOf(ZipDeflateUnavailable);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it('indexes nested store and deflate files, and reads the selected assets from Blob slices', async () => {
     const file = makeZip('Night.zip', [
       { path: 'Bundle/Disc 1/雨帘/0001_03.c2s', data: c2s },

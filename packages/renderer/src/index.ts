@@ -3,6 +3,7 @@ import type { FieldRendererOptions, IFieldRenderer } from './types.js';
 import { WebGL2FieldRenderer } from './webgl2/renderer.js';
 
 export * from './types.js';
+export { DEFAULT_JUDGE_RANGE_CONFIG, normalizeJudgeRangeConfig } from './geometry/judge-ranges.js';
 export * from './assets/asset-pack.js';
 export * from './hud/types.js';
 export { DEFAULT_PLAYER_NAME, PLAYER_NAME_MAX_LENGTH, normalizePlayerName } from './hud/player-name.js';
@@ -43,4 +44,4 @@ export function createFieldRenderer(options: FieldRendererOptions): IFieldRender
   }
 }
 
-export { paginateHudAtlas, warmHudClipAtlas, type HudClipAtlas } from './hud/clip-atlas.js';
+export { paginateHudAtlas, type HudClipAtlas } from './hud/clip-atlas.js';

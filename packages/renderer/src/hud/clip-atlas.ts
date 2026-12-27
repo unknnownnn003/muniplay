@@ -1,10 +1,12 @@
+import { copyCanvasImage, imageHeight, imageWidth, prepareCanvasImage } from '../assets/canvas-image.js';
+
 export interface HudClipAtlas {
   readonly pages: readonly CanvasImageSource[];
   readonly rects: ReadonlyArray<readonly number[]>;
   readonly pageBySprite: Uint16Array;
 }
 
-const MAX_PAGE_SIDE = 1536;
+const MAX_PAGE_SIDE = 2048;
 const GUTTER = 4;
 
 interface Region {
@@ -22,8 +24,10 @@ export function layoutHudAtlas(rects: ReadonlyArray<readonly number[]>, width: n
     const [x, y, w, h] = rects[id];
     if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > width || y + h > height ||
         w > MAX_PAGE_SIDE || h > MAX_PAGE_SIDE) return null;
-    const x0 = Math.max(0, x - GUTTER), y0 = Math.max(0, y - GUTTER);
-    const x1 = Math.min(width, x + w + GUTTER), y1 = Math.min(height, y + h + GUTTER);
+    const gx = Math.min(GUTTER, Math.floor((MAX_PAGE_SIDE - w) / 2));
+    const gy = Math.min(GUTTER, Math.floor((MAX_PAGE_SIDE - h) / 2));
+    const x0 = Math.max(0, x - gx), y0 = Math.max(0, y - gy);
+    const x1 = Math.min(width, x + w + gx), y1 = Math.min(height, y + h + gy);
     let best = -1;
     let growth = (x1 - x0) * (y1 - y0) * 1.5;
     for (let p = 0; p < pages.length; p++) {
@@ -56,43 +60,46 @@ export function layoutHudAtlas(rects: ReadonlyArray<readonly number[]>, width: n
   return { pages, pageBySprite, rects: local };
 }
 
-/** Native 1:1 crops with source gutters. Usable by gameplay and result sheets alike. */
-export async function paginateHudAtlas(
-  rects: ReadonlyArray<readonly number[]>, image: ImageBitmap | HTMLImageElement,
-): Promise<HudClipAtlas | null> {
-  const width = 'naturalWidth' in image ? image.naturalWidth : image.width;
-  const height = 'naturalHeight' in image ? image.naturalHeight : image.height;
-  if (typeof createImageBitmap !== 'function' || (width <= MAX_PAGE_SIDE && height <= MAX_PAGE_SIDE)) return null;
+export function prepareHudAtlas(
+  rects: ReadonlyArray<readonly number[]>, image: CanvasImageSource,
+): HudClipAtlas | null {
+  const width = imageWidth(image);
+  const height = imageHeight(image);
+  if (width <= MAX_PAGE_SIDE && height <= MAX_PAGE_SIDE) {
+    return { pages: [prepareCanvasImage(image)], rects, pageBySprite: new Uint16Array(rects.length) };
+  }
   const layout = layoutHudAtlas(rects, width, height);
   if (!layout) return null;
-  const pages: ImageBitmap[] = [];
-  try {
-    // Decode/crop sequentially to bound temporary browser image storage.
-    for (const { left, top, right, bottom } of layout.pages) {
-      pages.push(await createImageBitmap(image, left, top, right - left, bottom - top, {
-        premultiplyAlpha: 'none',
-      }));
-    }
-  } catch {
-    for (const page of pages) page.close();
-    return null;
+  const pages = [];
+  for (const region of layout.pages) {
+    const page = copyCanvasImage(image, region);
+    if (!page) return null;
+    pages.push(page);
   }
   return { pages, rects: layout.rects, pageBySprite: layout.pageBySprite };
 }
 
-/** Submit source pages on the real HUD context during loading, with one flush. */
-export function warmHudClipAtlas(
-  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, atlas: HudClipAtlas,
-): void {
-  ctx.save();
-  try {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = 'source-over';
-    for (const page of atlas.pages) ctx.drawImage(page, 0, 0, 1, 1);
-    ctx.getImageData(0, 0, 1, 1);
-  } finally {
-    ctx.clearRect(0, 0, 1, 1);
-    ctx.restore();
+/**
+ * Crops each page before it reaches a 2D canvas. Chromium 114 and older convert the whole
+ * source for every recorded draw, so drawing pages straight from a large sheet exhausts memory.
+ */
+export async function paginateHudAtlas(
+  rects: ReadonlyArray<readonly number[]>, image: ImageBitmap | HTMLImageElement,
+): Promise<HudClipAtlas | null> {
+  const width = imageWidth(image);
+  const height = imageHeight(image);
+  if (typeof createImageBitmap !== 'function' || (width <= MAX_PAGE_SIDE && height <= MAX_PAGE_SIDE)) {
+    return prepareHudAtlas(rects, image);
   }
+  const layout = layoutHudAtlas(rects, width, height);
+  if (!layout) return null;
+  const pages = [];
+  for (const { left, top, right, bottom } of layout.pages) {
+    const crop = await createImageBitmap(image, left, top, right - left, bottom - top);
+    const page = copyCanvasImage(crop);
+    crop.close();
+    if (!page) return null;
+    pages.push(page);
+  }
+  return { pages, rects: layout.rects, pageBySprite: layout.pageBySprite };
 }

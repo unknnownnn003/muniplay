@@ -17,8 +17,11 @@ export class AvatarMotion {
   private start = 0;
   private last = -Infinity;
   private misses = 0;
-  private readonly returnFrames: number[] = [];
+  private readonly returnFrames = new Array<number>(256);
+  private returnHead = 0;
+  private returnEnd = 0;
   get currentAction(): string { return this.action; }
+  get startFrame(): number { return this.start; }
   localFrame = 0;
   x = 0;
   y = 0;
@@ -37,7 +40,7 @@ export class AvatarMotion {
     this.last = -Infinity;
     this.action = '';
     this.misses = 0;
-    this.returnFrames.length = 0;
+    this.returnHead = this.returnEnd = 0;
     this.localFrame = 0;
   }
 
@@ -52,7 +55,7 @@ export class AvatarMotion {
     // 0xc5df37..0xc5e013 then drains all due entries in insertion order.
     // Each MISS owns a delayed Play_04, even when another MISS restarts it.
     if (snapshot.skillFailed) {
-      this.returnFrames.length = 0;
+      this.returnHead = this.returnEnd = 0;
       this.select('death', frame);
     } else if (frame < AVATAR_PLAY_FRAME && motions.idle) {
       // d084fb queues slot 18 once. c5e01b..62 restores slot 0 on completion.
@@ -74,13 +77,20 @@ export class AvatarMotion {
         requested = ratio < 25 ? 'play04' : ratio < 50 ? 'play00' : ratio < 75 ? 'play01' : 'play02';
         if (this.action === requested) requested = '';
       }
-      while (this.returnFrames.length && this.returnFrames[0] <= frame) {
-        this.select('play04', this.returnFrames.shift()!);
+      while (this.returnHead < this.returnEnd && this.returnFrames[this.returnHead] <= frame) {
+        this.select('play04', this.returnFrames[this.returnHead++]);
       }
+      if (this.returnHead === this.returnEnd) this.returnHead = this.returnEnd = 0;
       if (miss) {
         this.action = 'miss';
         this.start = frame;
-        this.returnFrames.push(frame + motions.miss.length);
+        // Reuse the queue backing store even across separated bursts of misses.
+        if (this.returnEnd === this.returnFrames.length && this.returnHead > 0) {
+          this.returnFrames.copyWithin(0, this.returnHead, this.returnEnd);
+          this.returnEnd -= this.returnHead;
+          this.returnHead = 0;
+        }
+        this.returnFrames[this.returnEnd++] = frame + motions.miss.length;
       } else if (requested) {
         const fromIntro = this.action === 'start' || this.action === 'idle' || (first && frame < 0);
         this.select(requested, fromIntro && requested === 'play04' && !misses && !snapshot.combo

@@ -8,7 +8,7 @@ function expectClose(value: number, target: number) {
 
 for (const [width, height, touch, dpr] of [
   [844, 390, true, 2.75], [915, 412, true, 1.5], [1024, 768, true, 2],
-  [390, 844, true, 3], [1920, 1080, false, 1],
+  [1280, 800, true, 2], [800, 1280, true, 2], [390, 844, true, 3], [1920, 1080, false, 1],
 ] as const) {
   test.describe(`${width}×${height}`, () => {
     test.use({ viewport: { width, height }, hasTouch: touch, isMobile: touch, deviceScaleFactor: dpr });
@@ -23,13 +23,15 @@ for (const [width, height, touch, dpr] of [
       });
 
       const frame = page.getByTestId('stage-frame');
-      if (height > width) {
+      if (height > width && width <= 600) {
         await expect(page.getByText('请横屏')).toBeVisible();
         await expect(frame).toBeHidden();
+      } else {
+        await expect(frame).toBeVisible();
       }
-      for (const quality of ['high', 'medium', 'low'] as const) {
+      for (const quality of ['high', 'medium', 'low', 'minimal'] as const) {
         await page.evaluate(quality => {
-          window.__MUNIPLAY__!.element.setQuality(quality);
+          window.__MUNIPLAY__!.store.setQuality(quality);
         }, quality);
         const { area, box, canvases } = await frame.evaluate(el => {
           const player = el.querySelector('muni-player')!;
@@ -192,5 +194,105 @@ test.describe('landscape controls', () => {
     await expect(actions.getByRole('button').first()).toHaveAttribute('aria-pressed', 'true');
     await actions.getByRole('button').last().tap();
     await expect(page.getByTestId('studio-drawer')).toHaveAttribute('data-open', 'true');
+  });
+});
+
+test.describe('tablet without container units', () => {
+  test.use({ viewport: { width: 1280, height: 865 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1.5 });
+
+  test('fits and maps the field through drawer, deck and theater transitions', async ({ page }) => {
+    await page.addInitScript(() => {
+      const supports = CSS.supports.bind(CSS);
+      CSS.supports = (property: string, value?: string) => {
+        if (value === '1cqw' || value === '1cqh') return false;
+        return value === undefined ? supports(property) : supports(property, value);
+      };
+    });
+    await page.route('**/game-assets/manifest.json', route => route.fulfill({ status: 404 }));
+    await page.goto('/');
+    await page.evaluate(async () => {
+      await window.__MUNIPLAY__!.readyPromise;
+      window.__MUNIPLAY__!.store.setDebugOverlay(true);
+      const style = document.getElementById('app')!.style;
+      style.setProperty('--safe-top', '12px');
+      style.setProperty('--safe-right', '32px');
+      style.setProperty('--safe-bottom', '18px');
+      style.setProperty('--safe-left', '16px');
+    });
+
+    const frame = page.getByTestId('stage-frame');
+    const verifyFrame = async (theater: boolean) => {
+      const area = (await page.getByTestId('stage-viewport').boundingBox())!;
+      const bounds = (await frame.boundingBox())!;
+      const top = theater ? 12 : 0;
+      const bottom = theater ? 18 : 0;
+      const width = Math.min(area.width - 48, (area.height - top - bottom) * 16 / 9);
+      expectClose(bounds.width, width);
+      expectClose(bounds.height, width * 9 / 16);
+      expectClose(bounds.x, area.x + Math.min(area.width - 32 - width, Math.max(16, (area.width - width) / 2)));
+      expectClose(bounds.y, area.y + Math.min(area.height - bottom - bounds.height,
+        Math.max(top, (area.height - bounds.height) / 2)));
+      return bounds;
+    };
+    await expect.poll(() => frame.evaluate(el => el.parentElement!.style.getPropertyValue('--stage-width')))
+      .toBe('1280px');
+    const initial = await verifyFrame(false);
+    await page.getByTestId('drawer-trigger-options').tap();
+    await expect.poll(() => frame.evaluate(el => el.parentElement!.style.getPropertyValue('--stage-width')))
+      .toBe('900px');
+    await verifyFrame(false);
+    await page.evaluate(() => {
+      const { store } = window.__MUNIPLAY__!;
+      store.setTouchDeckVisible(true);
+      store.setDrawerTab(null);
+    });
+    await expect(page.getByTestId('studio-touch-deck')).toBeVisible();
+    await expect.poll(() => frame.evaluate(el => el.parentElement!.style.getPropertyValue('--stage-width')))
+      .toBe('1280px');
+    const withDeck = await verifyFrame(false);
+    expect(withDeck.height).toBeLessThan(initial.height);
+
+    await page.getByTestId('transport-play').tap();
+    await expect(page.locator('#app')).toHaveAttribute('data-playing', 'true');
+    await expect(page.locator('#app')).toHaveAttribute('data-theater', 'false');
+    await page.getByTestId('transport-play').tap();
+    await page.evaluate(() => window.__MUNIPLAY__!.store.setTouchDeckVisible(false));
+    await page.getByTestId('transport-play').tap();
+    await expect(page.locator('#app')).toHaveAttribute('data-theater', 'true');
+    const pause = page.getByTestId('touch-pause');
+    await expect(pause).toHaveAttribute('data-side', 'top');
+    const field = await verifyFrame(true);
+    const button = (await pause.boundingBox())!;
+    expect(button.y + button.height).toBeLessThanOrEqual(field.y);
+    const overlay = page.getByTestId('stage-debug-overlay');
+    const overlayText = overlay.locator('.stage-debug-text');
+    await expect(overlayText).toContainText('P95');
+    await expect(overlayText).toHaveAttribute('data-layout', 'bar');
+    const overlayBounds = (await overlayText.boundingBox())!;
+    expect(overlayBounds.y + overlayBounds.height).toBeLessThanOrEqual(field.y);
+    expect(overlayBounds.x + overlayBounds.width).toBeLessThan(button.x);
+
+    const camera = createCameraMatrices();
+    const lane = 7;
+    const point = projectWorldToScreen(SPACE.FIELD_X_MIN + (lane + 0.5) * SPACE.LANE_WIDTH,
+      0, SPACE.Z_JUDGE, field.width, field.height, camera.viewProj);
+    const client = await page.context().newCDPSession(page);
+    await client.send('Input.dispatchTouchEvent', {
+      type: 'touchStart', touchPoints: [{ x: field.x + point.x, y: field.y + point.y }],
+    });
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getInputHub().getLanesMask())).toBe(1 << lane);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await expect(overlayText).toHaveAttribute('data-layout', 'corner');
+    expect(await overlayText.evaluate(el => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      const target = document.elementFromPoint(x + width / 2, y + height / 2);
+      return getComputedStyle(el).pointerEvents === 'none' && !!target?.closest('muni-player') &&
+        !el.contains(target);
+    })).toBe(true);
+    await pause.tap();
+    await expect(overlay).toBeHidden();
+    await expect(page.locator('#app')).toHaveAttribute('data-theater', 'false');
+    await expect(async () => { await verifyFrame(false); }).toPass({ timeout: 5000 });
   });
 });

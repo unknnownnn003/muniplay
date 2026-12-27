@@ -1,7 +1,7 @@
 import { detectAndParseChart, detectChartFormat, parseMusicXml, type MusicMetadata } from '@muniplay/core';
 import type { OfficialChartDifficultyMeta, OfficialChartMeta } from '@muniplay/renderer';
 import { getDifficultyLabel } from '../ui/primitives.js';
-import { safeZipPath, SongPackZip, type ZipEntry } from './zip.js';
+import { safeZipPath, SongPackZip, ZipDeflateUnavailable, type ZipEntry } from './zip.js';
 
 const MiB = 1024 * 1024;
 export const CHART_LIMIT = 2 * MiB;
@@ -235,7 +235,8 @@ export async function indexSongPack(file: File, progress?: (value: PackProgress)
         difficulties: charts.map((chart) => chart.diff),
       });
       usedFolders.add(candidate.folder);
-    } catch {
+    } catch (error) {
+      if (error instanceof ZipDeflateUnavailable) throw error;
       skipped++;
     }
     progress?.({ done: i + 1, total });
