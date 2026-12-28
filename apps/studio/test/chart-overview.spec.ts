@@ -462,6 +462,26 @@ it('splits partially overlapping ground fills at the time midpoint and never pai
     fill.y === line.y - 89 * TICK_HEIGHT && fill.h === 1 / 3)).toBe(true);
 });
 
+it('hides Air windows by default but still shows the one belonging to a focused arrow', () => {
+  const model = new OverviewModel(parseC2s('TAP\t0\t96\t4\t4\nAIR\t0\t96\t4\t4\tTAP\tDEF'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const count = (focusedMark?: typeof model.marks[number]) => {
+    fills.length = 0;
+    drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid,
+      { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 3, focusedMark });
+    return { air: fills.filter(fill => fill.alpha === 0.68).length, focus: fills.filter(fill => fill.alpha === FOCUS_ALPHA).length };
+  };
+  expect(count()).toEqual({ air: 0, focus: 0 });
+  const focused = count(model.marks.find(({ kind }) => kind === 'AIR'));
+  expect(focused.air).toBe(0);
+  expect(focused.focus).toBeGreaterThan(0);
+  model.showAir = true;
+  expect(count().air).toBeGreaterThan(0);
+});
+
 it('merges adjacent simultaneous air windows with matching timing and keeps the selected Air width exact', () => {
   const chart = parseC2s([
     ...[0, 2, 4, 10].flatMap(lane => [`TAP\t0\t48\t${lane}\t2`, `AIR\t0\t48\t${lane}\t2\tTAP\tDEF`]),
@@ -470,6 +490,7 @@ it('merges adjacent simultaneous air windows with matching timing and keeps the 
   ].join('\n'));
   const model = new OverviewModel(chart, 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);
+  model.showAir = true;
   const ranges = model.ranges!;
   const air = model.columns[0].ranges.filter(({ row }) => ranges.kind[row] === JudgeRangeKind.AIR);
   expect(air.map(({ lane, width }) => [lane, width]).sort((a, b) => a[0] - b[0])).toEqual([[0, 6], [0, 2], [8, 2], [10, 2]]);
@@ -519,6 +540,7 @@ it('steps overlapping Air windows inward so each keeps an uncovered strip', () =
     `TAP\t0\t${tick}\t4\t4`, `AIR\t0\t${tick}\t4\t4\tTAP\tDEF`,
   ]).join('\n')), 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);
+  model.showAir = true;
   const table = model.ranges!;
   const air = model.columns[0].ranges.filter(({ row }) => table.kind[row] === JudgeRangeKind.AIR);
   const span = (row: number) => [model.rangeTicks[row * JUDGE_RANGE_BOUNDS], model.rangeTicks[(row + 1) * JUDGE_RANGE_BOUNDS - 1]];
@@ -556,6 +578,7 @@ it('fades out crowded Air windows at fit scale and draws solid side bands when z
     'TAP\t0\t51\t4\t4', 'AIR\t0\t51\t4\t4\tTAP\tDEF',
   ].join('\n')), 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);
+  model.showAir = true;
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 0, grid);
   const { ctx, canvasContext } = recordCanvas();
@@ -1398,6 +1421,16 @@ it('defaults to merged JC windows, splits JHV on demand and persists the display
   expect(legend.textContent).toBe('JCJUSTICEATTACKMISS');
   expect(windows()).toEqual([['JC', '−100', '+100']]);
   expect(new StudioStore().getState().overviewShowHeaven).toBe(false);
+
+  const air = overviewButton(panel, '显示 AIR');
+  expect(air.getAttribute('aria-pressed')).toBe('false');
+  panel.paint();
+  air.click();
+  expect(panel.hasFrame()).toBe(true);
+  expect(air.getAttribute('aria-pressed')).toBe('true');
+  expect(new StudioStore().getState().overviewShowAir).toBe(true);
+  air.click();
+  expect(new StudioStore().getState().overviewShowAir).toBe(false);
   judge.click();
   expect(heaven.closest('[hidden]')).not.toBeNull();
   panel.close();

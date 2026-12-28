@@ -287,6 +287,8 @@ export class OverviewModel {
   rangeTicks = new Float64Array(0);
   /** Heaven scores the same as Critical, so it is drawn as Critical unless asked for. */
   showHeaven = false;
+  /** Air windows are long and overlap, so they stay hidden unless asked for. A focused note still shows its own. */
+  showAir = false;
   private skin: OverviewNoteSkin = 'flat';
 
   constructor(readonly chart: ChartData, measuresPerColumn: number) {

@@ -576,7 +576,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.clip();
       const firstMark = firstIndex(column.marks, low, atTick);
       for (let pass = 0; pass < 4; pass++) {
-        if (pass === 3 && layers.judge && model.ranges) {
+        if (pass === 3 && layers.judge && model.showAir && model.ranges) {
           // Air windows are narrow side strips, so they go over the ground notes but under their own arrows.
           ctx.save();
           ctx.beginPath();

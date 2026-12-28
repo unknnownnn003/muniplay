@@ -3211,9 +3211,11 @@ select {
     z-index: 2;
     bottom: calc(var(--space-2) + env(safe-area-inset-bottom, 0px));
     left: calc(var(--space-2) + env(safe-area-inset-left, 0px));
+    max-width: calc(100% - 2 * var(--space-2));
+    flex-wrap: wrap;
     padding: 3px;
     border: 1px solid var(--hairline-strong);
-    border-radius: 999px;
+    border-radius: 24px;
     background: var(--rail-slate);
     pointer-events: none;
   }

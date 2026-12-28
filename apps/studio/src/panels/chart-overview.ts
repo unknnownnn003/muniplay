@@ -119,6 +119,7 @@ export class ChartOverview {
   private readonly exportButton: HTMLButtonElement;
   private readonly seekButton: HTMLButtonElement;
   private readonly heavenButton: HTMLButtonElement;
+  private readonly airButton: HTMLButtonElement;
   private readonly zoomControls = node('div', 'overview-control-group overview-zoom');
   private readonly layerControls = node('div', 'overview-layers');
   private model: OverviewModel | null = null;
@@ -233,7 +234,9 @@ export class ChartOverview {
     this.judgeTools.id = 'overview-judge-tools';
     this.heavenButton = this.button('heaven', () => this.store.setOverviewShowHeaven(!this.store.getState().overviewShowHeaven));
     this.heavenButton.classList.add('overview-chip');
-    this.judgeTools.append(this.heavenButton, this.legend);
+    this.airButton = this.button('air', () => this.store.setOverviewShowAir(!this.store.getState().overviewShowAir));
+    this.airButton.classList.add('overview-chip');
+    this.judgeTools.append(this.airButton, this.heavenButton, this.legend);
     this.judgeTools.hidden = this.legend.hidden = true;
     for (const layer of [...LAYERS.filter((layer) => layer !== 'judge'), 'judge'] as const) {
       const button = this.button(layer, () => {
@@ -331,7 +334,7 @@ export class ChartOverview {
           this.cancelExport();
           this.syncSpritePack(true);
         }
-        if (next.overviewShowHeaven !== prev.overviewShowHeaven) {
+        if (next.overviewShowHeaven !== prev.overviewShowHeaven || next.overviewShowAir !== prev.overviewShowAir) {
           this.cancelExport();
           this.updateRanges();
           this.updateLegend();
@@ -399,7 +402,8 @@ export class ChartOverview {
   }
 
   private updateLegend(): void {
-    const showHeaven = this.store.getState().overviewShowHeaven;
+    const { overviewShowHeaven: showHeaven, overviewShowAir } = this.store.getState();
+    this.airButton.setAttribute('aria-pressed', String(overviewShowAir));
     this.heavenButton.setAttribute('aria-pressed', String(showHeaven));
     if (showHeaven) this.legend.prepend(this.heavenSwatch);
     else this.heavenSwatch.remove();
@@ -510,7 +514,10 @@ export class ChartOverview {
   }
 
   private updateRanges(): void {
-    this.model?.setRanges(this.player.getPlayOptions(), this.store.getState().overviewShowHeaven);
+    if (!this.model) return;
+    const { overviewShowHeaven, overviewShowAir } = this.store.getState();
+    this.model.showAir = overviewShowAir;
+    this.model.setRanges(this.player.getPlayOptions(), overviewShowHeaven);
   }
 
   private syncPlayerOptions(): void {
