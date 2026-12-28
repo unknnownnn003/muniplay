@@ -1,9 +1,10 @@
 import {
-  JUDGE_RANGE_BOUNDS, JudgeRangeKind, buildChartLayout, buildJudgeRanges, chartTickAtMs, findChartColumn, formatNoteFraction, layoutChartColumns, resTickToMsec,
+  JUDGE_RANGE_BOUNDS, JudgeRangeKind, buildChartLayout, buildJudgeRanges, findChartColumn, formatNoteFraction, layoutChartColumns,
   type AirDirection, type ChartColumn, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
   type PlayOptions,
 } from '@muniplay/core';
 import type { OverviewNoteSkin } from '../store.js';
+import { OverviewAxis } from './chart-overview-axis.js';
 import { isAirRange, layoutAirTracks, layoutGroundFills, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
@@ -16,6 +17,7 @@ export const OVERVIEW_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragi
 const OFFICIAL_HEIGHT = 9;
 
 interface LanePoint {
+  /** A position on the OverviewAxis, like every other tick in the overview unless it says otherwise. */
   readonly resTick: number;
   readonly lane: number;
   readonly width: number;
@@ -104,31 +106,6 @@ export function firstIndex<T>(items: ArrayLike<T>, value: number, key: (item: T)
   return lo;
 }
 
-/** Lanes move linearly in time, so a segment that crosses tempo changes bends in tick space. */
-function bendAtTempo(points: readonly LanePoint[], chart: ChartData): readonly LanePoint[] {
-  const { bpmTable, header } = chart;
-  const result: LanePoint[] = [];
-  let k = 0;
-  points.forEach((b, i) => {
-    const a = points[i - 1];
-    if (a) {
-      while (k < bpmTable.length && bpmTable[k].resTick <= a.resTick) k++;
-      const from = resTickToMsec(bpmTable, a.resTick, header.resolution);
-      const span = resTickToMsec(bpmTable, b.resTick, header.resolution) - from;
-      for (; k < bpmTable.length && bpmTable[k].resTick < b.resTick; k++) {
-        const f = span > 0 ? (bpmTable[k].msec - from) / span : 0;
-        result.push({
-          resTick: bpmTable[k].resTick,
-          lane: a.lane + (b.lane - a.lane) * f,
-          width: a.width + (b.width - a.width) * f,
-        });
-      }
-    }
-    result.push(b);
-  });
-  return result.length === points.length ? points : result;
-}
-
 export const atTick = (item: { resTick: number }) => item.resTick;
 export const atMeasureEnd = (item: { endTick: number }) => item.endTick;
 
@@ -173,7 +150,8 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
       const b = marks[j];
       const gap = (b.resTick - a.resTick) * TICK_HEIGHT;
       if (gap >= OFFICIAL_HEIGHT + 1.5) break;
-      if (gap === 0 || b.style === 'checkpoint' || b.style === 'arrow' || isAirMark(a.kind) !== isAirMark(b.kind) ||
+      // Less than one tick apart is one moment to the player, however the chart wrote it.
+      if (gap < TICK_HEIGHT || b.style === 'checkpoint' || b.style === 'arrow' || isAirMark(a.kind) !== isAirMark(b.kind) ||
         a.lane >= b.lane + b.width || b.lane >= a.lane + a.width) continue;
       const height = gap - Math.min(1.5, gap / 4);
       a.height = Math.min(a.height, height);
@@ -213,8 +191,8 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
       const width = arrowMark ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width;
       const markLeft = markCenter(mark) - width / 2;
       if (markLeft >= right || markLeft + width <= left) continue;
-      if (gap > 0 && !arrowMark) end = Math.min(end, gap - mark.height / 2);
-      if (gap > 0 && arrowMark && mark.height > 0) end = Math.min(end, gap + mark.above! - mark.height / 2);
+      if (gap >= TICK_HEIGHT && !arrowMark) end = Math.min(end, gap - mark.height / 2);
+      if (gap >= TICK_HEIGHT && arrowMark && mark.height > 0) end = Math.min(end, gap + mark.above! - mark.height / 2);
     }
     const space = Math.max(0, end - start);
     const gap = Math.min(0.5, space / 8);
@@ -282,6 +260,9 @@ function buildRhythmLabels(layout: ChartLayout): RhythmLabel[] {
 }
 
 export class OverviewModel {
+  readonly axis: OverviewAxis;
+  /** The layout in the chart's own ticks, index for index the same as `layout`. */
+  readonly source: ChartLayout;
   readonly layout: ChartLayout;
   readonly notesById = new Map<number, NoteData>();
   readonly marks: OverviewMark[] = [];
@@ -304,15 +285,17 @@ export class OverviewModel {
 
   constructor(readonly chart: ChartData, measuresPerColumn: number) {
     const { notes, judgeTicks } = chart;
-    this.layout = buildChartLayout(chart);
+    this.axis = new OverviewAxis(chart);
+    this.source = buildChartLayout(chart);
+    this.layout = this.axis.place(this.source);
     this.measureLabels = this.layout.measures.map(({ number }) => String(number));
     this.densityLabels = this.layout.measures.map(({ count }) => String(count));
     this.rhythmLabels = buildRhythmLabels(this.layout);
     for (const note of notes) this.notesById.set(note.id, note);
     // These ends have no judge tick of their own. Added first, so a head at the same tick is drawn over them.
-    for (const { kind, airType, endResTick: resTick, endLane: lane, endWidth: width } of notes) {
+    for (const { kind, airType, endResTick, endLane: lane, endWidth: width } of notes) {
       if ((kind !== 'HOLD' && kind !== 'SLIDE') || airType === 0) continue;
-      this.marks.push({ resTick, lane, width, tickIndex: -1, kind, style: 'tail', airTail: true, height: 0 });
+      this.marks.push({ resTick: this.axis.toPosition(endResTick), lane, width, tickIndex: -1, kind, style: 'tail', airTail: true, height: 0 });
     }
     const startedCrushes = new Set<number>();
     for (let i = 0; i < judgeTicks.length; i++) {
@@ -347,7 +330,7 @@ export class OverviewModel {
       const firstCrush = crush && !startedCrushes.has(note.id);
       if (firstCrush) startedCrushes.add(note.id);
       this.marks.push({
-        resTick: tick.resTick, lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction,
+        resTick: this.axis.toPosition(tick.resTick), lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction,
         color: crush ? note.airCrushColor : isAirMark(kind) ? note.airColor : undefined,
         firstCrush,
         height: 0,
@@ -357,19 +340,21 @@ export class OverviewModel {
     fitArrowSpans(this.marks);
     fitMarks(this.marks, this.skin);
 
+    // Lanes move linearly in time, so a segment stays straight on this axis across tempo changes.
+    const place = ({ resTick, lane, width }: LanePoint): LanePoint => ({ resTick: this.axis.toPosition(resTick), lane, width });
     for (const note of notes) {
-      const tail = { resTick: note.endResTick, lane: note.endLane, width: note.endWidth };
-      if (note.kind === 'HOLD') this.ribbons.push({ kind: 'HOLD', points: [note, tail] });
+      const tail = place({ resTick: note.endResTick, lane: note.endLane, width: note.endWidth });
+      if (note.kind === 'HOLD') this.ribbons.push({ kind: 'HOLD', points: [place(note), tail] });
       // SUS curve controls are already sampled into canonical slide nodes.
       if (note.slideNodes) {
-        const points = bendAtTempo(note.slideNodes, chart);
+        const points = note.slideNodes.map(place);
         this.ribbons.push({ kind: 'SLIDE', points, zigzag: isZigzag(points) });
       }
       if (note.airSlideNodes) {
-        this.ribbons.push({ kind: 'AIR_SLIDE', points: bendAtTempo(note.airSlideNodes, chart), color: note.airColor });
+        this.ribbons.push({ kind: 'AIR_SLIDE', points: note.airSlideNodes.map(place), color: note.airColor });
       }
       if (note.airType === 5 && note.airEndResTick !== undefined) {
-        this.ribbons.push({ kind: 'AIR_HOLD', points: [tail, { ...tail, resTick: note.airEndResTick }], color: note.airColor });
+        this.ribbons.push({ kind: 'AIR_HOLD', points: [tail, { ...tail, resTick: this.axis.toPosition(note.airEndResTick) }], color: note.airColor });
       }
     }
     this.setColumns(measuresPerColumn);
@@ -435,7 +420,7 @@ export class OverviewModel {
     for (let i = 0; i < table.count; i++) {
       const base = i * JUDGE_RANGE_BOUNDS;
       for (let j = 0; j < JUDGE_RANGE_BOUNDS; j++) {
-        this.rangeTicks[base + j] = chartTickAtMs(this.chart, table.targetMs[i] + table.bounds[base + j]);
+        this.rangeTicks[base + j] = this.axis.atMs(table.targetMs[i] + table.bounds[base + j]);
       }
       const rows = this.rangesForTick.get(table.tickIndex[i]);
       if (rows) rows.push(i);
@@ -463,16 +448,16 @@ export class OverviewModel {
     }
     const moments = this.layout.moments;
     const airTimes = [...new Set(Array.from(table.tickIndex, (tick, row) =>
-      isAirRange(table.kind[row]) ? this.chart.judgeTicks[tick].resTick : Infinity))].sort((a, b) => a - b);
+      isAirRange(table.kind[row]) ? this.axis.toPosition(this.chart.judgeTicks[tick].resTick) : Infinity))].sort((a, b) => a - b);
     for (let row = 0; row < table.count; row++) {
-      const tick = this.chart.judgeTicks[table.tickIndex[row]].resTick;
+      const tick = this.axis.toPosition(this.chart.judgeTicks[table.tickIndex[row]].resTick);
       const air = isAirRange(table.kind[row]);
       const i = air ? firstIndex(airTimes, tick, (time) => time) : firstIndex(moments, tick, atTick);
       const prev = (air ? airTimes[i - 1] : moments[i - 1]?.resTick) ?? -Infinity;
       const next = (air ? airTimes[i + 1] : moments[moments[i]?.resTick === tick ? i + 1 : i]?.resTick) ?? Infinity;
       const gap = Math.min(tick - prev, next - tick) * TICK_HEIGHT;
       const target = table.targetMs[row];
-      const span = chartTickAtMs(this.chart, target + latest) - chartTickAtMs(this.chart, target + earliest);
+      const span = this.axis.atMs(target + latest) - this.axis.atMs(target + earliest);
       const range: OverviewRange = {
         row, lane: table.lane[row], width: table.width[row], gap, span,
         fills: [], track: 0, tracks: 1,
@@ -505,7 +490,7 @@ export class OverviewModel {
     }
     this.drawableRanges.sort((a, b) => a.row - b.row);
     layoutAirTracks(this.drawableRanges, table, this.rangeTicks);
-    layoutGroundFills(this.chart, table, this.rangeTicks, this.drawableRanges, this.showHeaven);
+    layoutGroundFills(this.axis, table, this.rangeTicks, this.drawableRanges, this.showHeaven);
   }
 
   private indexRanges(): void {

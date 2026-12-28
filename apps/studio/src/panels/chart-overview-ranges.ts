@@ -1,4 +1,5 @@
-import { JUDGE_RANGE_BOUNDS, JudgeRangeKind, chartTickAtMs, type ChartData, type JudgeRangeTable } from '@muniplay/core';
+import { JUDGE_RANGE_BOUNDS, JudgeRangeKind, type JudgeRangeTable } from '@muniplay/core';
+import type { OverviewAxis } from './chart-overview-axis.js';
 
 export const GRADES = ['miss', 'attack', 'justice', 'critical', 'heaven'] as const;
 export const GRADE_LABELS = ['MISS', 'ATTACK', 'JUSTICE', 'JC', 'JHV'] as const;
@@ -91,7 +92,7 @@ function subtract(rects: RangeRect[], left: number, right: number, early: number
   return result;
 }
 
-export function layoutGroundFills(chart: ChartData, table: JudgeRangeTable, ticks: Float64Array,
+export function layoutGroundFills(axis: Pick<OverviewAxis, 'atMs'>, table: JudgeRangeTable, ticks: Float64Array,
   ranges: readonly OverviewRange[], showHeaven = false): void {
   const ordered: { range: OverviewRange; rect: RangeRect; time: number }[] = [];
   for (const range of ranges) {
@@ -123,7 +124,7 @@ export function layoutGroundFills(chart: ChartData, table: JudgeRangeTable, tick
         const loser = range.row > other.range.row ? range : other.range;
         loser.fills = subtract(loser.fills, left, right, early, late);
       } else {
-        const midpoint = chartTickAtMs(chart, (time + other.time) / 2);
+        const midpoint = axis.atMs((time + other.time) / 2);
         const earlier = time < other.time ? range : other.range;
         const later = earlier === range ? other.range : range;
         if (midpoint < late) earlier.fills = subtract(earlier.fills, left, right, Math.max(early, midpoint), late);

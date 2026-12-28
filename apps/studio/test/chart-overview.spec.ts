@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, chartTickAtMs, parseC2s, parseSus } from '@muniplay/core';
+import { DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, parseC2s, parseSus } from '@muniplay/core';
 import type { MuniPlayer, MuniPlayerEventMap } from '@muniplay/player';
 import * as renderer from '@muniplay/renderer';
 import type { GameAssetPack } from '@muniplay/renderer';
@@ -128,7 +128,8 @@ it('hits the curved width-changing portion of a SUS slide across a column break'
   const chart = parseSus(['#00030a: 1400', '#00038a: 0048', '#00130a: 0024'].join('\n'));
   const model = new OverviewModel(chart, 1);
   expect(model.columns).toHaveLength(2);
-  expect(model.columns[0].ribbons[0].points).toBe(chart.notes[0].slideNodes);
+  expect(model.columns[0].ribbons[0].points)
+    .toEqual(chart.notes[0].slideNodes!.map(({ resTick, lane, width }) => ({ resTick, lane, width })));
   const ribbon = model.columns[1].ribbons[0];
   const point = ribbon.points.find((entry) => entry.resTick > 400 && entry.resTick < 530)!;
   expect(point.width).toBeGreaterThan(4);
@@ -448,8 +449,8 @@ it('splits partially overlapping ground fills at the time midpoint and never pai
   model.rangeTicks.set([20, 27, 34, 41, 45, 51, 58, 65, 77, 89], a.row * JUDGE_RANGE_BOUNDS);
   model.rangeTicks.set([40, 46, 58, 62, 74, 85, 90, 96, 106, 115], b.row * JUDGE_RANGE_BOUNDS);
   a.fills.length = b.fills.length = 0;
-  layoutGroundFills(chart, model.ranges!, model.rangeTicks, [a, b], 4);
-  const midpoint = chartTickAtMs(chart, (chart.judgeTicks[0].msec + chart.judgeTicks[1].msec) / 2);
+  layoutGroundFills(model.axis, model.ranges!, model.rangeTicks, [a, b]);
+  const midpoint = model.axis.atMs((chart.judgeTicks[0].msec + chart.judgeTicks[1].msec) / 2);
   expect(midpoint).not.toBe(64);
   expect(a.fills).toContainEqual({ left: 2, right: 8, early: 20, late: midpoint });
   expect(a.fills).toContainEqual({ left: 2, right: 6, early: midpoint, late: 89 });
@@ -1761,10 +1762,31 @@ it('seeks from a blank chart position and detaches playback listeners and restor
   expect(document.activeElement).toBe(trigger);
 });
 
-it('bends a slide that crosses a tempo change to match its path in time', () => {
-  const chart = parseC2s('BPM\t0\t0\t120\nBPM\t0\t192\t240\nSLD\t0\t0\t0\t4\t384\t12\t4');
-  const slide = new OverviewModel(chart, 1).columns[0].ribbons.find((ribbon) => ribbon.kind === 'SLIDE')!;
-  // The first half lasts 1000 ms of 1500 ms, so two thirds of the travel is done at the change.
-  expect(slide.points.map(({ resTick }) => resTick)).toEqual([0, 192, 384]);
-  expect(slide.points[1].lane).toBeCloseTo(8);
+it('keeps a slide straight across a tempo change because the axis follows time', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nBPM\t0\t192\t240\nSLD\t0\t0\t0\t4\t384\t12\t4\nTAP\t0\t192\t0\t4');
+  const model = new OverviewModel(chart, 1);
+  const slide = model.columns[0].ribbons.find((ribbon) => ribbon.kind === 'SLIDE')!;
+  // The second half takes 500 ms of 1500 ms, so it is half as tall as the first.
+  expect(slide.points.map(({ resTick }) => resTick)).toEqual([0, 288]);
+  expect(model.marks.find(({ kind }) => kind === 'TAP')!.resTick).toBe(192);
+  expect(model.layout.measures[0].endTick).toBe(288);
+});
+
+it('spaces a tuplet written with BPM changes evenly, as the game scrolls it', () => {
+  // Melodiniq ULTIMA, bar 24: five even notes written as four short steps and a long one.
+  const lines = ['BPM\t0\t0\t193', 'BPM\t1\t192\t120.625', 'BPM\t1\t216\t482.5', 'BPM\t1\t240\t193', 'TAP\t3\t0\t0\t2'];
+  const ticks = [192, 198, 204, 210, 216, 240];
+  const model = new OverviewModel(parseC2s([...lines, ...ticks.map(tick => `TAP\t1\t${tick}\t0\t2`)].join('\n')), 2);
+  const taps = model.marks.filter(({ kind }) => kind === 'TAP').slice(0, 6);
+  taps.slice(1).forEach((mark, i) => expect(mark.resTick - taps[i].resTick).toBeCloseTo(9.6));
+  expect(model.layout.measures[1].endTick - model.layout.measures[1].startTick).toBeCloseTo(384);
+
+  // Every position maps back to the tick and time it came from, and only the drawing moves.
+  for (const mark of model.marks) {
+    const tick = model.chart.judgeTicks[mark.tickIndex];
+    expect(model.axis.toTick(mark.resTick)).toBe(tick.resTick);
+    expect(model.axis.toMs(mark.resTick)).toBeCloseTo(tick.msec, 1);
+    expect(model.axis.atMs(tick.msec)).toBeCloseTo(mark.resTick, 1);
+  }
+  expect(model.rhythmLabels.slice(0, 5).map(({ text }) => text)).toEqual(['1/64', '1/64', '1/64', '1/64', '1/16']);
 });

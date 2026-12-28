@@ -509,7 +509,7 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
 }
 
 export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers, grid: OverviewGrid, view: DrawArea, sprites?: OverviewSprites): void {
-  const { layout, columns, chart } = model;
+  const { axis, source, layout, columns, chart } = model;
   const first = Math.max(0, Math.floor((view.left - INSET) / COLUMN_WIDTH));
   const end = Math.min(grid.columnsPerRow, Math.ceil((view.right - INSET) / COLUMN_WIDTH));
   const inverseScale = 1 / view.scale;
@@ -558,11 +558,13 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         ctx.fillStyle = MEASURE_LINE;
         ctx.fillRect(x, bottom - 0.65, FIELD_WIDTH, 1.3);
         if (layers.lanes) {
+          const { startTick: from, endTick: to } = source.measures[j];
           const beat = chart.header.resolution / bar.denominator;
-          if (beat * TICK_HEIGHT * view.scale >= 5) {
+          if ((bar.endTick - bar.startTick) * beat / (to - from) * TICK_HEIGHT * view.scale >= 5) {
             ctx.fillStyle = '#42556d';
-            for (let tick = bar.startTick + beat; tick < bar.endTick; tick += beat) {
-              if (tick >= low && tick <= high) ctx.fillRect(x, tickY(tickBase, tick) - 0.4, FIELD_WIDTH, 0.8);
+            for (let tick = from + beat; tick < to; tick += beat) {
+              const at = axis.toPosition(tick);
+              if (at >= low && at <= high) ctx.fillRect(x, tickY(tickBase, at) - 0.4, FIELD_WIDTH, 0.8);
             }
           }
         }

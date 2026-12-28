@@ -1,5 +1,5 @@
 import {
-  JUDGE_RANGE_BOUNDS, JudgeRangeKind, chartTickAtMs, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction, resTickToMsec,
+  JUDGE_RANGE_BOUNDS, JudgeRangeKind, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction,
 } from '@muniplay/core';
 import type { MuniPlayer } from '@muniplay/player';
 import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
@@ -662,7 +662,7 @@ export class ChartOverview {
   private currentTick(): number {
     const model = this.model;
     if (!model) return 0;
-    return Math.max(0, Math.min(model.layout.endTick - 1, chartTickAtMs(model.chart, this.mediaMs)));
+    return Math.max(0, Math.min(model.layout.endTick - 1, model.axis.atMs(this.mediaMs)));
   }
 
   private centerAt(tick: number): void {
@@ -677,7 +677,7 @@ export class ChartOverview {
   private updatePlayhead(canFollow: boolean): void {
     const model = this.model;
     if (!model) { this.playhead.hidden = true; return; }
-    const tick = chartTickAtMs(model.chart, this.mediaMs);
+    const tick = model.axis.atMs(this.mediaMs);
     if (tick < 0 || tick >= model.layout.endTick) { this.playhead.hidden = true; return; }
     const index = findChartColumn(model.columns, tick);
     const line = playheadBounds(model.columns[index], index, tick, this.grid, this.playheadArea);
@@ -757,16 +757,17 @@ export class ChartOverview {
     const model = this.model;
     const mark = this.inspected;
     if (!model || !mark) return;
-    const { layout, chart } = model;
+    const { layout, source, chart } = model;
     const copy = this.copy;
-    const ms = chart.judgeTicks[mark.tickIndex]?.msec ?? resTickToMsec(chart.bpmTable, mark.resTick, chart.header.resolution);
-    const bar = layout.measures[Math.min(firstIndex(layout.measures, mark.resTick + 1e-7, atMeasureEnd), layout.measures.length - 1)];
-    const beat = 1 + (mark.resTick - bar.startTick) * bar.denominator / chart.header.resolution;
+    const ms = chart.judgeTicks[mark.tickIndex]?.msec ?? model.axis.toMs(mark.resTick);
+    const at = chart.judgeTicks[mark.tickIndex]?.resTick ?? model.axis.toTick(mark.resTick);
+    const bar = source.measures[Math.min(firstIndex(layout.measures, mark.resTick + 1e-7, atMeasureEnd), layout.measures.length - 1)];
+    const beat = 1 + (at - bar.startTick) * bar.denominator / chart.header.resolution;
     const i = firstIndex(layout.moments, mark.resTick, atTick);
-    const prevTick = layout.moments[i - 1]?.resTick;
-    const nextTick = layout.moments[layout.moments[i]?.resTick === mark.resTick ? i + 1 : i]?.resTick;
+    const prevTick = source.moments[i - 1]?.resTick;
+    const nextTick = source.moments[layout.moments[i]?.resTick === mark.resTick ? i + 1 : i]?.resTick;
     const interval = (tick: number | undefined) => tick === undefined ? '—'
-      : formatNoteFraction(noteFraction(Math.abs(tick - mark.resTick), chart.header.resolution));
+      : formatNoteFraction(noteFraction(Math.abs(tick - at), chart.header.resolution));
     const type = node('strong');
     const info = node('div', 'overview-detail-info');
     const tick = chart.judgeTicks[mark.tickIndex];
@@ -835,10 +836,10 @@ export class ChartOverview {
   }
 
   private seek(tick: number): void {
-    const chart = this.model?.chart;
-    if (!chart) return;
-    const end = this.player.getAudioEngine().getDurationMs() || chart.finalMsec;
-    const ms = resTickToMsec(chart.bpmTable, tick, chart.header.resolution);
+    const model = this.model;
+    if (!model) return;
+    const end = this.player.getAudioEngine().getDurationMs() || model.chart.finalMsec;
+    const ms = model.axis.toMs(tick);
     this.player.seek(Math.max(0, Math.min(end, ms)));
   }
 
