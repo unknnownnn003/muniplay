@@ -605,6 +605,31 @@ it('fades out crowded Air windows at fit scale and draws solid side bands when z
   expect(fills.filter(fill => fill.alpha === 0.68 && fill.x < line.x + 4 * LANE_WIDTH && fill.color === HEAVEN_INK)).toHaveLength(2);
 });
 
+it.each([
+  { body: 'HLD\t0\t0\t4\t4\t96', on: 'HLD', kind: 'HOLD', plain: 'ntt_holdend', lane: 4 },
+  { body: 'SLD\t0\t0\t4\t4\t96\t8\t4', on: 'SLD', kind: 'SLIDE', plain: 'ntt_slideend', lane: 8 },
+])('closes a $kind that carries an Air with one green end under the arrow', ({ body, on, kind, plain, lane }) => {
+  const tails = (text: string) => {
+    const model = new OverviewModel(parseC2s(text), 1);
+    return { model, tails: model.marks.filter(mark => mark.style === 'tail' && mark.kind === kind) };
+  };
+  const bare = tails(body).tails;
+  expect(bare.map(overviewSpriteFamily)).toEqual([plain]);
+  for (const air of [`AIR\t0\t96\t${lane}\t4\t${on}\tDEF`, `AHD\t0\t96\t${lane}\t4\t${on}\t96\tDEF`]) {
+    const { model, tails: [tail, ...rest] } = tails(`${body}\n${air}`);
+    expect(rest).toEqual([]);
+    expect(tail).toMatchObject({ resTick: 96, lane, width: 4, tickIndex: -1 });
+    expect(tail.height).toBe(bare[0].height);
+    expect(overviewSpriteFamily(tail)).toBe('ntt_ahtapend');
+    expect(markColor(tail)).not.toBe(NOTE_COLORS[tail.kind]);
+    const arrow = model.marks.find(mark => mark.style === 'arrow')!;
+    expect(arrow.above! - arrow.height / 2).toBeGreaterThanOrEqual(tail.height / 2);
+    const grid = overviewGrid(model);
+    const at = playheadBounds(model.columns[0], 0, 96, grid);
+    expect(hitOverview(model, at.x + (lane + 2) * LANE_WIDTH, at.y, grid, 2)?.mark).toBe(tail);
+  }
+});
+
 it('selects the atlas families for parsed ground and air notes', () => {
   const chart = parseC2s([
     'TAP\t0\t0\t0\t4', 'AIR\t0\t0\t0\t4\tTAP\tPNK',

@@ -13,6 +13,8 @@ export const NOTE_COLORS: Record<MarkKind, string> = {
   AIR: '#3fe03a', AIR_HOLD: '#ff01b4', AIR_SLIDE: '#ff01b4', AIR_CRUSH: '#6fcae6', MINE: '#bf9aee',
 };
 
+const AIR_TAIL_COLOR = '#25c26b';
+
 export const airRibbonColor = (color: string | undefined) => color === 'PNK' ? '#e14ebd' : '#8fe01c';
 export const airLineColor = (color: string | undefined) => color === 'PNK' ? '#dd4eba' : '#6dff0b';
 
@@ -50,6 +52,7 @@ export function arrowContains(mark: OverviewMark, across: number, deltaY: number
 }
 
 export function markColor(mark: OverviewMark): string {
+  if (mark.airTail) return AIR_TAIL_COLOR;
   if (mark.kind === 'AIR_CRUSH') return crushColor(mark.color);
   if (mark.style === 'arrow') {
     const down = arrowDown(mark);
@@ -63,6 +66,7 @@ export function markColor(mark: OverviewMark): string {
 
 export function overviewSpriteFamily(mark: OverviewMark): string | null {
   if (mark.style === 'checkpoint' || mark.style === 'arrow') return null;
+  if (mark.airTail) return 'ntt_ahtapend';
   switch (mark.kind) {
     case 'TAP': return 'ntt_tap';
     case 'EXTAP': return 'ntt_extap';
@@ -197,7 +201,7 @@ function bakeRibbonProfile(kind: 'HOLD' | 'SLIDE'): CanvasSurface | null {
 
 export class OverviewSprites {
   private readonly assetSprites = new WeakMap<GameAssetPack, Map<string, OverviewSprite>>();
-  private readonly byTick: (OverviewSprite | undefined)[] = [];
+  private readonly byMark = new Map<OverviewMark, OverviewSprite>();
   private readonly active: OverviewSprite[] = [];
   private pendingHeightCount = 0;
   private holdProfile: CanvasSurface | null = null;
@@ -206,7 +210,7 @@ export class OverviewSprites {
   constructor(private readonly limit = MAX_OVERVIEW_SPRITES) {}
 
   get hasNotes(): boolean {
-    return this.byTick.length > 0;
+    return this.byMark.size > 0;
   }
 
   prepare(marks: readonly OverviewMark[], pack: GameAssetPack, atlas: CanvasSurface | null): boolean {
@@ -249,7 +253,7 @@ export class OverviewSprites {
         used.set(key, sprite);
         if (sprite) this.active.push(sprite);
       }
-      if (sprite) this.byTick[mark.tickIndex] = sprite;
+      if (sprite) this.byMark.set(mark, sprite);
     }
     for (const source of sources.values()) {
       if (source) source.surface.width = source.surface.height = 1;
@@ -263,7 +267,7 @@ export class OverviewSprites {
   }
 
   get(mark: OverviewMark): OverviewSprite | undefined {
-    return this.byTick[mark.tickIndex];
+    return this.byMark.get(mark);
   }
 
   sourceHeight(sprite: OverviewSprite, pixels: number, enqueue: boolean): number {
@@ -309,7 +313,7 @@ export class OverviewSprites {
   clearNotes(): void {
     this.clearPendingHeights();
     this.active.length = 0;
-    this.byTick.length = 0;
+    this.byMark.clear();
   }
 
   ribbonProfile(kind: MarkKind): CanvasSurface | null {

@@ -28,6 +28,8 @@ export interface OverviewMark extends LanePoint {
   readonly style: 'head' | 'arrow' | 'checkpoint' | 'tail';
   readonly color?: string;
   readonly firstCrush?: boolean;
+  /** The end of a Hold or Slide that carries an Air. The game draws it green and does not judge it. */
+  readonly airTail?: boolean;
   height: number;
   above?: number;
   arrowLane?: number;
@@ -307,6 +309,11 @@ export class OverviewModel {
     this.densityLabels = this.layout.measures.map(({ count }) => String(count));
     this.rhythmLabels = buildRhythmLabels(this.layout);
     for (const note of notes) this.notesById.set(note.id, note);
+    // These ends have no judge tick of their own. Added first, so a head at the same tick is drawn over them.
+    for (const { kind, airType, endResTick: resTick, endLane: lane, endWidth: width } of notes) {
+      if ((kind !== 'HOLD' && kind !== 'SLIDE') || airType === 0) continue;
+      this.marks.push({ resTick, lane, width, tickIndex: -1, kind, style: 'tail', airTail: true, height: 0 });
+    }
     const startedCrushes = new Set<number>();
     for (let i = 0; i < judgeTicks.length; i++) {
       const tick = judgeTicks[i];
