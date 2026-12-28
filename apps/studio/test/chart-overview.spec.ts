@@ -2583,9 +2583,10 @@ it('defaults the long-note layer off and refreshes the hovered total and spacing
   const toggle = overviewButton(panel, '长条判定点');
   const legend = panel.element.querySelector<HTMLElement>('.overview-tick-legend')!;
   expect(toggle.getAttribute('aria-pressed')).toBe('false');
-  expect(toggle.parentElement?.previousElementSibling?.textContent).toBe('物量密度');
-  expect(toggle.nextElementSibling).toBe(legend);
-  expect(toggle.parentElement?.nextElementSibling?.textContent).toBe('判定区间');
+  expect(toggle.previousElementSibling?.textContent).toBe('物量密度');
+  expect(toggle.nextElementSibling?.textContent).toBe('判定区间');
+  expect(toggle.getAttribute('aria-controls')).toBe(legend.id);
+  expect(legend.closest('.overview-top')).not.toBeNull();
   expect(legend.hidden).toBe(true);
   const { x, y } = noteScreenPosition(panel, text, 144, 5.5);
   mouseAt(panel.canvas, 'pointermove', x, y);
@@ -2957,6 +2958,27 @@ it('ignores obsolete PNG encoder callbacks after reopening', async () => {
   panel.close();
 });
 
+it('reports mobile PNG progress and failure in the overview', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
+  const panel = assetPanel('TAP\t0\t48\t0\t4', null);
+  panel.open();
+  const png = overviewButton(panel, '保存 PNG');
+  const status = panel.element.querySelector('[role="status"]')!;
+  png.click();
+  expect(png.disabled).toBe(true);
+  expect(png.textContent).toBe('正在保存…');
+  expect(status.textContent).toBe('正在保存…');
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(encode).toHaveBeenCalledOnce();
+  encode.mock.calls[0][0](null);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(png.disabled).toBe(false);
+  expect(status.textContent).toBe('无法保存谱面图片。');
+  panel.close();
+});
+
 it('seeks from a blank chart position and detaches playback listeners and restores focus on Escape', () => {
   const chart = parseC2s('BPM\t0\t0\t120\nTAP\t0\t0\t4\t4\nTAP\t41\t0\t4\t4');
   const listeners = new Map<keyof MuniPlayerEventMap, (value: never) => void>();
@@ -3014,6 +3036,183 @@ it('seeks from a blank chart position and detaches playback listeners and restor
   expect(panel.element.open).toBe(false);
   expect(listeners.size).toBe(0);
   expect(document.activeElement).toBe(trigger);
+});
+
+it('keeps the same display controls across layouts and closes the mobile sheet before the overview', async () => {
+  const media = Object.assign(new EventTarget(), { matches: true });
+  vi.stubGlobal('matchMedia', () => media);
+  const panel = assetPanel('TAP\t0\t48\t4\t4\nTAP\t41\t0\t4\t4', null);
+  const sheet = panel.element.querySelector<HTMLDialogElement>('.overview-settings')!;
+  sheet.showModal = () => { sheet.open = true; };
+  sheet.close = () => { sheet.open = false; };
+  document.body.append(panel.element);
+  panel.open();
+  const trigger = overviewButton(panel, '显示设置');
+  const close = overviewButton(panel, '关闭显示设置');
+  const heading = sheet.querySelector('h3')!;
+  const judge = overviewButton(panel, '判定区间');
+  const fit = overviewButton(panel, '适应屏幕');
+  const zoom = overviewButton(panel, '放大');
+  const legend = panel.element.querySelector<HTMLElement>('.overview-judge-legend')!;
+  const tickLegend = panel.element.querySelector<HTMLElement>('.overview-tick-legend')!;
+  const back = async (action: () => void) => {
+    const popped = vi.fn();
+    window.addEventListener('popstate', popped, { once: true });
+    action();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(popped).toHaveBeenCalledOnce();
+  };
+  const initialHistoryState = window.history.state;
+
+  fit.click();
+  expect(fit.getAttribute('aria-pressed')).toBeNull();
+  expect(fit.textContent).toBe('适应高度');
+  expect(fit.getAttribute('aria-label')).toBe('适应高度');
+  fit.click();
+  expect(fit.textContent).toBe('适应屏幕');
+  expect(fit.getAttribute('aria-label')).toBe('适应屏幕');
+  fit.click();
+  trigger.click();
+  expect(sheet.open).toBe(true);
+  expect(trigger.getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(heading);
+  expect(heading.tabIndex).toBe(-1);
+  expect(sheet.contains(judge)).toBe(true);
+  expect(sheet.contains(zoom)).toBe(true);
+  panel.paint();
+  const scale = panel.field.ctx.setTransform.mock.lastCall![0];
+  zoom.click();
+  panel.paint();
+  expect(panel.field.ctx.setTransform.mock.lastCall![0]).toBeGreaterThan(scale);
+
+  judge.click();
+  overviewButton(panel, '长条判定点').click();
+  expect(sheet.open).toBe(true);
+  expect(sheet.contains(legend)).toBe(false);
+  expect(sheet.contains(tickLegend)).toBe(false);
+  expect(legend.hidden).toBe(false);
+  expect(tickLegend.hidden).toBe(false);
+  judge.focus();
+  await back(() => {
+    media.matches = false;
+    media.dispatchEvent(new Event('change'));
+  });
+  expect(sheet.open).toBe(false);
+  expect(judge.closest('.overview-toolbar')).not.toBeNull();
+  expect(zoom.closest('.overview-view-actions')).not.toBeNull();
+  expect(document.activeElement).toBe(judge);
+  expect(judge.getAttribute('aria-pressed')).toBe('true');
+  expect(fit.getAttribute('aria-pressed')).toBe('true');
+  expect(fit.textContent).toBe('适应屏幕');
+
+  media.matches = true;
+  media.dispatchEvent(new Event('change'));
+  expect(document.activeElement).toBe(trigger);
+  for (const dismiss of [
+    () => close.click(),
+    () => sheet.click(),
+    () => close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })),
+    () => sheet.dispatchEvent(new Event('cancel', { cancelable: true })),
+    () => window.history.back(),
+  ]) {
+    trigger.click();
+    expect(sheet.open).toBe(true);
+    expect(sheet.contains(judge)).toBe(true);
+    expect(judge.getAttribute('aria-pressed')).toBe('true');
+    await back(dismiss);
+    expect(sheet.open).toBe(false);
+    expect(panel.element.open).toBe(true);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(trigger);
+    expect(window.history.state).toEqual(initialHistoryState);
+  }
+  panel.close();
+});
+
+it('returns to the page history entry on rapid reopen, overview close, chart change and Back', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const panel = assetPanel('TAP\t0\t48\t4\t4', null);
+  const sheet = panel.element.querySelector<HTMLDialogElement>('.overview-settings')!;
+  sheet.showModal = () => { sheet.open = true; };
+  sheet.close = () => { sheet.open = false; };
+  document.body.append(panel.element);
+  const originalState = window.history.state;
+  const pageState = { view: 'songs', selected: 2475 };
+  window.history.pushState(pageState, '');
+  const pageLength = window.history.length;
+  const back = vi.spyOn(window.history, 'back');
+  const finishTraversal = () => vi.advanceTimersByTimeAsync(10);
+  panel.open();
+  const trigger = overviewButton(panel, '显示设置');
+  const close = overviewButton(panel, '关闭显示设置');
+
+  trigger.click();
+  close.click();
+  close.click();
+  trigger.click();
+  await finishTraversal();
+  expect(sheet.open).toBe(true);
+  expect(back).toHaveBeenCalledTimes(1);
+  expect(window.history.length).toBe(pageLength + 1);
+
+  overviewButton(panel, '关闭').click();
+  await finishTraversal();
+  expect(sheet.open).toBe(false);
+  expect(panel.element.open).toBe(false);
+  expect(back).toHaveBeenCalledTimes(2);
+  expect(window.history.state).toEqual(pageState);
+
+  panel.open();
+  trigger.click();
+  panel.setChart('TAP\t0\t96\t6\t4');
+  await finishTraversal();
+  expect(sheet.open).toBe(false);
+  expect(panel.element.open).toBe(true);
+  expect(back).toHaveBeenCalledTimes(3);
+  expect(window.history.state).toEqual(pageState);
+
+  trigger.click();
+  window.history.go(-1);
+  await finishTraversal();
+  expect(sheet.open).toBe(false);
+  expect(back).toHaveBeenCalledTimes(3);
+  expect(window.history.state).toEqual(pageState);
+  window.history.forward();
+  await finishTraversal();
+  expect(sheet.open).toBe(false);
+  expect(window.history.state).toEqual(pageState);
+  window.history.go(-1);
+  await finishTraversal();
+
+  trigger.click();
+  window.history.replaceState({ ...window.history.state, selected: 2999 }, '');
+  close.click();
+  expect(back).toHaveBeenCalledTimes(3);
+  expect(window.history.state.selected).toBe(2999);
+  window.history.go(-1);
+  await finishTraversal();
+  expect(window.history.state).toEqual(pageState);
+  window.history.forward();
+  await finishTraversal();
+  expect(window.history.state).toEqual({ ...pageState, selected: 2999 });
+  window.history.go(-1);
+  await finishTraversal();
+
+  trigger.click();
+  const nextPage = { view: 'catalog' };
+  window.history.pushState(nextPage, '');
+  close.click();
+  await finishTraversal();
+  expect(back).toHaveBeenCalledTimes(3);
+  expect(window.history.state).toEqual(nextPage);
+  window.history.go(-1);
+  await finishTraversal();
+  expect(window.history.state).toEqual(pageState);
+  expect(sheet.open).toBe(false);
+  panel.close();
+  window.history.go(-2);
+  await finishTraversal();
+  expect(window.history.state).toEqual(originalState);
 });
 
 it('previews and seeks to the adjacent measure at its actual tempo from an extension', () => {

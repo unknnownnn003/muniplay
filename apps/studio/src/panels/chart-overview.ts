@@ -18,11 +18,26 @@ import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } fr
 import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, density: false, ticks: false, judge: false };
+const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-height: 500px)';
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
 const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
 const signedMs = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}${compact(Math.abs(value), 1)}`;
 type CopyKey = keyof ReturnType<typeof chartOverviewText>;
+let nextSettingsHistoryId = 0;
+
+function clearSettingsHistoryState(): void {
+  const { muniplayOverviewSettings: entry, ...state } = window.history.state;
+  const previous = { ...entry.pageState };
+  const keys = Object.keys(state);
+  const unchanged = keys.length === Object.keys(previous).length && keys.every((key) => state[key] === previous[key]);
+  window.history.replaceState(unchanged ? entry.pageState : state, '');
+}
+
+function restoreSettingsHistoryState(event: PopStateEvent): void {
+  const entry = event.state?.muniplayOverviewSettings;
+  if (entry && entry.id === window.history.state?.muniplayOverviewSettings?.id) clearSettingsHistoryState();
+}
 
 function icon(path: string): string {
   return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
@@ -99,11 +114,24 @@ export class ChartOverview {
   private readonly tickTotalLabel = node('span');
   private readonly tickIdleLabel = node('span');
   private readonly legend = node('div', 'overview-judge-legend');
+  private readonly legends = node('div', 'overview-legends');
   private readonly judgeTools = node('div', 'overview-judge-tools');
   private readonly heavenSwatch = node('span');
   private readonly toolbar = node('div', 'overview-toolbar');
-  private readonly toolbarScroll = node('div', 'overview-toolbar-scroll');
   private readonly toolbarContent = node('div', 'overview-toolbar-content');
+  private readonly compact = window.matchMedia?.(COMPACT_OVERVIEW);
+  private readonly settings = node('dialog', 'overview-settings');
+  private readonly settingsTitle = node('h3');
+  private readonly settingsBody = node('div', 'overview-settings-body');
+  private readonly settingsScrollHint = node('span', 'overview-settings-scroll-hint');
+  private readonly settingsButton: HTMLButtonElement;
+  private settingsHistoryState: object | null = null;
+  private settingsBackPending = false;
+  private reopenSettings = false;
+  private readonly layoutControls = node('div', 'overview-controls');
+  private readonly zoomSetting = node('div', 'overview-select overview-zoom-setting');
+  private readonly zoomLabel = node('span');
+  private readonly layersTitle = node('h4', 'overview-setting-heading');
   private readonly empty = node('p', 'overview-empty');
   private readonly status = node('span', 'overview-status');
   private readonly jacket = node('img', 'overview-jacket');
@@ -129,8 +157,8 @@ export class ChartOverview {
   private hoverDirty = false;
   private readonly releases: Array<() => void> = [];
   private readonly resize = new ResizeObserver((entries) => {
-    if (entries.some((entry) => entry.target === this.viewport)) this.resizeCanvas();
-    this.syncToolbarScroll();
+    if (entries.some(({ target }) => target === this.viewport)) this.resizeCanvas();
+    if (this.settings.open) this.syncSettingsScroll();
   });
   private readonly columnLabel = node('span');
   private readonly columnSelect = node('select');
@@ -139,10 +167,12 @@ export class ChartOverview {
   private readonly close: HTMLButtonElement;
   private readonly followButton: HTMLButtonElement;
   private readonly exportButton: HTMLButtonElement;
-  private readonly seekButton: HTMLButtonElement;
+  private readonly fitButton: HTMLButtonElement;
+  private readonly fitHeightButton: HTMLButtonElement;
   private readonly heavenButton: HTMLButtonElement;
   private readonly airButton: HTMLButtonElement;
-  private readonly zoomControls = node('div', 'overview-control-group overview-zoom');
+  private readonly fitControls = node('div', 'overview-zoom');
+  private readonly zoomControls = node('div', 'overview-zoom');
   private readonly layerControls = node('div', 'overview-layers');
   private model: OverviewModel | null = null;
   private origin: HTMLElement | null = null;
@@ -165,6 +195,7 @@ export class ChartOverview {
   private tapY = 0;
   private moved = false;
   private exportJob: AbortController | null = null;
+  private exportFailed = false;
   private copy = chartOverviewText('en');
 
   constructor(
@@ -184,29 +215,64 @@ export class ChartOverview {
     this.playhead.setAttribute('aria-hidden', 'true');
     this.status.setAttribute('role', 'status');
     const heading = node('header', 'overview-heading');
+    const identity = node('div', 'overview-identity');
     const labels = node('div', 'overview-heading-labels');
     const songRow = node('div', 'overview-song-row');
     songRow.append(this.song, this.difficulty);
     labels.append(this.title, songRow);
-    const headerActions = node('div', 'overview-header-actions');
     this.exportButton = this.button('png', () => void this.savePng());
     this.close = this.button('close', () => this.dismiss(), icon('M4 4l8 8m0-8-8 8'));
     this.close.classList.add('overview-icon', 'overview-close');
-    headerActions.append(this.exportButton, this.close);
     this.jacket.alt = '';
     this.jacket.hidden = true;
     this.jacket.addEventListener('load', () => { this.jacket.hidden = false; });
     this.jacket.addEventListener('error', () => { this.jacket.hidden = true; });
-    heading.append(this.jacket, labels, headerActions);
+    identity.append(this.jacket, labels);
 
-    const actions = node('div', 'overview-controls');
+    const viewActions = node('div', 'overview-view-actions');
+    this.fitHeightButton = this.button('fitHeight', () => this.fit('height'));
+    this.fitHeightButton.classList.add('overview-fit-height');
+    this.fitButton = this.button('fit', () => this.fit(this.compact?.matches && this.layoutMode === 'whole' ? 'height' : 'whole'));
+    this.fitControls.append(this.fitHeightButton, this.fitButton);
     this.zoomControls.setAttribute('role', 'group');
     this.zoomControls.append(
       this.button('zoomOut', () => this.zoom(1 / 1.35, this.width / 2, this.height / 2), icon('M4 8h8')),
       this.button('zoomIn', () => this.zoom(1.35, this.width / 2, this.height / 2), icon('M4 8h8M8 4v8')),
-      this.button('fitHeight', () => this.fit('height')),
-      this.button('fit', () => this.fit('whole')),
     );
+    this.followButton = this.button('follow', () => {
+      this.follow = !this.follow;
+      this.followButton.setAttribute('aria-pressed', String(this.follow));
+      this.updatePlayhead(true);
+    });
+    this.followButton.setAttribute('aria-pressed', 'false');
+    this.settingsButton = this.button('settings', () => this.openSettings());
+    this.settingsButton.classList.add('overview-settings-button');
+    this.settingsButton.setAttribute('aria-haspopup', 'dialog');
+    this.settingsButton.setAttribute('aria-expanded', 'false');
+    this.settings.id = 'overview-display-settings';
+    this.settingsButton.setAttribute('aria-controls', this.settings.id);
+    viewActions.append(this.zoomControls, this.fitControls, this.followButton, this.settingsButton, this.exportButton);
+    heading.append(identity, this.close, viewActions);
+
+    const sheet = node('div', 'overview-settings-sheet');
+    const sheetHeader = node('header', 'overview-settings-heading');
+    this.settingsTitle.id = 'overview-display-settings-heading';
+    this.settingsTitle.tabIndex = -1;
+    this.settingsTitle.setAttribute('autofocus', '');
+    this.settings.setAttribute('aria-labelledby', this.settingsTitle.id);
+    const settingsClose = this.button('closeSettings', () => this.closeSettings(), icon('M4 4l8 8m0-8-8 8'));
+    settingsClose.classList.add('overview-icon', 'overview-close');
+    sheetHeader.append(this.settingsTitle, this.settingsScrollHint, settingsClose);
+    this.settingsScrollHint.hidden = true;
+    this.settingsScrollHint.setAttribute('aria-hidden', 'true');
+    sheet.append(sheetHeader, this.settingsBody);
+    this.settingsBody.addEventListener('scroll', this.syncSettingsScroll, { passive: true });
+    this.settings.append(sheet);
+    this.settings.addEventListener('click', (event) => {
+      if (event.target === this.settings) this.closeSettings();
+    });
+    this.settings.addEventListener('cancel', (event) => { event.preventDefault(); this.closeSettings(); });
+
     const columns = node('label', 'overview-select overview-column-select');
     const select = this.columnSelect;
     for (const count of [1, 2, 3, 4, 6, 8, 12, 16]) {
@@ -242,18 +308,10 @@ export class ChartOverview {
     });
     skin.append(this.skinLabel, this.skinSelect);
 
-    const transport = node('div', 'overview-control-group');
-    this.followButton = this.button('follow', () => {
-      this.follow = !this.follow;
-      this.followButton.setAttribute('aria-pressed', String(this.follow));
-      this.updatePlayhead(true);
-    });
-    this.followButton.setAttribute('aria-pressed', 'false');
-    this.seekButton = this.button('seek', () => {
-      if (this.inspected) this.seek(this.inspected.resTick);
-    });
-    transport.append(this.followButton, this.seekButton);
-    actions.append(this.zoomControls, columns, skin, transport);
+    this.zoomLabel.setAttribute('aria-hidden', 'true');
+    this.zoomSetting.append(this.zoomLabel);
+    this.layoutControls.setAttribute('role', 'group');
+    this.layoutControls.append(columns, skin, this.zoomSetting);
 
     this.layerControls.setAttribute('role', 'group');
     this.tickLegend.setAttribute('role', 'group');
@@ -266,13 +324,14 @@ export class ChartOverview {
     idleItem.append(idleSwatch, this.tickIdleLabel);
     this.tickLegend.append(tickLegendItem(this.tickOnceLabel, false), tickLegendItem(this.tickTotalLabel, true), idleItem);
     this.legend.setAttribute('role', 'group');
+    this.legend.id = 'overview-judge-legend';
     this.judgeTools.id = 'overview-judge-tools';
     this.heavenButton = this.button('heaven', () => this.store.setOverviewShowHeaven(!this.store.getState().overviewShowHeaven));
     this.heavenButton.classList.add('overview-chip');
     this.airButton = this.button('air', () => this.store.setOverviewShowAir(!this.store.getState().overviewShowAir));
     this.airButton.classList.add('overview-chip');
-    this.judgeTools.append(this.airButton, this.heavenButton, this.legend);
-    this.judgeTools.hidden = this.legend.hidden = true;
+    this.judgeTools.append(this.airButton, this.heavenButton);
+    this.judgeTools.hidden = this.legend.hidden = this.legends.hidden = true;
     for (const layer of LAYERS) {
       const button = this.button(layer, () => {
         this.layers[layer] = !this.layers[layer];
@@ -281,9 +340,9 @@ export class ChartOverview {
           this.judgeTools.hidden = this.legend.hidden = !this.layers.judge;
           if (this.layers.judge) this.updateRanges();
         }
+        this.legends.hidden = !this.layers.judge && !this.layers.ticks;
         if (layer === 'ticks') {
           this.tickLegend.hidden = !this.layers.ticks;
-          this.syncToolbarScroll();
           this.renderDetail();
           this.requestViewDraw();
           return;
@@ -292,15 +351,12 @@ export class ChartOverview {
       });
       button.classList.add('overview-chip');
       button.setAttribute('aria-pressed', String(this.layers[layer]));
-      if (layer === 'judge') button.setAttribute('aria-controls', this.judgeTools.id);
-      if (layer === 'ticks') {
-        const tickTools = node('div', 'overview-tick-tools');
-        button.setAttribute('aria-controls', this.tickLegend.id);
-        tickTools.append(button, this.tickLegend);
-        this.layerControls.append(tickTools);
-      } else {
-        this.layerControls.append(button);
+      if (layer === 'judge') {
+        button.classList.add('overview-judge-toggle');
+        button.setAttribute('aria-controls', `${this.legend.id} ${this.judgeTools.id}`);
       }
+      if (layer === 'ticks') button.setAttribute('aria-controls', this.tickLegend.id);
+      this.layerControls.append(button);
     }
     for (let i = GRADES.length - 1; i >= 0; i--) {
       const item = GRADES[i] === 'heaven' ? this.heavenSwatch : node('span');
@@ -310,18 +366,17 @@ export class ChartOverview {
       item.append(swatch, GRADE_LABELS[i]);
       if (item !== this.heavenSwatch) this.legend.append(item);
     }
+    const layerSettings = node('div', 'overview-layer-settings');
     this.layerControls.append(this.judgeTools);
-    this.toolbarContent.append(actions, this.layerControls);
-    this.toolbarScroll.append(this.toolbarContent);
-    const scrollLeftHint = node('span', 'overview-scroll-hint overview-scroll-left');
-    const scrollRightHint = node('span', 'overview-scroll-hint overview-scroll-right');
-    scrollLeftHint.innerHTML = icon('M9 5 6 8l3 3');
-    scrollRightHint.innerHTML = icon('M7 5l3 3-3 3');
-    this.toolbar.append(this.toolbarScroll, scrollLeftHint, scrollRightHint);
-    this.toolbarScroll.addEventListener('scroll', this.syncToolbarScroll, { passive: true });
+    layerSettings.append(this.layersTitle, this.layerControls);
+    this.toolbarContent.append(this.layoutControls, layerSettings);
+    this.toolbar.append(this.toolbarContent);
 
     this.viewport.append(this.canvas, this.playhead, this.empty, this.detail, this.status);
-    this.element.append(heading, this.toolbar, this.viewport);
+    this.legends.append(this.legend, this.tickLegend);
+    const top = node('div', 'overview-top');
+    top.append(heading, this.toolbar, this.legends);
+    this.element.append(top, this.viewport, this.settings);
     this.element.addEventListener('cancel', (event) => { event.preventDefault(); this.dismiss(); });
     this.element.addEventListener('keydown', this.handleKey);
     this.canvas.addEventListener('wheel', (event) => {
@@ -353,6 +408,7 @@ export class ChartOverview {
     this.origin = origin;
     // The panel covers the play field, so a manual run would only collect misses behind it.
     if (this.player.getMode() === 'play') this.player.pause();
+    this.syncSettingsLayout();
     this.element.showModal();
     this.close.focus();
     this.layoutMode = 'height';
@@ -362,8 +418,9 @@ export class ChartOverview {
     this.updateLegend();
     this.refreshChart();
     this.resize.observe(this.viewport);
-    this.resize.observe(this.toolbarScroll);
+    this.resize.observe(this.settingsBody);
     this.resize.observe(this.toolbarContent);
+    this.compact?.addEventListener?.('change', this.syncSettingsLayout);
     // The player has no asset-pack event, and a pack can arrive while paused.
     const checkPack = window.setInterval(() => this.syncSpritePack(), 500);
     // Web fonts load on first use, so text already on the canvas may use a fallback.
@@ -371,6 +428,7 @@ export class ChartOverview {
     const redraw = () => this.requestDraw();
     fonts?.addEventListener('loadingdone', redraw);
     this.releases.push(
+      () => this.compact?.removeEventListener?.('change', this.syncSettingsLayout),
       () => fonts?.removeEventListener('loadingdone', redraw),
       () => window.clearInterval(checkPack),
       this.player.on('snapshot', ({ curMs }) => this.updateTime(curMs)),
@@ -398,6 +456,7 @@ export class ChartOverview {
   }
 
   private dismiss(): void {
+    this.closeSettings();
     this.element.close();
     for (const release of this.releases.splice(0)) release();
     this.resize.disconnect();
@@ -419,6 +478,81 @@ export class ChartOverview {
     this.origin = null;
   }
 
+  private readonly syncSettingsLayout = (): void => {
+    const focused = document.activeElement;
+    this.syncViewActions();
+    if (this.compact?.matches) {
+      this.settingsBody.append(this.toolbarContent);
+      this.zoomSetting.append(this.zoomControls);
+      if (this.toolbarContent.contains(focused)) this.settingsButton.focus();
+      else if (focused === this.fitHeightButton) this.fitButton.focus();
+      return;
+    }
+    const settingsOpen = this.settings.open;
+    this.closeSettings();
+    this.fitControls.before(this.zoomControls);
+    this.toolbar.append(this.toolbarContent);
+    if (settingsOpen || focused === this.settingsButton) {
+      if (focused instanceof HTMLElement && (this.toolbarContent.contains(focused) || this.zoomControls.contains(focused))) {
+        focused.focus();
+      } else this.fitButton.focus();
+    }
+  };
+
+  private openSettings(): void {
+    if (!this.element.open || !this.compact?.matches || this.settings.open) return;
+    if (this.settingsBackPending) {
+      this.reopenSettings = true;
+      return;
+    }
+    this.settingsBody.scrollTop = 0;
+    this.settingsScrollHint.hidden = true;
+    this.settings.showModal();
+    this.element.setAttribute('data-settings-open', '');
+    this.settingsButton.setAttribute('aria-expanded', 'true');
+    this.settingsTitle.focus();
+    // Older browsers need a history entry for Back to dismiss the sheet.
+    const pageState = window.history.state;
+    const id = ++nextSettingsHistoryId;
+    try {
+      window.history.pushState({ ...pageState, muniplayOverviewSettings: { id, pageState } }, '');
+      this.settingsHistoryState = window.history.state;
+      // Back leaves a forward entry. Restore the page's state if it is visited again.
+      window.addEventListener('popstate', restoreSettingsHistoryState);
+      window.addEventListener('popstate', this.onSettingsBack, { once: true });
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+    }
+  }
+
+  private readonly onSettingsBack = (): void => {
+    const reopen = this.reopenSettings;
+    this.settingsBackPending = false;
+    this.closeSettings(false);
+    if (reopen) this.openSettings();
+  };
+
+  private closeSettings(popHistory = true): void {
+    this.reopenSettings = false;
+    if (!this.settings.open) return;
+    this.settings.close();
+    this.element.removeAttribute('data-settings-open');
+    this.settingsButton.setAttribute('aria-expanded', 'false');
+    if (this.compact?.matches) this.settingsButton.focus();
+    const ownsEntry = this.settingsHistoryState !== null && window.history.state === this.settingsHistoryState;
+    this.settingsHistoryState = null;
+    if (popHistory && ownsEntry) {
+      this.settingsBackPending = true;
+      clearSettingsHistoryState();
+      window.history.back();
+    } else window.removeEventListener('popstate', this.onSettingsBack);
+  }
+
+  private readonly syncSettingsScroll = (): void => {
+    const body = this.settingsBody;
+    this.settingsScrollHint.hidden = body.scrollHeight - body.clientHeight - body.scrollTop <= 1;
+  };
+
   private button(key: CopyKey, onClick: () => void, iconSvg?: string): HTMLButtonElement {
     const button = createButton({ iconSvg, onClick });
     this.buttonCopy.push({ button, key, iconOnly: !!iconSvg });
@@ -434,6 +568,11 @@ export class ChartOverview {
     this.song.textContent = this.song.title = meta.title;
     this.difficulty.textContent = `${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`.trim();
     this.difficulty.dataset.diff = String(meta.difficulty);
+    this.settingsTitle.textContent = copy.settings;
+    this.settingsScrollHint.textContent = copy.scrollSettings;
+    this.layoutControls.setAttribute('aria-label', copy.layout);
+    this.zoomLabel.textContent = copy.zoom;
+    this.layersTitle.textContent = copy.layers;
     this.columnLabel.textContent = copy.columns;
     this.skinLabel.textContent = copy.skin;
     this.skinSelect.options[0].textContent = copy.skinFlat;
@@ -454,8 +593,8 @@ export class ChartOverview {
       button.title = copy[key];
       button.setAttribute('aria-label', copy[key]);
     }
+    this.syncViewActions();
     this.syncExport();
-    this.syncToolbarScroll();
     this.renderDetail();
   }
 
@@ -467,15 +606,12 @@ export class ChartOverview {
     else this.heavenSwatch.remove();
   }
 
-  private readonly syncToolbarScroll = (): void => {
-    const { scrollLeft, scrollWidth, clientWidth } = this.toolbarScroll;
-    this.toolbar.toggleAttribute('data-overflow-left', scrollLeft > 1);
-    this.toolbar.toggleAttribute('data-overflow-right', scrollWidth - clientWidth - scrollLeft > 1);
-  };
-
   private syncExport(): void {
     this.exportButton.disabled = !this.model || !!this.exportJob || !this.metadataReady();
+    this.exportButton.setAttribute('aria-busy', String(!!this.exportJob));
     this.exportButton.textContent = this.exportJob ? this.copy.saving : this.copy.png;
+    this.status.toggleAttribute('data-saving', !!this.exportJob);
+    this.status.textContent = this.exportJob ? this.copy.saving : this.exportFailed ? this.copy.failed : '';
   }
 
   private cancelExport(): void {
@@ -487,6 +623,7 @@ export class ChartOverview {
   }
 
   private refreshChart(): void {
+    this.closeSettings();
     this.cancelExport();
     this.cancelRibbonRequests();
     const chart = this.player.getChart();
@@ -500,8 +637,8 @@ export class ChartOverview {
     this.pinned = this.inspected = undefined;
     this.empty.hidden = !!this.model;
     this.canvas.tabIndex = this.model ? 0 : -1;
+    this.exportFailed = false;
     this.syncExport();
-    this.status.textContent = '';
     this.mediaMs = this.player.getAudioEngine().getMediaMs();
     if (this.layers.judge) this.updateRanges();
     this.renderDetail();
@@ -684,7 +821,10 @@ export class ChartOverview {
 
   private fit(mode: typeof this.layoutMode, tick = this.currentTick()): void {
     if (!this.width || !this.height) return;
-    this.layoutMode = mode;
+    if (this.layoutMode !== mode) {
+      this.layoutMode = mode;
+      this.syncFitButtons();
+    }
     this.fitOnResize = true;
     this.updateGrid();
     this.scale = this.fitScale();
@@ -698,6 +838,25 @@ export class ChartOverview {
     }
     this.constrain();
     this.requestViewDraw();
+  }
+
+  private syncFitButtons(): void {
+    const whole = this.layoutMode === 'whole';
+    const compact = this.compact?.matches;
+    const label = compact && whole ? this.copy.fitHeight : this.copy.fit;
+    this.fitButton.textContent = compact ? (whole ? this.copy.fitHeightCompact : this.copy.fitCompact) : label;
+    this.fitButton.title = label;
+    this.fitButton.setAttribute('aria-label', label);
+    if (compact) this.fitButton.removeAttribute('aria-pressed');
+    else this.fitButton.setAttribute('aria-pressed', String(whole));
+    this.fitHeightButton.setAttribute('aria-pressed', String(!whole));
+  }
+
+  private syncViewActions(): void {
+    const compact = this.compact?.matches;
+    this.followButton.textContent = compact ? this.copy.followCompact : this.copy.follow;
+    this.settingsButton.textContent = compact ? this.copy.settingsCompact : this.copy.settings;
+    this.syncFitButtons();
   }
 
   private constrain(): void {
@@ -882,7 +1041,6 @@ export class ChartOverview {
   }
 
   private renderDetail(): void {
-    this.seekButton.disabled = !this.inspected;
     this.detail.hidden = !this.inspected;
     this.detail.dataset.pinned = String(!!this.pinned && this.pinned === this.inspected);
     this.detail.replaceChildren();
@@ -994,7 +1152,12 @@ export class ChartOverview {
 
   private readonly handleKey = (event: KeyboardEvent): void => {
     event.stopPropagation();
-    if (event.key === 'Escape') { event.preventDefault(); this.dismiss(); return; }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (this.settings.open) this.closeSettings();
+      else this.dismiss();
+      return;
+    }
     if (event.target !== this.canvas || event.ctrlKey || event.metaKey || event.altKey) return;
     switch (event.key) {
       case 'ArrowUp': this.pan(0, 64); break;
@@ -1068,8 +1231,8 @@ export class ChartOverview {
     const meta = this.store.getState().activeChart;
     const job = this.exportJob = new AbortController();
     const { signal } = job;
+    this.exportFailed = false;
     this.syncExport();
-    this.status.textContent = '';
     try {
       await waitForExportFrame(signal);
       if (signal.aborted) return;
@@ -1097,7 +1260,7 @@ export class ChartOverview {
       if (signal.aborted) return;
       await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
     } catch {
-      if (this.exportJob === job) this.status.textContent = this.copy.failed;
+      if (this.exportJob === job) this.exportFailed = true;
     } finally {
       if (this.exportJob === job) {
         this.exportJob = null;
