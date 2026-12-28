@@ -2,7 +2,7 @@ import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@munipla
 import {
   CRUSH_FRAME, LANE_WIDTH, MIN_TICK_LABEL_SCALE, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH,
   TICK_HEIGHT, TICK_ICON_GAP, TICK_ICON_SIZE, TICK_TOTAL_DIGIT_WIDTH, arrowSpan, atMeasureEnd, atTick, firstIndex,
-  isAirAction, isAirMark, isPressed, markAnchor, nominalMarkHeight, ribbonWidth,
+  isAirAction, isAirMark, markAnchor, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon, type OverviewRung,
 } from './chart-overview-model.js';
 import {
@@ -309,11 +309,10 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
       } else {
         fillBar(ctx, x, top, width, height, barRadius(width, height, pixelScale));
       }
-      // Long-note heads need the line to stand out from their joints; on thin single notes it would wash out the colour.
-      const lineFrom = mark.kind === 'HOLD' || mark.kind === 'SLIDE' ? 3 : mark.darkEdge ? 7 : 5;
-      if (isPressed(mark) && height * pixelScale >= lineFrom && width * pixelScaleX >= 5) {
+      // As in the game, the head to press has a white line, unlike the joints and the end of the Slide.
+      if (mark.kind === 'SLIDE' && mark.style === 'head' && height * pixelScale >= 3 && width * pixelScaleX >= 5) {
         const line = Math.max(1, Math.round(height * pixelScale * 0.15)) / pixelScale;
-        const inset = mark.kind === 'FLICK' ? width * 0.38 : Math.min(width * 0.2, LANE_WIDTH * 0.55);
+        const inset = Math.min(width * 0.2, LANE_WIDTH * 0.55);
         ctx.globalAlpha = 0.92;
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(x + inset, snapPixel(top + (height - line) / 2, pixelScale, pixelOffsetY), width - 2 * inset, line);

@@ -4130,7 +4130,7 @@ it('names both timing groups of a Hold whose end belongs to another one', () => 
   }
 });
 
-it('marks the notes to press with a white line and leaves Slide joints and long-note ends without one', () => {
+it('marks only Slide heads with a white line, unlike their joints and ends', () => {
   const model = new OverviewModel(parseC2s([
     'BPM\t0\t0\t120', 'TAP\t0\t0\t0\t4', 'HLD\t0\t48\t0\t4\t96',
     'SLD\t0\t48\t8\t4\t96\t12\t4', 'SLD\t0\t144\t12\t4\t96\t8\t4',
@@ -4147,9 +4147,9 @@ it('marks the notes to press with a white line and leaves Slide joints and long-
   const fills = trackFills(ctx);
   drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
   const lines = fills.filter(({ color }) => color === '#ffffff');
-  expect(lines).toHaveLength(4);
+  expect(lines).toHaveLength(2);
   const field = playheadBounds(model.columns[0], 0, 0, grid);
-  for (const mark of model.marks.filter(({ style }) => style === 'head')) {
+  for (const mark of model.marks.filter(({ kind, style }) => kind === 'SLIDE' && style === 'head')) {
     const y = field.y - mark.resTick * TICK_HEIGHT;
     expect(lines.some(line => Math.abs(line.y + line.h / 2 - y) < 1 && line.x > field.x + mark.lane * LANE_WIDTH &&
       line.x + line.w < field.x + (mark.lane + mark.width) * LANE_WIDTH)).toBe(true);
