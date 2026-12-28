@@ -1288,6 +1288,7 @@ export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{
 
 const OVERVIEW_TEXT_EN = {
   title: 'Chart overview', close: 'Close', empty: 'Open a chart to see its notes here.',
+  zoom: 'Zoom', layers: 'Chart layers',
   zoomIn: 'Zoom in', zoomOut: 'Zoom out', fitHeight: 'Fit height', fit: 'Fit chart', columns: 'Measures per column',
   skin: 'Skin', skinFlat: 'Flat', skinOfficial: 'Official',
   follow: 'Follow playhead', png: 'Save PNG', saving: 'Saving…', failed: 'Could not save the chart image.',
@@ -1308,6 +1309,7 @@ const OVERVIEW_TEXT: Record<StudioLocale | 'ja', OverviewText> = {
   en: OVERVIEW_TEXT_EN,
   'zh-CN': {
     title: '谱面总览', close: '关闭', empty: '打开谱面后，可在这里查看音符。',
+    zoom: '缩放', layers: '谱面图层',
     zoomIn: '放大', zoomOut: '缩小', fitHeight: '适应高度', fit: '适应屏幕', columns: '每列小节数',
     skin: '皮肤', skinFlat: '扁平', skinOfficial: '官方',
     follow: '跟随播放', png: '保存 PNG', saving: '正在保存…', failed: '无法保存谱面图片。',
@@ -1323,6 +1325,7 @@ const OVERVIEW_TEXT: Record<StudioLocale | 'ja', OverviewText> = {
   },
   ja: {
     title: '譜面全体', close: '閉じる', empty: '譜面を開くと、ここにノーツが表示されます。',
+    zoom: 'ズーム', layers: '譜面レイヤー',
     zoomIn: '拡大', zoomOut: '縮小', fitHeight: '高さに合わせる', fit: '画面に合わせる', columns: '1 列の小節数',
     skin: 'スキン', skinFlat: 'フラット', skinOfficial: '公式',
     follow: '再生位置を追従', png: 'PNG を保存', saving: '保存中…', failed: '譜面画像を保存できませんでした。',

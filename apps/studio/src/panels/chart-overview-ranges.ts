@@ -2,8 +2,23 @@ import { JUDGE_RANGE_BOUNDS, JudgeRangeKind, chartTickAtMs, type ChartData, type
 
 export const GRADES = ['miss', 'attack', 'justice', 'critical', 'heaven'] as const;
 export const GRADE_LABELS = ['MISS', 'ATTACK', 'JUSTICE', 'JC', 'JHV'] as const;
-export const RANGE_GRADES = [...GRADES, 'critical', 'justice', 'attack', 'miss'] as const;
-const BAND_LABELS = [...GRADE_LABELS, 'JC', 'JUSTICE', 'ATTACK', 'MISS'] as const;
+const BAND_GRADES = [...GRADES, 'critical', 'justice', 'attack', 'miss'] as const;
+type RangeGrade = typeof GRADES[number] | 'mine';
+
+interface RangeBand {
+  readonly grade: RangeGrade;
+  readonly from: number;
+  readonly to: number;
+}
+
+const SPLIT_BANDS: readonly RangeBand[] = BAND_GRADES.map((grade, from) => ({ grade, from, to: from + 1 }));
+const MERGED_BANDS: readonly RangeBand[] = [
+  ...SPLIT_BANDS.slice(0, 3), { grade: 'critical', from: 3, to: 6 }, ...SPLIT_BANDS.slice(6),
+];
+const MINE_BANDS: readonly RangeBand[] = [{ grade: 'mine', from: 0, to: 1 }];
+
+export const rangeBands = (kind: number, showHeaven: boolean) =>
+  kind === JudgeRangeKind.MINE ? MINE_BANDS : showHeaven ? SPLIT_BANDS : MERGED_BANDS;
 
 export interface RangeRect {
   readonly left: number;
@@ -14,17 +29,14 @@ export interface RangeRect {
 
 export interface RangeText {
   readonly text: string;
+  readonly bit: number;
   width: number;
 }
 
 interface RangeLabel {
   readonly early: number;
   readonly late: number;
-  /** The grade boundary, in ticks, that the printed value belongs to. */
-  readonly bound: number;
-  readonly darkAt: number;
-  readonly full: RangeText;
-  readonly value: RangeText;
+  readonly name: RangeText;
 }
 
 export interface OverviewRange {
@@ -37,6 +49,8 @@ export interface OverviewRange {
   fills: RangeRect[];
   labels: RangeLabel[];
   labelScale: number;
+  firstColumn: number;
+  endColumn: number;
 }
 
 export const isAirRange = (kind: number) => kind === JudgeRangeKind.AIR || kind === JudgeRangeKind.AIR_CRUSH;
@@ -61,38 +75,36 @@ function subtract(rects: RangeRect[], left: number, right: number, early: number
 }
 
 export function layoutGroundFills(chart: ChartData, table: JudgeRangeTable, ticks: Float64Array,
-  ranges: readonly OverviewRange[], notePadding: number): RangeText[] {
-  const texts = new Map<string, RangeText>();
-  const intern = (text: string) => {
-    let entry = texts.get(text);
-    if (!entry) texts.set(text, entry = { text, width: NaN });
+  ranges: readonly OverviewRange[], notePadding: number, showHeaven = false): RangeText[] {
+  const texts = new Map<RangeGrade, RangeText>();
+  const intern = (grade: RangeGrade) => {
+    let entry = texts.get(grade);
+    if (!entry) {
+      const i = grade === 'mine' ? GRADES.length : GRADES.indexOf(grade);
+      texts.set(grade, entry = { text: GRADE_LABELS[i] ?? 'MINE', bit: 1 << i, width: NaN });
+    }
     return entry;
   };
   const ordered: { range: OverviewRange; rect: RangeRect; time: number }[] = [];
   for (const range of ranges) {
     const { row, lane, width } = range;
     if (isAirRange(table.kind[row])) continue;
-    const mine = table.kind[row] === JudgeRangeKind.MINE;
+    const bands = rangeBands(table.kind[row], showHeaven);
     const start = row * JUDGE_RANGE_BOUNDS;
-    const count = mine ? 1 : RANGE_GRADES.length;
-    const rect = { left: Math.max(0, lane), right: Math.min(16, lane + width), early: ticks[start], late: ticks[start + count] };
+    const rect = { left: Math.max(0, lane), right: Math.min(16, lane + width), early: ticks[start], late: ticks[start + bands[bands.length - 1].to] };
     if (rect.left >= rect.right || rect.early >= rect.late) continue;
     range.fills.push(rect);
     ordered.push({ range, rect, time: table.targetMs[row] });
     const noteTick = chart.judgeTicks[table.tickIndex[row]].resTick;
-    const addLabel = (early: number, late: number, band: number, bound: number) => {
-      if (early >= late) return;
-      const ms = table.bounds[bound];
-      const value = `${ms < 0 ? '−' : '+'}${Math.abs(ms).toFixed(1)}`;
-      const name = mine ? 'MINE' : BAND_LABELS[band];
-      const darkAt = name === 'JHV' ? 0.42 : name === 'JC' ? 0.49 : Infinity;
-      range.labels.push({ early, late, bound: ticks[bound], darkAt, full: intern(`${name} ${value}`), value: intern(value) });
-    };
-    for (let i = 0; i < count; i++) {
-      const from = ticks[start + i];
-      const to = ticks[start + i + 1];
-      addLabel(from, Math.min(to, noteTick - notePadding), i, start + i);
-      addLabel(Math.max(from, noteTick + notePadding), to, i, start + i + 1);
+    // Try later bands first, including when the note splits a band's centre.
+    for (let i = bands.length - 1; i >= 0; i--) {
+      const { grade, from, to } = bands[i];
+      const early = ticks[start + from];
+      const late = ticks[start + to];
+      const lateStart = Math.max(early, noteTick + notePadding);
+      const earlyEnd = Math.min(late, noteTick - notePadding);
+      if (lateStart < late) range.labels.push({ early: lateStart, late, name: intern(grade) });
+      if (early < earlyEnd) range.labels.push({ early, late: earlyEnd, name: intern(grade) });
     }
   }
 

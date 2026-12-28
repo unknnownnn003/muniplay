@@ -4,14 +4,16 @@ import {
   type PlayOptions,
 } from '@muniplay/core';
 import type { OverviewNoteSkin } from '../store.js';
-import { isAirRange, layoutGroundFills, type OverviewRange, type RangeText } from './chart-overview-ranges.js';
+import { isAirRange, layoutGroundFills, rangeBands, type OverviewRange, type RangeText } from './chart-overview-ranges.js';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
 export const TICK_HEIGHT = 1.5;
 export const LANE_WIDTH = 9;
 export const AIR_ARROW_HEIGHT = 16;
 export const OVERVIEW_MARK_REACH = 27;
-export const overviewFont = (scale: number) => `${11 / scale}px ui-monospace, monospace`;
+// Keep the canvas stack in sync with --font-ui in tokens.css.
+export const OVERVIEW_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Noto Sans SC', 'Segoe UI', system-ui, -apple-system, sans-serif";
+export const overviewFont = (scale: number) => `${11 / scale}px ${OVERVIEW_FONT_FAMILY}`;
 const MEASURE_FONT = overviewFont(1);
 const OFFICIAL_HEIGHT = 9;
 
@@ -65,7 +67,21 @@ export interface OverviewColumn extends ChartColumn {
   readonly ribbons: OverviewRibbon[];
   readonly soflan: number[];
   readonly ranges: OverviewRange[];
-  readonly tempoLabels: { resTick: number; text: string }[];
+  readonly tempoLabels: TempoLabel[];
+}
+
+interface TempoLabel {
+  readonly resTick: number;
+  readonly measure: number;
+  readonly text: string;
+  readonly compact: string;
+}
+
+interface RhythmLabel {
+  readonly text: string;
+  readonly minWidth: number;
+  readonly previousChange: number;
+  nextChange: number;
 }
 
 export function firstIndex<T>(items: ArrayLike<T>, value: number, key: (item: T) => number): number {
@@ -212,14 +228,17 @@ function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
     const resTick = Math.min(bpmTick, speedTick, meterTick);
     if (resTick >= column.endTick) break;
     const parts: string[] = [];
+    let compact = '';
     if (bpmTick === resTick) {
-      parts.push(`♩ ${+bpm.bpm.toFixed(2)}`);
+      compact = String(+bpm.bpm.toFixed(2));
+      parts.push(`BPM ${compact}`);
       bpmIndex++;
     }
+    let meter = '';
     if (meterTick === resTick) {
       const prev = layout.measures[measureIndex - 1];
       if (!prev || prev.numerator !== bar.numerator || prev.denominator !== bar.denominator) {
-        parts.push(`${bar.numerator}/${bar.denominator}`);
+        meter = `${bar.numerator}/${bar.denominator}`;
       }
       measureIndex++;
     }
@@ -227,8 +246,30 @@ function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
       parts.push(`×${+speed.speedRate.toFixed(3)}`);
       speedIndex++;
     }
-    if (parts.length) column.tempoLabels.push({ resTick, text: parts.join(' · ') });
+    if (meter) parts.push(meter);
+    if (parts.length) column.tempoLabels.push({
+      resTick, measure: measureIndex - 1, text: parts.join(' · '), compact: compact || parts[0],
+    });
   }
+}
+
+function buildRhythmLabels(layout: ChartLayout): RhythmLabel[] {
+  let previousChange = -1;
+  let previousText = '';
+  const labels = layout.moments.map(({ next }, i): RhythmLabel => {
+    const text = next ? formatNoteFraction(next) : '';
+    const label = { text, minWidth: text.length * 4 - 1, previousChange, nextChange: layout.moments.length };
+    if (next && text !== previousText) previousChange = i;
+    previousText = text;
+    return label;
+  });
+  let nextChange = labels.length;
+  for (let i = labels.length - 1; i >= 0; i--) {
+    const label = labels[i];
+    label.nextChange = nextChange;
+    if (label.text && label.text !== labels[i - 1]?.text) nextChange = i;
+  }
+  return labels;
 }
 
 export class OverviewModel {
@@ -237,7 +278,7 @@ export class OverviewModel {
   readonly marks: OverviewMark[] = [];
   readonly measureLabels: readonly string[];
   readonly densityLabels: readonly string[];
-  readonly rhythmLabels: readonly string[];
+  readonly rhythmLabels: readonly RhythmLabel[];
   readonly ribbons: OverviewRibbon[] = [];
   private readonly rangesForTick = new Map<number, number[]>();
   private readonly drawableRanges: OverviewRange[] = [];
@@ -255,7 +296,7 @@ export class OverviewModel {
     this.layout = buildChartLayout(chart);
     this.measureLabels = this.layout.measures.map(({ number }) => String(number));
     this.densityLabels = this.layout.measures.map(({ count }) => String(count));
-    this.rhythmLabels = this.layout.moments.map(({ next }) => formatNoteFraction(next));
+    this.rhythmLabels = buildRhythmLabels(this.layout);
     for (const note of notes) this.notesById.set(note.id, note);
     const startedCrushes = new Set<number>();
     for (let i = 0; i < judgeTicks.length; i++) {
@@ -354,7 +395,13 @@ export class OverviewModel {
   }
 
   setRanges(options: Pick<PlayOptions, 'judgePreset' | 'offsetB'>, showHeaven = false): void {
-    if (this.showHeaven === showHeaven && this.options?.judgePreset === options.judgePreset && this.options.offsetB === options.offsetB) return;
+    if (this.ranges && this.options?.judgePreset === options.judgePreset && this.options.offsetB === options.offsetB) {
+      if (this.showHeaven === showHeaven) return;
+      this.showHeaven = showHeaven;
+      this.layoutRanges(this.ranges);
+      this.indexRanges();
+      return;
+    }
     this.showHeaven = showHeaven;
     this.options = { judgePreset: options.judgePreset, offsetB: options.offsetB };
     const table = buildJudgeRanges(this.chart, options);
@@ -389,7 +436,7 @@ export class OverviewModel {
       let scale = Infinity;
       for (const label of range.labels) {
         scale = Math.min(scale, Math.max(12 / ((label.late - label.early) * TICK_HEIGHT),
-          (label.value.width + 6) / (range.width * LANE_WIDTH)));
+          (label.name.width + 6) / (range.width * LANE_WIDTH)));
       }
       range.labelScale = scale;
     }
@@ -417,14 +464,18 @@ export class OverviewModel {
       const gap = Math.min(tick - prev, next - tick) * TICK_HEIGHT;
       const target = table.targetMs[row];
       const span = chartTickAtMs(this.chart, target + latest) - chartTickAtMs(this.chart, target + earliest);
-      const range = { row, lane: table.lane[row], width: table.width[row], gap, span, fills: [], labels: [], labelScale: Infinity };
+      const range: OverviewRange = {
+        row, lane: table.lane[row], width: table.width[row], gap, span,
+        fills: [], labels: [], labelScale: Infinity, firstColumn: 0, endColumn: 0,
+      };
       if (!air) {
         this.drawableRanges.push(range);
         continue;
       }
       const centreMs = table.centreMs?.[row] ?? table.targetMs[row];
-      const bounds = table.bounds.subarray(row * JUDGE_RANGE_BOUNDS, (row + 1) * JUDGE_RANGE_BOUNDS);
-      const key = `${tick}/${table.targetMs[row]}/${centreMs}/${bounds.join(',')}`;
+      const start = row * JUDGE_RANGE_BOUNDS;
+      const ends = rangeBands(table.kind[row], this.showHeaven).map(({ to }) => table.bounds[start + to]);
+      const key = `${tick}/${target}/${centreMs}/${table.bounds[start]},${ends.join(',')}`;
       const group = groups.get(key);
       if (group) group.push(range);
       else groups.set(key, [range]);
@@ -445,7 +496,7 @@ export class OverviewModel {
     }
     this.drawableRanges.sort((a, b) => a.row - b.row);
     this.pendingRangeText = layoutGroundFills(this.chart, table, this.rangeTicks, this.drawableRanges,
-      (OFFICIAL_HEIGHT / 2 + 1) / TICK_HEIGHT);
+      (OFFICIAL_HEIGHT / 2 + 1) / TICK_HEIGHT, this.showHeaven);
   }
 
   private indexRanges(): void {
@@ -453,7 +504,14 @@ export class OverviewModel {
     const ticks = this.rangeTicks;
     for (const range of this.drawableRanges) {
       const i = range.row * JUDGE_RANGE_BOUNDS;
-      this.indexSpan(ticks[i], ticks[i + JUDGE_RANGE_BOUNDS - 1], (column) => column.ranges.push(range));
+      const end = ticks[i + JUDGE_RANGE_BOUNDS - 1];
+      const first = findChartColumn(this.columns, ticks[i]);
+      let column = first;
+      for (; column < this.columns.length && this.columns[column].startTick < end; column++) {
+        this.columns[column].ranges.push(range);
+      }
+      range.firstColumn = first;
+      range.endColumn = column;
     }
   }
 

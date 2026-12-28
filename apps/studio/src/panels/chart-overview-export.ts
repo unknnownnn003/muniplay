@@ -1,11 +1,13 @@
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
-import { drawOverview, overviewFont, overviewGrid, type Layers } from './chart-overview-draw.js';
-import type { OverviewModel } from './chart-overview-model.js';
+import { GRADE_LABELS, GRADES, drawOverview, gradeInk, overviewFont, overviewGrid, type Layers } from './chart-overview-draw.js';
+import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
 
-const PNG_HEADER = 100;
 const TILE = 1024;
+const COMPACT_WIDTH = 760;
+const headerUnit = (width: number) => Math.max(11, width / 80);
+const headerHeight = (width: number) => Math.ceil(headerUnit(width) * (width < COMPACT_WIDTH ? 11 : 8.1));
 
 export function fitOverviewBitmap(width: number, height: number, preferred: number, maxSide: number, maxPixels: number) {
   const scale = Math.min(preferred, maxSide / width, maxSide / height, Math.sqrt(maxPixels / (width * height)));
@@ -13,11 +15,91 @@ export function fitOverviewBitmap(width: number, height: number, preferred: numb
 }
 
 export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean) {
-  const grid = overviewGrid(model, 1.88, PNG_HEADER);
+  const grid = overviewGrid(model, 1.88, headerHeight, true);
+  const header = headerHeight(grid.width);
   // PNG encoding can hold another full-size copy of the pixels.
   const maxPixels = !coarsePointer && memoryGb !== undefined && memoryGb >= 8 ? 32_000_000 : 12_000_000;
-  const bitmap = fitOverviewBitmap(grid.width, grid.height + PNG_HEADER, 2, 8192, maxPixels);
-  return { grid, bitmap };
+  const bitmap = fitOverviewBitmap(grid.width, grid.height + header, 2, 8192, maxPixels);
+  return { grid, bitmap, header };
+}
+
+function drawFittedText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, width: number): void {
+  if (ctx.measureText(text).width <= width) {
+    ctx.fillText(text, x, y);
+    return;
+  }
+  const characters = Array.from(text);
+  let low = 0;
+  let high = characters.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (ctx.measureText(`${characters.slice(0, mid).join('')}…`).width <= width) low = mid;
+    else high = mid - 1;
+  }
+  ctx.fillText(`${characters.slice(0, low).join('').trimEnd()}…`, x, y);
+}
+
+function drawGradeLegend(ctx: CanvasRenderingContext2D, showHeaven: boolean, right: number, y: number, unit: number): void {
+  ctx.font = `600 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
+  ctx.textAlign = 'right';
+  const swatch = unit * 0.65;
+  for (let i = 0; i < GRADES.length; i++) {
+    const grade = GRADES[i];
+    if (grade === 'heaven' && !showHeaven) continue;
+    const label = GRADE_LABELS[i];
+    ctx.fillStyle = '#a4b1c6';
+    ctx.fillText(label, right, y);
+    const left = right - ctx.measureText(label).width - unit * 0.4 - swatch;
+    ctx.fillStyle = gradeInk(grade);
+    ctx.fillRect(left, y - swatch / 2, swatch, swatch);
+    right = left - unit * 0.85;
+  }
+}
+
+function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers,
+  meta: ActiveChartMetadata, copy: ReturnType<typeof chartOverviewText>, width: number, height: number): void {
+  const unit = headerUnit(width);
+  const compact = width < COMPACT_WIDTH;
+  const pad = unit * 1.45;
+  const right = width - pad;
+  const split = width * (compact ? 0.54 : 0.65);
+  const creditWidth = split - pad;
+  const statsWidth = right - split - unit;
+
+  ctx.fillStyle = '#121824';
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = '#475368';
+  ctx.fillRect(pad, height - unit * 0.11, width - 2 * pad, unit * 0.11);
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#eef2f9';
+  ctx.font = `700 ${unit * 2.85}px ${OVERVIEW_FONT_FAMILY}`;
+  drawFittedText(ctx, meta.title.trim() || '—', pad, unit * 2.5, compact ? right - pad : creditWidth);
+
+  ctx.fillStyle = '#a4b1c6';
+  ctx.font = `500 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
+  drawFittedText(ctx, `${copy.artist} · ${meta.artist.trim() || '—'}`, pad, unit * 4.9, creditWidth);
+  drawFittedText(ctx, `${copy.designer} · ${meta.designer.trim() || '—'}`, pad, unit * 6.4, creditWidth);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#eef2f9';
+  ctx.font = `700 ${unit * 1.34}px ${OVERVIEW_FONT_FAMILY}`;
+  const difficulty = `${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`.trim();
+  drawFittedText(ctx, difficulty || `${copy.difficulty} —`, right, unit * (compact ? 4.9 : 2.5), statsWidth);
+
+  ctx.fillStyle = '#a4b1c6';
+  ctx.font = `500 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
+  const bpm = `BPM ${meta.bpmDisplay.trim() || '—'}`;
+  const count = `${copy.count} ${model.chart.judgeCounts.all}`;
+  if (compact) {
+    drawFittedText(ctx, bpm, right, unit * 6.4, statsWidth);
+    drawFittedText(ctx, count, right, unit * 7.9, statsWidth);
+  } else {
+    const countWidth = ctx.measureText(count).width;
+    drawFittedText(ctx, bpm, right - countWidth - unit * 1.4, unit * 4.2, statsWidth - countWidth - unit * 1.4);
+    ctx.fillText(count, right, unit * 4.2);
+  }
+  if (layers.judge) drawGradeLegend(ctx, model.showHeaven, right, unit * (compact ? 9.5 : 6.4), unit);
 }
 
 export function exportChartOverview(
@@ -27,7 +109,7 @@ export function exportChartOverview(
   copy: ReturnType<typeof chartOverviewText>,
   sprites: OverviewSprites,
 ): Promise<Blob> {
-  const { grid, bitmap } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+  const { grid, bitmap, header } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
     window.matchMedia('(pointer: coarse)').matches);
   const output = document.createElement('canvas');
   output.width = bitmap.width;
@@ -40,7 +122,7 @@ export function exportChartOverview(
   if (layers.judge) model.measureRangeLabels(paint);
   const { scale } = bitmap;
   const font = overviewFont(scale);
-  const chartTop = Math.min(bitmap.height, Math.ceil(PNG_HEADER * scale));
+  const chartTop = Math.min(bitmap.height, Math.ceil(header * scale));
   for (let y = chartTop; y < bitmap.height; y += TILE) {
     for (let x = 0; x < bitmap.width; x += TILE) {
       const w = Math.min(TILE, bitmap.width - x);
@@ -59,19 +141,7 @@ export function exportChartOverview(
   }
   tile.width = tile.height = 1;
   ctx.scale(scale, scale);
-  ctx.fillStyle = '#141d2b';
-  ctx.fillRect(0, 0, grid.width, PNG_HEADER);
-  ctx.fillStyle = '#eaf3ff';
-  ctx.font = '600 22px system-ui, sans-serif';
-  ctx.fillText(meta.title, 20, 30, grid.width - 40);
-  ctx.font = '12px system-ui, sans-serif';
-  ctx.fillStyle = '#b7c9dd';
-  ctx.fillText(`${copy.artist} · ${meta.artist || '—'}`, 20, 50, grid.width - 40);
-  ctx.fillText(`${copy.designer} · ${meta.designer || '—'}`, 20, 68, grid.width - 40);
-  ctx.fillStyle = '#93e1ff';
-  const difficulty = `${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`.trim();
-  ctx.fillText(`${copy.difficulty} ${difficulty}  ·  BPM ${meta.bpmDisplay}  ·  ${copy.count} ${model.chart.judgeCounts.all}`,
-    20, 87, grid.width - 40);
+  drawPngHeader(ctx, model, layers, meta, copy, grid.width, chartTop / scale);
   return new Promise((resolve, reject) => output.toBlob((blob) => {
     output.width = output.height = 1;
     if (blob) resolve(blob);

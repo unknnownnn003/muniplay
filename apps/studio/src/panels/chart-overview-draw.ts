@@ -1,28 +1,35 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
-  LANE_WIDTH, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, overviewFont, ribbonWidth,
+  LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, overviewFont, ribbonWidth,
   type OverviewColumn, type OverviewMark, type OverviewModel, type OverviewRibbon,
 } from './chart-overview-model.js';
 import {
   airLineColor, airRibbonColor, arrowContains, arrowPath, markColor, spriteSourceTop, type OverviewSprites,
 } from './chart-overview-sprites.js';
-import { GRADES, GRADE_LABELS, RANGE_GRADES, isAirRange, type OverviewRange } from './chart-overview-ranges.js';
+import { GRADES, GRADE_LABELS, isAirRange, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
 
 export { GRADES, GRADE_LABELS, TICK_HEIGHT, overviewFont };
 
-export const COLUMN_WIDTH = 272;
-export const FIELD_LEFT = 64;
+export const COLUMN_WIDTH = 240;
+export const FIELD_LEFT = 43;
 export const FIELD_WIDTH = LANE_WIDTH * 16;
-export const INSET = 28;
+export const INSET = 24;
 
 export const LAYERS = ['rhythm', 'measures', 'tempo', 'lanes', 'judge', 'density'] as const;
 export type Layer = typeof LAYERS[number];
 export type Layers = Readonly<Record<Layer, boolean>>;
 
 const RANGE_INK = Object.fromEntries(Object.entries(JUDGE_GRADE_COLORS).map(([grade, channels]) =>
-  [grade, `rgb(${channels.map((value) => Math.round(value * 255)).join(',')})`]));
+  [grade, grade === 'heaven' ? '#c3889b' : `rgb(${channels.map((value) => Math.round(value * 255)).join(',')})`]));
+// Use muted colours at high opacity to retain their hue on the blue field.
+const RANGE_FILL: Record<keyof typeof JUDGE_GRADE_COLORS, string> = {
+  miss: '#4c5668', attack: '#2c6345', justice: '#985020', critical: '#97711f', heaven: '#77505f', mine: '#803f48',
+};
 const FIELD_INK = '#1b2637';
-const MEASURE_INK = '#728aa7';
+const MEASURE_LINE = '#657b96';
+const BAR_NUMBER_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
+const LABEL_FONT = `500 10px ${OVERVIEW_FONT_FAMILY}`;
+const LABEL_HEIGHT = 12;
 
 export function gradeInk(grade: keyof typeof JUDGE_GRADE_COLORS): string {
   return RANGE_INK[grade];
@@ -54,21 +61,29 @@ export interface DrawArea {
   font?: string;
 }
 
-export function overviewGrid(model: OverviewModel, aspect?: number, headerHeight = 0): OverviewGrid {
+export function overviewGrid(model: OverviewModel, aspect?: number,
+  headerHeight: number | ((width: number) => number) = 0, balanceRows = false): OverviewGrid {
   let longest = 0;
   for (const column of model.columns) longest = Math.max(longest, column.endTick - column.startTick);
   const rowHeight = longest * TICK_HEIGHT + INSET * 2;
   const count = model.columns.length;
   let best: OverviewGrid = { columnsPerRow: count, rows: 1, rowHeight, width: count * COLUMN_WIDTH + INSET * 2, height: rowHeight };
   if (aspect === undefined) return best;
-  let error = Math.abs(Math.log(best.width / (best.height + headerHeight) / aspect));
+  const distance = (width: number, height: number, slots: number) => {
+    const header = typeof headerHeight === 'function' ? headerHeight(width) : headerHeight;
+    const empty = Math.ceil(count / slots) - count / slots;
+    // A nearly empty last row is more costly than a small aspect mismatch.
+    const penalty = balanceRows ? 0.18 * empty + 0.8 * Math.max(0, empty - 0.8) : 0;
+    return Math.abs(Math.log(width / (height + header) / aspect)) + penalty;
+  };
+  let error = distance(best.width, best.height, count);
   for (let columnsPerRow = count - 1; columnsPerRow >= 1; columnsPerRow--) {
     const rows = Math.ceil(count / columnsPerRow);
     const width = columnsPerRow * COLUMN_WIDTH + INSET * 2;
     const height = rows * rowHeight;
-    const distance = Math.abs(Math.log(width / (height + headerHeight) / aspect));
-    if (distance >= error) continue;
-    error = distance;
+    const score = distance(width, height, columnsPerRow);
+    if (score >= error) continue;
+    error = score;
     best = { columnsPerRow, rows, rowHeight, width, height };
   }
   return best;
@@ -186,24 +201,22 @@ const ramp = (value: number) => {
   return t * t * (3 - 2 * t);
 };
 
-/** How far the zoom has turned the frames into filled windows, from 0 to 1. */
 function fillStrength(range: OverviewRange, view: DrawArea): number {
   return ramp((range.span * TICK_HEIGHT * (view.pixelScale ?? view.scale) - 32) / 38);
 }
 
-function drawRange(ctx: CanvasRenderingContext2D, ticks: Float64Array, start: number, kind: number,
+function drawRange(ctx: CanvasRenderingContext2D, ticks: Float64Array, start: number, kind: number, showHeaven: boolean,
   x: number, width: number, base: number, low: number, high: number, view: DrawArea, opacity: number, focused: boolean): void {
-  const mine = kind === JudgeRangeKind.MINE;
-  const count = mine ? 1 : RANGE_GRADES.length;
+  const bands = rangeBands(kind, showHeaven);
   const early = ticks[start];
-  const late = ticks[start + count];
+  const late = ticks[start + bands[bands.length - 1].to];
   if (early >= high || late <= low || late <= early || width <= 0) return;
   const pixelScale = view.pixelScale ?? view.scale;
   const offset = view.pixelOffsetY ?? 0;
   const pixelX = 1 / (view.pixelScaleX ?? pixelScale);
   const air = !focused && isAirRange(kind);
   const inset = air ? Math.min(1.5 * pixelX, width / 4) : 0;
-  const border = Math.max(2 * pixelX, Math.min(4 * pixelX, width * 0.04));
+  const border = Math.max(pixelX, Math.min(2 * pixelX, width * 0.025));
   x += inset;
   width -= inset * 2;
   let side = Math.min(width / 2, border);
@@ -219,10 +232,11 @@ function drawRange(ctx: CanvasRenderingContext2D, ticks: Float64Array, start: nu
   let earlyInk = '';
   let lateInk = '';
   ctx.globalAlpha = opacity;
-  for (let i = 0; i < count; i++) {
-    const end = ticks[start + i + 1];
-    if (end <= ticks[start + i]) continue;
-    const color = RANGE_INK[mine ? 'mine' : RANGE_GRADES[i]];
+  for (let i = 0; i < bands.length; i++) {
+    const band = bands[i];
+    const end = ticks[start + band.to];
+    if (end <= ticks[start + band.from]) continue;
+    const color = RANGE_INK[band.grade];
     if (!earlyInk) earlyInk = color;
     lateInk = color;
     // Snap shared grade transitions so adjacent strips cover the same device rows.
@@ -236,103 +250,119 @@ function drawRange(ctx: CanvasRenderingContext2D, ticks: Float64Array, start: nu
     }
     from = to;
   }
-  ctx.globalAlpha = focused ? 0.95 : opacity * (air ? 0.36 : 0.6);
+  ctx.globalAlpha = opacity * (air ? 0.36 : focused ? 0.84 : 0.6);
   ctx.fillStyle = lateInk;
   ctx.fillRect(x, top, width, cap);
   ctx.fillStyle = earlyInk;
   ctx.fillRect(x, bottom - cap, width, cap);
 }
 
-function drawGroundFill(ctx: CanvasRenderingContext2D, range: OverviewRange, kind: number, ticks: Float64Array,
+function drawGroundFill(ctx: CanvasRenderingContext2D, range: OverviewRange, kind: number, ticks: Float64Array, showHeaven: boolean,
   x: number, base: number, low: number, high: number, view: DrawArea, dim: number): void {
-  const mine = kind === JudgeRangeKind.MINE;
-  const count = mine ? 1 : RANGE_GRADES.length;
+  const bands = rangeBands(kind, showHeaven);
   const start = range.row * JUDGE_RANGE_BOUNDS;
   const early = ticks[start];
-  const late = ticks[start + count];
+  const late = ticks[start + bands[bands.length - 1].to];
   if (early >= high || late <= low) return;
   const sy = view.pixelScale ?? view.scale;
   const sx = view.pixelScaleX ?? sy;
   const ox = view.pixelOffsetX ?? 0;
   const oy = view.pixelOffsetY ?? 0;
-  const strength = fillStrength(range, view);
+  ctx.globalAlpha = dim * (0.42 + 0.46 * fillStrength(range, view));
   for (let j = 0; j < range.fills.length; j++) {
     const fill = range.fills[j];
     if (fill.early >= high || fill.late <= low) continue;
     const left = snapPixel(x + fill.left * LANE_WIDTH, sx, ox);
     const right = snapPixel(x + fill.right * LANE_WIDTH, sx, ox);
     if (left >= right) continue;
-    if (strength > 0) {
-      // Keep Air bands and long notes from tinting the grade colours.
-      const top = snapPixel(tickY(base, fill.late), sy, oy);
-      ctx.globalAlpha = dim * 0.85 * strength;
-      ctx.fillStyle = FIELD_INK;
-      ctx.fillRect(left, top, right - left, snapPixel(tickY(base, fill.early), sy, oy) - top);
-    }
-    ctx.globalAlpha = dim * (0.12 + 0.48 * strength);
-    for (let i = 0; i < count; i++) {
-      const from = Math.max(fill.early, ticks[start + i]);
-      const to = Math.min(fill.late, ticks[start + i + 1]);
+    for (let i = 0; i < bands.length; i++) {
+      const band = bands[i];
+      const from = Math.max(fill.early, ticks[start + band.from]);
+      const to = Math.min(fill.late, ticks[start + band.to]);
       if (from >= to) continue;
       const y = snapPixel(tickY(base, to), sy, oy);
       const bottom = snapPixel(tickY(base, from), sy, oy);
       if (y >= bottom) continue;
-      ctx.fillStyle = RANGE_INK[mine ? 'mine' : RANGE_GRADES[i]];
+      ctx.fillStyle = RANGE_FILL[band.grade];
       ctx.fillRect(left, y, right - left, bottom - y);
     }
   }
 }
 
-function labelOverlapsMark(column: OverviewColumn, centerX: number, halfWidth: number, centerY: number,
-  halfHeight: number, base: number, pixelScaleX: number): boolean {
-  const margin = halfHeight + OVERVIEW_MARK_REACH;
+function labelOverlapsMark(column: OverviewColumn, centerX: number, halfWidth: number, centerTick: number,
+  halfHeight: number, pixelScaleX: number): boolean {
+  const margin = (halfHeight + OVERVIEW_MARK_REACH) / TICK_HEIGHT;
   const marks = column.marks;
-  const high = (base - centerY + margin) / TICK_HEIGHT;
-  for (let i = firstIndex(marks, (base - centerY - margin) / TICK_HEIGHT, atTick); i < marks.length; i++) {
+  for (let i = firstIndex(marks, centerTick - margin, atTick); i < marks.length; i++) {
     const mark = marks[i];
-    if (mark.resTick > high) break;
+    if (mark.resTick > centerTick + margin) break;
     if (mark.height <= 0) continue;
-    const y = tickY(base, mark.resTick) - (mark.above ?? 0);
-    if (Math.abs(y - centerY) < mark.height / 2 + halfHeight &&
+    const dy = (centerTick - mark.resTick) * TICK_HEIGHT - (mark.above ?? 0);
+    if (Math.abs(dy) < mark.height / 2 + halfHeight &&
       Math.abs(markCenter(mark) * LANE_WIDTH - centerX) < markWidth(mark, pixelScaleX) / 2 + halfWidth) return true;
   }
   return false;
 }
 
-function drawRangeLabels(ctx: CanvasRenderingContext2D, range: OverviewRange, column: OverviewColumn,
-  x: number, base: number, low: number, high: number, view: DrawArea, fillAlpha: number): void {
-  if (range.labels[0].early >= high || range.labels[range.labels.length - 1].late <= low) return;
+function drawRangeLabels(ctx: CanvasRenderingContext2D, range: OverviewRange, columns: readonly OverviewColumn[],
+  column: OverviewColumn, x: number, base: number, low: number, high: number, view: DrawArea): void {
   const pixelScaleX = view.pixelScaleX ?? view.pixelScale ?? view.scale;
   const halfHeight = 6 / view.scale;
+  const minSpan = 2 * halfHeight / TICK_HEIGHT;
+  let placed = 0;
   for (let i = 0; i < range.labels.length; i++) {
-    const { early, late, bound, darkAt, full, value } = range.labels[i];
-    if (early >= high || late <= low || (late - early) * TICK_HEIGHT < 2 * halfHeight) continue;
-    let text = '';
+    const { early, late, name } = range.labels[i];
+    if ((placed & name.bit) || late - early < minSpan) continue;
+    const halfWidth = (name.width / 2 + 1) / view.scale;
+    let bestColumn = -1;
     let bestX = 0;
-    let bestY = 0;
+    let bestTick = 0;
     let bestWidth = 0;
     for (let j = 0; j < range.fills.length; j++) {
       const fill = range.fills[j];
-      // A band cut short by a neighbouring note does not reach the boundary it would name.
-      if (bound < fill.early || bound > fill.late) continue;
-      const top = tickY(base, Math.min(late, fill.late, column.endTick));
-      const bottom = tickY(base, Math.max(early, fill.early, column.startTick));
+      const start = Math.max(early, fill.early);
+      const end = Math.min(late, fill.late);
       const width = (fill.right - fill.left) * LANE_WIDTH * view.scale - 6;
-      if (bottom - top < 2 * halfHeight || width <= bestWidth || width < 22) continue;
-      const label = full.width <= width ? full : value.width <= width ? value : undefined;
-      if (!label || (text === full.text && label === value)) continue;
+      if (end - start < minSpan || width < name.width || width <= bestWidth) continue;
       const centerX = (fill.left + fill.right) * LANE_WIDTH / 2;
-      const centerY = (top + bottom) / 2;
-      if (labelOverlapsMark(column, centerX, (label.width / 2 + 1) / view.scale, centerY, halfHeight, base, pixelScaleX)) continue;
-      bestWidth = width;
-      bestX = x + centerX;
-      bestY = centerY;
-      text = label.text;
+      // Check later columns first, so a split band still gets only one label.
+      for (let k = range.endColumn - 1; k >= range.firstColumn; k--) {
+        const candidate = columns[k];
+        const from = Math.max(start, candidate.startTick);
+        const to = Math.min(end, candidate.endTick);
+        if (to - from < minSpan) continue;
+        const centerTick = (to + from) / 2;
+        if (labelOverlapsMark(candidate, centerX, halfWidth, centerTick, halfHeight, pixelScaleX)) continue;
+        bestColumn = k;
+        bestWidth = width;
+        bestX = centerX;
+        bestTick = centerTick;
+        break;
+      }
     }
-    if (text) {
-      ctx.fillStyle = fillAlpha >= darkAt ? '#111827' : '#f7f9ff';
-      ctx.fillText(text, bestX, bestY);
+    if (bestColumn >= 0) {
+      placed |= name.bit;
+      if (columns[bestColumn] === column && low <= bestTick && bestTick < high) {
+        ctx.fillText(name.text, x + bestX, tickY(base, bestTick));
+      }
     }
+  }
+}
+
+function drawRangeFrames(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn,
+  x: number, base: number, low: number, high: number, view: DrawArea, air: boolean, dim: number): void {
+  const ranges = model.ranges!;
+  const selectedTick = view.focusedMark?.tickIndex;
+  for (let i = 0; i < column.ranges.length; i++) {
+    const { row, lane, width, gap, span } = column.ranges[i];
+    const kind = ranges.kind[row];
+    if (isAirRange(kind) !== air) continue;
+    if (ranges.tickIndex[row] === selectedTick && width === ranges.width[row]) continue;
+    const opacity = air ? 0.68 * ramp((gap * view.scale - 4) / 7)
+      : ramp((span * TICK_HEIGHT * view.scale - 10) / 24) * (0.12 + 0.23 * ramp((gap * view.scale - 10) / 18));
+    if (opacity <= 0) continue;
+    drawRange(ctx, model.rangeTicks, row * JUDGE_RANGE_BOUNDS, kind, model.showHeaven,
+      x + lane * LANE_WIDTH, width * LANE_WIDTH, base, low, high, view, opacity * dim, false);
   }
 }
 
@@ -344,19 +374,7 @@ function drawRanges(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
   const focus = view.focusedMark;
   const selected = focus && model.rowsForMark(focus);
   const selectedTick = focus?.tickIndex;
-  const dim = selected ? 0.5 : 1;
-  const drawFrames = (air: boolean): void => {
-    for (let i = 0; i < column.ranges.length; i++) {
-      const { row, lane, width, gap } = column.ranges[i];
-      const kind = ranges.kind[row];
-      if (isAirRange(kind) !== air) continue;
-      if (selected && ranges.tickIndex[row] === selectedTick && width === ranges.width[row]) continue;
-      const opacity = air ? 0.86 * ramp((gap * view.scale - 4) / 7) : 0.6 + 0.3 * ramp((gap * view.scale - 10) / 18);
-      if (opacity <= 0) continue;
-      drawRange(ctx, ticks, row * JUDGE_RANGE_BOUNDS, kind,
-        x + lane * LANE_WIDTH, width * LANE_WIDTH, base, low, high, view, opacity * dim, false);
-    }
-  };
+  const dim = selected ? 0.72 : 1;
   if (selected) {
     ctx.save();
     ctx.beginPath();
@@ -370,29 +388,32 @@ function drawRanges(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
     }
     ctx.clip('evenodd');
   }
-  drawFrames(true);
+  drawRangeFrames(ctx, model, column, x, base, low, high, view, true, dim);
   for (let i = 0; i < column.ranges.length; i++) {
     const range = column.ranges[i];
     if (range.fills.length && (!selected || ranges.tickIndex[range.row] !== selectedTick)) {
-      drawGroundFill(ctx, range, ranges.kind[range.row], ticks, x, base, low, high, view, dim);
+      drawGroundFill(ctx, range, ranges.kind[range.row], ticks, model.showHeaven, x, base, low, high, view, dim);
     }
   }
+  drawRangeFrames(ctx, model, column, x, base, low, high, view, false, dim);
   ctx.globalAlpha = dim;
   ctx.textAlign = 'center';
+  ctx.fillStyle = '#ded9d0';
   for (let i = 0; i < column.ranges.length; i++) {
     const range = column.ranges[i];
-    if (view.scale >= range.labelScale && (!selected || ranges.tickIndex[range.row] !== selectedTick)) {
-      const strength = fillStrength(range, view);
-      if (strength >= 0.5) drawRangeLabels(ctx, range, column, x, base, low, high, view, dim * (0.12 + 0.48 * strength));
+    const start = range.row * JUDGE_RANGE_BOUNDS;
+    // A name in every small box is noise, so wait until the windows are the main subject.
+    if (view.scale >= range.labelScale && fillStrength(range, view) > 0.95 && ticks[start] < high && ticks[start + JUDGE_RANGE_BOUNDS - 1] > low &&
+      (!selected || ranges.tickIndex[range.row] !== selectedTick)) {
+      drawRangeLabels(ctx, range, model.columns, column, x, base, low, high, view);
     }
   }
   if (selected) ctx.restore();
-  drawFrames(false);
   if (selected) {
     for (let i = 0; i < selected.length; i++) {
       const row = selected[i];
-      drawRange(ctx, ticks, row * JUDGE_RANGE_BOUNDS, ranges.kind[row],
-        x + ranges.lane[row] * LANE_WIDTH, ranges.width[row] * LANE_WIDTH, base, low, high, view, 0.75, true);
+      drawRange(ctx, ticks, row * JUDGE_RANGE_BOUNDS, ranges.kind[row], model.showHeaven,
+        x + ranges.lane[row] * LANE_WIDTH, ranges.width[row] * LANE_WIDTH, base, low, high, view, 0.46, true);
     }
   }
   ctx.globalAlpha = 1;
@@ -453,16 +474,101 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   ctx.stroke();
 }
 
+function drawRhythm(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn,
+  right: number, base: number, low: number, high: number, scale: number): void {
+  const gutter = (COLUMN_WIDTH - FIELD_LEFT - FIELD_WIDTH) * scale;
+  if (gutter < 4) return;
+  const fieldEdge = right * scale;
+  const labelX = fieldEdge + 5;
+  const labelWidth = gutter - 6;
+  const { moments } = model.layout;
+  const labels = model.rhythmLabels;
+  ctx.textAlign = 'left';
+  ctx.font = LABEL_FONT;
+  for (let i = firstIndex(moments, Math.max(low, column.startTick), atTick); i < moments.length; i++) {
+    const tick = moments[i].resTick;
+    if (tick >= column.endTick || tick > high) break;
+    const label = labels[i];
+    const changed = label.text !== '' && label.text !== labels[i - 1]?.text;
+    const y = tickY(base, tick) * scale;
+    ctx.fillStyle = changed ? '#a4b1c6' : '#6d7c94';
+    ctx.fillRect(fieldEdge + 1, y - 0.5, Math.min(gutter - 2, changed ? 3 : 2), 1);
+    if (!label.text || INSET * scale < LABEL_HEIGHT / 2 || labelWidth < label.minWidth) continue;
+    const previous = moments[changed ? label.previousChange : i - 1]?.resTick ?? -Infinity;
+    if (previous >= column.startTick && (tick - previous) * TICK_HEIGHT * scale < LABEL_HEIGHT) continue;
+    const nextChange = moments[label.nextChange]?.resTick ?? Infinity;
+    if (!changed && nextChange < column.endTick && (nextChange - tick) * TICK_HEIGHT * scale < LABEL_HEIGHT) continue;
+    ctx.fillStyle = changed ? '#eef2f9' : '#6d7c94';
+    ctx.fillText(label.text, labelX, y, labelWidth);
+  }
+}
+
+function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn, layers: Layers,
+  x: number, base: number, startBar: number, low: number, high: number, scale: number): void {
+  const edge = x * scale;
+  const gutter = FIELD_LEFT * scale;
+  const right = edge - 3.5;
+  const showDensity = layers.density && gutter >= 60;
+  const labelWidth = gutter - (showDensity ? 26 : 4.5);
+  if (labelWidth < 5.5 || INSET * scale < LABEL_HEIGHT / 2) return;
+  const bars = model.layout.measures;
+  ctx.textAlign = 'right';
+  if (layers.measures) {
+    ctx.font = BAR_NUMBER_FONT;
+    ctx.fillStyle = '#eef2f9';
+    for (let j = startBar; j < column.endMeasure; j++) {
+      const { startTick } = bars[j];
+      if (startTick > high) break;
+      const text = model.measureLabels[j];
+      if (startTick < low || text.length * 5.5 > labelWidth ||
+        (j > column.firstMeasure && (startTick - bars[j - 1].startTick) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
+      ctx.fillText(text, right, tickY(base, startTick) * scale, labelWidth);
+    }
+  }
+  ctx.font = LABEL_FONT;
+  ctx.fillStyle = '#a4b1c6';
+  if (showDensity) {
+    for (let j = startBar; j < column.endMeasure; j++) {
+      const { startTick } = bars[j];
+      if (startTick > high) break;
+      if (startTick < low ||
+        (j > column.firstMeasure && (startTick - bars[j - 1].startTick) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
+      ctx.fillText(model.densityLabels[j], edge - gutter + 21, tickY(base, startTick) * scale, 20);
+    }
+  }
+  if (layers.tempo) {
+    let lastY = Infinity;
+    for (let j = 0; j < column.tempoLabels.length; j++) {
+      const label = column.tempoLabels[j];
+      if (label.resTick > high) break;
+      const text = label.text.length * 5 <= labelWidth ? label.text : label.compact;
+      if (text.length * 5 > labelWidth) continue;
+      let y = tickY(base, label.resTick) * scale;
+      if (layers.measures) {
+        const barY = tickY(base, bars[label.measure].startTick) * scale;
+        y = Math.min(y, barY - LABEL_HEIGHT);
+        const nextBar = label.measure + 1 < column.endMeasure;
+        const nextTick = nextBar ? bars[label.measure + 1].startTick : column.endTick;
+        if (y - tickY(base, nextTick) * scale < (nextBar ? LABEL_HEIGHT : 0)) continue;
+      }
+      if (lastY - y < LABEL_HEIGHT) continue;
+      lastY = y;
+      if (label.resTick >= low) ctx.fillText(text, right, y, labelWidth);
+    }
+  }
+}
+
 export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers, grid: OverviewGrid, view: DrawArea, sprites?: OverviewSprites): void {
   const { layout, columns, chart } = model;
   const first = Math.max(0, Math.floor((view.left - INSET) / COLUMN_WIDTH));
   const end = Math.min(grid.columnsPerRow, Math.ceil((view.right - INSET) / COLUMN_WIDTH));
-  const textHeight = 12 / view.scale;
+  const inverseScale = 1 / view.scale;
+  const textHeight = LABEL_HEIGHT * 2 * inverseScale;
   const pixelScale = view.pixelScale ?? view.scale;
   const pixelScaleX = view.pixelScaleX ?? pixelScale;
   const pixelOffsetY = view.pixelOffsetY ?? 0;
   const queueSpriteHeights = view.queueSpriteHeights ?? false;
-  ctx.font = view.font ?? overviewFont(view.scale);
+  const rangeFont = layers.judge ? view.font ?? overviewFont(view.scale) : '';
   ctx.textBaseline = 'middle';
 
   const firstRow = Math.max(0, Math.floor(view.top / grid.rowHeight));
@@ -486,45 +592,39 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.fillStyle = FIELD_INK;
       ctx.fillRect(x, top, FIELD_WIDTH, height);
       if (layers.lanes) {
-        for (let lane = 0; lane <= 16; lane++) {
-          ctx.fillStyle = lane % 4 === 0 ? '#445a74' : '#293a50';
-          ctx.fillRect(x + Math.min(lane * LANE_WIDTH, FIELD_WIDTH - 0.65), top, 0.65, height);
+        for (let lane = 1; lane < 16; lane++) {
+          ctx.fillStyle = lane % 4 === 0 ? '#34465e' : '#29394e';
+          ctx.fillRect(x + lane * LANE_WIDTH - 0.325, top, 0.65, height);
         }
       }
+      ctx.fillStyle = '#526680';
+      ctx.fillRect(x, top, 1, height);
+      ctx.fillRect(x + FIELD_WIDTH - 1, top, 1, height);
 
       const startBar = Math.max(column.firstMeasure, firstIndex(layout.measures, low, atMeasureEnd));
       for (let j = startBar; j < column.endMeasure; j++) {
         const bar = layout.measures[j];
         if (bar.startTick > high) break;
         const bottom = tickY(tickBase, bar.startTick);
-        ctx.fillStyle = MEASURE_INK;
-        ctx.fillRect(x, bottom - 0.7, FIELD_WIDTH, 1.4);
+        ctx.fillStyle = MEASURE_LINE;
+        ctx.fillRect(x, bottom - 0.65, FIELD_WIDTH, 1.3);
         if (layers.lanes) {
           const beat = chart.header.resolution / bar.denominator;
           if (beat * TICK_HEIGHT * view.scale >= 5) {
-            ctx.fillStyle = '#374b63';
+            ctx.fillStyle = '#42556d';
             for (let tick = bar.startTick + beat; tick < bar.endTick; tick += beat) {
-              ctx.fillRect(x, tickY(tickBase, tick), FIELD_WIDTH, 0.65);
+              if (tick >= low && tick <= high) ctx.fillRect(x, tickY(tickBase, tick) - 0.4, FIELD_WIDTH, 0.8);
             }
           }
         }
-        if (layers.measures && view.scale >= 0.29) {
-          ctx.textAlign = 'right';
-          ctx.fillStyle = '#cadaee';
-          ctx.fillText(model.measureLabels[j], x - 9, bottom - 7 / view.scale, 31);
-        }
-        if (layers.density) {
+        if (layers.density && FIELD_LEFT * view.scale >= 3) {
           const length = Math.min(1, bar.count / 64) * (bottom - tickY(tickBase, bar.endTick));
           ctx.fillStyle = bar.count >= 48 ? '#fc9f76' : '#66bacb';
-          ctx.fillRect(x - 3.5, bottom - length, 2, length);
-          if (view.scale >= 0.45) {
-            ctx.textAlign = 'right';
-            ctx.fillText(model.densityLabels[j], x - 33, bottom - 7 / view.scale, 29);
-          }
+          ctx.fillRect(x - 1.25 * inverseScale, bottom - length, inverseScale, length);
         }
       }
-      ctx.fillStyle = MEASURE_INK;
-      ctx.fillRect(x, top, FIELD_WIDTH, 1.4);
+      ctx.fillStyle = MEASURE_LINE;
+      ctx.fillRect(x, top - 0.65, FIELD_WIDTH, 1.3);
 
       ctx.save();
       ctx.beginPath();
@@ -533,7 +633,10 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       for (let j = 0; j < column.ribbons.length; j++) {
         drawRibbon(ctx, column.ribbons[j], x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view.scale, sprites);
       }
-      if (layers.judge) drawRanges(ctx, model, column, x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view);
+      if (layers.judge) {
+        ctx.font = rangeFont;
+        drawRanges(ctx, model, column, x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view);
+      }
       ctx.restore();
       ctx.save();
       ctx.beginPath();
@@ -552,43 +655,24 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.restore();
       ctx.globalAlpha = 1;
 
-      if (layers.rhythm && view.scale >= 0.32) {
-        ctx.textAlign = 'left';
-        ctx.fillStyle = '#b1c8e6';
-        let lastY = Infinity;
-        for (let j = firstIndex(layout.moments, startTick, atTick); j < layout.moments.length; j++) {
-          const moment = layout.moments[j];
-          if (moment.resTick >= endTick || moment.resTick > high) break;
-          const sy = tickY(tickBase, moment.resTick);
-          if (!moment.next || lastY - sy < textHeight) continue;
-          lastY = sy;
-          if (moment.resTick >= low) {
-            ctx.fillRect(x + FIELD_WIDTH + 2, sy, 3, 0.7);
-            ctx.fillText(model.rhythmLabels[j], x + FIELD_WIDTH + 8, sy, 56);
-          }
-        }
-      }
-
-      if (layers.tempo) {
-        ctx.textAlign = 'right';
-        ctx.fillStyle = '#ffcc8a';
+      if (layers.tempo && FIELD_LEFT * view.scale >= 3) {
+        ctx.fillStyle = '#6d7c94';
         for (let j = 0; j < column.soflan.length; j++) {
           const interval = layout.soflan[column.soflan[j]];
           if (interval.startTick > high || interval.endTick < low) continue;
           const sy = tickY(tickBase, Math.min(endTick, interval.endTick));
-          ctx.fillRect(x - 6 - Math.abs(interval.timelineId % 3) * 2, sy, 1.5, tickY(tickBase, Math.max(startTick, interval.startTick)) - sy);
+          ctx.fillRect(x - (1.8 + Math.abs(interval.timelineId % 3) * 0.6) * inverseScale, sy, 0.55 * inverseScale,
+            tickY(tickBase, Math.max(startTick, interval.startTick)) - sy);
         }
-        if (view.scale >= 0.32) {
-          let lastY = Infinity;
-          for (let j = 0; j < column.tempoLabels.length; j++) {
-            const label = column.tempoLabels[j];
-            if (label.resTick > high) break;
-            const sy = tickY(tickBase, label.resTick) + 7 / view.scale;
-            if (lastY - sy < textHeight) continue;
-            lastY = sy;
-            if (label.resTick >= low) ctx.fillText(label.text, x - 9, sy, 56);
-          }
+      }
+      if (layers.rhythm || layers.measures || layers.tempo || layers.density) {
+        ctx.save();
+        ctx.scale(inverseScale, inverseScale);
+        if (layers.rhythm) drawRhythm(ctx, model, column, x + FIELD_WIDTH, tickBase, low, high, view.scale);
+        if (layers.measures || layers.tempo || layers.density) {
+          drawLeftLabels(ctx, model, column, layers, x, tickBase, startBar, low, high, view.scale);
         }
+        ctx.restore();
       }
     }
   }

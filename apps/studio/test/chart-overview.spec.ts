@@ -5,7 +5,7 @@ import * as renderer from '@muniplay/renderer';
 import type { GameAssetPack } from '@muniplay/renderer';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
-  COLUMN_WIDTH, FIELD_WIDTH, TICK_HEIGHT, drawOverview, hitOverview, overviewGrid, playheadBounds,
+  COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeInk, hitOverview, overviewGrid, playheadBounds,
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
 import { OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
@@ -29,9 +29,9 @@ const NO_LAYERS = { rhythm: false, measures: false, tempo: false, lanes: false, 
 function recordCanvas() {
   const gradient = { addColorStop: vi.fn() };
   const ctx = {
-    globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 0, font: '',
+    globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 0, font: '', textAlign: 'start',
     drawImage: vi.fn(), fillRect: vi.fn(), fillText: vi.fn(), strokeText: vi.fn(), strokeRect: vi.fn(),
-    measureText: vi.fn((text: string) => ({ width: text.length * parseFloat(ctx.font) * 0.6 })),
+    measureText: vi.fn((text: string) => ({ width: text.length * Number(ctx.font.match(/([\d.]+)px/)?.[1]) * 0.6 })),
     save: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), restore: vi.fn(),
     moveTo: vi.fn(), lineTo: vi.fn(), arcTo: vi.fn(), closePath: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
     translate: vi.fn(), scale: vi.fn(), createLinearGradient: vi.fn(() => gradient),
@@ -40,7 +40,7 @@ function recordCanvas() {
   return { ctx, gradient, canvasContext: ctx as unknown as CanvasRenderingContext2D };
 }
 
-it('draws only visible columns, culls overlapping note values, and reveals more values at higher zoom', () => {
+it('draws aligned ticks for every visible moment and emphasizes changes in note values', () => {
   const chart = parseC2s([
     'TAP\t0\t0\t0\t4', 'TAP\t0\t12\t4\t4', 'TAP\t0\t24\t8\t4', 'TAP\t0\t36\t12\t4',
     'FLK\t1\t0\t0\t4\tR', 'FLK\t1\t48\t4\t4\tL',
@@ -48,19 +48,80 @@ it('draws only visible columns, culls overlapping note values, and reveals more 
   const model = new OverviewModel(chart, 1);
   const { ctx, canvasContext } = recordCanvas();
   const fills: string[] = [];
-  const text = ctx.fillText;
+  const labels: Array<{ text: string; y: number; ink: string }> = [];
+  ctx.fillText.mockImplementation((text, _, y) => labels.push({ text, y, ink: ctx.fillStyle }));
+  const rectangles = trackFills(ctx);
   ctx.fill.mockImplementation(() => fills.push(ctx.fillStyle));
   const layers = { rhythm: true, measures: false, tempo: false, lanes: false, judge: false, density: false };
   const grid = overviewGrid(model);
   const area = { left: 0, right: COLUMN_WIDTH, top: 0, bottom: grid.height };
-  drawOverview(canvasContext, model, layers, grid, { ...area, scale: 0.43 });
+  const field = playheadBounds(model.columns[0], 0, 0, grid);
+  for (const scale of [0.43, 0.8]) {
+    labels.length = rectangles.length = 0;
+    drawOverview(canvasContext, model, layers, grid, { ...area, scale });
+    const ticks = rectangles.filter(({ x }) => x === (field.x + FIELD_WIDTH) * scale + 1);
+    expect(ticks.map(({ y }) => y + 0.5)).toEqual([0, 12, 24, 36].map(tick => (field.y - tick * TICK_HEIGHT) * scale));
+    expect(ticks.map(({ w }) => w)).toEqual([3, 2, 2, 3]);
+    expect(labels.map(({ text }) => text)).toEqual(scale < 0.5 ? ['1/32'] : ['1/32', '1/32', '1/32', '29/32']);
+    expect(labels.every(({ y }) => ticks.some(tick => tick.y + 0.5 === y))).toBe(true);
+    if (scale >= 0.5) {
+      expect(labels[0].ink).toBe(labels[3].ink);
+      expect(labels[1].ink).toBe(labels[2].ink);
+      expect(labels[1].ink).not.toBe(labels[0].ink);
+    }
+  }
   expect(fills).toContain(NOTE_COLORS.TAP);
   expect(fills).not.toContain(NOTE_COLORS.FLICK);
-  expect(text).toHaveBeenCalledTimes(2);
-  text.mockClear();
-  drawOverview(canvasContext, model, layers, grid, { ...area, scale: 0.8 });
-  expect(text.mock.calls.map(([label]) => label)).toEqual(['1/32', '1/32', '1/32', '29/32']);
+  expect(ctx.measureText).not.toHaveBeenCalled();
   expect(TICK_HEIGHT * chart.header.resolution / FIELD_WIDTH).toBe(4);
+});
+
+it.each([0.12, 0.48, 1.7])('keeps fixed-size grid labels inside their own gutters at scale %s', (scale) => {
+  const chart = parseC2s([
+    'BPM\t0\t0\t120', 'SFL\t0\t24\t128\t1.5', 'BPM\t1\t0\t180',
+    'TAP\t0\t0\t0\t4', 'TAP\t0\t24\t4\t4', 'TAP\t1\t0\t8\t4', 'TAP\t1\t24\t12\t4',
+  ].join('\n'));
+  const model = new OverviewModel(chart, 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const labels: { text: string; left: number; right: number; y: number; size: number }[] = [];
+  ctx.fillText.mockImplementation((text, x, y, maxWidth) => {
+    const size = Number(ctx.font.match(/([\d.]+)px/)?.[1]);
+    const width = Math.min(text.length * size * 0.6, maxWidth);
+    const left = ctx.textAlign === 'right' ? x - width : x;
+    labels.push({ text, left, right: left + width, y, size });
+  });
+  drawOverview(canvasContext, model, { ...NO_LAYERS, measures: true, tempo: true, density: true, rhythm: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale });
+  expect(grid.width).toBeLessThan(2 * 272 + 56);
+  expect(COLUMN_WIDTH - FIELD_WIDTH).toBeLessThan(110);
+  if (scale === 0.12) {
+    expect(labels).toHaveLength(0);
+    return;
+  }
+  for (let i = 0; i < model.columns.length; i++) {
+    const line = playheadBounds(model.columns[i], i, model.columns[i].startTick, grid);
+    const start = (INSET + i * COLUMN_WIDTH) * scale;
+    const end = start + COLUMN_WIDTH * scale;
+    const column = labels.filter(label => label.left >= start && label.left < end);
+    const left = line.x * scale;
+    const right = (line.x + FIELD_WIDTH) * scale;
+    expect(line.x).toBe(INSET + i * COLUMN_WIDTH + FIELD_LEFT);
+    expect(column).toContainEqual(expect.objectContaining({ text: String(i), y: line.y * scale, size: 11 }));
+    expect(column.some(label => label.text.includes(i === 0 ? '120' : '180') && label.size === 10)).toBe(true);
+    expect(column.some(label => label.left > right)).toBe(true);
+    for (const label of column) {
+      expect(label.right).toBeLessThanOrEqual(label.left < left ? left : end);
+      expect(label.left < left || label.left >= right).toBe(true);
+      for (const other of column) {
+        if (other === label || label.left >= other.right || other.left >= label.right) continue;
+        expect(Math.abs(label.y - other.y)).toBeGreaterThanOrEqual((label.size + other.size) / 2);
+      }
+    }
+  }
+  expect(labels.every(({ left }) => left >= INSET * scale)).toBe(true);
+  if (scale > 1) expect(labels.some(({ text }) => text === '×1.5')).toBe(true);
+  expect(ctx.measureText).not.toHaveBeenCalled();
 });
 
 it('hits the curved width-changing portion of a SUS slide across a column break', () => {
@@ -104,8 +165,21 @@ it('folds a long chart into a readable PNG and budgets fewer pixels on a tablet'
   expect(square.width).toBe(square.height);
 });
 
+it('balances the PNG rows when a wider layout would strand the final columns', () => {
+  const chart = parseC2s(Array.from({ length: 100 }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
+  const model = new OverviewModel(chart, 2);
+  const { grid, bitmap, header } = planOverviewPng(model, 8, false);
+  expect(grid.rows).toBe(2);
+  expect(grid.columnsPerRow * grid.rows).toBe(model.columns.length);
+  expect(header / grid.width).toBeGreaterThan(0.08);
+  expect(bitmap.width * bitmap.height).toBeLessThanOrEqual(32_000_000);
+});
+
 const gradeRgb = (grade: keyof typeof JUDGE_GRADE_COLORS) =>
   `rgb(${JUDGE_GRADE_COLORS[grade].map(channel => Math.round(channel * 255)).join(',')})`;
+const HEAVEN_INK = '#c3889b';
+const CRITICAL_FILL = '#97711f';
+const FOCUS_ALPHA = 0.46;
 
 function trackFills(ctx: ReturnType<typeof recordCanvas>['ctx']) {
   const fills: Array<{ color: string; alpha: number; x: number; y: number; w: number; h: number }> = [];
@@ -115,7 +189,7 @@ function trackFills(ctx: ReturnType<typeof recordCanvas>['ctx']) {
 
 it('draws every lane-specific range at its full width, with continuous grade edges', () => {
   const model = new OverviewModel(parseC2s('CHR\t0\t48\t4\t8\tUP\nCHR\t0\t68\t6\t4\tUP'), 1);
-  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  model.setRanges(DEFAULT_PLAY_OPTIONS, true);
   const ranges = model.ranges!;
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 0, grid);
@@ -143,9 +217,9 @@ it('draws every lane-specific range at its full width, with continuous grade edg
     const end = fills.findIndex(fill => fill.x === x && fill.w === w && fill.h === 1 / pixelScale && Math.abs(fill.y - top) < 1e-7);
     expect(end).toBeGreaterThan(0);
     const edges = fills.slice(end - visibleGrades.length * 2, end);
-    expect(edges.map(fill => fill.color)).toEqual(visibleGrades.flatMap(grade => [gradeRgb(grade), gradeRgb(grade)]));
+    expect(edges.map(fill => fill.color)).toEqual(visibleGrades.flatMap(grade => [gradeInk(grade), gradeInk(grade)]));
     let y = bottom;
-    const edgeWidth = Math.max(2, Math.min(4, w * pixelScale * 0.04)) / pixelScale;
+    const edgeWidth = Math.max(1, Math.min(2, w * pixelScale * 0.025)) / pixelScale;
     for (let i = 0; i < edges.length; i += 2) {
       const left = edges[i];
       expect(edges[i + 1]).toEqual({ ...left, x: x + w - edgeWidth });
@@ -156,8 +230,8 @@ it('draws every lane-specific range at its full width, with continuous grade edg
     }
     expect(y).toBeCloseTo(top);
     const actualGrades = grades.filter((_, i) => model.rangeTicks[start + i + 1] > model.rangeTicks[start + i]);
-    expect(fills[end]).toMatchObject({ x, w, h: 1 / pixelScale, color: gradeRgb(actualGrades.at(-1)!) });
-    expect(fills[end + 1]).toMatchObject({ x, w, h: 1 / pixelScale, color: gradeRgb(actualGrades[0]) });
+    expect(fills[end]).toMatchObject({ x, w, h: 1 / pixelScale, color: gradeInk(actualGrades.at(-1)!) });
+    expect(fills[end + 1]).toMatchObject({ x, w, h: 1 / pixelScale, color: gradeInk(actualGrades[0]) });
     expect(fills[end].y).toBeCloseTo(top);
     expect(fills[end + 1].y).toBeCloseTo(bottom - 1 / pixelScale);
     expect(fills[end].alpha).toBeCloseTo(edges[0].alpha * 0.6);
@@ -166,7 +240,97 @@ it('draws every lane-specific range at its full width, with continuous grade edg
 
   fills.length = 0;
   drawOverview(canvasContext, model, NO_LAYERS, grid, { ...area, focusedMark: model.marks[0] });
+  expect(fills.some(fill => fill.color === HEAVEN_INK)).toBe(false);
+});
+
+it.each(['TAP\t0\t96\t4\t8', 'CHR\t0\t96\t4\t8\tUP'])('draws one seamless JC band for %s by default', note => {
+  const model = new OverviewModel(parseC2s(note), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const [mark] = model.marks;
+  const [row] = model.rowsForMark(mark)!;
+  const start = row * JUDGE_RANGE_BOUNDS;
+  const ticks = model.rangeTicks;
+  if (mark.kind === 'EXTAP') {
+    expect(ticks[start + 3]).toBe(ticks[start + 4]);
+    expect(ticks[start + 5]).toBe(ticks[start + 6]);
+  } else {
+    expect(ticks[start + 3]).toBeLessThan(ticks[start + 4]);
+    expect(ticks[start + 5]).toBeLessThan(ticks[start + 6]);
+  }
+  expect(ticks[start + 4]).toBeLessThan(ticks[start + 5]);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 0, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const x = line.x + 4 * LANE_WIDTH;
+  const w = 8 * LANE_WIDTH;
+  const y = (tick: number) => line.y - tick * TICK_HEIGHT;
+  const top = Math.round(y(ticks[start + 6]) * 3) / 3;
+  const bottom = Math.round(y(ticks[start + 3]) * 3) / 3;
+  const edgeTop = ticks[start + 6] === ticks[start + 9] ? y(ticks[start + 6]) : top;
+  const edgeBottom = ticks[start + 3] === ticks[start] ? y(ticks[start + 3]) : bottom;
+  const area = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 3 };
+  const layers = { ...NO_LAYERS, judge: true };
+  model.measureRangeLabels(canvasContext);
+  drawOverview(canvasContext, model, layers, grid, area);
+  expect(model.showHeaven).toBe(false);
+  const interior = fills.filter(fill => fill.color === CRITICAL_FILL);
+  expect(interior).toEqual([expect.objectContaining({ x, y: top, w, h: bottom - top })]);
+  const edges = fills.filter(fill => fill.color === gradeRgb('critical') && fill.w < w);
+  expect(edges).toHaveLength(2);
+  for (const edge of edges) {
+    expect(edge.y).toBeCloseTo(edgeTop, 7);
+    expect(edge.y + edge.h).toBeCloseTo(edgeBottom, 7);
+  }
+  const caps = fills.filter(fill => fill.color === gradeRgb('critical') && fill.w === w);
+  expect(caps).toHaveLength(mark.kind === 'EXTAP' ? 2 : 0);
+  for (const cap of caps) expect(cap.y === edgeTop || Math.abs(cap.y + cap.h - edgeBottom) < 1e-7).toBe(true);
+  expect(fills.some(fill => fill.color === HEAVEN_INK)).toBe(false);
+  expect(ctx.fillText.mock.calls.filter(([label]) => label === 'JC')).toHaveLength(1);
+  expect(ctx.fillText.mock.calls.some(([label]) => label === 'JHV')).toBe(false);
+
+  fills.length = 0;
+  drawOverview(canvasContext, model, layers, grid, { ...area, focusedMark: mark });
+  const selected = fills.filter(fill => fill.alpha === FOCUS_ALPHA && fill.color === gradeRgb('critical'));
+  expect(selected).toEqual([expect.objectContaining({ x, w })]);
+  expect(selected[0].y).toBeCloseTo(edgeTop, 7);
+  expect(selected[0].y + selected[0].h).toBeCloseTo(edgeBottom, 7);
+});
+
+it('rebuilds display bands and measures their labels when JHV is toggled', () => {
+  const model = new OverviewModel(parseC2s('CHR\t0\t96\t4\t8\tUP'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const table = model.ranges!;
+  const bounds = table.bounds.slice();
+  const ticks = model.rangeTicks.slice();
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const draw = () => {
+    ctx.fillText.mockClear();
+    fills.length = 0;
+    model.measureRangeLabels(canvasContext);
+    drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
+      left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 3,
+    });
+    return ctx.fillText.mock.calls.map(([label]) => label);
+  };
+  expect(draw()).toContain('JC');
+  model.setRanges(DEFAULT_PLAY_OPTIONS, true);
+  const split = draw();
+  expect(split.filter(label => label === 'JHV')).toHaveLength(1);
+  expect(split).not.toContain('JC');
+  expect(fills.some(fill => fill.color === HEAVEN_INK)).toBe(true);
   expect(fills.some(fill => fill.color === gradeRgb('heaven'))).toBe(false);
+  expect(gradeInk('heaven')).toBe(HEAVEN_INK);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const merged = draw();
+  expect(merged).toContain('JC');
+  expect(merged).not.toContain('JHV');
+  expect(fills.some(fill => fill.color === HEAVEN_INK)).toBe(false);
+  expect(model.ranges).toBe(table);
+  expect(model.ranges!.bounds).toEqual(bounds);
+  expect(model.rangeTicks).toEqual(ticks);
 });
 
 it('dims dense frames and draws the selected window over them at full width', () => {
@@ -195,12 +359,11 @@ it('dims dense frames and draws the selected window over them at full width', ()
 
   fills.length = 0;
   drawOverview(canvasContext, model, layers, grid, { ...area, focusedMark: model.marks[0] });
-  expect(cap(bounds[1][0]).alpha).toBeCloseTo(nextAlpha * 0.5);
-  expect(cap(bounds[2][0]).alpha).toBeCloseTo(sparseAlpha * 0.5);
-  const highlight = fills.filter(fill => fill.alpha === 0.75);
-  expect(highlight.length).toBeGreaterThan(3);
+  expect(cap(bounds[1][0]).alpha).toBeCloseTo(nextAlpha * 0.72);
+  expect(cap(bounds[2][0]).alpha).toBeCloseTo(sparseAlpha * 0.72);
+  const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA);
+  expect(highlight.map(fill => fill.color)).toEqual([gradeRgb('attack'), gradeRgb('justice'), gradeRgb('critical')]);
   expect(highlight.every(fill => fill.x === x && fill.w === w)).toBe(true);
-  expect(highlight.map(fill => fill.color)).toContain(gradeRgb('heaven'));
   expect(fills.indexOf(highlight[0])).toBeGreaterThan(fills.indexOf(cap(bounds[2][0])));
   expect(Math.min(...highlight.map(fill => fill.y))).toBeCloseTo(bounds[0][0]);
   expect(Math.max(...highlight.map(fill => fill.y + fill.h))).toBeCloseTo(bounds[0][1]);
@@ -213,17 +376,17 @@ it('brightens the vertical grade edges smoothly as note spacing increases', () =
   const { ctx, canvasContext } = recordCanvas();
   const fills = trackFills(ctx);
   const gap = model.columns[0].ranges[0].gap;
-  const alpha = [8, 10, 12, 15.9, 16, 16.1, 20, 26, 28, 32].map(spacing => {
+  const alpha = [2, 8, 12, 15.9, 16, 16.1, 20, 26, 28, 32].map(spacing => {
     fills.length = 0;
     drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
       left: 0, right: grid.width, top: 0, bottom: grid.height, scale: spacing / gap, pixelScale: 2,
     });
-    return fills.find(fill => fill.color === gradeRgb('heaven') && fill.w < LANE_WIDTH)!.alpha;
+    return fills.find(fill => fill.color === gradeRgb('critical') && fill.w < LANE_WIDTH)?.alpha ?? 0;
   });
-  expect(alpha.slice(0, 2)).toEqual([0.6, 0.6]);
-  expect(alpha[8]).toBeCloseTo(0.9);
-  expect(alpha[9]).toBeCloseTo(0.9);
-  for (let i = 2; i <= 8; i++) expect(alpha[i]).toBeGreaterThan(alpha[i - 1]);
+  expect(alpha[0]).toBe(0);
+  expect(alpha[8]).toBeCloseTo(0.35);
+  expect(alpha[9]).toBeCloseTo(0.35);
+  for (let i = 1; i <= 8; i++) expect(alpha[i]).toBeGreaterThan(alpha[i - 1]);
   expect(alpha[5] - alpha[3]).toBeLessThan(0.01);
 });
 
@@ -239,15 +402,15 @@ it('brightens full-width fill at 70 device pixels while keeping it faint in the 
     drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
       left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 0.6, pixelScale: pixels / height,
     });
-    const fill = fills.find(fill => fill.color === gradeRgb('heaven'))!;
+    const fill = fills.find(fill => fill.color === CRITICAL_FILL)!;
     expect(fill.w).toBeCloseTo(8 * LANE_WIDTH, -1);
     return fill.alpha;
   });
-  expect(opacities[0]).toBeCloseTo(0.12);
+  expect(opacities[0]).toBeCloseTo(0.42);
   expect(opacities[1]).toBeGreaterThan(opacities[0]);
   expect(opacities[2]).toBeGreaterThan(opacities[1]);
-  expect(opacities[2]).toBeLessThan(0.6);
-  expect(opacities[3]).toBeCloseTo(0.6);
+  expect(opacities[2]).toBeLessThan(0.88);
+  expect(opacities[3]).toBeCloseTo(0.88);
   expect(opacities[4]).toBeCloseTo(opacities[3]);
 });
 
@@ -274,7 +437,7 @@ it('splits partially overlapping ground fills at the time midpoint and never pai
   drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
     left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 3, pixelScale: 3, pixelOffsetX: 0.35, pixelOffsetY: 0.37,
   });
-  const interiors = fills.filter(fill => fill.alpha === 0.6);
+  const interiors = fills.filter(fill => fill.alpha === 0.88);
   expect(interiors.length).toBeGreaterThan(9);
   const see = (lane: number, tick: number) => interiors.filter(fill => {
     const x = line.x + lane * LANE_WIDTH;
@@ -292,8 +455,8 @@ it('splits partially overlapping ground fills at the time midpoint and never pai
     fill.y === line.y - 89 * TICK_HEIGHT && fill.h === 1 / 3)).toBe(true);
 });
 
-it('labels roomy grade bands, falls back to boundary values, and caches text measurements', () => {
-  const model = new OverviewModel(parseC2s('BPM\t0\t0\t150\nTAP\t0\t96\t0\t8\nTAP\t0\t260\t12\t2'), 1);
+it('labels roomy bands once with full grade names and caches their measurements', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t150\nTAP\t0\t96\t0\t8\nTAP\t0\t260\t12\t1'), 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);
   const grid = overviewGrid(model);
   const { ctx, canvasContext } = recordCanvas();
@@ -305,43 +468,49 @@ it('labels roomy grade bands, falls back to boundary values, and caches text mea
   model.measureRangeLabels(canvasContext);
   expect(ctx.measureText).toHaveBeenCalled();
   ctx.measureText.mockClear();
-  const ink = new Map<string, string>();
-  ctx.fillText.mockImplementation((label: string) => ink.set(label, ctx.fillStyle));
   drawOverview(canvasContext, model, layers, grid, { ...bounds, scale: 2.5, pixelScale: 5 });
   const line = playheadBounds(model.columns[0], 0, model.marks[0].resTick, grid);
   const wide = ctx.fillText.mock.calls.filter(([, x]) => x < line.x + 8 * LANE_WIDTH);
   const narrow = ctx.fillText.mock.calls.filter(([, x]) => x > line.x + 12 * LANE_WIDTH);
-  expect(wide.map(([label]) => label)).toContain('JC −33.3');
-  expect(wide.map(([label]) => label)).toContain('JC +33.3');
-  expect(narrow.map(([label]) => label)).toContain('−33.3');
-  expect(narrow.every(([label]) => /^[−+]\d+\.\d$/.test(label))).toBe(true);
-  expect(wide.every(([, , y]) => Math.abs(y - line.y) > model.marks[0].height / 2 + 6 / 2.5)).toBe(true);
-  expect(ink.get('JC −33.3')).toBe('#111827');
-  expect(ink.get('JUSTICE −66.7')).toBe('#f7f9ff');
+  expect(wide.map(([label]) => label).sort()).toEqual(['ATTACK', 'JC', 'JUSTICE']);
+  expect(narrow.map(([label]) => label)).toEqual(['JC']);
+  expect(wide.every(([, , y]) => y < line.y - model.marks[0].height / 2 - 6 / 2.5)).toBe(true);
   model.measureRangeLabels(canvasContext);
   drawOverview(canvasContext, model, layers, grid, { ...bounds, scale: 2.5, pixelScale: 5 });
   expect(ctx.measureText).not.toHaveBeenCalled();
 });
 
-it('prints a boundary only where the filled band reaches it', () => {
-  const labels = (chart: string) => {
-    const model = new OverviewModel(parseC2s(chart), 1);
-    model.setRanges(DEFAULT_PLAY_OPTIONS);
-    const grid = overviewGrid(model);
-    const { ctx, canvasContext } = recordCanvas();
-    model.measureRangeLabels(canvasContext);
-    drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
-      left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 5, pixelScale: 10,
-    });
-    return ctx.fillText.mock.calls.map(([label]) => label as string);
-  };
-  const single = labels('BPM\t0\t0\t150\nTAP\t0\t96\t0\t8');
-  expect(single).toContain('JUSTICE +66.7');
-  // 100 ms apart: each JUSTICE band is cut 50 ms from its note, before the 66.7 ms boundary.
-  const pair = labels('BPM\t0\t0\t150\nTAP\t0\t96\t0\t8\nTAP\t0\t120\t0\t8');
-  expect(pair.filter(label => label === 'JUSTICE +66.7')).toHaveLength(1);
-  expect(pair.filter(label => label === 'JUSTICE −66.7')).toHaveLength(1);
-  expect(pair.filter(label => label === 'JC +33.3')).toHaveLength(2);
+it('uses the early band if the late band is too short after clipping', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t150\nTAP\t0\t96\t0\t8\nTAP\t0\t113\t0\t8'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  model.measureRangeLabels(canvasContext);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
+    left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 5, pixelScale: 10,
+  });
+  const justice = ctx.fillText.mock.calls.filter(([label]) => label === 'JUSTICE');
+  expect(justice).toHaveLength(2);
+  expect(justice[0][2]).toBeGreaterThan(playheadBounds(model.columns[0], 0, 96, grid).y);
+  expect(justice[1][2]).toBeLessThan(playheadBounds(model.columns[0], 0, 113, grid).y);
+  expect(ctx.fillText.mock.calls.filter(([label]) => label === 'JC')).toHaveLength(2);
+});
+
+it('places one grade name on the late side of a window split across columns', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t150\nTAP\t1\t0\t0\t8\nMNE\t1\t96\t8\t8'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  model.measureRangeLabels(canvasContext);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, {
+    left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 5, pixelScale: 10,
+  });
+  const line = playheadBounds(model.columns[1], 1, model.marks[0].resTick, grid);
+  const justice = ctx.fillText.mock.calls.filter(([label]) => label === 'JUSTICE');
+  expect(justice).toHaveLength(1);
+  expect(justice[0][1]).toBeCloseTo(line.x + 4 * LANE_WIDTH);
+  expect(justice[0][2]).toBeLessThan(line.y);
+  expect(ctx.fillText.mock.calls.filter(([label]) => label === 'MINE')).toHaveLength(1);
 });
 
 it('merges adjacent simultaneous air windows with matching timing and keeps the selected Air width exact', () => {
@@ -377,9 +546,9 @@ it('merges adjacent simultaneous air windows with matching timing and keeps the 
   expect(edge.w * 2).toBeCloseTo(8);
   expect(cap.alpha).toBeCloseTo(edge.alpha * 0.36);
   expect(fills.some(fill => fill.x === mergedX && fill.w === mergedWidth && fill.h > 1)).toBe(false);
-  const ground = fills.find(fill => fill.x === line.x && fill.w === 2 * LANE_WIDTH && fill.h === 1 && fill.alpha > cap.alpha)!;
+  const ground = fills.find(fill => fill.x === line.x && fill.w === 2 * LANE_WIDTH && fill.h === 1 && fill.color === gradeRgb('attack'))!;
   expect(fills.indexOf(ground)).toBeGreaterThan(fills.indexOf(cap));
-  const highlight = fills.filter(fill => fill.alpha === 0.75);
+  const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA);
   expect(highlight.length).toBeGreaterThan(1);
   expect(highlight.map(({ x, w }) => [x, w])).toEqual(highlight.map(() => [line.x + 2 * LANE_WIDTH, 2 * LANE_WIDTH]));
 });
@@ -397,15 +566,23 @@ it('fades out crowded Air windows at fit scale and draws solid side bands when z
   const layers = { ...NO_LAYERS, judge: true };
   const area = { left: 0, right: grid.width, top: 0, bottom: grid.height };
   drawOverview(canvasContext, model, layers, grid, { ...area, scale: 0.58 });
-  expect(fills.some(fill => fill.alpha === 0.86)).toBe(false);
+  expect(fills.some(fill => fill.alpha === 0.68)).toBe(false);
   fills.length = 0;
   drawOverview(canvasContext, model, layers, grid, { ...area, scale: 3 });
-  const sides = fills.filter(fill => fill.alpha === 0.86 && fill.x < line.x + 4 * LANE_WIDTH);
+  const sides = fills.filter(fill => fill.alpha === 0.68 && fill.x < line.x + 4 * LANE_WIDTH);
   expect(sides.length).toBeGreaterThan(3);
   expect(sides.every(fill => fill.w * 3 >= 3 && fill.w * 3 <= 8)).toBe(true);
   expect(sides.some(fill => fill.x === line.x + 0.5)).toBe(true);
   expect(sides.some(fill => Math.abs(fill.x + fill.w - (line.x + 4 * LANE_WIDTH - 0.5)) < 1e-7)).toBe(true);
   expect(sides.every(fill => fill.x + fill.w < line.x + 2 * LANE_WIDTH || fill.x > line.x + 2 * LANE_WIDTH)).toBe(true);
+  const critical = sides.filter(fill => fill.color === gradeRgb('critical'));
+  expect(critical).toHaveLength(2);
+  expect(critical[0]).toEqual({ ...critical[1], x: critical[0].x });
+  expect(sides.some(fill => fill.color === HEAVEN_INK)).toBe(false);
+  fills.length = 0;
+  model.setRanges(DEFAULT_PLAY_OPTIONS, true);
+  drawOverview(canvasContext, model, layers, grid, { ...area, scale: 3 });
+  expect(fills.filter(fill => fill.alpha === 0.68 && fill.x < line.x + 4 * LANE_WIDTH && fill.color === HEAVEN_INK)).toHaveLength(2);
 });
 
 it('selects the atlas families for parsed ground and air notes', () => {
@@ -823,9 +1000,74 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
   getContext.mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
   expect(await exportChartOverview(model, layers, meta, copy, sprites)).toBe(png);
   expect(tile.ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(model.marks[0])?.surface)).toBe(true);
-  expect(fills.some(fill => fill.color === gradeRgb('heaven'))).toBe(true);
-  expect(fills.some(fill => fill.color === gradeRgb('heaven') && fill.alpha === 0.6 && fill.w === 4 * LANE_WIDTH)).toBe(true);
-  expect(fills.some(fill => fill.alpha === 0.75)).toBe(false);
+  expect(fills.some(fill => fill.color === HEAVEN_INK)).toBe(false);
+  expect(fills.some(fill => fill.color === CRITICAL_FILL && fill.w === 4 * LANE_WIDTH)).toBe(true);
+  expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(false);
+});
+
+it.each([
+  { judge: false, showHeaven: true, labels: [], grades: [] },
+  { judge: true, showHeaven: false, labels: ['MISS', 'ATTACK', 'JUSTICE', 'JC'], grades: ['miss', 'attack', 'justice', 'critical'] },
+  { judge: true, showHeaven: true, labels: ['MISS', 'ATTACK', 'JUSTICE', 'JC', 'JHV'], grades: ['miss', 'attack', 'justice', 'critical', 'heaven'] },
+] as const)('exports a PNG judge legend for judge $judge and Heaven $showHeaven', async ({ judge, showHeaven, labels, grades }) => {
+  const model = new OverviewModel(parseC2s('TAP\t0\t48\t0\t4'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS, showHeaven);
+  const bitmap = recordCanvas();
+  const tile = recordCanvas();
+  const fills = trackFills(bitmap.ctx);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+    .mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
+  const meta = new StudioStore().getState().activeChart;
+  await exportChartOverview(model, { ...NO_LAYERS, judge }, meta, chartOverviewText('en'), new OverviewSprites());
+  const { header } = planOverviewPng(model, undefined, false);
+  const legend = bitmap.ctx.fillText.mock.calls.filter(([, , y]) => y > header * 0.8);
+  expect(legend.map(([label]) => label)).toEqual(labels);
+  const swatches = fills.filter(fill => fill.w === fill.h);
+  expect(swatches.map(fill => fill.color)).toEqual(grades.map(gradeInk));
+  for (let i = 0; i < legend.length; i++) {
+    const [, x, y] = legend[i];
+    expect(swatches[i].x + swatches[i].w).toBeLessThan(x);
+    expect(swatches[i].y + swatches[i].h / 2).toBeCloseTo(y);
+  }
+});
+
+it.each([1, 100])('exports a proportional title with an ellipsis and bounded metadata for %s bars', async (bars) => {
+  const chart = parseC2s(Array.from({ length: bars }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
+  const model = new OverviewModel(chart, 2);
+  const bitmap = recordCanvas();
+  const tile = recordCanvas();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+    .mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
+  const drawn: { text: string; left: number; right: number; y: number; size: number }[] = [];
+  bitmap.ctx.fillText.mockImplementation((text, x, y) => {
+    const width = bitmap.ctx.measureText(text).width;
+    const left = bitmap.ctx.textAlign === 'right' ? x - width : x;
+    const size = Number(bitmap.ctx.font.match(/([\d.]+)px/)?.[1]);
+    drawn.push({ text, left, right: left + width, y, size });
+  });
+  const title = '星🌐'.repeat(500);
+  const meta = { ...new StudioStore().getState().activeChart, title, artist: '', designer: '', bpmDisplay: '' };
+  await exportChartOverview(model, NO_LAYERS, meta, chartOverviewText('en'), new OverviewSprites());
+  const { grid, header } = planOverviewPng(model, undefined, false);
+  const [heading, ...metadata] = drawn;
+  expect(heading.text.startsWith('星🌐')).toBe(true);
+  expect(heading.text.endsWith('…')).toBe(true);
+  expect(title.startsWith(heading.text.slice(0, -1))).toBe(true);
+  expect(Array.from(heading.text).some(char => char.length === 1 && /[\uD800-\uDFFF]/.test(char))).toBe(false);
+  expect(heading.size / grid.width).toBeGreaterThan(0.03);
+  expect(metadata.map(({ text }) => text)).toEqual(expect.arrayContaining(['Artist · —', 'Chart designer · —', 'BPM —', `Notes ${bars}`]));
+  expect(metadata.every(({ size }) => size < heading.size)).toBe(true);
+  for (const line of drawn) {
+    expect(line.left).toBeGreaterThan(0);
+    expect(line.right).toBeLessThan(grid.width);
+    expect(line.y).toBeLessThan(header);
+    const near = drawn.filter(other => other !== line && Math.abs(line.y - other.y) < (line.size + other.size) / 2);
+    expect(near.every(other => line.right <= other.left || other.right <= line.left)).toBe(true);
+  }
 });
 
 function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
@@ -1099,7 +1341,7 @@ it('redraws on hover changes and keeps the judge highlight pinned after a touch 
   judge.click();
   fills.length = 0;
   panel.paint();
-  expect(fills.some(fill => fill.alpha === 0.75)).toBe(true);
+  expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(true);
   pointer('pointermove', y);
   expect(panel.hasFrame()).toBe(false);
   pointer('pointermove', y2);
@@ -1111,11 +1353,56 @@ it('redraws on hover changes and keeps the judge highlight pinned after a touch 
   expect(panel.element.querySelector<HTMLElement>('.overview-detail')?.dataset.pinned).toBe('true');
   fills.length = 0;
   panel.paint();
-  const highlight = fills.filter(fill => fill.alpha === 0.75);
+  const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA);
   expect(highlight.length).toBeGreaterThan(0);
   expect(highlight.every(fill => fill.w === 4 * LANE_WIDTH && fill.y > second.y)).toBe(true);
   pointer('pointermove', y - 30);
   expect(panel.hasFrame()).toBe(false);
+  panel.close();
+});
+
+it('defaults to merged JC windows, splits JHV on demand and persists the display setting', () => {
+  const chartText = 'BPM\t0\t0\t120\nTAP\t0\t48\t4\t4\nCHR\t0\t144\t4\t4\tUP';
+  const panel = assetPanel(chartText, null);
+  const legend = panel.element.querySelector<HTMLElement>('.overview-judge-legend')!;
+  const detail = panel.element.querySelector<HTMLElement>('[data-testid="overview-detail"]')!;
+  const windows = () => Array.from(detail.querySelectorAll('tbody tr'), row =>
+    Array.from(row.children, cell => cell.textContent));
+  panel.open();
+  const heaven = overviewButton(panel, '显示 JHV');
+  const judge = overviewButton(panel, '判定区间');
+  panel.paint();
+  expect(heaven.closest('[hidden]')).not.toBeNull();
+  judge.click();
+  expect(heaven.closest('[hidden]')).toBeNull();
+  expect(heaven.getAttribute('aria-pressed')).toBe('false');
+  expect(legend.textContent).toBe('JCJUSTICEATTACKMISS');
+
+  const tap = noteScreenPosition(panel, chartText, 48, 6);
+  mouseAt(panel.canvas, 'pointermove', tap.x, tap.y);
+  expect(windows()).toEqual([
+    ['JC', '−33.3', '+33.3'], ['JUSTICE', '−66.7', '+66.7'], ['ATTACK', '−100', '+100'],
+  ]);
+  panel.paint();
+  heaven.click();
+  expect(panel.hasFrame()).toBe(true);
+  expect(heaven.getAttribute('aria-pressed')).toBe('true');
+  expect(legend.textContent).toBe('JHVJCJUSTICEATTACKMISS');
+  expect(windows()[0]).toEqual(['JHV', '−16.7', '+16.7']);
+  expect(windows()[1]).toEqual(['JC', '−33.3', '+33.3']);
+  expect(new StudioStore().getState().overviewShowHeaven).toBe(true);
+
+  const exTap = noteScreenPosition(panel, chartText, 144, 6);
+  mouseAt(panel.canvas, 'pointerdown', exTap.x, exTap.y);
+  mouseAt(panel.canvas, 'pointerup', exTap.x, exTap.y);
+  expect(detail.querySelector('strong')?.textContent).toBe('ExTAP');
+  expect(windows()).toEqual([['JHV', '−100', '+100']]);
+  heaven.click();
+  expect(legend.textContent).toBe('JCJUSTICEATTACKMISS');
+  expect(windows()).toEqual([['JC', '−100', '+100']]);
+  expect(new StudioStore().getState().overviewShowHeaven).toBe(false);
+  judge.click();
+  expect(heaven.closest('[hidden]')).not.toBeNull();
   panel.close();
 });
 
@@ -1141,7 +1428,7 @@ it('retargets a stationary hover after wheel panning and restores the pinned not
   panel.paint();
   expect(detail.querySelector('strong')?.textContent).toBe('FLICK');
   expect(detail.dataset.pinned).toBe('false');
-  const highlight = fills.filter(fill => fill.alpha === 0.75);
+  const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA);
   expect(highlight.length).toBeGreaterThan(0);
   expect(highlight[0].x).toBeGreaterThan(COLUMN_WIDTH);
   expect(panel.hasFrame()).toBe(false);
@@ -1185,7 +1472,7 @@ it.each(['zoom', 'follow'] as const)('clears stale hover when stationary %s move
   fills.length = 0;
   panel.paint();
   expect(detail.hidden).toBe(true);
-  expect(fills.some(fill => fill.alpha === 0.75)).toBe(false);
+  expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(false);
   expect(panel.hasFrame()).toBe(false);
   panel.close();
 });
@@ -1221,7 +1508,7 @@ it('retargets a stationary hover when the arriving official sprite changes the h
   panel.close();
 });
 
-it.each(['close', 'chart', 'skin'] as const)('cancels the PNG atlas wait on %s without affecting the next export', async (change) => {
+it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wait on %s without affecting the next export', async (change) => {
   const oldAtlas = deferredImage();
   const reopenedAtlas = deferredImage();
   vi.spyOn(renderer, 'loadCanvasImage').mockReturnValueOnce(oldAtlas.promise).mockReturnValueOnce(reopenedAtlas.promise);
@@ -1231,6 +1518,7 @@ it.each(['close', 'chart', 'skin'] as const)('cancels the PNG atlas wait on %s w
   const panel = assetPanel('TAP\t0\t48\t0\t4', testPack('/pack'));
   const clearWait = vi.spyOn(window, 'clearTimeout');
   panel.open();
+  if (change === 'heaven') overviewButton(panel, '判定区间').click();
   panel.chooseSkin('official');
   const png = overviewButton(panel, '保存 PNG');
   png.click();
@@ -1246,8 +1534,10 @@ it.each(['close', 'chart', 'skin'] as const)('cancels the PNG atlas wait on %s w
     panel.open();
   } else if (change === 'chart') {
     panel.setChart('TAP\t0\t96\t4\t4');
-  } else {
+  } else if (change === 'skin') {
     panel.chooseSkin('flat');
+  } else {
+    overviewButton(panel, '显示 JHV').click();
   }
   expect(clearWait).toHaveBeenCalledOnce();
   expect(png.disabled).toBe(false);
@@ -1351,10 +1641,10 @@ it('seeks from a blank chart position and detaches playback listeners and restor
   expect(legend.hidden).toBe(true);
   judge.click();
   expect(legend.hidden).toBe(false);
-  expect(legend.textContent).toBe('JHVJCJUSTICEATTACKMISS');
+  expect(legend.textContent).toBe('JCJUSTICEATTACKMISS');
   const swatches = Array.from(legend.querySelectorAll<HTMLElement>('span > i'));
   expect(swatches.map(swatch => swatch.style.backgroundColor.replaceAll(' ', '')))
-    .toEqual(['heaven', 'critical', 'justice', 'attack', 'miss'].map(grade => gradeRgb(grade as keyof typeof JUDGE_GRADE_COLORS)));
+    .toEqual((['critical', 'justice', 'attack', 'miss'] as const).map(gradeRgb));
   const canvas = panel.element.querySelector('canvas')!;
   canvas.focus();
   canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
