@@ -1,8 +1,8 @@
 # Studio 曲包 / Studio song packs
 
-在 Studio 的「官方谱面」快捷弹层或「谱面」抽屉点「导入曲包 (.zip)」，也可以把 ZIP 拖进 Studio。导入后，在曲库搜索曲名、曲师或包名，点难度即可加载。展开「管理曲包」可以查看和删除曲包。同名 ZIP（忽略大小写）会替换旧包。保留 ZIP 名、歌曲目录和谱面路径，替换后仍能查到原来的最佳成绩。若浏览器无法保存，Studio 会提示曲包仅在本次会话可用。
+在 Studio 的「曲库」点「导入文件」选择 ZIP，也可以把 ZIP 拖进 Studio。导入后，在曲库搜索曲名、曲师或包名，点难度即可加载。展开「管理曲包」可以查看和删除曲包。同名 ZIP（忽略大小写）经确认后替换旧包。保留 ZIP 名、歌曲目录和谱面路径，替换后仍能查到原来的最佳成绩。若浏览器无法保存，Studio 会提示曲包仅在本次会话可用。
 
-Use **Import song pack (.zip)** in the Official popover or Charts drawer, or drop a ZIP onto Studio. Search for the title, artist or pack, then select a difficulty. Open **Manage song packs** to view or delete packs. A ZIP with the same name, ignoring case, replaces the previous import. Keep the ZIP name, song folder and chart path to retain best scores when replacing a pack. Studio will tell you if the pack is available for the current session only.
+Choose **Import files** in the Library and select the ZIP, or drop it onto Studio. Search for the title, artist or pack, then select a difficulty. Open **Manage song packs** to view or delete packs. A ZIP with the same name, ignoring case, replaces the previous import after you confirm. Keep the ZIP name, song folder and chart path to retain best scores when replacing a pack. Studio will tell you if the pack is available for the current session only.
 
 ## 制作 / Create a pack
 
