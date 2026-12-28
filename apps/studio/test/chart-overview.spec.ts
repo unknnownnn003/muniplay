@@ -183,6 +183,14 @@ it('packs export columns by length when a few measures are much longer', () => {
   expect(grid.rows).toBe(1);
 });
 
+it('fills the export evenly when the tempo rises partway through', () => {
+  const chart = parseC2s(['BPM\t0\t0\t193', 'BPM\t64\t0\t240',
+    ...Array.from({ length: 154 }, (_, bar) => `TAP\t${bar}\t0\t4\t4`)].join('\n'));
+  const { columns } = planOverviewPng(new OverviewModel(chart, 2), 8, false);
+  const heights = columns.slice(0, -1).map(({ startTick, endTick }) => endTick - startTick);
+  expect(Math.min(...heights) / Math.max(...heights)).toBeGreaterThan(0.85);
+});
+
 it('scales the windows of a chart that only has mines', () => {
   const model = new OverviewModel(parseC2s('MNE\t0\t48\t0\t4'), 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);

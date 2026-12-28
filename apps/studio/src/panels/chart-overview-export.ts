@@ -32,18 +32,24 @@ function packColumns(measures: ChartLayout['measures'], maxTicks: number): Chart
 export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean) {
   // One row reads left to right without folding back, so the column height sets the shape of the image.
   const { measures } = model.layout;
-  const lengths = measures.map(({ startTick, endTick }) => endTick - startTick).sort((a, b) => a - b);
-  const unit = lengths[lengths.length >> 1];
-  const distance = ({ width, height }: OverviewGrid) => Math.abs(Math.log(width / (height + headerHeight(width)) / ASPECT));
-  let columns = packColumns(measures, unit);
-  let grid = overviewGrid({ columns });
-  for (let count = 2; count <= measures.length; count++) {
-    const nextColumns = packColumns(measures, unit * count);
-    const next = overviewGrid({ columns: nextColumns });
-    if (distance(next) < distance(grid)) {
-      grid = next;
-      columns = nextColumns;
+  const total = model.layout.endTick - measures[0].startTick;
+  let columns: ChartColumn[] = [];
+  let grid!: OverviewGrid;
+  let best = Infinity;
+  // Bars change length with the tempo and meter, so weigh the space left above short columns along with the shape.
+  for (let budget = Math.min(...measures.map(({ startTick, endTick }) => endTick - startTick)); ; budget *= 1.01) {
+    const next = packColumns(measures, budget);
+    const nextGrid = overviewGrid({ columns: next });
+    const { width, height } = nextGrid;
+    const tallest = Math.max(...next.map(({ startTick, endTick }) => endTick - startTick));
+    const empty = 1 - total / (next.length * tallest);
+    const cost = Math.abs(Math.log(width / (height + headerHeight(width)) / ASPECT)) + empty;
+    if (cost < best - 1e-9) {
+      best = cost;
+      columns = next;
+      grid = nextGrid;
     }
+    if (next.length === 1) break;
   }
   const header = headerHeight(grid.width);
   // PNG encoding can hold another full-size copy of the pixels.
