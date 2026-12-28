@@ -2882,8 +2882,8 @@ select {
 .overview-setting-heading,
 .chart-overview .overview-settings-button,
 .overview-toolbar:empty,
+.chart-overview .overview-chip[hidden],
 .overview-legends[hidden],
-.overview-motion-legend[hidden],
 .overview-judge-tools[hidden],
 .overview-judge-legend[hidden],
 .overview-tick-legend[hidden] {
@@ -2900,8 +2900,7 @@ select {
 }
 
 .overview-judge-legend,
-.overview-tick-legend,
-.overview-motion-legend {
+.overview-tick-legend {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2909,18 +2908,6 @@ select {
   color: var(--ink-secondary);
   font-size: 10px;
   font-weight: 600;
-}
-
-.overview-motion-legend > span {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  white-space: nowrap;
-}
-
-.overview-motion-legend b {
-  min-width: 1em;
-  text-align: center;
 }
 
 .overview-judge-legend span {
@@ -3366,12 +3353,12 @@ select {
   font-weight: 600;
 }
 
-.overview-detail-motion,
+.overview-detail-group,
 .overview-detail table {
   border-top: 1px solid var(--hairline);
 }
 
-.overview-detail-motion {
+.overview-detail-group {
   padding-top: var(--space-1);
 }
 

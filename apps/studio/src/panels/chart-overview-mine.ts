@@ -1,45 +1,44 @@
-const STROKE = 0.32;
+const STROKE = 0.3;
+const FILL = '#2a1c40';
 
-export function mineCount(width: number, height: number, pixelScaleX: number): number {
-  return Math.max(1, Math.min(8, Math.floor(width / Math.max(height * 1.25, 3 / pixelScaleX))));
-}
-
-export function mineGlyphWidth(pitch: number, height: number, pixelScaleX: number): number {
-  return Math.min(pitch * 0.85, Math.max(height, 2.2 / pixelScaleX));
-}
-
-// Clip at the given vertical fractions for the shaded copies along column seams.
-export function minePath(ctx: CanvasRenderingContext2D, left: number, top: number, height: number, pitch: number,
-  glyph: number, count: number, from = 0, to = 1): void {
-  const y0 = top + from * height;
-  const y1 = top + to * height;
-  const stroke = glyph * STROKE;
-  const slope = glyph - stroke;
+/**
+ * A mine is a hollow bar over exactly the lanes and height it occupies, with crosses inside. Notes to hit are solid,
+ * so the two stay apart even when the bar is too thin for the crosses.
+ */
+export function drawMine(ctx: CanvasRenderingContext2D, color: string, x: number, top: number, width: number, height: number,
+  pixelScale: number, pixelScaleX: number): void {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, top, width, height);
+  const edgeY = Math.max(1 / pixelScale, height * 0.12);
+  const edgeX = Math.min(edgeY * pixelScale / pixelScaleX, width / 4);
+  const innerHeight = height - 2 * edgeY;
+  const innerWidth = width - 2 * edgeX;
+  if (innerHeight * pixelScale < 1) return;
+  ctx.fillStyle = FILL;
+  ctx.fillRect(x + edgeX, top + edgeY, innerWidth, innerHeight);
+  const glyph = innerHeight * 0.8;
+  if (glyph * pixelScale < 3) return;
+  const glyphWidth = Math.min(glyph * pixelScale / pixelScaleX, innerWidth);
+  const count = Math.max(1, Math.min(16, Math.floor(innerWidth / (glyphWidth * 1.7))));
+  const pitch = innerWidth / count;
+  const y0 = top + (height - glyph) / 2;
+  const y1 = y0 + glyph;
+  const stroke = glyphWidth * STROKE;
+  ctx.beginPath();
   for (let i = 0; i < count; i++) {
-    const x = left + i * pitch;
-    const a = x + from * slope;
-    const b = x + to * slope;
+    const a = x + edgeX + (i + 0.5) * pitch - glyphWidth / 2;
+    const b = a + glyphWidth - stroke;
     ctx.moveTo(a, y0);
     ctx.lineTo(a + stroke, y0);
     ctx.lineTo(b + stroke, y1);
     ctx.lineTo(b, y1);
     ctx.closePath();
-    const c = x + (1 - from) * slope;
-    const d = x + (1 - to) * slope;
-    ctx.moveTo(c, y0);
-    ctx.lineTo(c + stroke, y0);
-    ctx.lineTo(d + stroke, y1);
-    ctx.lineTo(d, y1);
+    ctx.moveTo(b, y0);
+    ctx.lineTo(b + stroke, y0);
+    ctx.lineTo(a + stroke, y1);
+    ctx.lineTo(a, y1);
     ctx.closePath();
   }
-}
-
-export function mineContains(x: number, v: number, pitch: number, glyph: number, count: number): boolean {
-  if (v < 0 || v > 1) return false;
-  const i = Math.floor((x + (pitch - glyph) / 2) / pitch);
-  if (i < 0 || i >= count) return false;
-  const u = (x - i * pitch) / glyph;
-  const a = u - v * (1 - STROKE);
-  const b = u - (1 - v) * (1 - STROKE);
-  return (a >= 0 && a <= STROKE) || (b >= 0 && b <= STROKE);
+  ctx.fillStyle = color;
+  ctx.fill();
 }

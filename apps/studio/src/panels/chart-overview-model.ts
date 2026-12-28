@@ -8,7 +8,7 @@ import { OverviewAxis } from './chart-overview-axis.js';
 import { BeatScale, overviewBpmSegments } from './chart-overview-bpm.js';
 import { OverviewColumnLayout, type OverviewColumnSpan } from './chart-overview-columns.js';
 import { isAirRange, layoutAirTracks, layoutGroundFills, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
-import { buildOverviewMotion, motionColumn, type MotionColumn, type OverviewMotion } from './chart-overview-motion.js';
+import { buildOverviewGroups, type GroupZone, type OverviewGroups } from './chart-overview-groups.js';
 import { OverviewRhythm } from './chart-overview-rhythm.js';
 
 export type { OverviewColumnSpan } from './chart-overview-columns.js';
@@ -41,13 +41,16 @@ interface LanePoint {
 export interface OverviewMark extends LanePoint {
   readonly kind: MarkKind;
   readonly tickIndex: number;
-  readonly motionPoint?: Pick<NoteData, 'timelineId' | 'msec' | 'resTick'>;
+  /** Only for ends without a judge tick. */
+  readonly timelineId?: number;
   readonly direction?: AirDirection;
   readonly style: 'head' | 'arrow' | 'checkpoint' | 'tail';
   readonly color?: string;
   readonly firstCrush?: boolean;
   /** The end of a Hold or Slide that carries an Air. The game draws it green and does not judge it. */
   readonly airTail?: boolean;
+  /** A visible joint inside a Slide. It only bends the path; the hand stays down. */
+  readonly relay?: boolean;
   /** The head of an EX Hold or Slide. It looks like an ExTap but lies under single notes. */
   readonly longHead?: boolean;
   height: number;
@@ -117,6 +120,11 @@ export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], 
   return skin === 'official' ? OFFICIAL_HEIGHT : 7;
 }
 
+/** The notes to press. In the game these have a white line inside, unlike the ends and joints of long notes. */
+export function isPressed({ kind, style }: OverviewMark): boolean {
+  return style === 'head' && (kind === 'TAP' || kind === 'EXTAP' || kind === 'FLICK' || kind === 'HOLD' || kind === 'SLIDE');
+}
+
 export const arrowSpan = (width: number) => Math.min(width * 0.92, 6);
 export const markAnchor = (mark: OverviewMark) => mark.lane + mark.width / 2 + (mark.arrowOffset ?? 0);
 export const markCenter = (mark: OverviewMark) => markAnchor(mark) + (mark.arrowShear ?? 0) / 2;
@@ -147,7 +155,7 @@ export function ribbonWidth(kind: MarkKind, width: number): number {
 export interface OverviewColumn extends OverviewColumnSpan {
   readonly marks: OverviewMark[];
   readonly ribbons: OverviewRibbon[];
-  readonly motion: MotionColumn;
+  readonly zones: readonly GroupZone[];
   readonly ranges: OverviewRange[];
   readonly tempoLabels: TempoLabel[];
   readonly tickLabels: TickLabel[];
@@ -624,7 +632,7 @@ function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn
 
 export class OverviewModel {
   readonly axis: OverviewAxis;
-  readonly motion: OverviewMotion;
+  readonly groups: OverviewGroups;
   /** The layout in the chart's own ticks, index for index the same as `layout`. */
   readonly source: ChartLayout;
   readonly layout: ChartLayout;
@@ -653,7 +661,7 @@ export class OverviewModel {
   constructor(readonly chart: ChartData, measuresPerColumn: number) {
     const { notes, judgeTicks } = chart;
     this.axis = new OverviewAxis(chart);
-    this.motion = buildOverviewMotion(chart, this.axis);
+    this.groups = buildOverviewGroups(chart, this.axis);
     this.source = buildChartLayout(chart);
     this.layout = this.axis.place(this.source);
     this.measureLabels = this.layout.measures.map(({ number }) => String(number));
@@ -666,12 +674,21 @@ export class OverviewModel {
     const groundMarks = new Map<number, OverviewMark[]>();
     const airMarks = new Map<number, OverviewMark[]>();
     // These ends have no judge tick of their own.
-    for (const { id, kind, airType, endResTick, endMsec, endTimelineId, endLane: lane, endWidth: width } of notes) {
+    for (const { id, kind, airType, endResTick, endTimelineId, endLane: lane, endWidth: width } of notes) {
       if ((kind !== 'HOLD' && kind !== 'SLIDE') || airType === 0) continue;
       const mark: OverviewMark = { resTick: this.axis.toPosition(endResTick), lane, width, tickIndex: -1, kind,
-        style: 'tail', airTail: true, height: 0, motionPoint: { resTick: endResTick, msec: endMsec, timelineId: endTimelineId } };
+        style: 'tail', airTail: true, height: 0, timelineId: endTimelineId };
       this.marks.push(mark);
       groundMarks.set(id, [mark]);
+    }
+    const relays = new Map<number, OverviewMark[]>();
+    for (const { id, slideNodes = [] } of notes) {
+      const joints = slideNodes.slice(1, -1).filter(({ isRelay }) => isRelay).map(({ resTick, lane, width, timelineId }): OverviewMark => ({
+        resTick: this.axis.toPosition(resTick), lane, width, tickIndex: -1, kind: 'SLIDE', style: 'tail', relay: true, height: 0, timelineId,
+      }));
+      if (!joints.length) continue;
+      relays.set(id, joints);
+      for (const joint of joints) this.marks.push(joint);
     }
     const startedCrushes = new Set<number>();
     const arrows = new Map<number, OverviewMark>();
@@ -756,8 +773,9 @@ export class OverviewModel {
           }
           start = end;
         }
-        this.ribbons.push({ ...buildRibbon(note, 'SLIDE', points, ground, chart, this.axis),
-          textureV, hideGuide: note.slideMode === 1 });
+        const ribbon = buildRibbon(note, 'SLIDE', points, ground, chart, this.axis);
+        this.ribbons.push({ ...ribbon, textureV, hideGuide: note.slideMode === 1 });
+        for (const relay of relays.get(note.id) ?? []) relay.longJudgements = ribbon.judgements;
       }
       if (note.airSlideNodes) {
         this.ribbons.push({ ...buildRibbon(note, 'AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, this.axis, note.airColor),
@@ -821,8 +839,8 @@ export class OverviewModel {
         if (mark.resTick > column.contextEnd) break;
         marks.push(mark);
       }
-      const motion = motionColumn(this.motion, column.startTick, column.endTick);
-      return { ...column, marks, ribbons: [], motion, ranges: [], tempoLabels: [], tickLabels: [] };
+      const zones = this.groups.zones.filter(({ start, end }) => start < column.endTick && end > column.startTick);
+      return { ...column, marks, ribbons: [], zones, ranges: [], tempoLabels: [], tickLabels: [] };
     });
     for (const ribbon of this.ribbons) {
       const { points } = ribbon;

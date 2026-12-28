@@ -8,7 +8,6 @@ import {
 import { MAX_COLUMNS, layoutOverviewColumns, type OverviewColumnSpan } from './chart-overview-columns.js';
 import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
-import { drawMotionLegend, motionLegendRows, type OverviewMotion } from './chart-overview-motion.js';
 
 const TILE = 1024;
 const ASPECT = 1.88;
@@ -16,10 +15,9 @@ const COMPACT_WIDTH = 760;
 const headerUnit = (width: number) => Math.max(11, width / 80);
 const headerRows = (compact: boolean) => compact ? 11 : 8.1;
 const tickLegendRows = (compact: boolean, showTicks: boolean) => showTicks ? (compact ? 2.5 : 1.3) : 0;
-const headerHeight = (width: number, showTicks: boolean, motion?: OverviewMotion) => {
+const headerHeight = (width: number, showTicks: boolean) => {
   const compact = width < COMPACT_WIDTH;
-  const rows = motion ? 1.25 * motionLegendRows(motion, compact) : 0;
-  return Math.ceil(headerUnit(width) * (headerRows(compact) + tickLegendRows(compact, showTicks) + rows));
+  return Math.ceil(headerUnit(width) * (headerRows(compact) + tickLegendRows(compact, showTicks)));
 };
 
 export function fitOverviewBitmap(width: number, height: number, preferred: number, maxSide: number, maxPixels: number) {
@@ -40,14 +38,13 @@ function packColumns(measures: ChartLayout['measures'], maxTicks: number): Chart
   return columns;
 }
 
-export function planOverviewPng(model: Pick<OverviewModel, 'layout' | 'columnLayout' | 'motion'>, memoryGb: number | undefined,
-  coarsePointer: boolean, showTicks = false, showMotion = false) {
+export function planOverviewPng(model: Pick<OverviewModel, 'layout' | 'columnLayout'>, memoryGb: number | undefined,
+  coarsePointer: boolean, showTicks = false) {
   // One row reads left to right without folding back, so the column height sets the shape of the image.
   const { measures } = model.layout;
   let columns: OverviewColumnSpan[] = [];
   let grid!: OverviewGrid;
   let best = Infinity;
-  const motion = showMotion ? model.motion : undefined;
   // Bars change length with the tempo and meter, so weigh the space left above short columns along with the shape.
   const consider = (next: OverviewColumnSpan[]) => {
     const nextGrid = overviewGrid({ columns: next });
@@ -55,7 +52,7 @@ export function planOverviewPng(model: Pick<OverviewModel, 'layout' | 'columnLay
     let filled = 0;
     for (const column of next) filled += (column.contextEnd - column.contextStart) * TICK_HEIGHT;
     const empty = 1 - filled / (next.length * (height - 2 * INSET));
-    const cost = Math.abs(Math.log(width / (height + headerHeight(width, showTicks, motion)) / ASPECT)) + empty;
+    const cost = Math.abs(Math.log(width / (height + headerHeight(width, showTicks)) / ASPECT)) + empty;
     if (cost < best - 1e-9) {
       best = cost;
       columns = next;
@@ -74,7 +71,7 @@ export function planOverviewPng(model: Pick<OverviewModel, 'layout' | 'columnLay
     const maxColumns = Math.min(MAX_COLUMNS, Math.ceil(2 * Math.sqrt(model.layout.endTick * TICK_HEIGHT * ASPECT / COLUMN_WIDTH)));
     for (let count = 1; count <= maxColumns; count++) consider(model.columnLayout.forCount(count));
   }
-  const header = headerHeight(grid.width, showTicks, motion);
+  const header = headerHeight(grid.width, showTicks);
   // PNG encoding can hold another full-size copy of the pixels.
   const maxPixels = !coarsePointer && memoryGb !== undefined && memoryGb >= 8 ? 32_000_000 : 12_000_000;
   const bitmap = fitOverviewBitmap(grid.width, grid.height + header, 2, 8192, maxPixels);
@@ -224,11 +221,6 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
   }
   if (layers.judge) drawGradeLegend(ctx, model.showHeaven, right, unit * (compact ? 9.5 : 6.4), unit);
   if (layers.ticks) drawTickLegend(ctx, copy, pad, right, unit, compact);
-  if (layers.tempo && model.motion.legend.length) {
-    ctx.font = `600 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
-    const y = (headerRows(compact) + tickLegendRows(compact, layers.ticks) + 0.35) * unit;
-    drawMotionLegend(ctx, model.motion, copy, compact, pad, right, y, unit);
-  }
 }
 
 export function exportChartOverview(
@@ -240,7 +232,7 @@ export function exportChartOverview(
   jacket: HTMLImageElement | null = null,
 ): Promise<Blob> {
   const { grid, bitmap, header, columns } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
-    window.matchMedia('(pointer: coarse)').matches, layers.ticks, layers.tempo);
+    window.matchMedia('(pointer: coarse)').matches, layers.ticks);
   const output = document.createElement('canvas');
   output.width = bitmap.width;
   output.height = bitmap.height;

@@ -1,8 +1,8 @@
-import { DEFAULT_PLAY_OPTIONS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, SPACE, formatNoteFraction, noteFraction } from '@muniplay/core';
+import { JUDGE_RANGE_BOUNDS, JudgeRangeKind, SPACE, formatNoteFraction, noteFraction } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
-import { appendAppearance } from './chart-overview-appearance.js';
 import { gradeInk, GRADE_LABELS, GRADES } from './chart-overview-draw.js';
 import { detailDiagram } from './chart-overview-detail-diagram.js';
+import { markTimeline } from './chart-overview-groups.js';
 import { atMeasureEnd, atTick, firstIndex, type OverviewModel, type OverviewMark } from './chart-overview-model.js';
 import { formatOverviewFraction } from './chart-overview-rhythm.js';
 import { markColor } from './chart-overview-sprites.js';
@@ -379,8 +379,7 @@ function detailMine(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy
   return warning;
 }
 
-export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy,
-  options = DEFAULT_PLAY_OPTIONS, arcadeField = false, autoplay = false) {
+export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy, showGroups = false) {
   const { chart } = model;
   const long = mark.longJudgements;
   const parent = long?.note ?? model.notesById.get(chart.judgeTicks[mark.tickIndex]?.noteId);
@@ -404,13 +403,15 @@ export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: O
     content.push(neighbors(model, at(mark), copy));
   }
 
-  // A long note keeps one description of how it scrolls in, that of its head, wherever the pointer
-  // is on it, and one more for its end when that belongs to another timing group.
-  const tail = long?.tail;
-  const timeline = (end: OverviewMark) => (chart.judgeTicks[end.tickIndex] ?? end.motionPoint)?.timelineId;
-  const split = tail && timeline(tail) !== timeline(head);
-  appendAppearance(content, model, head, copy, options, arcadeField, autoplay, split ? copy.longHead : '');
-  if (split) appendAppearance(content, model, tail, copy, options, arcadeField, autoplay, copy.longTail);
+  if (showGroups) {
+    const nameOf = (end: OverviewMark) => model.groups.names.get(markTimeline(chart, end)) ?? '—';
+    const names = [nameOf(head), nameOf(long?.tail ?? head)];
+    if (names.some(name => name !== '—')) {
+      const group = node('div', 'overview-detail-group');
+      group.textContent = `${copy.groups} ${names[0] === names[1] ? names[0] : names.join(' → ')}`;
+      content.push(group);
+    }
+  }
 
   const getRole = (current: OverviewMark): string => {
     if (!long) return '';
@@ -419,6 +420,7 @@ export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: O
       .replace('{point}', String(firstIndex(long.scored, current.tickIndex, atTickIndex) + 1))
       .replace('{count}', long.text);
     if (tick?.category === 'AIR_ACTION') return current.style === 'tail' ? copy.longAirEnd : copy.longAirAction;
+    if (current.relay) return copy.longRelay;
     if (current.style === 'tail') return current.airTail || !tick?.countsInTotal ? copy.longAirTail : copy.longTail;
     if (current.style !== 'checkpoint') return copy.longHead;
     if (tick?.countsInTotal) return copy.longCheckpoint;

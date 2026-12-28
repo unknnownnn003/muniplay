@@ -6,7 +6,6 @@ import { loadJacketImage, resolveGameAssetUrl } from '../official-charts.js';
 import type { StudioStore } from '../store.js';
 import { createButton, setButtonLabel } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
-import { markGroup, updateMotionLegend } from './chart-overview-motion.js';
 import {
   GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
   drawOverview, gradeFill, hitOverview, overviewColumnHeight, overviewGrid, overviewMarkBounds, playheadBounds,
@@ -17,7 +16,7 @@ import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.
 import { OverviewModel, type OverviewColumn, type OverviewMark } from './chart-overview-model.js';
 import { OverviewSprites } from './chart-overview-sprites.js';
 
-const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, density: false, ticks: false, judge: false };
+const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, groups: false, density: false, ticks: false, judge: false };
 const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-height: 500px)';
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
@@ -134,7 +133,6 @@ export class ChartOverview {
   private readonly tickIdleLabel = node('span');
   private readonly legend = node('div', 'overview-judge-legend');
   private readonly legends = node('div', 'overview-legends');
-  private readonly motionLegend = node('div', 'overview-motion-legend');
   private readonly judgeTools = node('div', 'overview-judge-tools');
   private readonly heavenSwatch = node('span');
   private readonly toolbar = node('div', 'overview-toolbar');
@@ -160,6 +158,7 @@ export class ChartOverview {
   private readonly title = node('h2');
   private readonly buttonCopy: Array<{ button: HTMLButtonElement; key: CopyKey; iconOnly: boolean }> = [];
   private readonly layers = { ...DEFAULT_LAYERS };
+  private groupsButton!: HTMLButtonElement;
   private readonly sprites = new OverviewSprites();
   private readonly drawArea: DrawArea = {
     left: 0, right: 0, top: 0, bottom: 0, scale: 1, queueSpriteHeights: true,
@@ -353,9 +352,6 @@ export class ChartOverview {
     this.tickLegend.setAttribute('role', 'group');
     this.tickLegend.id = 'overview-tick-legend';
     this.tickLegend.hidden = true;
-    this.motionLegend.hidden = true;
-    this.motionLegend.id = 'overview-motion-legend';
-    this.motionLegend.setAttribute('role', 'group');
     this.tickLegend.style.setProperty('--overview-tick-ink', TICK_LEGEND_INK);
     const idleItem = node('span');
     const idleSwatch = node('i', 'overview-idle-swatch');
@@ -379,7 +375,8 @@ export class ChartOverview {
           this.judgeTools.hidden = this.legend.hidden = !this.layers.judge;
           if (this.layers.judge) this.updateRanges();
         }
-        this.syncMotionLegendVisibility();
+        this.legends.hidden = !this.layers.judge && !this.layers.ticks;
+        if (layer === 'groups') this.renderDetail();
         if (layer === 'ticks') {
           this.tickLegend.hidden = !this.layers.ticks;
           this.requestViewDraw();
@@ -394,7 +391,7 @@ export class ChartOverview {
         button.setAttribute('aria-controls', `${this.legend.id} ${this.judgeTools.id}`);
       }
       if (layer === 'ticks') button.setAttribute('aria-controls', this.tickLegend.id);
-      if (layer === 'tempo') button.setAttribute('aria-controls', this.motionLegend.id);
+      if (layer === 'groups') this.groupsButton = button;
       this.layerControls.append(button);
     }
     for (let i = GRADES.length - 1; i >= 0; i--) {
@@ -415,7 +412,7 @@ export class ChartOverview {
     this.noteOutline.setAttribute('aria-hidden', 'true');
     this.noteOutline.hidden = true;
     this.viewport.append(this.canvas, this.crosshair, this.playhead, this.noteOutline, this.empty, this.detail, this.detailStatus, this.status);
-    this.legends.append(this.legend, this.tickLegend, this.motionLegend);
+    this.legends.append(this.legend, this.tickLegend);
     const top = node('div', 'overview-top');
     top.append(heading, this.toolbar, this.legends);
     this.element.append(top, this.viewport, this.settings);
@@ -635,7 +632,6 @@ export class ChartOverview {
     this.tickIdleLabel.textContent = copy.tickIdle;
     this.tickIdleLabel.title = copy.tickIdleHint;
     this.legend.setAttribute('aria-label', copy.judge);
-    this.refreshMotionLegend();
     this.empty.textContent = copy.empty;
     for (const { button, key, iconOnly } of this.buttonCopy) {
       if (!iconOnly) button.textContent = copy[key];
@@ -653,17 +649,6 @@ export class ChartOverview {
     this.heavenButton.setAttribute('aria-pressed', String(showHeaven));
     if (showHeaven) this.legend.prepend(this.heavenSwatch);
     else this.heavenSwatch.remove();
-  }
-
-  private refreshMotionLegend(): void {
-    this.motionLegend.setAttribute('aria-label', this.copy.tempo);
-    updateMotionLegend(this.motionLegend, this.model?.motion, this.copy);
-    this.syncMotionLegendVisibility();
-  }
-
-  private syncMotionLegendVisibility(): void {
-    this.motionLegend.hidden = !this.layers.tempo || !this.model?.motion.legend.length;
-    this.legends.hidden = !this.layers.judge && !this.layers.ticks && this.motionLegend.hidden;
   }
 
   private syncExport(): void {
@@ -692,7 +677,7 @@ export class ChartOverview {
       this.columnSelect.value = String(this.measuresPerColumn);
     }
     this.model = chart?.notes.length ? new OverviewModel(chart, this.measuresPerColumn) : null;
-    this.refreshMotionLegend();
+    this.groupsButton.hidden = !this.model?.groups.names.size;
     this.sprites.prepareRibbons(this.model?.ribbons ?? []);
     this.syncSpritePack(true);
     this.pinned = this.inspected = undefined;
@@ -1112,10 +1097,7 @@ export class ChartOverview {
     const tick = mark?.tickIndex ?? -1;
     this.inspected = mark;
     if (tick >= 0) this.updateRanges();
-    const chart = this.model?.chart;
-    const groupChanged = this.layers.tempo && chart && this.model?.motion.groups.size &&
-      markGroup(chart, mark) !== markGroup(chart, previous);
-    if (redraw && ((this.layers.judge && previousTick !== tick) || groupChanged)) this.requestDraw();
+    if (redraw && this.layers.judge && previousTick !== tick) this.requestDraw();
     if (mark?.longJudgements && mark.longJudgements === previous?.longJudgements && this.detailCard) {
       this.updateDetailPoint(mark);
       if (tick !== previousTick) this.updateDetailWindow(mark);
@@ -1146,8 +1128,7 @@ export class ChartOverview {
       this.syncDetailPin();
       return;
     }
-    const card = this.detailCard = overviewDetail(model, mark, this.copy, this.player.getPlayOptions(), !!this.spritePack,
-      this.player.getMode() === 'autoplay');
+    const card = this.detailCard = overviewDetail(model, mark, this.copy, this.layers.groups);
     this.detailType.textContent = card.title;
     this.detailType.style.color = card.color;
     this.detailBody.replaceChildren(...card.content);

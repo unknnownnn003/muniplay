@@ -12,7 +12,6 @@ import {
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
 import { layoutOverviewColumns } from '../src/panels/chart-overview-columns.js';
-import { noteAppearance } from '../src/panels/chart-overview-appearance.js';
 import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { formatOverviewFraction } from '../src/panels/chart-overview-rhythm.js';
@@ -30,7 +29,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const NO_LAYERS = { rhythm: false, measures: false, tempo: false, lanes: false, judge: false, density: false, ticks: false };
+const NO_LAYERS = { rhythm: false, measures: false, tempo: false, lanes: false, groups: false, judge: false, density: false, ticks: false };
 
 function recordCanvas() {
   const gradient = { addColorStop: vi.fn() };
@@ -130,57 +129,7 @@ it.each([0.12, 0.48, 1.7])('keeps fixed-size grid labels inside their own gutter
     }
   }
   expect(labels.every(({ left }) => left >= INSET * scale)).toBe(true);
-  if (scale > 1) expect(labels.some(({ text }) => text === '×1.5')).toBe(true);
-  expect(ctx.measureText).not.toHaveBeenCalled();
-});
-
-it('draws a continuous stop rail at its authored times and keeps distance changes separate', () => {
-  const model = new OverviewModel(parseC2s([
-    'BPM\t0\t0\t120', 'TAP\t0\t360\t0\t4',
-    'SFL\t0\t36\t24\t0', 'SFL\t0\t60\t24\t0', 'SFL\t0\t108\t24\t0',
-    'DCM\t0\t168\t48\t0.5',
-  ].join('\n')), 1);
-  const grid = overviewGrid(model);
-  const { ctx, canvasContext } = recordCanvas();
-  const fills = trackFills(ctx);
-  const field = playheadBounds(model.columns[0], 0, 0, grid);
-  drawOverview(canvasContext, model, { ...NO_LAYERS, tempo: true }, grid,
-    { left: 0, top: 0, right: grid.width, bottom: grid.height, scale: 1 });
-  const strip = (start: number, end: number) => fills.filter(({ x, y, h }) =>
-    x < field.x && Math.abs(y - (field.y - end * TICK_HEIGHT)) < 1e-6 && Math.abs(h - (end - start) * TICK_HEIGHT) < 1e-6);
-  const [firstStop] = strip(36, 84);
-  expect(firstStop).toBeDefined();
-  expect(strip(108, 132)[0].x).toBe(firstStop.x);
-  expect(strip(168, 216)).toHaveLength(2);
-  expect(strip(168, 216).every(({ x }) => x < firstStop.x)).toBe(true);
-  expect(ctx.fillText.mock.calls.filter(([text]) => text === '×0')).toEqual([
-    ['×0', expect.any(Number), field.y - 36 * TICK_HEIGHT, expect.any(Number)],
-  ]);
-  expect(ctx.measureText).not.toHaveBeenCalled();
-});
-
-it('draws only populated timing zones, groups identical curves, and reveals a selected curve before its zone', () => {
-  const model = new OverviewModel(parseC2s([
-    'BPM\t0\t0\t120', 'TAP\t0\t144\t0\t4', 'TAP\t0\t144\t8\t4',
-    'SLP\t0\t48\t48\t-2\t3', 'SLA\t0\t120\t0\t4\t48\t3',
-    'SLP\t0\t48\t48\t-2\t6', 'SLA\t0\t120\t8\t4\t48\t6',
-    'SLP\t0\t48\t48\t100\t9', 'SLA\t0\t120\t4\t4\t48\t9',
-    'SLA\t0\t192\t0\t4\t48\t3',
-  ].join('\n')), 1);
-  expect([...model.motion.groups.keys()]).toEqual([3, 6]);
-  expect(model.motion.groups.get(3)).toBe(model.motion.groups.get(6));
-  const grid = overviewGrid(model);
-  const { ctx, canvasContext } = recordCanvas();
-  const fills = trackFills(ctx);
-  const field = playheadBounds(model.columns[0], 0, 0, grid);
-  const view = { left: 0, top: 0, right: grid.width, bottom: grid.height, scale: 1.5 };
-  drawOverview(canvasContext, model, { ...NO_LAYERS, tempo: true }, grid, view);
-  const zones = fills.filter(({ y, h }) => y === field.y - 168 * TICK_HEIGHT && h === 48 * TICK_HEIGHT);
-  expect(zones.filter(({ w }) => w === FIELD_WIDTH / 4).map(({ x }) => x)).toEqual([field.x, field.x + FIELD_WIDTH / 2]);
-  const beforeZone = () => fills.filter(({ x, y, h }) => x < field.x && y === field.y - 96 * TICK_HEIGHT && h === 48 * TICK_HEIGHT);
-  expect(beforeZone()).toHaveLength(0);
-  drawOverview(canvasContext, model, { ...NO_LAYERS, tempo: true }, grid, { ...view, focusedMark: model.marks[0] });
-  expect(beforeZone()).toHaveLength(2);
+  expect(labels.some(({ text }) => text.includes('×'))).toBe(false);
   expect(ctx.measureText).not.toHaveBeenCalled();
 });
 
@@ -561,30 +510,19 @@ it('scales the windows of a chart that only has mines', () => {
   expect(range.span).toBeCloseTo(late - early);
 });
 
-it.each([0.2, 1.4])('paints and picks the mine crosses at scale %s above simultaneous notes, as the game does', (scale) => {
-  const model = new OverviewModel(parseC2s('MNE\t0\t48\t4\t8\nTAP\t0\t48\t8\t4'), 1);
+it.each([0.2, 0.6, 1.4])('draws a mine as a hollow bar over exactly its lanes and picks all of it at scale %s', (scale) => {
+  const model = new OverviewModel(parseC2s('MNE\t0\t48\t4\t3\nTAP\t0\t48\t8\t3'), 1);
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 48, grid);
   const { ctx, canvasContext } = recordCanvas();
-  const paints: { color: string; alpha: number }[] = [];
-  const starts: number[][] = [];
-  let from = 0;
-  ctx.beginPath.mockImplementation(() => { from = ctx.moveTo.mock.calls.length; });
-  ctx.fill.mockImplementation(() => {
-    paints.push({ color: ctx.fillStyle, alpha: ctx.globalAlpha });
-    if (ctx.fillStyle === NOTE_COLORS.MINE) starts.push(...ctx.moveTo.mock.calls.slice(from));
-  });
+  const fills = trackFills(ctx);
   drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale });
-  expect(paints.findIndex(({ color }) => color === NOTE_COLORS.MINE)).toBeGreaterThanOrEqual(0);
-  expect(paints.findIndex(({ color }) => color === NOTE_COLORS.TAP)).toBeLessThan(paints.findIndex(({ color }) => color === NOTE_COLORS.MINE));
-  expect(paints.find(({ color }) => color === NOTE_COLORS.MINE)?.alpha).toBeLessThan(1);
-  const hit = (x: number) => hitOverview(model, x, line.y, grid, scale)?.mark?.kind;
-  expect(starts.length).toBeGreaterThan(2);
-  const firstCenter = (starts[1][0] + starts[0][0]) / 2 + (starts[1][0] - starts[0][0]) * 0.16;
-  const secondCenter = firstCenter + starts[2][0] - starts[0][0];
-  expect(hit(firstCenter)).toBe('MINE');
-  expect(hit((firstCenter + secondCenter) / 2)).toBeUndefined();
-  expect(Array.from({ length: 16 }, (_, i) => hit(line.x + (8 + i / 4) * LANE_WIDTH))).toContain('TAP');
+  const [bar] = fills.filter(({ color }) => color === NOTE_COLORS.MINE);
+  expect(Math.abs(bar.x - (line.x + 4 * LANE_WIDTH))).toBeLessThan(1 / scale);
+  expect(Math.abs(bar.x + bar.w - (line.x + 7 * LANE_WIDTH))).toBeLessThan(1 / scale);
+  const hit = (lane: number) => hitOverview(model, line.x + lane * LANE_WIDTH, line.y, grid, scale)?.mark?.kind;
+  for (let lane = 4.5; lane <= 6.5; lane += 0.25) expect(hit(lane)).toBe('MINE');
+  expect(hit(9.5)).toBe('TAP');
 });
 
 it.each([1, 9, 50, 100, 400])('exports %s bars in one row with columns tall enough to balance the picture', (bars) => {
@@ -2386,36 +2324,6 @@ it.each([{ locale: 'en', bars: 1 }, { locale: 'zh-CN', bars: 80 }, { locale: 'ja
   },
 );
 
-it.each(['en', 'zh-CN', 'ja'] as const)('exports the %s motion legend only with the tempo layer enabled', async (locale) => {
-  const model = new OverviewModel(parseC2s([
-    'TAP\t0\t48\t0\t4', 'SFL\t0\t0\t96\t0', 'DCM\t0\t0\t96\t0.5',
-    'SLP\t0\t0\t96\t-1\t3', 'SLA\t0\t0\t0\t4\t96\t3',
-  ].join('\n')), 1);
-  const bitmap = recordCanvas();
-  const tile = recordCanvas();
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
-    .mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext)
-    .mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
-  vi.stubGlobal('matchMedia', () => ({ matches: false }));
-  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
-  const copy = chartOverviewText(locale);
-  const meta = new StudioStore().getState().activeChart;
-  const sprite = new OverviewSprites();
-  const plan = planOverviewPng(model, undefined, false, true, true);
-  await exportChartOverview(model, { ...NO_LAYERS, ticks: true, tempo: true }, meta, copy, sprite);
-  const drawn = bitmap.ctx.fillText.mock.calls;
-  const tick = drawn.find(([text]) => text === copy.tickTotalWithEnds)!;
-  for (const label of [copy.motionStopRate, copy.motionReverseRate, copy.motionDistance, copy.motionGroups]) {
-    const [, x, y, width] = drawn.find(([text]) => text === label)!;
-    expect(y).toBeGreaterThan(tick[2]);
-    expect(y).toBeLessThan(plan.header);
-    expect(x + width).toBeLessThan(plan.grid.width);
-  }
-  bitmap.ctx.fillText.mockClear();
-  await exportChartOverview(model, NO_LAYERS, meta, copy, sprite);
-  expect(bitmap.ctx.fillText.mock.calls.some(([text]) => text === copy.motionGroups)).toBe(false);
-});
-
 it.each([1, 100])('exports a proportional title with an ellipsis and bounded metadata for %s bars', async (bars) => {
   const chart = parseC2s(Array.from({ length: bars }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
   const model = new OverviewModel(chart, 2);
@@ -2777,25 +2685,6 @@ it('redraws on hover changes and keeps the judge highlight pinned after a touch 
   panel.close();
 });
 
-it('uses the BPM layer for the timing legend and leaves the controls alone on charts without timing changes', () => {
-  const text = 'SLP\t0\t0\t96\t-1\t2\nSLA\t0\t0\t0\t4\t96\t2\nTAP\t0\t48\t0\t4';
-  const panel = assetPanel(text, null);
-  panel.open();
-  const legend = panel.element.querySelector<HTMLElement>('.overview-motion-legend')!;
-  const toggle = panel.element.querySelector<HTMLButtonElement>('[aria-controls="overview-motion-legend"]')!;
-  expect(legend.hidden).toBe(false);
-  expect(legend.textContent).toContain(chartOverviewText('zh-CN').motionGroups);
-  toggle.click();
-  expect(legend.hidden).toBe(true);
-  toggle.click();
-  expect(legend.hidden).toBe(false);
-  panel.setChart('TAP\t0\t48\t0\t4');
-  expect(legend.hidden).toBe(true);
-  expect(legend.children).toHaveLength(0);
-  expect(toggle.getAttribute('aria-pressed')).toBe('true');
-  panel.close();
-});
-
 it('defaults the long-note layer off and reports its length and judgement spacing either way', () => {
   const text = 'BPM\t0\t0\t120\nHLD\t0\t48\t2\t4\t192';
   const panel = assetPanel(text, null);
@@ -3069,72 +2958,6 @@ it('describes a tutorial stop that suppresses the end of a normal hold without m
   expect(panel.element.querySelector('.overview-idle-swatch')?.nextElementSibling?.getAttribute('title'))
     .toBe('长条仍在延伸，但这段不再判定');
   panel.close();
-});
-
-it.each([
-  ['SFL\t0\t240\t96\t0', 'stop', 1],
-  ['SFL\t0\t192\t192\t-1', 'reverse', -1],
-  ['SFL\t0\t378\t6\t1000', 'sudden', 1000],
-] as const)('measures the final visible approach through %s with the core projection', (event, appearance, hitRate) => {
-  const chart = parseC2s(`BPM\t0\t0\t120\n${event}\nTAP\t1\t0\t0\t4`);
-  const point = chart.judgeTicks[0];
-  for (const speed of [6, 10]) {
-    const result = noteAppearance(chart, point, { ...DEFAULT_PLAY_OPTIONS, speed });
-    expect(result).toMatchObject({ group: null, hitRate, appearance });
-    const entry = point.msec - result.visibleBeats * 500;
-    const zAt = (ms: number) => calcPosZ(getEffectiveDeltaFrame(chart, 0, ms, point.msec), resolveSpeedValue(speed));
-    expect(zAt(entry)).toBeCloseTo(appearance === 'reverse' ? SPACE.Z_JUDGE + 14 : SPACE.VISIBILITY_Z_MIN, 2);
-    if (appearance === 'reverse') expect(zAt(entry - 0.01)).toBeGreaterThan(SPACE.Z_JUDGE + 14);
-    else expect(zAt(entry - 0.01)).toBeLessThan(SPACE.VISIBILITY_Z_MIN);
-  }
-});
-
-it('counts visible beats on both sides of a tempo change at the same world scroll speed', () => {
-  const chart = parseC2s('BPM\t0\t0\t120\nBPM\t1\t0\t240\nTAP\t1\t192\t0\t4');
-  const point = chart.judgeTicks[0];
-  const result = noteAppearance(chart, point);
-  expect(result).toMatchObject({ appearance: 'normal', hitRate: 1 });
-  expect(result.visibleBeats).toBeGreaterThan(2);
-  const entry = 2000 - (result.visibleBeats - 2) * 500;
-  const delta = getEffectiveDeltaFrame(chart, 0, entry, point.msec);
-  expect(calcPosZ(delta, resolveSpeedValue(DEFAULT_PLAY_OPTIONS.speed))).toBeCloseTo(SPACE.VISIBILITY_Z_MIN, 4);
-});
-
-it('uses the effective timestamp for a DCM entry and honours the offset gate in the detail', () => {
-  const chart = parseC2s([
-    'BPM\t0\t0\t120', 'TAP\t1\t0\t0\t4', 'SFL\t0\t0\t384\t2', 'DCM\t0\t360\t255\t0.1',
-  ].join('\n'));
-  const point = chart.judgeTicks[0];
-  const result = noteAppearance(chart, point);
-  expect(result.appearance).toBe('sudden');
-  expect(result.hitRate).toBeCloseTo(0.2, 6);
-  const entry = point.msec - result.visibleBeats * 500;
-  const multiplierAt = (ms: number) => getDcmMultiplier(chart, ms / MS_PER_FRAME,
-    getEffectiveDeltaFrame(chart, 0, ms, point.msec), true, true);
-  expect(multiplierAt(entry - 0.01)).toBe(1);
-  expect(multiplierAt(entry + 0.01)).toBe(Math.fround(0.1));
-  expect(noteAppearance(chart, point, { ...DEFAULT_PLAY_OPTIONS, applyOffsetA: false }))
-    .toMatchObject({ appearance: 'variable', hitRate: 2 });
-});
-
-it('describes different timing groups at a Hold head and its unjudged end', () => {
-  const model = new OverviewModel(parseC2s([
-    'BPM\t0\t0\t120', 'SFL\t0\t0\t384\t0.5',
-    'SLA\t0\t0\t0\t4\t384\t1', 'SLP\t0\t0\t384\t2\t1',
-    'SLA\t0\t192\t0\t4\t192\t2', 'SLP\t0\t0\t384\t-1\t2',
-    'HLD\t0\t96\t0\t4\t144', 'AIR\t0\t240\t0\t4\tHLD\tDEF',
-  ].join('\n')), 1);
-  const copy = chartOverviewText('zh-CN');
-  const head = model.marks.find(mark => mark.style === 'head')!;
-  const tail = model.marks.find(mark => mark.airTail)!;
-  for (const mark of [head, tail]) {
-    const motion = overviewDetail(model, mark, copy).content
-      .filter(item => item.className === 'overview-detail-motion').map(item => item.textContent);
-    expect(motion).toEqual([
-      expect.stringContaining('起点 · 时间组 #1 · 变速接近击打时 ×2'),
-      expect.stringContaining('终点 · 时间组 #2 · 倒退而来击打时 ×−1'),
-    ]);
-  }
 });
 
 it('describes unequal judgement spacing and mixed beat lengths in Japanese', () => {
@@ -4249,4 +4072,86 @@ it('draws and picks a mine above a Hold that starts at the same time', () => {
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 96, grid);
   expect(hitOverview(model, line.x + LANE_WIDTH / 2, line.y, grid, 4, 4, 1, 0, undefined, false, false)?.mark?.kind).toBe('MINE');
+});
+
+const GROUP_CHART = [
+  'BPM\t0\t0\t120', 'SFL\t0\t0\t24\t0', 'DCM\t0\t24\t24\t0.5', 'TAP\t0\t144\t0\t4', 'TAP\t0\t144\t8\t4', 'TAP\t0\t144\t12\t4',
+  'SLP\t0\t48\t48\t-2\t3', 'SLA\t0\t120\t0\t4\t48\t3',
+  'SLP\t0\t48\t48\t-2\t6', 'SLA\t0\t120\t8\t4\t48\t6',
+  'SLP\t0\t48\t48\t100\t9', 'SLA\t0\t120\t4\t4\t48\t9',
+].join('\n');
+
+it('shows timing groups only as an option and never draws scroll speeds', () => {
+  const model = new OverviewModel(parseC2s(GROUP_CHART), 1);
+  // Group 9 holds no note, and 3 and 6 move the same way.
+  expect([...model.groups.names]).toEqual([[3, '#3'], [6, '#3']]);
+  const grid = overviewGrid(model);
+  const field = playheadBounds(model.columns[0], 0, 0, grid);
+  for (const groups of [false, true]) {
+    const { ctx, canvasContext } = recordCanvas();
+    const fills = trackFills(ctx);
+    drawOverview(canvasContext, model, { ...NO_LAYERS, tempo: true, groups }, grid,
+      { left: 0, top: 0, right: grid.width, bottom: grid.height, scale: 1.5 });
+    const zones = fills.filter(({ y, w, h }) => w === FIELD_WIDTH / 4 && y === field.y - 168 * TICK_HEIGHT && h === 48 * TICK_HEIGHT);
+    expect(zones.map(({ x }) => x)).toEqual(groups ? [field.x, field.x + FIELD_WIDTH / 2] : []);
+    const texts = ctx.fillText.mock.calls.map(([text]) => text);
+    expect(texts.filter(text => text.startsWith('#'))).toEqual(groups ? ['#3', '#3'] : []);
+    expect(texts.some(text => text.includes('×'))).toBe(false);
+  }
+});
+
+it('offers the timing group button only on charts that use them and names the group in the card', () => {
+  const panel = assetPanel(GROUP_CHART, null);
+  panel.open();
+  panel.paint();
+  const button = overviewButton(panel, chartOverviewText('zh-CN').groups);
+  expect(button.hidden).toBe(false);
+  expect(button.getAttribute('aria-pressed')).toBe('false');
+  const { x, y } = noteScreenPosition(panel, GROUP_CHART, 144, 2);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  const group = () => panel.element.querySelector('.overview-detail-group')?.textContent;
+  expect(group()).toBeUndefined();
+  button.click();
+  expect(group()).toBe('时间组 #3');
+  panel.setChart('TAP\t0\t48\t0\t4');
+  expect(button.hidden).toBe(true);
+  panel.close();
+});
+
+it('names both timing groups of a Hold whose end belongs to another one', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'SLA\t0\t0\t0\t4\t384\t1', 'SLP\t0\t0\t384\t2\t1',
+    'SLA\t0\t192\t0\t4\t192\t2', 'SLP\t0\t0\t384\t-1\t2',
+    'HLD\t0\t96\t0\t4\t144', 'AIR\t0\t240\t0\t4\tHLD\tDEF',
+  ].join('\n')), 1);
+  for (const mark of model.marks.filter(({ kind }) => kind === 'HOLD')) {
+    const { content } = overviewDetail(model, mark, chartOverviewText('zh-CN'), true);
+    expect(content.map(item => item.textContent)).toContain('时间组 #1 → #2');
+  }
+});
+
+it('marks the notes to press with a white line and leaves Slide joints and long-note ends without one', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'TAP\t0\t0\t0\t4', 'HLD\t0\t48\t0\t4\t96',
+    'SLD\t0\t48\t8\t4\t96\t12\t4', 'SLD\t0\t144\t12\t4\t96\t8\t4',
+    'SLC\t1\t0\t0\t4\t96\t4\t4', 'SLD\t1\t96\t4\t4\t96\t0\t4',
+  ].join('\n')), 2);
+  // Curve samples (SLC) stay invisible, as in the game.
+  const joints = model.marks.filter(({ relay }) => relay);
+  expect(joints.map(({ resTick, lane }) => [resTick, lane])).toEqual([[144, 12]]);
+  expect(joints[0].longJudgements).toBe(model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!.longJudgements);
+  expect(overviewDetail(model, joints[0], chartOverviewText('zh-CN')).getRole(joints[0])).toBe('中继点（不用按）');
+
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  const lines = fills.filter(({ color }) => color === '#ffffff');
+  expect(lines).toHaveLength(4);
+  const field = playheadBounds(model.columns[0], 0, 0, grid);
+  for (const mark of model.marks.filter(({ style }) => style === 'head')) {
+    const y = field.y - mark.resTick * TICK_HEIGHT;
+    expect(lines.some(line => Math.abs(line.y + line.h / 2 - y) < 1 && line.x > field.x + mark.lane * LANE_WIDTH &&
+      line.x + line.w < field.x + (mark.lane + mark.width) * LANE_WIDTH)).toBe(true);
+  }
 });
