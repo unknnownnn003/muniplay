@@ -52,16 +52,18 @@ export interface OverviewMark extends LanePoint {
   /** A hollow air mark that shares its spot with a ground note. */
   framesNote?: boolean;
   longJudgements?: LongJudgements;
-  hasRung?: boolean;
+  rung?: OverviewRung;
 }
 
 interface LongJudgements {
   readonly count: number;
   readonly text: string;
+  readonly onlyStart: boolean;
+  readonly startTick: number;
+  readonly endTick: number;
   readonly minGap: number;
   readonly maxGap: number;
-  /** Time before the end of a Hold or Slide that nothing judges. An AIR on the tail ends the body early. */
-  readonly idleMs: number;
+  readonly idleTicks: number;
 }
 
 export interface OverviewRung extends LanePoint {
@@ -124,7 +126,7 @@ export function arcadeArrowBodySpan(width: number): number {
 /** Back to front, as in the game's layer table (docs/SPECIFICATION.md). */
 const RIBBON_ORDER: readonly OverviewRibbon['kind'][] = ['HOLD', 'SLIDE', 'AIR_SLIDE', 'AIR_HOLD'];
 
-export function ribbonWidth(kind: OverviewRibbon['kind'], width: number): number {
+export function ribbonWidth(kind: MarkKind, width: number): number {
   if (kind === 'AIR_HOLD' || kind === 'AIR_SLIDE') return width * 0.75;
   return width;
 }
@@ -479,7 +481,7 @@ function ribbonPointAt(points: readonly LanePoint[], resTick: number): LanePoint
 }
 
 function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[], marks: readonly OverviewMark[],
-  chart: ChartData, color?: string, endMsec?: number): OverviewRibbon {
+  chart: ChartData, axis: OverviewAxis, color?: string): OverviewRibbon {
   const scored = marks.filter(mark => chart.judgeTicks[mark.tickIndex]?.countsInTotal);
   let minGap = Infinity;
   let maxGap = 0;
@@ -489,7 +491,7 @@ function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[],
     const prev = scored[i - 1];
     const next = scored[i + 1];
     if (prev) {
-      const gap = chart.judgeTicks[mark.tickIndex].msec - chart.judgeTicks[prev.tickIndex].msec;
+      const gap = chart.judgeTicks[mark.tickIndex].resTick - chart.judgeTicks[prev.tickIndex].resTick;
       minGap = Math.min(minGap, gap);
       maxGap = Math.max(maxGap, gap);
     }
@@ -498,14 +500,18 @@ function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[],
     const { lane, width } = ribbonPointAt(points, mark.resTick);
     const span = ribbonWidth(kind, width);
     const gap = Math.min(mark.resTick - (prev?.resTick ?? -Infinity), (next?.resTick ?? Infinity) - mark.resTick);
-    mark.hasRung = true;
-    rungs.push({ mark, resTick: mark.resTick, lane: lane + (width - span) / 2, width: span,
-      maxHeight: Math.min(8, Math.max(0.25, 0.28 * gap * TICK_HEIGHT)) });
+    mark.rung = { mark, resTick: mark.resTick, lane: lane + (width - span) / 2, width: span,
+      maxHeight: Math.min(8, Math.max(0.25, 0.28 * gap * TICK_HEIGHT)) };
+    rungs.push(mark.rung);
   }
   const last = scored[scored.length - 1];
-  const idleFrom = endMsec !== undefined && last && last.resTick < points[points.length - 1].resTick ? last.resTick : undefined;
-  const idleMs = idleFrom === undefined ? 0 : endMsec! - chart.judgeTicks[last.tickIndex].msec;
-  const judgements = { count: scored.length, text: String(scored.length), minGap, maxGap, idleMs };
+  const end = points[points.length - 1].resTick;
+  const startTick = axis.toTick(points[0].resTick);
+  const endTick = axis.toTick(end);
+  const idleFrom = (kind === 'HOLD' || kind === 'SLIDE') && last && last.resTick < end ? last.resTick : undefined;
+  const idleTicks = idleFrom === undefined ? 0 : endTick - chart.judgeTicks[last.tickIndex].resTick;
+  const onlyStart = scored.length === 1 && last.resTick === points[0].resTick && (last.style === 'head' || last.style === 'arrow');
+  const judgements = { count: scored.length, text: String(scored.length), onlyStart, startTick, endTick, minGap, maxGap, idleTicks };
   for (const mark of marks) mark.longJudgements = judgements;
   return { kind, points, judgements, rungs, idleFrom, color, zigzag: kind === 'SLIDE' && isZigzag(points) };
 }
@@ -591,7 +597,7 @@ function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], inde
   const markReach = OVERVIEW_MARK_REACH / TICK_HEIGHT;
   for (let i = firstIndex(marks, low - markReach, atTick); i < marks.length && marks[i].resTick <= high + markReach; i++) {
     const mark = marks[i];
-    if (mark.hasRung || mark.height <= 0) continue;
+    if (mark.rung || mark.height <= 0) continue;
     const arrow = mark.style === 'arrow';
     const halfWidth = (arrow ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width) / 2;
     const center = markCenter(mark);
@@ -746,7 +752,7 @@ export class OverviewModel {
     const place = ({ resTick, lane, width }: LanePoint): LanePoint => ({ resTick: this.axis.toPosition(resTick), lane, width });
     for (const note of notes) {
       const tail = place({ resTick: note.endResTick, lane: note.endLane, width: note.endWidth });
-      if (note.kind === 'HOLD') this.ribbons.push(buildRibbon('HOLD', [place(note), tail], groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec));
+      if (note.kind === 'HOLD') this.ribbons.push(buildRibbon('HOLD', [place(note), tail], groundMarks.get(note.id) ?? [], chart, this.axis));
       // SUS curve controls are already sampled into canonical slide nodes.
       if (note.slideNodes) {
         const points = note.slideNodes.map(place);
@@ -765,16 +771,16 @@ export class OverviewModel {
           }
           start = end;
         }
-        this.ribbons.push({ ...buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec),
+        this.ribbons.push({ ...buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart, this.axis),
           textureV, hideGuide: note.slideMode === 1 });
       }
       if (note.airSlideNodes) {
-        this.ribbons.push({ ...buildRibbon('AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, note.airColor),
+        this.ribbons.push({ ...buildRibbon('AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, this.axis, note.airColor),
           arrow: arrows.get(note.id) });
       }
       if (note.airType === 5 && note.airEndResTick !== undefined) {
         const end = { ...tail, resTick: this.axis.toPosition(note.airEndResTick) };
-        this.ribbons.push({ ...buildRibbon('AIR_HOLD', [tail, end], airMarks.get(note.id) ?? [], chart, note.airColor),
+        this.ribbons.push({ ...buildRibbon('AIR_HOLD', [tail, end], airMarks.get(note.id) ?? [], chart, this.axis, note.airColor),
           arrow: arrows.get(note.id) });
       }
     }

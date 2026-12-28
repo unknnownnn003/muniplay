@@ -1,29 +1,29 @@
 import {
-  JUDGE_RANGE_BOUNDS, JudgeRangeKind, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction,
+  JUDGE_RANGE_BOUNDS, JudgeRangeKind, SPACE, findChartColumn, formatNoteFraction, noteFraction,
 } from '@muniplay/core';
 import type { MuniPlayer } from '@muniplay/player';
 import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
 import { chartOverviewText } from '../i18n/index.js';
 import { loadJacketImage, resolveGameAssetUrl } from '../official-charts.js';
 import type { StudioStore } from '../store.js';
-import { createButton } from '../ui/primitives.js';
+import { createButton, setButtonLabel } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
   GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
-  drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, playheadBounds, prioritizeOverviewRibbonBakes,
-  type DrawArea, type OverviewGrid,
+  drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, overviewMarkBounds, playheadBounds,
+  prioritizeOverviewRibbonBakes, type DrawArea, type OverviewGrid, type OverviewMarkBounds,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
-import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
+import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewColumn, type OverviewMark } from './chart-overview-model.js';
 import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, density: false, ticks: false, judge: false };
 const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-height: 500px)';
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
-const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
-const signedMs = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}${compact(Math.abs(value), 1)}`;
-type CopyKey = keyof ReturnType<typeof chartOverviewText>;
+const DETAIL_GAP = 8;
+type OverviewCopy = ReturnType<typeof chartOverviewText>;
+type CopyKey = keyof OverviewCopy;
 let nextSettingsHistoryId = 0;
 
 function clearSettingsHistoryState(): void {
@@ -63,17 +63,6 @@ function tickLegendItem(label: HTMLElement, total: boolean): HTMLElement {
   return item;
 }
 
-function appendWindowRow(body: HTMLTableSectionElement, name: string, color: string, early: string, late: string): void {
-  const row = body.insertRow();
-  const label = node('th');
-  label.scope = 'row';
-  label.textContent = name;
-  label.style.color = color;
-  row.append(label);
-  row.insertCell().textContent = early;
-  row.insertCell().textContent = late;
-}
-
 function waitForExportFrame(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const frame = requestAnimationFrame(finish);
@@ -108,7 +97,27 @@ export class ChartOverview {
   private readonly canvas = node('canvas', 'overview-canvas');
   private readonly canvasOptions: CanvasRenderingContext2DSettings = { alpha: false };
   private readonly playhead = node('div', 'overview-playhead');
+  private readonly crosshair = node('span', 'overview-crosshair');
+  private readonly noteOutline = node('span', 'overview-note-outline');
   private readonly detail = node('aside', 'overview-detail');
+  private readonly detailType = node('strong');
+  private readonly detailRole = node('span', 'overview-detail-role');
+  private readonly detailPosition = node('div', 'overview-detail-position');
+  private readonly detailBody = node('div', 'overview-detail-body');
+  private readonly detailScrollHint = node('div', 'overview-detail-scroll-hint');
+  private readonly detailStatus = node('span', 'overview-detail-status');
+  private readonly detailSeek = createButton({ className: 'overview-detail-seek', onClick: () => {
+    if (this.pinned) this.seek(this.pinned.resTick);
+  } });
+  private readonly hitColumn = { index: 0 };
+  private readonly detailBounds: OverviewMarkBounds = { left: 0, top: 0, right: 0, bottom: 0 };
+  private detailColumn?: OverviewColumn;
+  private detailColumnIndex = 0;
+  private detailX = NaN;
+  private detailY = NaN;
+  private updateDetailLocation?: (mark: OverviewMark) => string;
+  private dockInset = 0;
+  private compactDetail = false;
   private readonly tickLegend = node('div', 'overview-tick-legend');
   private readonly tickOnceLabel = node('span');
   private readonly tickTotalLabel = node('span');
@@ -154,7 +163,6 @@ export class ChartOverview {
   private readonly pointers = new Map<number, PointerEvent>();
   private mouseX = NaN;
   private mouseY = 0;
-  private hoverDirty = false;
   private readonly releases: Array<() => void> = [];
   private readonly resize = new ResizeObserver((entries) => {
     if (entries.some(({ target }) => target === this.viewport)) this.resizeCanvas();
@@ -206,6 +214,21 @@ export class ChartOverview {
     this.element.dataset.testid = 'chart-overview';
     this.canvas.dataset.testid = 'overview-canvas';
     this.detail.dataset.testid = 'overview-detail';
+    this.detail.hidden = true;
+    this.detailType.id = 'overview-detail-type';
+    this.detailPosition.id = 'overview-detail-position';
+    this.detail.setAttribute('aria-labelledby', 'overview-detail-type overview-detail-position');
+    const detailHeading = node('div', 'overview-detail-heading');
+    const detailLabels = node('div');
+    const detailName = node('div', 'overview-detail-name');
+    detailName.append(this.detailType, this.detailRole);
+    detailLabels.append(detailName, this.detailPosition);
+    detailHeading.append(detailLabels, this.detailSeek);
+    this.detailScrollHint.hidden = true;
+    this.detailScrollHint.setAttribute('aria-hidden', 'true');
+    this.detailBody.addEventListener('scroll', this.updateDetailScrollCue, { passive: true });
+    this.detail.append(detailHeading, this.detailBody, this.detailScrollHint);
+    this.detailStatus.setAttribute('role', 'status');
     this.zoomControls.dataset.testid = 'overview-control-group';
     this.layerControls.dataset.testid = 'overview-layers';
     this.title.id = 'chart-overview-heading';
@@ -343,7 +366,6 @@ export class ChartOverview {
         this.legends.hidden = !this.layers.judge && !this.layers.ticks;
         if (layer === 'ticks') {
           this.tickLegend.hidden = !this.layers.ticks;
-          this.renderDetail();
           this.requestViewDraw();
           return;
         }
@@ -372,15 +394,20 @@ export class ChartOverview {
     this.toolbarContent.append(this.layoutControls, layerSettings);
     this.toolbar.append(this.toolbarContent);
 
-    this.viewport.append(this.canvas, this.playhead, this.empty, this.detail, this.status);
+    this.crosshair.setAttribute('aria-hidden', 'true');
+    this.noteOutline.setAttribute('aria-hidden', 'true');
+    this.noteOutline.hidden = true;
+    this.viewport.append(this.canvas, this.crosshair, this.playhead, this.noteOutline, this.empty, this.detail, this.detailStatus, this.status);
     this.legends.append(this.legend, this.tickLegend);
     const top = node('div', 'overview-top');
     top.append(heading, this.toolbar, this.legends);
     this.element.append(top, this.viewport, this.settings);
     this.element.addEventListener('cancel', (event) => { event.preventDefault(); this.dismiss(); });
     this.element.addEventListener('keydown', this.handleKey);
+    this.element.addEventListener('pointerdown', () => this.viewport.removeAttribute('data-keyboard'), true);
     this.canvas.addEventListener('wheel', (event) => {
       if (!this.model) return;
+      this.viewport.removeAttribute('data-keyboard');
       event.preventDefault();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.height : 1;
       if (!event.ctrlKey && !event.metaKey && (event.deltaX || this.layoutMode === 'height' || event.shiftKey)) {
@@ -463,8 +490,8 @@ export class ChartOverview {
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
     this.pointers.clear();
+    this.viewport.removeAttribute('data-keyboard');
     this.mouseX = NaN;
-    this.hoverDirty = false;
     this.pinned = this.inspected = undefined;
     this.model = null;
     this.cancelExport();
@@ -472,7 +499,7 @@ export class ChartOverview {
     this.cancelRibbonLoad();
     this.spritePack = null;
     this.sprites.clear();
-    this.detail.replaceChildren();
+    this.renderDetail();
     this.canvas.width = this.canvas.height = 1;
     this.origin?.focus();
     this.origin = null;
@@ -635,6 +662,7 @@ export class ChartOverview {
     this.sprites.prepareRibbons(this.model?.ribbons ?? []);
     this.syncSpritePack(true);
     this.pinned = this.inspected = undefined;
+    this.dockInset = 0;
     this.empty.hidden = !!this.model;
     this.canvas.tabIndex = this.model ? 0 : -1;
     this.exportFailed = false;
@@ -794,6 +822,12 @@ export class ChartOverview {
     this.width = this.viewport.clientWidth;
     this.height = this.viewport.clientHeight;
     if (!this.width || !this.height || !this.element.open) return;
+    const compactDetail = this.compact?.matches ?? false;
+    if (this.compactDetail !== compactDetail) {
+      this.compactDetail = compactDetail;
+      if (compactDetail) this.clearHover();
+      else this.dockInset = 0;
+    }
     const bitmap = fitOverviewBitmap(this.width, this.height, Math.min(2, window.devicePixelRatio || 1), 4096, 5_000_000);
     if (this.canvas.width !== bitmap.width) this.canvas.width = bitmap.width;
     if (this.canvas.height !== bitmap.height) this.canvas.height = bitmap.height;
@@ -802,6 +836,7 @@ export class ChartOverview {
       this.constrain();
       this.requestViewDraw();
     }
+    if (this.pinned) this.positionDetail();
   }
 
   private updateGrid(): void {
@@ -863,7 +898,10 @@ export class ChartOverview {
     const w = this.grid.width * this.scale;
     const h = this.grid.height * this.scale;
     this.x = w <= this.width ? (this.width - w) / 2 : Math.max(this.width - w, Math.min(0, this.x));
-    this.y = h <= this.height ? (this.height - h) / 2 : Math.max(this.height - h, Math.min(0, this.y));
+    // Allow the compact card to uncover notes even when the whole chart fits vertically.
+    const top = Math.max(0, (this.height - h) / 2);
+    const bottom = h <= this.height ? top : this.height - h;
+    this.y = Math.max(bottom - this.dockInset, Math.min(top, this.y));
   }
 
   private zoom(factor: number, x: number, y: number, toX = x, toY = y): void {
@@ -891,7 +929,8 @@ export class ChartOverview {
   }
 
   private requestViewDraw(): void {
-    this.hoverDirty = !Number.isNaN(this.mouseX);
+    if (this.pinned) this.updateNoteOutline();
+    else if (!Number.isNaN(this.mouseX)) this.updateHover(false, true);
     this.requestDraw();
   }
 
@@ -914,7 +953,6 @@ export class ChartOverview {
 
   private draw(): void {
     if (!this.width || !this.height) return;
-    if (this.hoverDirty) this.updateHover(false);
     const ctx = this.canvas.getContext('2d', this.canvasOptions);
     if (!ctx) return;
     ctx.resetTransform();
@@ -991,27 +1029,26 @@ export class ChartOverview {
     this.playhead.style.width = `${width}px`;
   }
 
-  private screenHit(x: number, y: number, touch = false) {
+  private screenHit(x: number, y: number, touch = false, hitColumn?: { index: number }) {
     if (!this.model || !this.width || !this.height) return null;
     const ry = this.canvas.height / this.height;
     return hitOverview(this.model, (x - this.x) / this.scale, (y - this.y) / this.scale, this.grid, this.scale,
-      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch, this.layers.ticks);
+      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch, this.layers.ticks, hitColumn);
   }
 
   private clearHover(): void {
     this.mouseX = NaN;
-    this.hoverDirty = false;
     this.inspect(this.pinned);
   }
 
   private hoverAt(event: PointerEvent): void {
+    if (this.pinned || this.compactDetail) return;
     this.mouseX = event.clientX;
     this.mouseY = event.clientY;
     this.updateHover();
   }
 
-  private updateHover(redraw = true): void {
-    this.hoverDirty = false;
+  private updateHover(redraw = true, movedView = false): void {
     const { left, top } = this.canvas.getBoundingClientRect();
     const x = this.mouseX - left;
     const y = this.mouseY - top;
@@ -1020,7 +1057,12 @@ export class ChartOverview {
       this.inspect(this.pinned, redraw);
       return;
     }
-    this.inspect(this.screenHit(x, y)?.mark ?? this.pinned, redraw);
+    const mark = this.screenHit(x, y, false, this.hitColumn)?.mark;
+    const movedAnchor = movedView || this.hitColumn.index !== this.detailColumnIndex;
+    if (mark && (movedAnchor || mark !== this.inspected)) this.anchorDetail();
+    const previous = this.inspected;
+    this.inspect(mark, redraw);
+    if (mark && mark === previous && movedAnchor) this.positionDetail();
   }
 
   private inspect(mark: OverviewMark | undefined, redraw = true): void {
@@ -1029,10 +1071,12 @@ export class ChartOverview {
     const previousTick = previous?.tickIndex ?? -1;
     const tick = mark?.tickIndex ?? -1;
     this.inspected = mark;
-    if (mark && previous && tick < 0 && previousTick < 0 && mark.resTick === previous.resTick &&
-      mark.lane === previous.lane && mark.width === previous.width && mark.kind === previous.kind && mark.color === previous.color &&
-      mark.longJudgements === previous.longJudgements) {
-      if ((mark === this.pinned) !== (previous === this.pinned)) this.detail.dataset.pinned = String(mark === this.pinned);
+    if (mark && previous && tick < 0 && previousTick < 0 && mark.style === 'checkpoint' && previous.style === 'checkpoint' &&
+      mark.longJudgements === previous.longJudgements && this.updateDetailLocation) {
+      if (mark.resTick !== previous.resTick || mark.lane !== previous.lane || mark.width !== previous.width) {
+        this.detailPosition.textContent = this.updateDetailLocation(mark);
+      }
+      this.positionDetail();
       return;
     }
     if (tick >= 0) this.updateRanges();
@@ -1041,97 +1085,130 @@ export class ChartOverview {
   }
 
   private renderDetail(): void {
-    this.detail.hidden = !this.inspected;
-    this.detail.dataset.pinned = String(!!this.pinned && this.pinned === this.inspected);
-    this.detail.replaceChildren();
     const model = this.model;
     const mark = this.inspected;
-    if (!model || !mark) return;
-    const { layout, source, chart } = model;
-    const copy = this.copy;
-    const ms = chart.judgeTicks[mark.tickIndex]?.msec ?? model.axis.toMs(mark.resTick);
-    const at = chart.judgeTicks[mark.tickIndex]?.resTick ?? model.axis.toTick(mark.resTick);
-    const bar = source.measures[Math.min(firstIndex(layout.measures, mark.resTick + 1e-7, atMeasureEnd), layout.measures.length - 1)];
-    const beat = 1 + (at - bar.startTick) * bar.denominator / chart.header.resolution;
-    const i = firstIndex(layout.moments, mark.resTick, atTick);
-    const prevTick = source.moments[i - 1]?.resTick;
-    const nextTick = source.moments[layout.moments[i]?.resTick === mark.resTick ? i + 1 : i]?.resTick;
-    const interval = (tick: number | undefined) => tick === undefined ? '—'
-      : formatNoteFraction(noteFraction(Math.abs(tick - at), chart.header.resolution));
-    const type = node('strong');
-    const info = node('div', 'overview-detail-info');
-    const tick = chart.judgeTicks[mark.tickIndex];
-    const parent = tick && model.notesById.get(tick.noteId);
-    const combined = mark.kind === 'EXTAP' && (parent?.kind === 'HOLD' || parent?.kind === 'SLIDE');
-    const direction = mark.direction && mark.style === 'arrow'
-      ? (mark.direction.startsWith('AD') ? copy.AIR_DOWN : copy.AIR_UP) +
-        (mark.direction.endsWith('L') ? ` ${copy.AIR_LEFT}` : mark.direction.endsWith('R') ? ` ${copy.AIR_RIGHT}` : '')
-      : '';
-    type.textContent = [copy[mark.kind], combined ? copy[parent.kind] : '', direction].filter(Boolean).join(' · ');
-    type.style.color = markColor(mark);
-    const lines = [
-      `${copy.position.replace('{bar}', String(bar.number)).replace('{beat}', compact(beat, 3))} · ${compact(ms, 1)} ms`,
-      `${copy.lane.replace('{lane}', compact(mark.lane + 1)).replace('{width}', compact(mark.width))} · BPM ${compact(getBpmAtMsec(chart.bpmTable, ms))}`,
-      copy.intervals.replace('{prev}', interval(prevTick)).replace('{next}', interval(nextTick)),
-    ];
-    const long = mark.longJudgements;
-    if (this.layers.ticks && long) {
-      const min = Math.round(long.minGap);
-      const max = Math.round(long.maxGap);
-      const gap = min === max ? String(min) : `${min}–${max}`;
-      const summary = copy.longTickCount.replace('{count}', String(long.count));
-      lines.push(long.count >= 2 ? `${summary} · ${copy.longTickGap.replace('{gap}', gap)}` : summary);
-      if (long.idleMs > 0) lines.push(copy.longTickIdle.replace('{ms}', String(Math.round(long.idleMs))));
+    this.detail.hidden = !mark;
+    if (!model || !mark) {
+      this.updateDetailLocation = undefined;
+      this.detailColumn = undefined;
+      this.noteOutline.hidden = true;
+      this.detailScrollHint.hidden = true;
+      this.detailBody.replaceChildren();
+      this.detailStatus.textContent = '';
+      this.syncDetailPin();
+      return;
     }
-    info.append(type);
-    for (const text of lines) {
-      const line = node('div');
-      line.textContent = text;
-      info.append(line);
-    }
-    this.detail.append(info);
-    const ranges = model.ranges;
-    if (!ranges) return;
-    const rows = model.rowsForMark(mark);
-    if (!rows?.length) return;
-    const table = node('table');
-    table.setAttribute('aria-label', copy.window);
-    const header = table.createTHead().insertRow();
-    for (const label of [copy.window, copy.early + ' (ms)', copy.late + ' (ms)']) {
-      const cell = node('th');
-      cell.scope = 'col';
-      cell.textContent = label;
-      header.append(cell);
-    }
-    for (const row of rows) {
-      const body = table.createTBody();
-      if (rows.length > 1) {
-        const heading = body.insertRow();
-        heading.className = 'overview-detail-lanes';
-        const span = node('th');
-        span.scope = 'rowgroup';
-        span.colSpan = 3;
-        span.textContent = copy.lane.replace('{lane}', compact(ranges.lane[row] + 1)).replace('{width}', compact(ranges.width[row]));
-        heading.append(span);
+    const { title, role, updateLocation, content } = overviewDetail(model, mark, this.copy);
+    this.detailType.textContent = title;
+    this.detailType.style.color = markColor(mark);
+    this.detailRole.textContent = role;
+    this.updateDetailLocation = updateLocation;
+    this.detailPosition.textContent = updateLocation(mark);
+    this.detailBody.replaceChildren(...content);
+    this.detailBody.scrollTop = 0;
+    setButtonLabel(this.detailSeek, this.copy.detailSeek);
+    this.syncDetailPin();
+    this.positionDetail();
+  }
+
+  private syncDetailPin(): void {
+    this.detail.dataset.pinned = String(!!this.pinned);
+    this.noteOutline.toggleAttribute('data-pinned', !!this.pinned);
+    this.detailSeek.hidden = !this.pinned;
+    this.detailBody.tabIndex = this.pinned ? 0 : -1;
+  }
+
+  private anchorDetail(): void {
+    this.detailColumnIndex = this.hitColumn.index;
+    this.detailColumn = this.model!.columns[this.detailColumnIndex];
+  }
+
+  private outlineColumn(columns: readonly OverviewColumn[], tick: number): number {
+    const picked = this.detailColumn;
+    if (picked && columns[this.detailColumnIndex] === picked) return this.detailColumnIndex;
+    const main = findChartColumn(columns, tick);
+    // Retain the extension if repacking preserves the seam where it was picked.
+    if (picked && tick < picked.startTick && columns[main + 1]?.startTick === picked.startTick &&
+      tick >= columns[main + 1].contextStart) return main + 1;
+    if (picked && tick >= picked.endTick && columns[main - 1]?.endTick === picked.endTick &&
+      tick <= columns[main - 1].contextEnd) return main - 1;
+    return main;
+  }
+
+  private updateNoteOutline(): void {
+    const mark = this.inspected;
+    const columns = this.model?.columns;
+    if (!mark || !columns || !this.width || !this.height) return;
+    const bounds = this.detailBounds;
+    const col = this.outlineColumn(columns, mark.resTick);
+    const ry = this.canvas.height / this.height;
+    overviewMarkBounds(mark, columns[col], col, this.grid, this.scale, this.scale * ry,
+      this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, this.layers.ticks, bounds);
+    bounds.left = this.x + bounds.left * this.scale;
+    bounds.right = this.x + bounds.right * this.scale;
+    bounds.top = this.y + bounds.top * this.scale;
+    bounds.bottom = this.y + bounds.bottom * this.scale;
+    const { left, right, top, bottom } = bounds;
+    const width = right - left;
+    const height = bottom - top;
+    this.noteOutline.hidden = width <= 0 || height <= 0 || right <= 0 || left >= this.width || bottom <= 0 || top >= this.height;
+    if (this.noteOutline.hidden) return;
+    const w = Math.max(8, width + 4);
+    const h = Math.max(7, height + 4);
+    this.noteOutline.style.transform = `translate(${(left + right - w) / 2}px, ${(top + bottom - h) / 2}px)`;
+    this.noteOutline.style.width = `${w}px`;
+    this.noteOutline.style.height = `${h}px`;
+  }
+
+  private readonly updateDetailScrollCue = (): void => {
+    if (this.detailScrollHint.hidden) return;
+    const { scrollTop, scrollHeight, clientHeight } = this.detailBody;
+    const copy = scrollTop + clientHeight < scrollHeight - 1 ? this.copy.detailScrollMore : this.copy.detailScrollBack;
+    if (this.detailScrollHint.textContent !== copy) this.detailScrollHint.textContent = copy;
+  };
+
+  private positionDetail(): void {
+    this.updateNoteOutline();
+    const { left, right, top, bottom } = this.detailBounds;
+    const hint = this.detailScrollHint;
+    hint.hidden = !this.compactDetail || !this.pinned ||
+      this.detailBody.scrollHeight <= this.detailBody.clientHeight + hint.offsetHeight + 1;
+    if (!hint.hidden) this.updateDetailScrollCue();
+    if (this.compactDetail) {
+      this.dockInset = this.detail.offsetHeight + 2 * DETAIL_GAP;
+      const room = this.height - this.dockInset;
+      if (bottom > room && top < this.height) {
+        this.y -= bottom - room;
+        this.constrain();
+        this.updateNoteOutline();
+        this.requestDraw();
       }
-      const first = row * JUDGE_RANGE_BOUNDS;
-      const b = ranges.bounds;
-      if (ranges.kind[row] === JudgeRangeKind.MINE) {
-        appendWindowRow(body, copy.MINE, gradeInk('mine'), signedMs(b[first]), signedMs(b[first + 1]));
-        continue;
-      }
-      for (let j = model.showHeaven ? 4 : 3; j >= 0; j--) {
-        const early = b[first + j];
-        const late = b[first + 9 - j];
-        const merged = j === 3 && !model.showHeaven;
-        const hasEarly = early < (merged ? late : b[first + j + 1]);
-        const hasLate = (merged ? early : b[first + 8 - j]) < late;
-        if (hasEarly || hasLate) {
-          appendWindowRow(body, GRADE_LABELS[j], gradeInk(GRADES[j]), hasEarly ? signedMs(early) : '—', hasLate ? signedMs(late) : '—');
-        }
-      }
+      return;
     }
-    this.detail.append(table);
+    const w = this.detail.offsetWidth;
+    const fitsRight = this.width - right >= w + 2 * DETAIL_GAP;
+    const fitsLeft = left >= w + 2 * DETAIL_GAP;
+    const above = top - 2 * DETAIL_GAP;
+    const below = this.height - bottom - 2 * DETAIL_GAP;
+    if (fitsRight || fitsLeft) this.detail.style.removeProperty('--overview-detail-height');
+    else this.detail.style.setProperty('--overview-detail-height', `${Math.max(0, Math.floor(Math.max(above, below)))}px`);
+    const h = this.detail.offsetHeight;
+    let x = fitsRight ? right + DETAIL_GAP : left - w - DETAIL_GAP;
+    let y = (top + bottom - h) / 2;
+    if (!fitsRight && !fitsLeft) {
+      x = (left + right - w) / 2;
+      y = below >= h ? bottom + DETAIL_GAP : top - h - DETAIL_GAP;
+    }
+    x = Math.round(Math.max(DETAIL_GAP, Math.min(this.width - w - DETAIL_GAP, x)));
+    y = Math.round(Math.max(DETAIL_GAP, Math.min(this.height - h - DETAIL_GAP, y)));
+    if (this.detailX !== x) {
+      this.detailX = x;
+      this.detail.style.setProperty('--overview-detail-x', `${x}px`);
+    }
+    if (this.detailY !== y) {
+      this.detailY = y;
+      this.detail.style.setProperty('--overview-detail-y', `${y}px`);
+    }
   }
 
   private seek(tick: number): void {
@@ -1143,11 +1220,25 @@ export class ChartOverview {
   }
 
   private activateAt(x: number, y: number, touch = false): void {
-    const hit = this.screenHit(x, y, touch);
+    const hit = this.screenHit(x, y, touch, this.hitColumn);
+    const closeDock = this.compactDetail && !!this.pinned && !hit?.mark;
+    this.mouseX = NaN;
     this.pinned = hit?.mark;
+    if (this.pinned) this.anchorDetail();
+    else if (this.dockInset) {
+      this.dockInset = 0;
+      this.constrain();
+      this.requestDraw();
+    }
     this.inspect(this.pinned);
-    this.detail.dataset.pinned = String(!!this.pinned);
-    if (hit && !hit.mark) this.seek(hit.resTick);
+    this.syncDetailPin();
+    if (this.pinned) {
+      this.positionDetail();
+      this.detailStatus.textContent = [this.detailType.textContent, this.detailRole.textContent, this.detailPosition.textContent].filter(Boolean).join(' · ');
+    } else {
+      this.detailStatus.textContent = '';
+      if (hit && !closeDock) this.seek(hit.resTick);
+    }
   }
 
   private readonly handleKey = (event: KeyboardEvent): void => {
@@ -1158,6 +1249,7 @@ export class ChartOverview {
       else this.dismiss();
       return;
     }
+    if (event.key === 'Tab') this.viewport.setAttribute('data-keyboard', '');
     if (event.target !== this.canvas || event.ctrlKey || event.metaKey || event.altKey) return;
     switch (event.key) {
       case 'ArrowUp': this.pan(0, 64); break;
@@ -1171,6 +1263,7 @@ export class ChartOverview {
       case 'Enter': this.activateAt(this.width / 2, this.height / 2); break;
       default: return;
     }
+    this.viewport.setAttribute('data-keyboard', '');
     event.preventDefault();
   };
 
@@ -1268,4 +1361,193 @@ export class ChartOverview {
       }
     }
   }
+}
+
+const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
+const signedMs = (value: number, magnitude: string) => magnitude === '0' ? '0' : `${value < 0 ? '−' : '+'}${magnitude}`;
+
+function detailLanes(): HTMLElement {
+  const wrapper = node('span', 'overview-detail-lanes');
+  const track = node('span', 'overview-detail-track');
+  track.setAttribute('aria-hidden', 'true');
+  track.append(document.createElement('b'));
+  for (let i = 0; i < SPACE.LANE_COUNT; i++) track.append(document.createElement('i'));
+  wrapper.append(track, document.createTextNode(''));
+  return wrapper;
+}
+
+function updateDetailLanes(wrapper: HTMLElement, lane: number, width: number, copy: OverviewCopy, showWidth: boolean): void {
+  const fill = wrapper.querySelector('b')!;
+  fill.style.left = `${lane / SPACE.LANE_COUNT * 100}%`;
+  fill.style.width = `${width / SPACE.LANE_COUNT * 100}%`;
+  const first = Math.floor(lane + 1e-6) + 1;
+  const last = Math.ceil(lane + width - 1e-6);
+  const label = first === last
+    ? copy.laneSingle.replace('{lanes}', String(first))
+    : copy.laneSpan.replace('{lanes}', `${first}–${last}`);
+  const rounded = compact(width);
+  const value = Math.abs(+rounded - width) > 1e-6 ? `≈${rounded}` : rounded;
+  wrapper.lastChild!.textContent = showWidth ? `${label} · ${copy.laneWidth.replace('{width}', value)}` : label;
+}
+
+function detailDuration(model: OverviewModel, start: number, end: number, copy: OverviewCopy): string {
+  const { measures } = model.source;
+  let beats = 0;
+  for (let i = firstIndex(measures, start, atMeasureEnd); i < measures.length && measures[i].startTick < end; i++) {
+    const bar = measures[i];
+    beats += Math.max(0, Math.min(end, bar.endTick) - Math.max(start, bar.startTick)) * bar.denominator / model.chart.header.resolution;
+  }
+  const { numerator, denominator, approximate } = noteFraction(beats, 1);
+  let factor = denominator;
+  while (factor % 2 === 0) factor /= 2;
+  while (factor % 5 === 0) factor /= 5;
+  let value: string;
+  if (factor === 1) value = String(numerator / denominator);
+  else {
+    const whole = Math.floor(numerator / denominator);
+    const part = `${numerator % denominator}/${denominator}`;
+    value = whole ? copy.mixedBeats.replace('{whole}', String(whole)).replace('{part}', part) : part;
+  }
+  return (beats === 1 ? copy.beatLength : copy.beatLengthPlural).replace('{beats}', (approximate ? '≈' : '') + value);
+}
+
+function detailJudgeTable(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy): HTMLElement | undefined {
+  const ranges = model.ranges;
+  const rows = model.rowsForMark(mark);
+  if (!ranges || !rows?.length) return undefined;
+  const split = rows.length > 1;
+  const table = document.createElement('table');
+  table.setAttribute('aria-label', copy.window);
+  const header = table.createTHead().insertRow();
+  for (const label of [...(split ? [copy.windowLanes] : []), copy.grade, copy.windowTiming]) {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = label;
+    header.append(cell);
+  }
+  for (const row of rows) {
+    const body = table.createTBody();
+    const append = (name: string, color: string, early: number | undefined, late: number | undefined) => {
+      const tr = body.insertRow();
+      const grade = document.createElement('th');
+      grade.scope = 'row';
+      grade.textContent = name;
+      grade.style.color = color;
+      tr.append(grade);
+      const before = early === undefined ? '—' : compact(Math.abs(early), 1);
+      const after = late === undefined ? '—' : compact(Math.abs(late), 1);
+      tr.insertCell().textContent = early !== undefined && late !== undefined && early < 0 && late > 0 && before === after
+        ? `±${after}`
+        : `${early === undefined ? before : signedMs(early, before)} / ${late === undefined ? after : signedMs(late, after)}`;
+    };
+    const first = row * JUDGE_RANGE_BOUNDS;
+    const b = ranges.bounds;
+    if (ranges.kind[row] === JudgeRangeKind.MINE) {
+      append(copy.MINE, gradeInk('mine'), b[first], b[first + 1]);
+    } else {
+      for (let j = model.showHeaven ? 4 : 3; j >= 0; j--) {
+        const early = b[first + j];
+        const late = b[first + 9 - j];
+        const merged = j === 3 && !model.showHeaven;
+        const hasEarly = early < (merged ? late : b[first + j + 1]);
+        const hasLate = (merged ? early : b[first + 8 - j]) < late;
+        if (hasEarly || hasLate) append(GRADE_LABELS[j], gradeInk(GRADES[j]), hasEarly ? early : undefined, hasLate ? late : undefined);
+      }
+    }
+    if (split && body.rows.length) {
+      const cell = document.createElement('th');
+      cell.scope = 'rowgroup';
+      cell.rowSpan = body.rows.length;
+      const span = detailLanes();
+      updateDetailLanes(span, ranges.lane[row], ranges.width[row], copy, false);
+      cell.append(span);
+      body.rows[0].prepend(cell);
+    }
+  }
+  return table;
+}
+
+export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy) {
+  const { source, chart } = model;
+  const tick = chart.judgeTicks[mark.tickIndex];
+  const resolution = chart.header.resolution;
+
+  const parent = tick && model.notesById.get(tick.noteId);
+  const combined = mark.kind === 'EXTAP' && (parent?.kind === 'HOLD' || parent?.kind === 'SLIDE');
+  const direction = mark.direction && mark.style === 'arrow'
+    ? (mark.direction.startsWith('AD') ? copy.AIR_DOWN : copy.AIR_UP) +
+      (mark.direction.endsWith('L') ? ` ${copy.AIR_LEFT}` : mark.direction.endsWith('R') ? ` ${copy.AIR_RIGHT}` : '')
+    : '';
+  const title = [copy[mark.kind], combined ? copy[parent.kind] : '', direction].filter(Boolean).join(' · ');
+  const long = mark.longJudgements;
+  const role = !long ? ''
+    : tick?.category === 'AIR_ACTION' ? (mark.style === 'tail' ? copy.longAirEnd : copy.longAirAction)
+    : mark.style === 'tail' ? (mark.airTail ? copy.longAirTail : copy.longTail)
+    : mark.style === 'checkpoint' ? (tick?.countsInTotal ? copy.longCheckpoint : copy.longBody)
+    : copy.longHead;
+
+  const noteValue = (gap: number) => formatNoteFraction(noteFraction(gap, resolution));
+  const span = detailLanes();
+  const gaps = node('dl', 'overview-detail-gaps');
+  gaps.title = copy.neighborHint;
+  for (const [label, arrow] of [[copy.previousNote, '↓'], [copy.nextNote, '↑']]) {
+    const item = document.createElement('div');
+    const key = document.createElement('dt');
+    const indicator = document.createElement('span');
+    indicator.setAttribute('aria-hidden', 'true');
+    indicator.textContent = arrow;
+    key.append(indicator, label);
+    item.append(key, document.createElement('dd'));
+    gaps.append(item);
+  }
+  const [previousGap, nextGap] = gaps.querySelectorAll('dd');
+
+  function describePosition(at: number): string {
+    const bar = source.measures[Math.min(firstIndex(source.measures, at + 1e-7, atMeasureEnd), source.measures.length - 1)];
+    const beat = noteFraction(Math.max(0, at - bar.startTick), resolution / bar.denominator);
+    const whole = Math.floor(beat.numerator / beat.denominator);
+    const remainder = beat.numerator % beat.denominator;
+    return copy.position.replace('{bar}', String(bar.number)).replace('{beat}', String(whole + 1))
+      + (remainder ? copy.beatOffset.replace('{fraction}', `${beat.approximate ? '≈' : ''}${remainder}/${beat.denominator}`) : '');
+  }
+
+  // Between its judged points a long note has no position of its own, only where the pointer happens to be.
+  const between = long && !tick && mark.style === 'checkpoint'
+    ? `${describePosition(long.startTick)} → ${describePosition(long.endTick)}` : '';
+
+  function updateLocation(current: OverviewMark): string {
+    updateDetailLanes(span, current.lane, current.width, copy, true);
+    if (between) return between;
+    const at = tick?.resTick ?? model.axis.toTick(current.resTick);
+    const i = firstIndex(source.moments, at - 1e-7, atTick);
+    const prev = source.moments[i - 1];
+    const next = source.moments[Math.abs((source.moments[i]?.resTick ?? Infinity) - at) < 1e-7 ? i + 1 : i];
+    previousGap.textContent = prev ? noteValue(at - prev.resTick) : copy.noNeighbor;
+    nextGap.textContent = next ? noteValue(next.resTick - at) : copy.noNeighbor;
+    return describePosition(at);
+  }
+
+  const content: HTMLElement[] = between ? [span] : [span, gaps];
+  if (long) {
+    const summary = node('div', 'overview-detail-long');
+    const length = copy.longLength.replace('{duration}', detailDuration(model, long.startTick, long.endTick, copy));
+    const count = long.onlyStart ? copy.longOnlyStart : long.count === 1 ? copy.longTickOnce : copy.longTickCount.replace('{count}', long.text);
+    summary.append(`${length} · ${count}`);
+    if (long.count >= 2) {
+      const spacing = document.createElement('div');
+      spacing.textContent = long.minGap === long.maxGap
+        ? copy.longTickGap.replace('{gap}', noteValue(long.minGap))
+        : copy.longTickGapRange.replace('{min}', noteValue(long.minGap)).replace('{max}', noteValue(long.maxGap));
+      summary.append(spacing);
+    }
+    if (long.idleTicks > 0 && !long.onlyStart) {
+      const idle = document.createElement('div');
+      idle.textContent = copy.longTickIdle.replace('{duration}', detailDuration(model, long.endTick - long.idleTicks, long.endTick, copy));
+      summary.append(idle);
+    }
+    content.push(summary);
+  }
+  const table = detailJudgeTable(model, mark, copy);
+  if (table) content.push(table);
+  return { title, role, updateLocation, content };
 }

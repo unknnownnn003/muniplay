@@ -11,7 +11,7 @@ import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/
 import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, markColor, overviewSpriteFamily } from '../src/panels/chart-overview-sprites.js';
-import { ChartOverview } from '../src/panels/chart-overview.js';
+import { ChartOverview, overviewDetail } from '../src/panels/chart-overview.js';
 import { chartOverviewText, type StudioLocale } from '../src/i18n/index.js';
 import { StudioStore } from '../src/store.js';
 import * as fileSave from '../src/ui/save-file.js';
@@ -2077,9 +2077,9 @@ it('fades the unjudged end of a Hold or Slide with an AIR tail only while the lo
   const ticks = model.chart.judgeTicks.filter(tick => tick.category === 'HOLD_TICK' && tick.lane === 0).map(tick => tick.resTick);
   expect(airHold.idleFrom).toBe(Math.max(...ticks));
   expect(airHold.idleFrom).toBeLessThan(192);
-  expect(airHold.judgements.idleMs).toBeCloseTo((192 - airHold.idleFrom!) * 2000 / 384);
+  expect(airHold.judgements.idleTicks).toBe(192 - airHold.idleFrom!);
   expect(plainHold.idleFrom).toBeUndefined();
-  expect(plainHold.judgements.idleMs).toBe(0);
+  expect(plainHold.judgements.idleTicks).toBe(0);
   // Too short for a body judgement, so only its head is judged.
   expect(shortSlide.idleFrom).toBe(0);
 
@@ -2260,7 +2260,7 @@ it.each([1, 100])('exports a proportional title with an ellipsis and bounded met
   }
 });
 
-function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
+function assetPanel(chartText: string, initialPack: GameAssetPack | null, { width = 1138, height = 552 } = {}) {
   vi.useFakeTimers();
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   const frames = new Map<number, FrameRequestCallback>();
@@ -2291,7 +2291,7 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
   panel.element.showModal = () => { panel.element.open = true; };
   panel.element.close = () => { panel.element.open = false; };
   const viewport = panel.element.querySelector('.overview-viewport')!;
-  Object.defineProperties(viewport, { clientWidth: { value: 1138 }, clientHeight: { value: 552 } });
+  Object.defineProperties(viewport, { clientWidth: { value: width }, clientHeight: { value: height } });
   const canvas = panel.element.querySelector('canvas')!;
   canvas.setPointerCapture = vi.fn();
   const skin = panel.element.querySelector<HTMLSelectElement>('.overview-skin-select select')!;
@@ -2353,20 +2353,29 @@ function overviewButton(panel: ReturnType<typeof assetPanel>, text: string): HTM
   return [...panel.element.querySelectorAll('button')].find(button => button.getAttribute('aria-label') === text)!;
 }
 
-function mouseAt(canvas: HTMLCanvasElement, type: string, x: number, y: number) {
+function mouseAt(canvas: HTMLCanvasElement, type: string, x: number, y: number, pointerType = 'mouse') {
   const event = new MouseEvent(type, { button: 0, bubbles: type !== 'pointerleave' });
   Object.defineProperties(event, {
-    clientX: { value: x }, clientY: { value: y }, pointerType: { value: 'mouse' }, pointerId: { value: 1 },
+    clientX: { value: x }, clientY: { value: y }, pointerType: { value: pointerType }, pointerId: { value: 1 },
   });
   canvas.dispatchEvent(event);
 }
 
-function noteScreenPosition(panel: ReturnType<typeof assetPanel>, chartText: string, tick: number, lane: number) {
-  const model = new OverviewModel(parseC2s(chartText), 2);
+function noteScreenPosition(panel: ReturnType<typeof assetPanel>, chartText: string, tick: number, lane: number,
+  column = 0, measures = 2) {
+  const model = new OverviewModel(parseC2s(chartText), measures);
   const grid = overviewGrid(model);
-  const line = playheadBounds(model.columns[0], 0, tick, grid);
+  const line = playheadBounds(model.columns[column], column, tick, grid);
   const [sx, , , sy, tx, ty] = panel.field.ctx.setTransform.mock.lastCall!;
   return { x: (line.x + lane * LANE_WIDTH) * sx + tx, y: line.y * sy + ty, sx, sy };
+}
+
+function noteOutline(panel: ReturnType<typeof assetPanel>) {
+  const element = panel.element.querySelector<HTMLElement>('.overview-note-outline')!;
+  const coordinates = /translate\(([^p]+)px, ([^p]+)px\)/.exec(element.style.transform);
+  const width = parseFloat(element.style.width);
+  const height = parseFloat(element.style.height);
+  return { element, width, height, x: Number(coordinates?.[1]) + width / 2, y: Number(coordinates?.[2]) + height / 2 };
 }
 
 it('shows the jacket once it loads and leaves no gap for a missing or broken one', () => {
@@ -2575,7 +2584,7 @@ it('redraws on hover changes and keeps the judge highlight pinned after a touch 
   panel.close();
 });
 
-it('defaults the long-note layer off and refreshes the hovered total and spacing when toggled', () => {
+it('defaults the long-note layer off and reports its length and judgement spacing either way', () => {
   const text = 'BPM\t0\t0\t120\nHLD\t0\t48\t2\t4\t192';
   const panel = assetPanel(text, null);
   panel.open();
@@ -2592,7 +2601,11 @@ it('defaults the long-note layer off and refreshes the hovered total and spacing
   mouseAt(panel.canvas, 'pointermove', x, y);
   const detail = panel.element.querySelector('[data-testid="overview-detail"]')!;
   expect(detail.textContent).toContain('HOLD');
-  expect(detail.textContent).not.toContain('计分判定');
+  expect(detail.textContent).toContain('长条中段');
+  expect(detail.textContent).toContain('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍 + 1/2');
+  expect(detail.textContent).not.toContain('距前一音符');
+  expect(detail.textContent).toContain('全长 2 拍 · 共判定 5 次');
+  expect(detail.textContent).toContain('每隔 1/8 判一次');
   toggle.click();
   panel.paint();
   expect(toggle.getAttribute('aria-pressed')).toBe('true');
@@ -2600,16 +2613,131 @@ it('defaults the long-note layer off and refreshes the hovered total and spacing
   expect(legend.textContent).toBe('判定一次12整条判定总数不判定');
   expect(Array.from(legend.querySelectorAll('.overview-tick-bars'), bars => bars.children.length)).toEqual([1, 3]);
   expect(legend.querySelector('[title]')?.getAttribute('title')).toContain('计分头尾');
-  expect(detail.textContent).toContain('计分判定 5 次 · 间隔 250 ms');
+  expect(detail.textContent).toContain('全长 2 拍 · 共判定 5 次');
   panel.setLocale('en');
   expect(legend.textContent).toBe('One judgement12Long-note totalNot judged');
-  expect(detail.textContent).toContain('Scored judgements 5 · Spacing 250 ms');
+  expect(detail.textContent).toContain('Length 2 beats · 5 judgements');
+  expect(detail.textContent).toContain('Judged every 1/8');
   toggle.click();
   panel.paint();
   expect(toggle.getAttribute('aria-pressed')).toBe('false');
   expect(legend.hidden).toBe(true);
-  expect(detail.textContent).not.toContain('Scored judgements');
+  expect(detail.textContent).toContain('Length 2 beats · 5 judgements');
+  expect(detail.textContent).toContain('Judged every 1/8');
   panel.close();
+});
+
+it('shows exact fractional beat offsets and spaces chords by distinct times across the whole chart', () => {
+  const text = [
+    'TAP\t0\t112\t0\t2', 'MNE\t0\t150\t4\t4', 'TAP\t0\t160\t4\t4',
+    'TAP\t0\t160\t10\t2', 'TAP\t0\t192\t14\t2',
+  ].join('\n');
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  Object.defineProperties(detail, { offsetWidth: { value: 300 }, offsetHeight: { value: 183 } });
+  const middle = noteScreenPosition(panel, text, 160, 6);
+  mouseAt(panel.canvas, 'pointermove', middle.x, middle.y);
+  expect(detail.querySelector('.overview-detail-position')?.textContent).toBe('第 0 小节 · 第 2 拍 + 2/3');
+  const outline = noteOutline(panel);
+  expect(outline.element.hidden).toBe(false);
+  expect(outline.x).toBeCloseTo(middle.x);
+  expect(outline.y).toBeCloseTo(middle.y);
+  expect(panel.hasFrame()).toBe(false);
+  expect(detail.querySelector('.overview-detail-lanes')?.textContent).toBe('5–8 轨 · 4 格宽');
+  expect(detail.querySelectorAll('.overview-detail-track i')).toHaveLength(16);
+  expect(Array.from(detail.querySelectorAll('dd'), dd => dd.textContent)).toEqual(['1/8', '1/12']);
+  const x = parseFloat(detail.style.getPropertyValue('--overview-detail-x'));
+  const y = parseFloat(detail.style.getPropertyValue('--overview-detail-y'));
+  expect(x).toBeGreaterThan(middle.x + 2 * LANE_WIDTH * middle.sx);
+  expect(x + 300).toBeLessThan(1138);
+  expect(y).toBeGreaterThanOrEqual(8);
+  expect(y + 183).toBeLessThan(552);
+
+  const body = detail.querySelector('table');
+  mouseAt(panel.canvas, 'pointermove', middle.x + 1, middle.y);
+  expect(detail.style.getPropertyValue('--overview-detail-x')).toBe(`${x}px`);
+  expect(detail.querySelector('table')).toBe(body);
+  const first = noteScreenPosition(panel, text, 112, 1);
+  mouseAt(panel.canvas, 'pointermove', first.x, first.y);
+  expect(Array.from(detail.querySelectorAll('dd'), dd => dd.textContent)).toEqual(['无', '1/8']);
+  const last = noteScreenPosition(panel, text, 192, 15);
+  mouseAt(panel.canvas, 'pointermove', last.x, last.y);
+  expect(Array.from(detail.querySelectorAll('dd'), dd => dd.textContent)).toEqual(['1/12', '无']);
+  expect(noteOutline(panel).x).toBeCloseTo(last.x);
+  expect(panel.hasFrame()).toBe(false);
+  mouseAt(panel.canvas, 'pointerleave', last.x, last.y);
+  expect(outline.element.hidden).toBe(true);
+  panel.close();
+});
+
+it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tail', () => {
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t144\t8\t2\nAIR\t0\t192\t8\t2\tSLD\tDEF';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  const moveTo = (tick: number, lane: number) => {
+    const { x, y } = noteScreenPosition(panel, text, tick, lane);
+    mouseAt(panel.canvas, 'pointermove', x, y);
+  };
+  moveTo(48, 6);
+  expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('起点');
+  expect(detail.textContent).toContain('全长 1.5 拍 · 共判定 3 次');
+  expect(detail.textContent).toContain('尾部带 AIR，最后 0.5 拍不判定');
+  moveTo(96, 6);
+  expect(detail.querySelector('.overview-detail-lanes')?.textContent).toBe('6–9 轨 · ≈3.33 格宽');
+  const fill = detail.querySelector<HTMLElement>('.overview-detail-track b')!;
+  expect(parseFloat(fill.style.left)).toBeCloseTo(100 / 3);
+  expect(parseFloat(fill.style.width)).toBeCloseTo(100 * 3.333333 / 16);
+  const summary = detail.querySelector('.overview-detail-long');
+  moveTo(120, 8);
+  expect(detail.querySelector('.overview-detail-position')?.textContent).toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍');
+  expect(detail.querySelector('.overview-detail-lanes')?.textContent).toBe('7–9 轨 · 3 格宽');
+  expect(detail.querySelector('.overview-detail-long')).toBe(summary);
+  expect(detail.querySelector('.overview-detail-track b')).toBe(fill);
+  moveTo(96, 6);
+  overviewButton(panel, '长条判定点').click();
+  panel.paint();
+  expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('中途判定点');
+  const checkpoint = noteOutline(panel);
+  const center = noteScreenPosition(panel, text, 96, 7);
+  expect(checkpoint.x).toBeCloseTo(center.x);
+  expect(checkpoint.y).toBeCloseTo(center.y);
+  expect(checkpoint.width).toBeGreaterThan(12);
+  expect(checkpoint.height).toBeGreaterThanOrEqual(7);
+  moveTo(192, 9);
+  expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('终点不判定');
+  expect(detail.querySelector('table')).toBeNull();
+  panel.close();
+});
+
+it('describes unequal judgement spacing and mixed beat lengths in Japanese', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t0\t48\t4\t4\t168'), 2);
+  const head = model.marks[0];
+  const { title, role, updateLocation, content } = overviewDetail(model, head, chartOverviewText('ja'));
+  expect(title).toBe('HOLD');
+  expect(role).toBe('始点');
+  expect(updateLocation(head)).toBe('0 小節目 · 1 拍目 + 1/2');
+  expect(content[0].textContent).toBe('5–8 レーン · 幅 4 レーン');
+  expect(content[2].textContent).toBe('長さ 1.75 拍 · 判定は計 5 回判定間隔 1/16–1/8');
+});
+
+it.each([
+  ['zh-CN', '全长 1 又 1/3 拍', '全长 0.25 拍 · 只判起点'],
+  ['en', 'Length 1 and 1/3 beats', 'Length 0.25 beats · Only the start is judged'],
+  ['ja', '長さ 1 と 1/3 拍', '長さ 0.25 拍 · 始点のみ判定'],
+] as const)('formats non-terminating beat lengths and single-start slides in %s', (locale, mixed, onlyStart) => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'HLD\t0\t48\t0\t4\t128',
+    'SLD\t0\t48\t8\t4\t24\t8\t4', 'AIR\t0\t72\t8\t4\tSLD\tDEF',
+  ].join('\n')), 2);
+  const copy = chartOverviewText(locale);
+  const hold = model.marks.find(mark => mark.kind === 'HOLD')!;
+  const slide = model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!;
+  expect(overviewDetail(model, hold, copy).content[2].textContent).toContain(mixed);
+  expect(overviewDetail(model, slide, copy).content[2].textContent).toBe(onlyStart);
 });
 
 it('defaults to merged JC windows, splits JHV on demand and persists the display setting', () => {
@@ -2632,25 +2760,25 @@ it('defaults to merged JC windows, splits JHV on demand and persists the display
   const tap = noteScreenPosition(panel, chartText, 48, 6);
   mouseAt(panel.canvas, 'pointermove', tap.x, tap.y);
   expect(windows()).toEqual([
-    ['JC', '−33.3', '+33.3'], ['JUSTICE', '−66.7', '+66.7'], ['ATTACK', '−100', '+100'],
+    ['JC', '±33.3'], ['JUSTICE', '±66.7'], ['ATTACK', '±100'],
   ]);
   panel.paint();
   heaven.click();
   expect(panel.hasFrame()).toBe(true);
   expect(heaven.getAttribute('aria-pressed')).toBe('true');
   expect(legend.textContent).toBe('JHVJCJUSTICEATTACKMISS');
-  expect(windows()[0]).toEqual(['JHV', '−16.7', '+16.7']);
-  expect(windows()[1]).toEqual(['JC', '−33.3', '+33.3']);
+  expect(windows()[0]).toEqual(['JHV', '±16.7']);
+  expect(windows()[1]).toEqual(['JC', '±33.3']);
   expect(new StudioStore().getState().overviewShowHeaven).toBe(true);
 
   const exTap = noteScreenPosition(panel, chartText, 144, 6);
   mouseAt(panel.canvas, 'pointerdown', exTap.x, exTap.y);
   mouseAt(panel.canvas, 'pointerup', exTap.x, exTap.y);
   expect(detail.querySelector('strong')?.textContent).toBe('ExTAP');
-  expect(windows()).toEqual([['JHV', '−100', '+100']]);
+  expect(windows()).toEqual([['JHV', '±100']]);
   heaven.click();
   expect(legend.textContent).toBe('JCJUSTICEATTACKMISS');
-  expect(windows()).toEqual([['JC', '−100', '+100']]);
+  expect(windows()).toEqual([['JC', '±100']]);
   expect(new StudioStore().getState().overviewShowHeaven).toBe(false);
 
   const air = overviewButton(panel, '显示 AIR');
@@ -2667,7 +2795,73 @@ it('defaults to merged JC windows, splits JHV on demand and persists the display
   panel.close();
 });
 
-it('retargets a stationary hover after wheel panning and restores the pinned note on canvas leave', () => {
+it('puts asymmetric lane cuts on one row each under a common early and late heading', () => {
+  const text = 'BPM\t0\t0\t120\nTAP\t0\t72\t2\t3\nTAP\t0\t84\t5\t3\nCHR\t0\t96\t0\t8\tUP';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 96, 4);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  const table = panel.element.querySelector<HTMLTableElement>('.overview-detail table')!;
+  expect(Array.from(table.querySelectorAll('thead th'), th => th.textContent)).toEqual(['轨道', '档位', '提前 / 延后 (ms)']);
+  expect(Array.from(table.querySelectorAll('tbody tr'), row => Array.from(row.children, cell => cell.textContent)))
+    .toEqual([['1–2 轨', 'JC', '±100'], ['3–5 轨', 'JC', '−62.5 / +100'], ['6–8 轨', 'JC', '−33.3 / +100']]);
+  expect(table.querySelectorAll('.overview-detail-track i')).toHaveLength(3 * 16);
+  panel.close();
+});
+
+it('indicates unread rows in a compact judge table and updates the cue when scrolled to the end', () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const text = 'TAP\t0\t72\t2\t3\nTAP\t0\t84\t5\t3\nCHR\t0\t96\t0\t8\tUP';
+  const panel = assetPanel(text, null, { width: 390 });
+  panel.open();
+  panel.paint();
+  const hint = panel.element.querySelector<HTMLElement>('.overview-detail-scroll-hint')!;
+  const body = panel.element.querySelector<HTMLElement>('.overview-detail-body')!;
+  Object.defineProperties(body, {
+    scrollHeight: { get: () => body.querySelectorAll('tbody').length > 1 ? 160 : 90 },
+    clientHeight: { get: () => hint.hidden ? 140 : 120 },
+  });
+  Object.defineProperty(hint, 'offsetHeight', { get: () => hint.hidden ? 0 : 20 });
+  const pin = (tick: number, lane: number) => {
+    const { x, y } = noteScreenPosition(panel, text, tick, lane);
+    mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
+    mouseAt(panel.canvas, 'pointerup', x, y, 'touch');
+  };
+  pin(96, 4);
+  expect(hint.hidden).toBe(false);
+  expect(hint.textContent).toBe('↓ 下滑查看更多');
+  body.scrollTop = 40;
+  body.dispatchEvent(new Event('scroll'));
+  expect(hint.hidden).toBe(false);
+  expect(hint.textContent).toBe('↑ 向上回看');
+  pin(72, 3.5);
+  expect(hint.hidden).toBe(true);
+  panel.close();
+});
+
+it('outlines the AIR arrow above its anchor and keeps a narrow ground note visible', () => {
+  const text = 'TAP\t0\t48\t2\t1\nTAP\t0\t192\t6\t4\nAIR\t0\t192\t6\t4\tTAP\tDEF';
+  const panel = assetPanel(text, null, { height: 300 });
+  panel.open();
+  panel.paint();
+  const ground = noteScreenPosition(panel, text, 48, 2.5);
+  mouseAt(panel.canvas, 'pointermove', ground.x, ground.y);
+  const narrow = noteOutline(panel);
+  expect(narrow.element.hidden).toBe(false);
+  expect(narrow.width).toBeGreaterThanOrEqual(8);
+  const model = new OverviewModel(parseC2s(text), 1);
+  const arrow = model.marks.find(mark => mark.style === 'arrow')!;
+  const air = noteScreenPosition(panel, text, arrow.resTick, markCenter(arrow));
+  const arrowY = air.y - arrow.above! * air.sy;
+  mouseAt(panel.canvas, 'pointermove', air.x, arrowY);
+  expect(panel.element.querySelector('.overview-detail strong')?.textContent).toContain('AIR');
+  expect(noteOutline(panel).y).toBeCloseTo(arrowY);
+  expect(noteOutline(panel).height).toBeGreaterThan(narrow.height);
+  panel.close();
+});
+
+it('retargets a stationary hover after wheel panning and keeps a pinned card available for scrolling and seek', () => {
   const chartText = 'TAP\t0\t48\t4\t4\nFLK\t2\t48\t4\t4\tL\nTAP\t40\t48\t4\t4';
   const panel = assetPanel(chartText, null);
   const fills = trackFills(panel.field.ctx);
@@ -2678,11 +2872,11 @@ it('retargets a stationary hover after wheel panning and restores the pinned not
   const wheel = (deltaX: number) => panel.canvas.dispatchEvent(new WheelEvent('wheel', { deltaX, clientX: x, clientY: y }));
   overviewButton(panel, '判定区间').click();
   mouseAt(panel.canvas, 'pointermove', x, y);
-  mouseAt(panel.canvas, 'pointerdown', x, y);
-  mouseAt(panel.canvas, 'pointerup', x, y);
   panel.paint();
   expect(detail.querySelector('strong')?.textContent).toBe('TAP');
-  expect(detail.dataset.pinned).toBe('true');
+  expect(detail.dataset.pinned).toBe('false');
+  const action = detail.querySelector('button')!;
+  expect(action.hidden).toBe(true);
 
   wheel(COLUMN_WIDTH * sx);
   fills.length = 0;
@@ -2695,21 +2889,92 @@ it('retargets a stationary hover after wheel panning and restores the pinned not
     INSET + FIELD_LEFT + 4 * LANE_WIDTH + COLUMN_WIDTH]));
   expect(panel.hasFrame()).toBe(false);
 
-  const sameDetail = detail.firstElementChild;
+  const sameDetail = detail.querySelector('table');
   wheel(0.1);
   panel.paint();
-  expect(detail.firstElementChild).toBe(sameDetail);
+  expect(detail.querySelector('table')).toBe(sameDetail);
   expect(panel.hasFrame()).toBe(false);
 
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  panel.paint();
+  expect(detail.querySelector('strong')?.textContent).toBe('FLICK');
+  expect(detail.dataset.pinned).toBe('true');
+  expect(action.hidden).toBe(false);
+  expect(action.textContent).toBe('跳到此处');
+  const pinnedOutline = noteOutline(panel);
+  expect(pinnedOutline.element.hasAttribute('data-pinned')).toBe(true);
+  expect(detail.querySelector<HTMLElement>('.overview-detail-body')?.tabIndex).toBe(0);
+  wheel(-COLUMN_WIDTH * sx);
+  mouseAt(panel.canvas, 'pointermove', x, y);
   mouseAt(panel.canvas, 'pointerleave', x, y);
   panel.paint();
-  expect(detail.querySelector('strong')?.textContent).toBe('TAP');
-  expect(detail.dataset.pinned).toBe('true');
-  const pinnedDetail = detail.firstElementChild;
-  wheel(-20);
+  expect(detail.querySelector('table')).toBe(sameDetail);
+  expect(detail.querySelector('strong')?.textContent).toBe('FLICK');
+  expect(noteOutline(panel).x).toBeCloseTo(pinnedOutline.x + COLUMN_WIDTH * sx);
+  overviewButton(panel, '跟随播放').click();
+  panel.snapshot(parseC2s(chartText).judgeTicks[2].msec);
   panel.paint();
-  expect(detail.firstElementChild).toBe(pinnedDetail);
+  expect(pinnedOutline.element.hidden).toBe(true);
+  action.click();
+  expect(panel.seek).toHaveBeenCalledExactlyOnceWith(parseC2s(chartText).judgeTicks[1].msec);
   panel.close();
+});
+
+it.each([{ width: 390, height: 552 }, { width: 900, height: 290 }])(
+  'reveals a selected note above the compact dock at $width × $height and dismisses the dock on blank tap',
+  ({ width, height }) => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: (width <= 720 && query.includes('max-width: 720px')) ||
+        (width > height && height <= 500 && query.includes('(orientation: landscape) and (max-height: 500px)')),
+    }));
+    const chart = 'BPM\t0\t0\t120\nTAP\t0\t24\t4\t4';
+    const panel = assetPanel(chart, null, { width, height });
+    panel.open();
+    panel.paint();
+    const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+    const dockHeight = 110;
+    Object.defineProperty(detail, 'offsetHeight', { value: dockHeight });
+    const { x, y } = noteScreenPosition(panel, chart, 24, 6);
+    expect(y).toBeGreaterThan(height - dockHeight);
+    mouseAt(panel.canvas, 'pointermove', x, y);
+    expect(detail.hidden).toBe(true);
+    const viewport = panel.canvas.parentElement!;
+    panel.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    expect(viewport.hasAttribute('data-keyboard')).toBe(true);
+    mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
+    mouseAt(panel.canvas, 'pointerup', x, y, 'touch');
+    panel.paint();
+    expect(detail.dataset.pinned).toBe('true');
+    const revealed = noteScreenPosition(panel, chart, 24, 6);
+    expect(revealed.y + 3.5 * revealed.sy).toBeLessThanOrEqual(height - dockHeight - 15);
+    expect(noteOutline(panel).y).toBeCloseTo(revealed.y);
+    expect(viewport.hasAttribute('data-keyboard')).toBe(false);
+    detail.querySelector('button')!.click();
+    expect(panel.seek).toHaveBeenCalledExactlyOnceWith(parseC2s(chart).judgeTicks[0].msec);
+    mouseAt(panel.canvas, 'pointerdown', revealed.x, revealed.y - 30, 'touch');
+    mouseAt(panel.canvas, 'pointerup', revealed.x, revealed.y - 30, 'touch');
+    expect(detail.hidden).toBe(true);
+    expect(noteOutline(panel).element.hidden).toBe(true);
+    expect(panel.seek).toHaveBeenCalledTimes(1);
+    panel.close();
+  },
+);
+
+it('pins the center note with Enter, announces it and lets Escape close the overview', () => {
+  const chart = 'BPM\t0\t0\t120\nTAP\t0\t192\t6\t4';
+  const panel = assetPanel(chart, null);
+  panel.open();
+  panel.paint();
+  panel.canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  expect(detail.dataset.pinned).toBe('true');
+  expect(panel.canvas.parentElement?.hasAttribute('data-keyboard')).toBe(true);
+  expect(detail.getAttribute('aria-labelledby')).toBe('overview-detail-type overview-detail-position');
+  expect(panel.element.querySelector('.overview-detail-status')?.textContent).toBe('TAP · 第 0 小节 · 第 3 拍');
+  detail.querySelector('button')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  expect(panel.element.open).toBe(false);
+  expect(panel.seek).not.toHaveBeenCalled();
 });
 
 it.each(['zoom', 'follow'] as const)('clears stale hover when stationary %s moves the note away', (change) => {
@@ -2964,7 +3229,7 @@ it('reports mobile PNG progress and failure in the overview', async () => {
   const panel = assetPanel('TAP\t0\t48\t0\t4', null);
   panel.open();
   const png = overviewButton(panel, '保存 PNG');
-  const status = panel.element.querySelector('[role="status"]')!;
+  const status = panel.element.querySelector('.overview-status')!;
   png.click();
   expect(png.disabled).toBe(true);
   expect(png.textContent).toBe('正在保存…');
@@ -3231,6 +3496,43 @@ it('previews and seeks to the adjacent measure at its actual tempo from an exten
   mouseAt(panel.canvas, 'pointerup', blank.x, blank.y);
   expect(panel.seek).toHaveBeenCalledOnce();
   expect(panel.seek.mock.calls[0][0]).toBeCloseTo(4093.75);
+  panel.close();
+});
+
+it('tracks the picked seam copy across zoom and transfers to the note when the seam is removed', () => {
+  const text = 'BPM\t0\t0\t120\nTAP\t1\t360\t4\t4\nTAP\t2\t24\t8\t4\nTAP\t2\t96\t8\t4';
+  const panel = assetPanel(text, null);
+  const tick = 768 + 24;
+  panel.open();
+  panel.paint();
+  const main = noteScreenPosition(panel, text, tick, 10, 1);
+  mouseAt(panel.canvas, 'pointermove', main.x, main.y);
+  const table = panel.element.querySelector('.overview-detail table')!;
+  expect(noteOutline(panel).x).toBeCloseTo(main.x);
+  const copy = noteScreenPosition(panel, text, tick, 10);
+  mouseAt(panel.canvas, 'pointermove', copy.x, copy.y);
+  expect(noteOutline(panel).x).toBeCloseTo(copy.x);
+  expect(panel.element.querySelector('.overview-detail table')).toBe(table);
+  mouseAt(panel.canvas, 'pointerdown', copy.x, copy.y);
+  mouseAt(panel.canvas, 'pointerup', copy.x, copy.y);
+  const width = noteOutline(panel).width;
+  panel.canvas.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -150, clientX: copy.x, clientY: copy.y }));
+  panel.paint();
+  const zoomed = noteScreenPosition(panel, text, tick, 10);
+  expect(noteOutline(panel).x).toBeCloseTo(zoomed.x);
+  expect(noteOutline(panel).y).toBeCloseTo(zoomed.y);
+  expect(noteOutline(panel).width).toBeGreaterThan(width);
+
+  const select = panel.element.querySelector<HTMLSelectElement>('.overview-column-select select')!;
+  select.value = '4';
+  select.dispatchEvent(new Event('change'));
+  overviewButton(panel, '适应屏幕').click();
+  panel.paint();
+  const merged = noteScreenPosition(panel, text, tick, 10, 0, 4);
+  expect(noteOutline(panel).element.hidden).toBe(false);
+  expect(noteOutline(panel).x).toBeCloseTo(merged.x);
+  expect(noteOutline(panel).y).toBeCloseTo(merged.y);
+  expect(panel.element.querySelector('.overview-detail table')).toBe(table);
   panel.close();
 });
 

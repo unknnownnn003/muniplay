@@ -825,7 +825,7 @@ function drawMarkLayer(ctx: CanvasRenderingContext2D, marks: readonly OverviewMa
   for (let i = first; i < end; i++) {
     const mark = marks[i];
     if (mark.resTick > high) break;
-    if ((!ticks || !mark.hasRung) && markLayer(mark) === pass) {
+    if ((!ticks || !mark.rung) && markLayer(mark) === pass) {
       drawMark(ctx, mark, x, tickY(base, mark.resTick), pixelScale, pixelScaleX, pixelOffsetY, airEdge, clipTop, clipBottom,
         queueSpriteHeights, sprites);
     }
@@ -841,7 +841,7 @@ function shadeMarkSpill(ctx: CanvasRenderingContext2D, marks: readonly OverviewM
     const y = tickY(base, mark.resTick);
     if (!earlier && seam - y > OVERVIEW_MARK_REACH) break;
     if (earlier && y - seam > OVERVIEW_MARK_REACH) continue;
-    if (mark.height <= 0 || (ticks && mark.hasRung)) continue;
+    if (mark.height <= 0 || (ticks && mark.rung)) continue;
     const { width, inkLeft, inkRight, inkTop, inkBottom, edge, side } = layoutMarkPaint(mark, x, y, pixelScale, pixelScaleX, pixelOffsetY, airEdge, sprites);
     const airFrame = edge > 0 && isAirAction(mark);
     const from = Math.max(clipTop, earlier ? inkTop : seam, airFrame ? inkTop : -Infinity);
@@ -1084,8 +1084,16 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
   }
 }
 
+export interface OverviewMarkBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export function hitOverview(model: OverviewModel, x: number, y: number, grid: OverviewGrid, scale: number,
-  pixelScale = scale, pixelScaleX = pixelScale, pixelOffsetY = 0, sprites?: OverviewSprites, touch = false, ticks = false): {
+  pixelScale = scale, pixelScaleX = pixelScale, pixelOffsetY = 0, sprites?: OverviewSprites, touch = false, ticks = false,
+  hitColumn?: { index: number }): {
   resTick: number;
   mark?: OverviewMark;
 } | null {
@@ -1103,6 +1111,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   const inkTop = Math.max(row * grid.rowHeight, tickY(base, column.contextEnd) - OVERVIEW_MARK_REACH);
   const inkBottom = Math.min((row + 1) * grid.rowHeight, tickY(base, column.contextStart) + OVERVIEW_MARK_REACH);
   if (y < inkTop || y > inkBottom) return null;
+  if (hitColumn) hitColumn.index = index;
   const slop = touch ? Math.min(8, 3 / scale) : 0;
   const airEdge = airFrameEdge(scale, pixelScale);
   let best: OverviewMark | undefined;
@@ -1114,7 +1123,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   for (let i = firstIndex(column.marks, low, atTick); i < column.marks.length; i++) {
     const mark = column.marks[i];
     if (mark.resTick > high) break;
-    if (mark.height <= 0 || (ticks && mark.hasRung)) continue;
+    if (mark.height <= 0 || (ticks && mark.rung)) continue;
     const { left, top, width, height, shear, outline, sprite, inkLeft, inkRight, inkTop: markTop, inkBottom: markBottom, edge, side } =
       layoutMarkPaint(mark, field, tickY(base, mark.resTick), pixelScale, pixelScaleX, pixelOffsetY, airEdge, sprites);
     const stroke = outline / 2;
@@ -1202,6 +1211,41 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   if (body) return { resTick, mark: { resTick, lane: bodyLane, width: bodyWidth, kind: body.kind, style: 'checkpoint',
     tickIndex: -1, color: body.color, height: 1.6, longJudgements: body.judgements } };
   return { resTick };
+}
+
+export function overviewMarkBounds(mark: OverviewMark, column: OverviewColumn, index: number, grid: OverviewGrid,
+  scale: number, pixelScale: number, pixelScaleX: number, pixelOffsetY: number, sprites: OverviewSprites, ticks: boolean,
+  bounds: OverviewMarkBounds): void {
+  const row = Math.floor(index / grid.columnsPerRow);
+  const field = leftOf(index, grid);
+  const base = baseOf(row, grid) + column.startTick * TICK_HEIGHT;
+  const y = tickY(base, mark.resTick);
+  const rung = ticks ? mark.rung : undefined;
+  if (rung) {
+    const inset = rungInset(rung, scale);
+    const half = Math.min(rung.maxHeight, rungHeightLimit(scale, pixelScale, isAirMark(mark.kind))) / 2;
+    bounds.left = field + (rung.lane + inset) * LANE_WIDTH;
+    bounds.right = field + (rung.lane + rung.width - inset) * LANE_WIDTH;
+    bounds.top = y - half;
+    bounds.bottom = y + half;
+  } else if (mark.tickIndex < 0 && mark.style === 'checkpoint') {
+    const span = ribbonWidth(mark.kind, mark.width);
+    bounds.left = field + (mark.lane + (mark.width - span) / 2) * LANE_WIDTH;
+    bounds.right = bounds.left + span * LANE_WIDTH;
+    bounds.top = y - mark.height / 2;
+    bounds.bottom = y + mark.height / 2;
+  } else {
+    const paint = layoutMarkPaint(mark, field, y, pixelScale, pixelScaleX, pixelOffsetY, airFrameEdge(scale, pixelScale), sprites);
+    bounds.left = paint.inkLeft;
+    bounds.right = paint.inkRight;
+    bounds.top = paint.inkTop;
+    bounds.bottom = paint.inkBottom;
+  }
+  const reach = rung ? 0 : OVERVIEW_MARK_REACH;
+  bounds.left = Math.max(field, bounds.left);
+  bounds.right = Math.min(field + FIELD_WIDTH, bounds.right);
+  bounds.top = Math.max(row * grid.rowHeight, tickY(base, column.contextEnd) - reach, bounds.top);
+  bounds.bottom = Math.min((row + 1) * grid.rowHeight, tickY(base, column.contextStart) + reach, bounds.bottom);
 }
 
 export function playheadBounds(column: ChartColumnAtTick, index: number, tick: number, grid: OverviewGrid,
