@@ -3453,16 +3453,20 @@ it('cycles a pinned stack with clicks, focusable buttons and brackets while keep
   expect(rail.hidden).toBe(true);
 
   tap();
-  const buttons = [...rail.querySelectorAll('button')];
+  const buttons = [...rail.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  const counter = rail.querySelector('.overview-stack-count')!;
   const anchor = position();
   const width = noteOutline(panel).width;
   expect(hint.hidden).toBe(true);
   expect(rail.getAttribute('aria-label')).toBe('重叠音符');
-  expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual(['ExTAP', 'TAP · 5–12 轨 · #2', 'TAP · 5–12 轨 · #3']);
+  expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual(['ExTAP', 'TAP 5–12 · #1', 'TAP 5–12 · #2']);
+  expect(rail.querySelectorAll('.overview-stack-step[hidden]')).toHaveLength(2);
   expect(selected()).toBe('ExTAP');
+  expect(counter.textContent).toBe('1 / 3');
   tap(3);
   expect(selected()).toBe(buttons[1].textContent);
   expect(noteOutline(panel).width).toBeGreaterThan(width);
+  expect(counter.textContent).toBe('2 / 3');
   expect(status()).toContain('2 / 3');
   buttons[2].focus();
   expect(document.activeElement).toBe(buttons[2]);
@@ -3488,14 +3492,19 @@ it('cycles a pinned stack with clicks, focusable buttons and brackets while keep
   panel.close();
 });
 
-it('keeps a dense touch stack in one strip and cycles at the note after the dock reveals it', () => {
+it('cycles and scrolls a dense touch stack at 390 × 844 after the dock reveals its notes', () => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
   const chart = Array(30).fill('HLD\t0\t24\t4\t4\t192').join('\n');
-  const panel = assetPanel(chart, null, { width: 390 });
+  const panel = assetPanel(chart, null, { width: 390, height: 844 });
   panel.open();
   panel.paint();
   const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
   Object.defineProperty(detail, 'offsetHeight', { value: 110 });
+  const rail = detail.querySelector<HTMLElement>('.overview-detail-stack')!;
+  const choices = rail.querySelector<HTMLElement>('.overview-stack-choices')!;
+  const scrollFrame = choices.parentElement!;
+  const counter = rail.querySelector('.overview-stack-count')!;
+  Object.defineProperties(choices, { clientWidth: { value: 160 }, scrollWidth: { value: 30 * 84 + 8 } });
   const tap = () => {
     const { x, y } = noteScreenPosition(panel, chart, 24, 6);
     mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
@@ -3503,20 +3512,82 @@ it('keeps a dense touch stack in one strip and cycles at the note after the dock
   };
   tap();
   panel.paint();
-  const rail = detail.querySelector<HTMLElement>('.overview-detail-stack')!;
-  const buttons = [...rail.querySelectorAll('button')];
+  const buttons = [...rail.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  buttons.forEach((button, index) => Object.defineProperties(button, {
+    offsetLeft: { value: index * 84 + 4 }, offsetWidth: { value: 76 },
+  }));
   expect(detail.dataset.pinned).toBe('true');
   expect(detail.hasAttribute('data-stack')).toBe(true);
   expect(rail.hidden).toBe(false);
   expect(buttons).toHaveLength(30);
+  expect(counter.textContent).toBe('1 / 30');
+  expect(scrollFrame.hasAttribute('data-scroll-start')).toBe(false);
+  expect(scrollFrame.hasAttribute('data-scroll-end')).toBe(true);
+  choices.scrollLeft = 140;
+  choices.dispatchEvent(new Event('scroll'));
+  expect(scrollFrame.hasAttribute('data-scroll-start')).toBe(true);
+  expect(scrollFrame.hasAttribute('data-scroll-end')).toBe(true);
   expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
   tap();
   expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
+  expect(counter.textContent).toBe('2 / 30');
+  const previous = overviewButton(panel, '上一个重叠音符');
+  const next = overviewButton(panel, '下一个重叠音符');
+  expect(previous.hidden || next.hidden).toBe(false);
+  next.click();
+  expect(counter.textContent).toBe('3 / 30');
+  previous.click();
+  expect(counter.textContent).toBe('2 / 30');
   buttons[29].click();
   expect(buttons[29].getAttribute('aria-pressed')).toBe('true');
+  expect(choices.scrollLeft).toBeGreaterThan(0);
+  expect(scrollFrame.hasAttribute('data-scroll-start')).toBe(true);
+  expect(scrollFrame.hasAttribute('data-scroll-end')).toBe(false);
+  next.click();
+  expect(counter.textContent).toBe('1 / 30');
+  previous.click();
+  expect(counter.textContent).toBe('30 / 30');
   tap();
   expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
+  expect(choices.scrollLeft).toBe(0);
   expect(detail.hidden).toBe(false);
+  panel.close();
+});
+
+it.each([false, true])('uses Slide endpoints and ribbon colors while keeping the original first hit (ExTAP %s)', (withExTap) => {
+  const slides = [8, 0, 4, 12].map(lane => `SXC\t0\t192\t0\t16\t96\t${lane}\t4\tSLD\tUP`);
+  const chart = [withExTap ? 'CHR\t0\t192\t0\t16\tUP' : '', ...slides].join('\n');
+  const panel = assetPanel(chart, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 192, 8);
+  const tap = () => {
+    mouseAt(panel.canvas, 'pointerdown', x, y);
+    mouseAt(panel.canvas, 'pointerup', x, y);
+  };
+  tap();
+  const choices = [...panel.element.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  expect(choices.map(button => button.textContent)).toEqual(withExTap
+    ? ['ExTAP', 'SLIDE → 1–4', 'SLIDE → 5–8', 'SLIDE → 9–12', 'SLIDE → 13–16']
+    : ['SLIDE → 13–16', 'SLIDE → 1–4', 'SLIDE → 5–8', 'SLIDE → 9–12']);
+  expect(choices.map(button => button.style.getPropertyValue('--overview-stack-ink')))
+    .toEqual(withExTap ? [NOTE_COLORS.EXTAP, ...Array(4).fill('#409dae')] : Array(4).fill('#409dae'));
+  expect(choices[0].getAttribute('aria-pressed')).toBe('true');
+  tap();
+  expect(choices[1].getAttribute('aria-pressed')).toBe('true');
+  panel.close();
+});
+
+it('uses starting lanes for Slides with distinct starts', () => {
+  const chart = 'SLD\t0\t192\t0\t8\t96\t8\t4\nSLD\t0\t192\t4\t8\t96\t8\t4';
+  const panel = assetPanel(chart, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 192, 6);
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  expect([...panel.element.querySelectorAll('.overview-stack-choice')].map(button => button.textContent))
+    .toEqual(['SLIDE 5–12', 'SLIDE 1–8']);
   panel.close();
 });
 

@@ -110,7 +110,7 @@ export class ChartOverview {
   private readonly detailScrollHint = node('div', 'overview-detail-scroll-hint');
   private readonly detailStatus = node('span', 'overview-detail-status');
   private readonly hitStack = new OverviewHitStack();
-  private readonly detailStack = new OverviewStackPicker((index) => this.switchStack(this.detailStack.select(index)));
+  private readonly detailStack = new OverviewStackPicker((mark) => this.switchStack(mark));
   private readonly detailSeek = createButton({ className: 'overview-detail-seek', onClick: () => {
     if (this.pinned) this.seek(this.pinned.resTick);
   } });
@@ -250,7 +250,7 @@ export class ChartOverview {
     this.detailScrollHint.hidden = true;
     this.detailScrollHint.setAttribute('aria-hidden', 'true');
     this.detailBody.addEventListener('scroll', this.updateDetailScrollCue, { passive: true });
-    this.detail.append(detailHeading, this.detailStack.hint, this.detailStack.rail, this.detailBody, this.detailScrollHint);
+    this.detail.append(detailHeading, this.detailStack.hint, this.detailStack.element, this.detailBody, this.detailScrollHint);
     this.detailStatus.setAttribute('role', 'status');
     this.zoomControls.dataset.testid = 'overview-control-group';
     this.layerControls.dataset.testid = 'overview-layers';
@@ -1186,7 +1186,7 @@ export class ChartOverview {
 
   private syncDetailPin(): void {
     this.detail.dataset.pinned = String(!!this.pinned);
-    this.detail.toggleAttribute('data-stack', !this.detailStack.rail.hidden);
+    this.detail.toggleAttribute('data-stack', !this.detailStack.element.hidden);
     this.noteOutline.toggleAttribute('data-pinned', !!this.pinned);
     const hideSeek = !this.pinned;
     if (this.detailSeek.hidden !== hideSeek) {
@@ -1273,6 +1273,7 @@ export class ChartOverview {
 
   private measureDetail(): void {
     this.detailSizeDirty = false;
+    this.detailStack.revealSelection();
     if (this.compactDetail) {
       const hint = this.detailScrollHint;
       hint.hidden = !this.pinned || this.detailBody.scrollHeight <= this.detailBody.clientHeight + hint.offsetHeight + 1;
@@ -1291,7 +1292,7 @@ export class ChartOverview {
     const mark = this.inspected;
     if (!mark || !this.width || !this.height) return;
     this.updateNoteOutline();
-    const anchor = this.detailStack.rail.hidden ? undefined : this.stackAnchor;
+    const anchor = this.detailStack.element.hidden ? undefined : this.stackAnchor;
     const anchorBounds = !anchor || anchor === mark || this.compactDetail ? this.detailBounds : this.stackAnchorBounds;
     if (anchor && anchorBounds === this.stackAnchorBounds) this.screenMarkBounds(anchor, anchorBounds);
     if (!this.compactDetail && this.detailHoldPosition) {
@@ -1413,7 +1414,8 @@ export class ChartOverview {
     if (!mark || !this.pinned) return;
     this.pinned = mark;
     if (!this.inspect(mark, true, true)) {
-      this.detail.toggleAttribute('data-stack', !this.detailStack.rail.hidden);
+      this.detail.toggleAttribute('data-stack', !this.detailStack.element.hidden);
+      if (this.detailSizeDirty) this.positionDetail();
       this.announceDetail();
     }
   }
@@ -1423,7 +1425,7 @@ export class ChartOverview {
     if (!pinned || this.model?.columns[this.detailColumnIndex] !== this.detailColumn) return;
     const hit = this.screenHit(this.x + this.stackPickX * this.scale, this.y + this.stackPickY * this.scale,
       this.stackPickTouch, this.hitColumn, this.hitStack);
-    if (this.detailStack.rail.hidden && (!hit?.mark || this.hitStack.count < 2)) return;
+    if (this.detailStack.element.hidden && (!hit?.mark || this.hitStack.count < 2)) return;
     for (let i = 0; hit?.mark && i < this.hitStack.count; i++) {
       if (!sameOverviewNote(pinned, this.hitStack.markAt(i))) continue;
       this.detailStack.pin(this.hitStack, this.copy, i);

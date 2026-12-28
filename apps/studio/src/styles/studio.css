@@ -3743,7 +3743,8 @@ select {
 }
 
 .overview-detail-stack[hidden],
-.overview-detail-stack-hint[hidden] {
+.overview-detail-stack-hint[hidden],
+.overview-stack-step[hidden] {
   display: none;
 }
 
@@ -3760,11 +3761,66 @@ select {
 }
 
 .overview-detail-stack {
+  display: flex;
+}
+
+.overview-stack-scroll {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.overview-stack-scroll[data-scroll-start]::before,
+.overview-stack-scroll[data-scroll-end]::after {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  content: '';
+  pointer-events: none;
+}
+
+.overview-stack-scroll[data-scroll-start]::before {
+  left: 0;
+  background: linear-gradient(to right, var(--rail-slate), transparent);
+}
+
+.overview-stack-scroll[data-scroll-end]::after {
+  right: 0;
+  background: linear-gradient(to left, var(--rail-slate), transparent);
+}
+
+.overview-stack-choices {
   position: relative;
   display: flex;
   padding: var(--space-1) var(--space-2);
   overflow-x: auto;
   overflow-y: hidden;
+}
+
+.overview-stack-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding: var(--space-1) var(--space-2) var(--space-1) 0;
+}
+
+.overview-stack-count {
+  min-width: 4ch;
+  margin: 0 var(--space-1);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.overview-stack-step.btn {
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0;
+  font-size: 16px;
 }
 
 .overview-stack-choice.btn {
@@ -4128,8 +4184,7 @@ select {
 
   .overview-detail[data-stack] {
     --overview-stack-height: calc(var(--overview-control-size) + 2 * var(--space-1));
-    max-height: min(calc(288px + var(--overview-stack-height)), calc(40vh + var(--overview-stack-height)),
-      calc(45% + var(--overview-stack-height)));
+    max-height: min(calc(288px + var(--overview-stack-height)), 40vh, calc(45% + var(--overview-stack-height)));
   }
 
   .overview-detail-heading,
@@ -4151,7 +4206,8 @@ select {
     --overview-control-size: 40px;
   }
 
-  .overview-stack-choice.btn {
+  .overview-stack-choice.btn,
+  .overview-stack-step.btn {
     min-width: var(--overview-control-size);
     min-height: var(--overview-control-size);
   }
