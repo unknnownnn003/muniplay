@@ -1800,7 +1800,6 @@ select {
   .settings-panel .seg-btn,
   .settings-panel .select-field,
   .settings-panel .text-input,
-  .settings-panel .switch-btn,
   .settings-panel .slider-control .range-input,
   .settings-panel .keybind-cell,
   .settings-panel .palette-swatch,
@@ -1808,10 +1807,14 @@ select {
     min-height: 40px;
   }
 
-  .settings-panel .switch-btn {
-    display: flex;
-    align-items: center;
-    min-width: 40px;
+  /* The switch keeps its shape. Only its hit area grows. */
+  .switch-btn::after {
+    content: '';
+    position: absolute;
+    top: -10px;
+    right: -8px;
+    bottom: -10px;
+    left: -8px;
   }
 }
 
@@ -2689,7 +2692,7 @@ select {
 .stage-manual-hint {
   position: absolute;
   right: max(8px, var(--safe-right));
-  bottom: 12%;
+  bottom: 18%; /* clear of the status toast */
   max-width: calc(100% - 16px);
   margin: 0;
   padding: 6px 10px;

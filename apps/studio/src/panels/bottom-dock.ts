@@ -246,14 +246,14 @@ export class BottomDock {
       if (!loopGroup.contains(target) && !this.scrubber.element.contains(target)) this.closeLoop();
     });
     this.loopABtn = createButton({
-      label: 'A',
+      label: t(this.locale, 'loopABtn'),
       variant: 'ghost',
       title: t(this.locale, 'loopATitle'),
       testId: 'loop-set-a',
       onClick: callbacks.onSetLoopA,
     });
     this.loopBBtn = createButton({
-      label: 'B',
+      label: t(this.locale, 'loopBBtn'),
       variant: 'ghost',
       title: t(this.locale, 'loopBTitle'),
       testId: 'loop-set-b',
@@ -412,8 +412,8 @@ export class BottomDock {
     this.loopBBtn.dataset.active = String(state.loopEndMs !== null);
     this.loopClearBtn.disabled = state.loopStartMs === null && state.loopEndMs === null;
     this.loopToggle.dataset.active = String(state.loopStartMs !== null);
-    setButtonLabel(this.loopABtn, state.loopStartMs === null ? 'A' : `A ${formatTimeMs(state.loopStartMs)}`);
-    setButtonLabel(this.loopBBtn, state.loopEndMs === null ? 'B' : `B ${formatTimeMs(state.loopEndMs)}`);
+    setButtonLabel(this.loopABtn, state.loopStartMs === null ? t(state.locale, 'loopABtn') : `A ${formatTimeMs(state.loopStartMs)}`);
+    setButtonLabel(this.loopBBtn, state.loopEndMs === null ? t(state.locale, 'loopBBtn') : `B ${formatTimeMs(state.loopEndMs)}`);
     this.loopABtn.setAttribute('aria-label', `${this.loopABtn.title} · ${this.loopABtn.textContent}`);
     this.loopBBtn.setAttribute('aria-label', `${this.loopBBtn.title} · ${this.loopBBtn.textContent}`);
     this.rateSelect.value = String(state.playbackRate);

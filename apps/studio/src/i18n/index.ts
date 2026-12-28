@@ -117,6 +117,8 @@ export interface I18nDictionary {
   readonly transportPause: string;
   readonly transportMeasure: string;
   readonly loopSection: string;
+  readonly loopABtn: string;
+  readonly loopBBtn: string;
   readonly loopATitle: string;
   readonly loopBTitle: string;
   readonly loopClearBtn: string;
@@ -567,6 +569,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   transportPause: '暂停',
   transportMeasure: '第 {bar} 小节',
   loopSection: '区间循环',
+  loopABtn: '设起点 A',
+  loopBBtn: '设终点 B',
   loopATitle: '在当前位置设起点',
   loopBTitle: '在当前位置设终点',
   loopClearBtn: '清除',
@@ -1017,6 +1021,8 @@ export const EN_DICT: I18nDictionary = {
   transportPause: 'Pause',
   transportMeasure: 'Bar {bar}',
   loopSection: 'Loop section',
+  loopABtn: 'Set start A',
+  loopBBtn: 'Set end B',
   loopATitle: 'Set start at current position',
   loopBTitle: 'Set end at current position',
   loopClearBtn: 'Clear',
