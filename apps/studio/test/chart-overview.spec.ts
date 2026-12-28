@@ -8,7 +8,7 @@ import {
   COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds,
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
-import { OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
+import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, markColor, overviewSpriteFamily } from '../src/panels/chart-overview-sprites.js';
 import { ChartOverview } from '../src/panels/chart-overview.js';
@@ -24,7 +24,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const NO_LAYERS = { rhythm: false, measures: false, tempo: false, lanes: false, judge: false, density: false };
+const NO_LAYERS = { rhythm: false, measures: false, tempo: false, lanes: false, judge: false, density: false, ticks: false };
 
 function recordCanvas() {
   const gradient = { addColorStop: vi.fn() };
@@ -52,7 +52,7 @@ it('draws aligned ticks for every visible moment and emphasizes changes in note 
   ctx.fillText.mockImplementation((text, _, y) => labels.push({ text, y, ink: ctx.fillStyle }));
   const rectangles = trackFills(ctx);
   ctx.fill.mockImplementation(() => fills.push(ctx.fillStyle));
-  const layers = { rhythm: true, measures: false, tempo: false, lanes: false, judge: false, density: false };
+  const layers = { ...NO_LAYERS, rhythm: true };
   const grid = overviewGrid(model);
   const area = { left: 0, right: COLUMN_WIDTH, top: 0, bottom: grid.height };
   const field = playheadBounds(model.columns[0], 0, 0, grid);
@@ -1329,6 +1329,149 @@ it.each(['HLD\t0\t0\t0\t4\t96', 'SLD\t0\t0\t0\t4\t96\t0\t4'])(
   },
 );
 
+it('replaces checkpoint dots with inset rungs under notes while keeping the judge fills and scored caps', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t0\t48\t2\t4\t192\nTAP\t0\t144\t2\t1'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const area = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 };
+  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid, area);
+  expect(fills.filter(fill => fill.color === NOTE_COLORS.HOLD && fill.w === 3.6)).toHaveLength(3);
+  const ranges = fills.filter(fill => fill.color === CRITICAL_FILL);
+  expect(ranges.length).toBeGreaterThan(0);
+  expect(ctx.fillText).not.toHaveBeenCalled();
+
+  fills.length = 0;
+  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true, ticks: true }, grid, area);
+  const rungs = fills.filter(fill => fill.color === '#ffdbb1');
+  expect(fills.filter(fill => fill.color === CRITICAL_FILL)).toEqual(ranges);
+  expect(fills.some(fill => fill.color === NOTE_COLORS.HOLD && fill.w === 3.6)).toBe(false);
+  expect(rungs).toHaveLength(3);
+  for (let i = 0; i < rungs.length; i++) {
+    const line = playheadBounds(model.columns[0], 0, 96 + i * 48, grid);
+    expect(rungs[i].x).toBeCloseTo(line.x + 2 * LANE_WIDTH + 0.625);
+    expect(rungs[i].w).toBeCloseTo(4 * LANE_WIDTH - 1.25);
+    expect(rungs[i].y + rungs[i].h / 2).toBeCloseTo(line.y);
+    expect(rungs[i].h * area.scale).toBeCloseTo(2.9);
+  }
+  expect(ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['×5']);
+  expect(ctx.measureText).not.toHaveBeenCalled();
+  const line = playheadBounds(model.columns[0], 0, 144, grid);
+  const hit = (lane: number) => hitOverview(model, line.x + lane * LANE_WIDTH, line.y, grid, 2, 2, 2, 0, undefined, false, true);
+  expect(hit(2.5)?.mark?.kind).toBe('TAP');
+  expect(hit(5.9)?.mark).toBe(model.marks.find(mark => mark.resTick === 144 && mark.kind === 'HOLD'));
+  expect(hit(5.99)?.mark?.tickIndex).toBe(-1);
+  fills.length = 0;
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid, { ...area, scale: 0.6, pixelScale: 1.2 });
+  expect(fills.filter(fill => fill.color === '#ffdbb1').map(fill => fill.h * 1.2)).toEqual([2, 2, 2]);
+});
+
+it('tracks the moving Air Slide ribbon at each scored body tick, above Hold rungs and below TAPs', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t180', 'TAP\t0\t0\t4\t4', 'ASD\t0\t0\t4\t4\tTAP\t5\t192\t8\t8\t5\tDEF',
+    'HLD\t0\t48\t4\t8\t192', 'TAP\t0\t96\t6\t2',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const line = playheadBounds(model.columns[0], 0, 96, grid);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  const rungs = fills.filter(({ color }) => color === '#b8ffca');
+  expect(rungs).toHaveLength(2);
+  expect(rungs.map(({ x, y, w, h }) => [x - line.x, y + h / 2 - line.y, w])).toEqual([
+    [6.75 * LANE_WIDTH + 0.625, 0, 4.5 * LANE_WIDTH - 1.25],
+    [7.875 * LANE_WIDTH + 0.625, -72, 5.25 * LANE_WIDTH - 1.25],
+  ]);
+  expect(fills.findIndex(fill => fill.color === '#ffdbb1')).toBeLessThan(fills.indexOf(rungs[0]));
+  const at = (lane: number, touch = false) => hitOverview(model, line.x + lane * LANE_WIDTH, line.y, grid, 2, 2, 2, 0, undefined, touch, true);
+  expect(at(6.8)?.mark?.kind).toBe('TAP');
+  expect(at(9, true)?.mark?.kind).toBe('AIR_SLIDE');
+  expect(at(11.5)?.mark?.kind).toBe('HOLD');
+  expect(at(9)?.mark?.longJudgements?.count).toBe(4);
+});
+
+it('counts Air starts and action ends and leaves an unjudged Air-Hold end out of the total', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t180', 'TAP\t0\t0\t0\t4', 'AHD\t0\t0\t0\t4\tTAP\t144\tDEF',
+    'TAP\t0\t0\t8\t4', 'AHX\t0\t0\t8\t4\tTAP\t144\tDEF',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
+  const line = playheadBounds(model.columns[0], 0, 96, grid);
+  expect(fills.filter(fill => fill.color === '#dcffab').map(({ x, y, w, h }) => [x, y + h / 2, w]))
+    .toEqual([[line.x + 0.5 * LANE_WIDTH + 1.25, line.y, 3 * LANE_WIDTH - 2.5],
+      [line.x + 8.5 * LANE_WIDTH + 1.25, line.y, 3 * LANE_WIDTH - 2.5]]);
+  expect(ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['×3', '×2']);
+});
+
+it('omits totals for short ribbons without any body ticks', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t180', 'HLD\t0\t48\t0\t4\t24', 'TAP\t0\t0\t8\t4', 'AHX\t0\t0\t8\t4\tTAP\t24\tDEF',
+  ].join('\n')), 1);
+  expect(model.ribbons.map(ribbon => ribbon.judgements.count)).toEqual([2, 1]);
+  const { ctx, canvasContext } = recordCanvas();
+  const grid = overviewGrid(model);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  expect(ctx.fillText).not.toHaveBeenCalled();
+});
+
+it('puts an outlined total inside a wide slide in a clear gap at fit height using the overview font', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'SLD\t0\t48\t0\t16\t192\t0\t16',
+    ...[208, 216, 224, 254].map(tick => `TAP\t0\t${tick}\t0\t16`),
+  ].join('\n')), 1);
+  const { ctx, canvasContext } = recordCanvas();
+  const grid = overviewGrid(model);
+  const area = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 0.5 };
+  const line = playheadBounds(model.columns[0], 0, 0, grid);
+  const fonts: string[] = [];
+  ctx.fillText.mockImplementation(() => fonts.push(ctx.font));
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid, area);
+  expect(fonts).toEqual([`700 11px ${OVERVIEW_FONT_FAMILY}`]);
+  expect(ctx.scale).toHaveBeenCalledWith(2, 2);
+  expect(ctx.fillText).toHaveBeenCalledTimes(1);
+  const [text, x, y] = ctx.fillText.mock.calls[0];
+  expect(text).toBe('×5');
+  expect(x).toBeCloseTo((line.x + 8 * LANE_WIDTH) * area.scale);
+  const tick = (line.y - y / area.scale) / TICK_HEIGHT;
+  expect(tick).toBeGreaterThan(144);
+  expect(tick).toBeLessThan(192);
+  expect(ctx.strokeText.mock.calls).toEqual(ctx.fillText.mock.calls);
+  const at = playheadBounds(model.columns[0], 0, 144, grid);
+  expect(Math.abs(y - at.y * area.scale)).toBeGreaterThan(6.5);
+  expect(ctx.measureText).not.toHaveBeenCalled();
+});
+
+it('keeps dense rungs thin when zoomed out and leaves out totals when all nearby label positions are occupied', () => {
+  const relays = Array.from({ length: 8 }, (_, i) => `SLD\t0\t${48 + 2 * i}\t4\t8\t2\t4\t8`);
+  const taps = [32, 40, 56, 72].map(tick => `TAP\t0\t${tick}\t0\t16`);
+  const model = new OverviewModel(parseC2s([...relays, ...taps].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const area = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 };
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid, area);
+  expect(ctx.fillText).not.toHaveBeenCalled();
+  ctx.fillText.mockClear();
+  fills.length = 0;
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid, { ...area, scale: 0.12 });
+  const lines = fills.filter(fill => fill.color === '#bdf5ff');
+  expect(lines).toHaveLength(7);
+  expect(lines.every(fill => fill.h > 0 && fill.h <= 3 * 0.28)).toBe(true);
+  for (let i = 1; i < lines.length; i++) {
+    const a = lines[i - 1];
+    const b = lines[i];
+    expect(a.y + a.h / 2 - (b.y + b.h / 2)).toBeCloseTo(3, 8);
+  }
+  expect(ctx.fillText).not.toHaveBeenCalled();
+});
+
 it('exports the flat or official skin with the judge frames unhighlighted', async () => {
   const model = new OverviewModel(parseC2s('TAP\t0\t48\t0\t4'), 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);
@@ -1363,6 +1506,27 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
   expect(fills.some(fill => fill.color === HEAVEN_INK)).toBe(false);
   expect(fills.some(fill => fill.color === CRITICAL_FILL && fill.w === 4 * LANE_WIDTH)).toBe(true);
   expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(false);
+});
+
+it('exports the enabled long-note ticks and totals after repacking columns for a touch device', async () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t1\t48\t2\t4\t192\nTAP\t3\t0\t0\t2'), 1);
+  const bitmap = recordCanvas();
+  const tile = recordCanvas();
+  const fills = trackFills(tile.ctx);
+  const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext');
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
+  const meta = new StudioStore().getState().activeChart;
+  for (const enabled of [false, true]) {
+    fills.length = 0;
+    tile.ctx.fillText.mockClear();
+    getContext.mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
+    await exportChartOverview(model, { ...NO_LAYERS, ticks: enabled }, meta, chartOverviewText('en'), new OverviewSprites());
+    // A rung on a tile edge is painted in both tiles.
+    expect(new Set(fills.filter(fill => fill.color === '#ffdbb1').map(({ y }) => y)).size).toBe(enabled ? 3 : 0);
+    expect(tile.ctx.fillText.mock.calls.map(([label]) => label)).toEqual(enabled ? ['×5'] : []);
+    expect(model.columns.every(column => column.endMeasure - column.firstMeasure === 1)).toBe(true);
+  }
 });
 
 it.each([
@@ -1722,6 +1886,31 @@ it('redraws on hover changes and keeps the judge highlight pinned after a touch 
   panel.close();
 });
 
+it('defaults the long-note layer off and refreshes the hovered total and spacing when toggled', () => {
+  const text = 'BPM\t0\t0\t120\nHLD\t0\t48\t2\t4\t192';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const toggle = overviewButton(panel, '长条判定点');
+  expect(toggle.getAttribute('aria-pressed')).toBe('false');
+  expect(toggle.previousElementSibling?.textContent).toBe('物量密度');
+  expect(toggle.nextElementSibling?.textContent).toBe('判定区间');
+  const { x, y } = noteScreenPosition(panel, text, 144, 5.5);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  const detail = panel.element.querySelector('[data-testid="overview-detail"]')!;
+  expect(detail.textContent).toContain('HOLD');
+  expect(detail.textContent).not.toContain('计分判定');
+  toggle.click();
+  panel.paint();
+  expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  expect(detail.textContent).toContain('计分判定 5 次 · 间隔 250 ms');
+  toggle.click();
+  panel.paint();
+  expect(toggle.getAttribute('aria-pressed')).toBe('false');
+  expect(detail.textContent).not.toContain('计分判定');
+  panel.close();
+});
+
 it('defaults to merged JC windows, splits JHV on demand and persists the display setting', () => {
   const chartText = 'BPM\t0\t0\t120\nTAP\t0\t48\t4\t4\nCHR\t0\t144\t4\t4\tUP';
   const panel = assetPanel(chartText, null);
@@ -2059,6 +2248,22 @@ it('keeps a slide straight across a tempo change because the axis follows time',
   expect(slide.points.map(({ resTick }) => resTick)).toEqual([0, 288]);
   expect(model.marks.find(({ kind }) => kind === 'TAP')!.resTick).toBe(192);
   expect(model.layout.measures[0].endTick).toBe(288);
+});
+
+it('fits slide rungs to the time axis at a BPM change and still hits the original judge tick', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nBPM\t0\t192\t240\nSLD\t0\t0\t0\t4\t384\t12\t4');
+  const model = new OverviewModel(chart, 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const line = playheadBounds(model.columns[0], 0, 192, grid);
+  const area = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 };
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid, area);
+  const middle = fills.find(({ color, y, h }) => color === '#bdf5ff' && Math.abs(y + h / 2 - line.y) < 1e-5)!;
+  expect(middle.x).toBeCloseTo(line.x + 8 * LANE_WIDTH + 1.25);
+  expect(middle.w).toBe(4 * LANE_WIDTH - 2.5);
+  const hit = hitOverview(model, line.x + 11 * LANE_WIDTH, line.y, grid, 1, 1, 1, 0, undefined, false, true);
+  expect(chart.judgeTicks[hit!.mark!.tickIndex]).toMatchObject({ category: 'SLIDE_TICK', resTick: 192, lane: 6, width: 4 });
 });
 
 it('spaces a tuplet written with BPM changes evenly, as the game scrolls it', () => {

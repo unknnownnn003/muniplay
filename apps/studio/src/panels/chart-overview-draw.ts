@@ -1,7 +1,7 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
   CRUSH_FRAME, LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
-  type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon,
+  type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon, type OverviewRung,
 } from './chart-overview-model.js';
 import {
   airLineColor, airRibbonColor, arrowContains, arrowPath, markColor, spriteSourceTop, type OverviewSprites,
@@ -15,7 +15,7 @@ export const FIELD_LEFT = 43;
 export const FIELD_WIDTH = LANE_WIDTH * 16;
 export const INSET = 24;
 
-export const LAYERS = ['rhythm', 'measures', 'tempo', 'lanes', 'judge', 'density'] as const;
+export const LAYERS = ['rhythm', 'measures', 'tempo', 'lanes', 'density', 'ticks', 'judge'] as const;
 export type Layer = typeof LAYERS[number];
 export type Layers = Readonly<Record<Layer, boolean>>;
 
@@ -423,6 +423,81 @@ function ribbonSide(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, from:
   }
 }
 
+const TICK_INK: Record<OverviewRibbon['kind'], string> = {
+  HOLD: '#ffdbb1', SLIDE: '#bdf5ff', AIR_HOLD: '#dcffab', AIR_SLIDE: '#b8ffca',
+};
+const TICK_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
+
+function tickInk(ribbon: OverviewRibbon): string {
+  if (ribbon.color === 'PNK') return ribbon.kind === 'AIR_HOLD' ? '#ffd1e8' : '#efd5ff';
+  return TICK_INK[ribbon.kind];
+}
+
+function rungHeightLimit(scale: number, pixelScale: number, air: boolean): number {
+  const zoomed = (air ? 2.5 : 2.9) / scale;
+  const fitted = Math.min(zoomed, 2 / pixelScale);
+  return fitted + (zoomed - fitted) * ramp((scale - 0.7) / 0.55);
+}
+
+function rungInset(rung: OverviewRung, scale: number): number {
+  return Math.min(rung.width * 0.16, 1.25 / (scale * LANE_WIDTH));
+}
+
+function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x: number, base: number,
+  low: number, high: number, scale: number, pixelScale: number): void {
+  const { ribbons, tickLabels } = column;
+  for (let i = 0; i < ribbons.length; i++) {
+    const ribbon = ribbons[i];
+    const { points, rungs, kind } = ribbon;
+    const first = firstIndex(rungs, low, atTick);
+    if (first === rungs.length || rungs[first].resTick > high) continue;
+    const heightLimit = rungHeightLimit(scale, pixelScale, isAirMark(kind));
+    const moving = kind === 'SLIDE' || kind === 'AIR_SLIDE';
+    if (moving) {
+      const from = Math.max(0, firstIndex(points, low - 3, atTick) - 1);
+      const to = Math.min(points.length - 1, firstIndex(points, high + 3, atTick));
+      ctx.save();
+      ctx.beginPath();
+      ribbonSide(ctx, ribbon, from, to, -0.5, x, base, true);
+      ribbonSide(ctx, ribbon, to, from, 0.5, x, base, false);
+      ctx.closePath();
+      ctx.clip();
+    }
+    ctx.fillStyle = tickInk(ribbon);
+    ctx.globalAlpha = 1;
+    for (let j = first; j < rungs.length; j++) {
+      const rung = rungs[j];
+      if (rung.resTick > high) break;
+      // Keep fractional coverage at dense intervals so panning does not drop rungs.
+      const height = Math.min(rung.maxHeight, heightLimit);
+      const inset = rungInset(rung, scale);
+      ctx.fillRect(x + (rung.lane + inset) * LANE_WIDTH, tickY(base, rung.resTick) - height / 2,
+        (rung.width - 2 * inset) * LANE_WIDTH, height);
+    }
+    if (moving) ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+  if (scale < 0.5 || tickLabels.length === 0) return;
+  ctx.save();
+  ctx.scale(1 / scale, 1 / scale);
+  ctx.font = TICK_FONT;
+  ctx.textAlign = 'center';
+  ctx.strokeStyle = '#111824';
+  ctx.lineWidth = 2.6;
+  ctx.lineJoin = 'round';
+  for (let i = 0; i < tickLabels.length; i++) {
+    const label = tickLabels[i];
+    if (scale < label.minScale || label.resTick < low || label.resTick > high) continue;
+    const px = (x + label.left * LANE_WIDTH + label.width / (2 * label.minScale)) * scale;
+    const py = tickY(base, label.resTick) * scale;
+    const text = label.ribbon.judgements.text;
+    if (label.inside) ctx.strokeText(text, px, py, label.width - 4);
+    ctx.fillStyle = tickInk(label.ribbon);
+    ctx.fillText(text, px, py, label.width - 4);
+  }
+  ctx.restore();
+}
+
 function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
   low: number, high: number, scale: number, sprites?: OverviewSprites, underNotes = false): void {
   const { points, kind } = ribbon;
@@ -711,6 +786,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       for (let j = 0; j < ribbons.length; j++) {
         if (isAirMark(ribbons[j].kind)) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites, true);
       }
+      if (layers.ticks) drawLongTicks(ctx, column, x, tickBase, from, to, view.scale, pixelScale);
       ctx.restore();
       ctx.globalAlpha = 1;
       ctx.fillStyle = CONTEXT_SHADE;
@@ -742,7 +818,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         for (let j = firstMark; j < column.marks.length; j++) {
           const mark = column.marks[j];
           if (mark.resTick > high) break;
-          if (markLayer(mark) === pass) {
+          if ((!layers.ticks || !mark.hasRung) && markLayer(mark) === pass) {
             const inContext = mark.resTick < startTick || mark.resTick >= endTick;
             if (inContext !== dimmed) {
               ctx.filter = inContext ? CONTEXT_FILTER : 'none';
@@ -779,7 +855,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
 }
 
 export function hitOverview(model: OverviewModel, x: number, y: number, grid: OverviewGrid, scale: number,
-  pixelScale = scale, pixelScaleX = pixelScale, pixelOffsetY = 0, sprites?: OverviewSprites, touch = false): {
+  pixelScale = scale, pixelScaleX = pixelScale, pixelOffsetY = 0, sprites?: OverviewSprites, touch = false, ticks = false): {
   resTick: number;
   mark?: OverviewMark;
 } | null {
@@ -806,7 +882,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   for (let i = firstIndex(column.marks, low, atTick); i < column.marks.length; i++) {
     const mark = column.marks[i];
     if (mark.resTick > high) break;
-    if (mark.height <= 0) continue;
+    if (mark.height <= 0 || (ticks && mark.hasRung)) continue;
     const pixels = Math.floor(mark.height * pixelScale + 1e-8);
     const sprite = pixels >= 2 && !mark.framesNote ? sprites?.get(mark) : undefined;
     const height = markHeight(mark, pixels, pixelScale, !!sprite);
@@ -834,8 +910,13 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
       priority = rank;
     }
   }
-  if (best) return { resTick: best.resTick, mark: best };
-  if (y < tickY(base, column.contextEnd) || y > tickY(base, column.contextStart)) return null;
+  if (best && (!ticks || priority > 1)) return { resTick: best.resTick, mark: best };
+  if (y < tickY(base, column.contextEnd) || y > tickY(base, column.contextStart)) return best ? { resTick: best.resTick, mark: best } : null;
+  let body: OverviewRibbon | undefined;
+  let bodyLane = 0;
+  let bodyWidth = 0;
+  let touchRung: OverviewRung | undefined;
+  let touchGap = Infinity;
   for (let i = column.ribbons.length - 1; i >= 0; i--) {
     const ribbon = column.ribbons[i];
     const j = firstIndex(ribbon.points, resTick, atTick);
@@ -845,11 +926,35 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     const u = (resTick - a.resTick) / (b.resTick - a.resTick);
     const start = a.lane + (b.lane - a.lane) * u;
     const width = a.width + (b.width - a.width) * u;
-    if (Math.abs(lane - start - width / 2) <= ribbonWidth(ribbon.kind, width) / 2) {
-      return { resTick, mark: { resTick, lane: start, width, kind: ribbon.kind, style: 'checkpoint', tickIndex: -1,
-        color: ribbon.color, height: 1.6 } };
+    if (Math.abs(lane - start - width / 2) > ribbonWidth(ribbon.kind, width) / 2) continue;
+    if (ticks) {
+      const rungs = ribbon.rungs;
+      const heightLimit = rungHeightLimit(scale, pixelScale, isAirMark(ribbon.kind));
+      const reach = (4 + slop) / TICK_HEIGHT;
+      for (let k = firstIndex(rungs, Math.max(column.contextStart, resTick - reach), atTick); k < rungs.length; k++) {
+        const rung = rungs[k];
+        if (rung.resTick > Math.min(resTick + reach, column.contextEnd)) break;
+        const inset = rungInset(rung, scale);
+        if (lane < rung.lane + inset || lane > rung.lane + rung.width - inset) continue;
+        const gap = Math.abs(rung.resTick - resTick) * TICK_HEIGHT - Math.min(rung.maxHeight, heightLimit) / 2;
+        if (gap <= 0) return { resTick: rung.resTick, mark: rung.mark };
+        if (gap <= slop && gap < touchGap) {
+          touchRung = rung;
+          touchGap = gap;
+        }
+      }
     }
+    if (!body) {
+      body = ribbon;
+      bodyLane = start;
+      bodyWidth = width;
+    }
+    if (!ticks) break;
   }
+  if (best) return { resTick: best.resTick, mark: best };
+  if (touchRung) return { resTick: touchRung.resTick, mark: touchRung.mark };
+  if (body) return { resTick, mark: { resTick, lane: bodyLane, width: bodyWidth, kind: body.kind, style: 'checkpoint',
+    tickIndex: -1, color: body.color, height: 1.6, longJudgements: body.judgements } };
   return { resTick };
 }
 

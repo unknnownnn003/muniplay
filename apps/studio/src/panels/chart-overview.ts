@@ -16,7 +16,7 @@ import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
 import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 
-const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, judge: false, density: false };
+const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, density: false, ticks: false, judge: false };
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
 const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
@@ -238,13 +238,18 @@ export class ChartOverview {
     this.airButton.classList.add('overview-chip');
     this.judgeTools.append(this.airButton, this.heavenButton, this.legend);
     this.judgeTools.hidden = this.legend.hidden = true;
-    for (const layer of [...LAYERS.filter((layer) => layer !== 'judge'), 'judge'] as const) {
+    for (const layer of LAYERS) {
       const button = this.button(layer, () => {
         this.layers[layer] = !this.layers[layer];
         button.setAttribute('aria-pressed', String(this.layers[layer]));
         if (layer === 'judge') {
           this.judgeTools.hidden = this.legend.hidden = !this.layers.judge;
           if (this.layers.judge) this.updateRanges();
+        }
+        if (layer === 'ticks') {
+          this.renderDetail();
+          this.requestViewDraw();
+          return;
         }
         this.requestDraw();
       });
@@ -394,7 +399,7 @@ export class ChartOverview {
     this.empty.textContent = copy.empty;
     for (const { button, key, iconOnly } of this.buttonCopy) {
       if (!iconOnly) button.textContent = copy[key];
-      button.title = copy[key];
+      button.title = key === 'ticks' ? copy.tickHelp : copy[key];
       button.setAttribute('aria-label', copy[key]);
     }
     this.syncExport();
@@ -705,7 +710,7 @@ export class ChartOverview {
     if (!this.model || !this.width || !this.height) return null;
     const ry = this.canvas.height / this.height;
     return hitOverview(this.model, (x - this.x) / this.scale, (y - this.y) / this.scale, this.grid, this.scale,
-      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch);
+      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch, this.layers.ticks);
   }
 
   private clearHover(): void {
@@ -740,7 +745,8 @@ export class ChartOverview {
     const tick = mark?.tickIndex ?? -1;
     this.inspected = mark;
     if (mark && previous && tick < 0 && previousTick < 0 && mark.resTick === previous.resTick &&
-      mark.lane === previous.lane && mark.width === previous.width && mark.kind === previous.kind && mark.color === previous.color) {
+      mark.lane === previous.lane && mark.width === previous.width && mark.kind === previous.kind && mark.color === previous.color &&
+      mark.longJudgements === previous.longJudgements) {
       if ((mark === this.pinned) !== (previous === this.pinned)) this.detail.dataset.pinned = String(mark === this.pinned);
       return;
     }
@@ -784,6 +790,14 @@ export class ChartOverview {
       `${copy.lane.replace('{lane}', compact(mark.lane + 1)).replace('{width}', compact(mark.width))} · BPM ${compact(getBpmAtMsec(chart.bpmTable, ms))}`,
       copy.intervals.replace('{prev}', interval(prevTick)).replace('{next}', interval(nextTick)),
     ];
+    const long = mark.longJudgements;
+    if (this.layers.ticks && long) {
+      const min = Math.round(long.minGap);
+      const max = Math.round(long.maxGap);
+      const gap = min === max ? String(min) : `${min}–${max}`;
+      const summary = copy.longTickCount.replace('{count}', String(long.count));
+      lines.push(long.count >= 2 ? `${summary} · ${copy.longTickGap.replace('{gap}', gap)}` : summary);
+    }
     info.append(type);
     for (const text of lines) {
       const line = node('div');
