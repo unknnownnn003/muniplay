@@ -393,18 +393,34 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
     ctx.globalAlpha = air ? 0.26 : 0.48;
     ctx.fill();
   }
+  if (kind === 'HOLD') return;
   ctx.lineWidth = air ? 2.2 : Math.min(1, 0.75 / scale);
   ctx.beginPath();
-  if (kind === 'SLIDE' || air) {
-    ctx.globalAlpha = air ? 1 : 0.68;
-    ctx.strokeStyle = air ? airLineColor(ribbon.color) : '#a5dbe5';
-    ribbonSide(ctx, ribbon, from, to, 0, x, base, true);
-  } else {
-    ctx.globalAlpha = 0.34;
-    ctx.strokeStyle = color;
-    ribbonSide(ctx, ribbon, from, to, -0.5, x, base, true);
-    ribbonSide(ctx, ribbon, from, to, 0.5, x, base, true);
-  }
+  ctx.globalAlpha = air ? 1 : 0.45;
+  ctx.strokeStyle = air ? airLineColor(ribbon.color) : '#a5dbe5';
+  ribbonSide(ctx, ribbon, from, to, 0, x, base, true);
+  ctx.stroke();
+}
+
+/** Outlines a ground long note. Drawn after the judgement fills, which would otherwise hide where it runs. */
+function drawRibbonEdges(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
+  low: number, high: number, scale: number): void {
+  const { points, kind } = ribbon;
+  if (kind !== 'HOLD' && kind !== 'SLIDE') return;
+  if (points[0].resTick > high || points[points.length - 1].resTick < low) return;
+  const from = Math.max(0, firstIndex(points, low, atTick) - 1);
+  const to = Math.min(points.length - 1, firstIndex(points, high, atTick));
+  if (to <= from) return;
+  const zoom = ramp((scale - 0.2) / 1.3);
+  ctx.globalAlpha = (0.6 + 0.35 * zoom) * (ribbon.zigzag ? 0.4 : 1);
+  ctx.strokeStyle = kind === 'SLIDE' ? '#7fe3f5' : '#ffbe78';
+  ctx.lineWidth = (0.8 + (ribbon.zigzag ? 0 : 1.2 * zoom)) / scale;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  // Keep the stroke inside the note, so touching notes keep separate edges and the field does not clip it.
+  const inset = ctx.lineWidth / 2;
+  ribbonSide(ctx, ribbon, from, to, -0.5, x + inset, base, true);
+  ribbonSide(ctx, ribbon, from, to, 0.5, x - inset, base, true);
   ctx.stroke();
 }
 
@@ -568,6 +584,9 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       }
       if (layers.judge) {
         drawRanges(ctx, model, column, x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view);
+      }
+      for (let j = 0; j < column.ribbons.length; j++) {
+        drawRibbonEdges(ctx, column.ribbons[j], x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view.scale);
       }
       ctx.restore();
       ctx.save();

@@ -974,6 +974,38 @@ it('reuses the muted slide and hold profiles and draws the centreline along a na
   expect(getContext).toHaveBeenCalledTimes(2);
 });
 
+it.each([
+  { note: 'HLD\t0\t48\t4\t4\t96', ink: '#ffbe78' }, { note: 'SLD\t0\t48\t4\t4\t96\t4\t4', ink: '#7fe3f5' },
+])('outlines both sides of $note over the judgement fills', ({ note, ink }) => {
+  const model = new OverviewModel(parseC2s(`${note}\nTAP\t0\t96\t4\t4`), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 0, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const edges: { order: number; left: number; right: number; inset: number }[] = [];
+  ctx.stroke.mockImplementation(() => {
+    if (ctx.strokeStyle !== ink) return;
+    const [left, right] = ctx.moveTo.mock.calls.slice(-2).map(([x]) => x);
+    edges.push({ order: ctx.stroke.mock.invocationCallOrder.at(-1)!, left, right, inset: ctx.lineWidth / 2 });
+  });
+  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  expect(edges).toHaveLength(1);
+  const [{ order, left, right, inset }] = edges;
+  expect(left - inset).toBeCloseTo(line.x + 4 * LANE_WIDTH);
+  expect(right + inset).toBeCloseTo(line.x + 8 * LANE_WIDTH);
+  const lastFill = fills.map(({ color }) => color).lastIndexOf(CRITICAL_FILL);
+  expect(order).toBeGreaterThan(ctx.fillRect.mock.invocationCallOrder[lastFill]);
+});
+
+it('marks only tightly sweeping slides as zigzags', () => {
+  const sweep = Array.from({ length: 12 }, (_, i) =>
+    `${i === 11 ? 'SLD' : 'SLC'}\t0\t${i * 4}\t${i % 2 ? 12 : 0}\t4\t4\t${i % 2 ? 0 : 12}\t4`).join('\n');
+  expect(new OverviewModel(parseC2s(sweep), 1).ribbons.map(({ zigzag }) => zigzag)).toEqual([true]);
+  expect(new OverviewModel(parseC2s('SLD\t0\t0\t0\t4\t96\t12\t4'), 1).ribbons.map(({ zigzag }) => zigzag)).toEqual([false]);
+});
+
 it.each(['HLD\t0\t0\t0\t4\t96', 'SLD\t0\t0\t0\t4\t96\t0\t4'])(
   'keeps a TAP legible where it crosses the ribbon %s', (ribbon) => {
     const model = new OverviewModel(parseC2s(`${ribbon}\nTAP\t0\t48\t0\t4\nTAP\t0\t48\t4\t4`), 1);

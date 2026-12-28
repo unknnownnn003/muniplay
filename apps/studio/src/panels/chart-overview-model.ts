@@ -39,6 +39,15 @@ export interface OverviewRibbon {
   readonly kind: 'HOLD' | 'SLIDE' | 'AIR_HOLD' | 'AIR_SLIDE';
   readonly points: readonly LanePoint[];
   readonly color?: string;
+  /** Sweeps back and forth so tightly that full-strength edges would merge into a bright block. */
+  readonly zigzag?: boolean;
+}
+
+function isZigzag(points: readonly LanePoint[]): boolean {
+  let travel = 0;
+  for (let i = 1; i < points.length; i++) travel += Math.abs(points[i].lane - points[i - 1].lane);
+  const length = points[points.length - 1].resTick - points[0].resTick;
+  return points.length > 4 && travel * LANE_WIDTH > 4 * length * TICK_HEIGHT;
 }
 
 export function isAirMark(kind: MarkKind): boolean {
@@ -345,7 +354,10 @@ export class OverviewModel {
       const tail = { resTick: note.endResTick, lane: note.endLane, width: note.endWidth };
       if (note.kind === 'HOLD') this.ribbons.push({ kind: 'HOLD', points: [note, tail] });
       // SUS curve controls are already sampled into canonical slide nodes.
-      if (note.slideNodes) this.ribbons.push({ kind: 'SLIDE', points: bendAtTempo(note.slideNodes, chart) });
+      if (note.slideNodes) {
+        const points = bendAtTempo(note.slideNodes, chart);
+        this.ribbons.push({ kind: 'SLIDE', points, zigzag: isZigzag(points) });
+      }
       if (note.airSlideNodes) {
         this.ribbons.push({ kind: 'AIR_SLIDE', points: bendAtTempo(note.airSlideNodes, chart), color: note.airColor });
       }
