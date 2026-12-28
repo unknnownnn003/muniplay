@@ -159,9 +159,9 @@ export function exportChartOverview(
   if (!ctx || !paint) return Promise.reject(new Error('Canvas unavailable'));
   const { scale } = bitmap;
   const chartTop = Math.min(bitmap.height, Math.ceil(header * scale));
-  const viewColumns = model.measuresPerColumn;
-  model.useColumns(columns);
+  const viewColumns = model.columns;
   try {
+    model.useColumns(columns);
     for (let y = chartTop; y < bitmap.height; y += TILE) {
       for (let x = 0; x < bitmap.width; x += TILE) {
         const w = Math.min(TILE, bitmap.width - x);
@@ -179,7 +179,7 @@ export function exportChartOverview(
       }
     }
   } finally {
-    model.setColumns(viewColumns);
+    model.columns = viewColumns;
   }
   tile.width = tile.height = 1;
   ctx.scale(scale, scale);

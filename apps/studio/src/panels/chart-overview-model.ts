@@ -14,7 +14,8 @@ export const AIR_ARROW_HEIGHT = 16;
 export const OVERVIEW_MARK_REACH = 27;
 export const AIR_ACTION_BAR_HEIGHT = 4.5;
 const TICK_LABEL_HEIGHT = 13;
-const TICK_LABEL_SCALES = [0.5, 0.6, 0.7, 0.8, 1, 1.25, 1.6];
+export const MIN_TICK_LABEL_SCALE = 0.5;
+const TICK_LABEL_SCALES = [MIN_TICK_LABEL_SCALE, 0.6, 0.7, 0.8, 1, 1.25, 1.6];
 // Keep the canvas stack in sync with --font-ui in tokens.css.
 export const OVERVIEW_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Noto Sans SC', 'Segoe UI', system-ui, -apple-system, sans-serif";
 const OFFICIAL_HEIGHT = 9;
@@ -119,8 +120,6 @@ export function layoutOverviewColumns(columns: readonly ChartColumn[], measures:
 }
 
 export interface OverviewColumn extends OverviewColumnSpan {
-  readonly markStart: number;
-  readonly markEnd: number;
   readonly marks: OverviewMark[];
   readonly ribbons: OverviewRibbon[];
   readonly soflan: number[];
@@ -470,7 +469,31 @@ function tickLabelHalfHeight(scale: number): number {
   return TICK_LABEL_HEIGHT / (2 * scale * TICK_HEIGHT);
 }
 
-function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], marks: readonly OverviewMark[]): boolean {
+const tickLabelBucket = (position: number) => Math.floor(position / 96);
+
+function indexTickLabelRibbons(ribbons: readonly OverviewRibbon[]) {
+  const buckets = new Map<number, OverviewRibbon[]>();
+  const long: OverviewRibbon[] = [];
+  for (const ribbon of ribbons) {
+    const { points } = ribbon;
+    if (points.length < 2) continue;
+    const from = tickLabelBucket(points[0].resTick);
+    const to = tickLabelBucket(points[points.length - 1].resTick);
+    // Bound index size for ribbons spanning an unusually long stretch of the chart.
+    if (to - from > 64) {
+      long.push(ribbon);
+      continue;
+    }
+    for (let i = from; i <= to; i++) {
+      const bucket = buckets.get(i);
+      if (bucket) bucket.push(ribbon);
+      else buckets.set(i, [ribbon]);
+    }
+  }
+  return { buckets, long };
+}
+
+function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], index: ReturnType<typeof indexTickLabelRibbons>): boolean {
   const { ribbon, resTick, left, width, inside, minScale } = label;
   const right = left + width / minScale / LANE_WIDTH;
   if (left < 0.15 || right > 15.85) return false;
@@ -478,38 +501,53 @@ function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], mark
   const low = resTick - halfHeight;
   const high = resTick + halfHeight;
   const column = columns[findChartColumn(columns, resTick)];
-  if (low <= column.startTick || high >= column.endTick) return false;
-  if (column.tickLabels.some(other => Math.abs(other.resTick - resTick) < halfHeight + tickLabelHalfHeight(other.minScale) &&
-    left < other.left + other.width / other.minScale / LANE_WIDTH && right > other.left)) return false;
-  if (column.ribbons.some(other => {
+  const { points } = ribbon;
+  if (low <= column.startTick || high >= column.endTick ||
+    points[0].resTick >= column.endTick || points[points.length - 1].resTick <= column.startTick) return false;
+  const { tickLabels, marks } = column;
+  const reach = tickLabelHalfHeight(MIN_TICK_LABEL_SCALE);
+  for (let i = firstIndex(tickLabels, low - reach, atTick); i < tickLabels.length; i++) {
+    const other = tickLabels[i];
+    if (other.resTick >= high + reach) break;
+    if (Math.abs(other.resTick - resTick) < halfHeight + tickLabelHalfHeight(other.minScale) &&
+      left < other.left + other.width / other.minScale / LANE_WIDTH && right > other.left) return false;
+  }
+  const blocks = (other: OverviewRibbon) => {
     if (inside && other === ribbon) return false;
+    if (other.points[0].resTick > high || other.points[other.points.length - 1].resTick < low) return false;
     const span = ribbonBounds(other, low, high);
     return left < span.right + 0.15 && right > span.left - 0.15;
-  })) return false;
-  const reach = OVERVIEW_MARK_REACH / TICK_HEIGHT;
-  for (let i = firstIndex(marks, low - reach, atTick); i < marks.length && marks[i].resTick <= high + reach; i++) {
+  };
+  if (index.long.some(blocks)) return false;
+  for (let i = tickLabelBucket(low); i <= tickLabelBucket(high); i++) {
+    if (index.buckets.get(i)?.some(blocks)) return false;
+  }
+  const markReach = OVERVIEW_MARK_REACH / TICK_HEIGHT;
+  for (let i = firstIndex(marks, low - markReach, atTick); i < marks.length && marks[i].resTick <= high + markReach; i++) {
     const mark = marks[i];
-    if (mark.hasRung) continue;
+    if (mark.hasRung || mark.height <= 0) continue;
     const arrow = mark.style === 'arrow';
     const halfWidth = (arrow ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width) / 2;
     const center = markCenter(mark);
     if (left >= center + halfWidth + 0.15 || right <= center - halfWidth - 0.15) continue;
-    // Reserve space for either skin, including the arrow above its parent.
-    const tick = mark.resTick + (mark.airActionOffset ?? 0) / TICK_HEIGHT;
-    const top = tick + (arrow ? OVERVIEW_MARK_REACH : 6) / TICK_HEIGHT;
-    const bottom = tick - (arrow ? 0 : 6) / TICK_HEIGHT;
-    if (low < top && high > bottom) return false;
+    const tick = mark.resTick + (mark.airActionOffset ?? mark.above ?? 0) / TICK_HEIGHT;
+    // Allow for device-pixel snapping and the minimum height of a shifted bar.
+    const height = mark.airActionOffset === undefined ? mark.height + 1 / minScale : 6;
+    const half = height / (2 * TICK_HEIGHT);
+    if (low < tick + half && high > tick - half) return false;
   }
-  column.tickLabels.push(label);
+  tickLabels.splice(firstIndex(tickLabels, resTick, atTick), 0, label);
   return true;
 }
 
-function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn[], marks: readonly OverviewMark[]): void {
+function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn[], index: ReturnType<typeof indexTickLabelRibbons>): void {
   const { points, judgements, rungs } = ribbon;
   if (!rungs.length) return;
   const start = points[0].resTick;
   const tail = points[points.length - 1];
   const width = judgements.text.length * 6.5 + 4;
+  let widest = 0;
+  for (const point of points) widest = Math.max(widest, ribbonWidth(ribbon.kind, point.width));
   for (const minScale of TICK_LABEL_SCALES) {
     const span = width / minScale / LANE_WIDTH;
     const halfHeight = tickLabelHalfHeight(minScale);
@@ -520,9 +558,10 @@ function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn
         : ribbonBounds(ribbon, resTick - halfHeight, resTick + halfHeight);
       const candidates = offset > 0 ? [bounds.right - span, bounds.left] : [bounds.right + 0.25, bounds.left - span - 0.25];
       for (const left of candidates) {
-        if (tryTickLabel({ ribbon, resTick, left, width, minScale, inside: false }, columns, marks)) return;
+        if (tryTickLabel({ ribbon, resTick, left, width, minScale, inside: false }, columns, index)) return;
       }
     }
+    if (span + 0.3 > widest) continue;
     // Reserve half of the largest rung on either side of the label.
     const gapPadding = halfHeight + 4 / TICK_HEIGHT;
     for (let i = rungs.length; i >= 0; i--) {
@@ -533,7 +572,7 @@ function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn
         const { innerLeft, innerRight } = ribbonBounds(ribbon, resTick - halfHeight, resTick + halfHeight);
         if (innerRight - innerLeft < span + 0.3) continue;
         const left = (innerLeft + innerRight - span) / 2;
-        if (tryTickLabel({ ribbon, resTick, left, width, minScale, inside: true }, columns, marks)) return;
+        if (tryTickLabel({ ribbon, resTick, left, width, minScale, inside: true }, columns, index)) return;
       }
     }
   }
@@ -552,6 +591,7 @@ export class OverviewModel {
   readonly ribbons: OverviewRibbon[] = [];
   private readonly rangesForTick = new Map<number, number[]>();
   private readonly drawableRanges: OverviewRange[] = [];
+  private tickLabelLayouts = new WeakSet<OverviewColumn[]>();
   private options: Pick<PlayOptions, 'judgePreset' | 'offsetB'> | null = null;
   columns: OverviewColumn[] = [];
   measuresPerColumn = 0;
@@ -679,6 +719,18 @@ export class OverviewModel {
     if (this.skin === skin) return;
     this.skin = skin;
     fitMarks(this.marks, skin);
+    this.tickLabelLayouts = new WeakSet();
+  }
+
+  get tickLabelsReady(): boolean {
+    return this.tickLabelLayouts.has(this.columns);
+  }
+
+  prepareTickLabels(): void {
+    const index = indexTickLabelRibbons(this.ribbons);
+    for (const column of this.columns) column.tickLabels.length = 0;
+    for (const ribbon of this.ribbons) placeTickLabel(ribbon, this.columns, index);
+    this.tickLabelLayouts.add(this.columns);
   }
 
   setColumns(measuresPerColumn: number): void {
@@ -687,25 +739,20 @@ export class OverviewModel {
   }
 
   useColumns(columns: readonly OverviewColumnSpan[]): void {
-    const reach = OVERVIEW_MARK_REACH / TICK_HEIGHT;
     this.columns = columns.map((column) => {
-      const markStart = Math.min(column.contextStart, column.startTick - reach);
-      const markEnd = Math.max(column.contextEnd, column.endTick + reach);
       const marks: OverviewMark[] = [];
-      const last = markEnd + reach;
-      for (let i = firstIndex(this.marks, markStart - reach, atTick); i < this.marks.length; i++) {
+      for (let i = firstIndex(this.marks, column.contextStart, atTick); i < this.marks.length; i++) {
         const mark = this.marks[i];
-        if (mark.resTick > last) break;
+        if (mark.resTick > column.contextEnd) break;
         marks.push(mark);
       }
-      return { ...column, markStart, markEnd, marks, ribbons: [], soflan: [], ranges: [], tempoLabels: [], tickLabels: [] };
+      return { ...column, marks, ribbons: [], soflan: [], ranges: [], tempoLabels: [], tickLabels: [] };
     });
     for (const ribbon of this.ribbons) {
       const { points } = ribbon;
       if (points.length < 2) continue;
       this.indexSpan(points[0].resTick, points[points.length - 1].resTick, (column) => column.ribbons.push(ribbon));
     }
-    for (const ribbon of this.ribbons) placeTickLabel(ribbon, this.columns, this.marks);
     this.layout.soflan.forEach((interval, i) => {
       for (let j = findChartColumn(this.columns, interval.startTick);
         j < this.columns.length && this.columns[j].startTick < interval.endTick; j++) this.columns[j].soflan.push(i);

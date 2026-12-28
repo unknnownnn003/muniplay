@@ -325,6 +325,35 @@ it('paints contextual spill when panned just inside the seam and skips it deeper
   expect(paint).toEqual([NOTE_COLORS.TAP]);
 });
 
+it('keeps ink spill from eligible marks without admitting notes beyond a four-tick neighbor', () => {
+  const model = new OverviewModel(parseC2s([
+    'MET\t1\t0\t96\t1', 'MET\t1\t4\t4\t4', 'TAP\t1\t4\t0\t4', 'AUR\t1\t4\t0\t4\tTAP\tDEF',
+    'TAP\t0\t288\t12\t4', 'AHD\t0\t288\t12\t4\tTAP\t100\tDEF', 'TAP\t1\t6\t8\t4',
+  ].join('\n')), 1);
+  const [first, short, third] = model.columns;
+  expect(short.endTick - short.startTick).toBe(4);
+  expect(first.contextEnd).toBe(short.endTick);
+  const grid = overviewGrid(model);
+  const edge = playheadBounds(first, 0, first.contextEnd, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  const ink: string[] = [];
+  ctx.fill.mockImplementation(() => ink.push(ctx.fillStyle));
+  drawOverview(canvasContext, model, NO_LAYERS, grid,
+    { left: edge.x, right: edge.x + FIELD_WIDTH, top: edge.y - 22, bottom: edge.y + 5, scale: 2 });
+  expect(ink.filter(color => color === NOTE_COLORS.TAP)).toHaveLength(1);
+  expect(ink).toContain(NOTE_COLORS.AIR);
+  expect(ink).toContain(NOTE_COLORS.AIR_HOLD);
+  const arrow = model.marks.find(mark => mark.resTick === first.contextEnd && mark.style === 'arrow')!;
+  const action = model.marks.find(mark => mark.resTick === first.contextEnd && mark.kind === 'AIR_HOLD')!;
+  expect(hitOverview(model, edge.x + markCenter(arrow) * LANE_WIDTH, edge.y - arrow.above!, grid, 2)?.mark).toBe(arrow);
+  expect(hitOverview(model, edge.x + 14 * LANE_WIDTH, edge.y - 1, grid, 2)?.mark).toBe(action);
+  const ghost = model.marks.at(-1)!;
+  const outside = playheadBounds(first, 0, ghost.resTick, grid);
+  expect(hitOverview(model, outside.x + 10 * LANE_WIDTH, outside.y, grid, 2)).toBeNull();
+  const original = playheadBounds(third, 2, ghost.resTick, grid);
+  expect(hitOverview(model, original.x + 10 * LANE_WIDTH, original.y, grid, 2)?.mark).toBe(ghost);
+});
+
 it('exports a long chart as a readable PNG and budgets fewer pixels on a tablet', () => {
   const chart = parseC2s(Array.from({ length: 156 }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
   const model = new OverviewModel(chart, 2);
@@ -1560,7 +1589,9 @@ it('counts Air starts and action ends and leaves an unjudged Air-Hold end out of
   expect(fills.filter(fill => fill.color === '#dcffab').map(({ x, y, w, h }) => [x, y + h / 2, w]))
     .toEqual([[line.x + 0.5 * LANE_WIDTH + 1.25, line.y, 3 * LANE_WIDTH - 2.5],
       [line.x + 8.5 * LANE_WIDTH + 1.25, line.y, 3 * LANE_WIDTH - 2.5]]);
-  expect(ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['×3', '×2']);
+  expect(ctx.fillText.mock.calls.map(([label, x]) => [label, x < line.x + 8 * LANE_WIDTH]))
+    .toEqual(expect.arrayContaining([['×3', true], ['×2', false]]));
+  expect(ctx.fillText).toHaveBeenCalledTimes(2);
 });
 
 it('omits totals for short ribbons without any body ticks', () => {
@@ -1600,6 +1631,71 @@ it('puts an outlined total inside a wide slide in a clear gap at fit height usin
   const at = playheadBounds(model.columns[0], 0, 144, grid);
   expect(Math.abs(y - at.y * area.scale)).toBeGreaterThan(6.5);
   expect(ctx.measureText).not.toHaveBeenCalled();
+});
+
+it('prepares long-note totals only for a drawable tick layer and reuses them until columns change', () => {
+  const prepare = vi.spyOn(OverviewModel.prototype, 'prepareTickLabels');
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t0\t48\t2\t4\t192\nTAP\t1\t0\t0\t2'), 2);
+  const { ctx, canvasContext } = recordCanvas();
+  const paint = (ticks: boolean, scale: number) => {
+    const grid = overviewGrid(model);
+    drawOverview(canvasContext, model, { ...NO_LAYERS, ticks }, grid,
+      { left: 0, right: grid.width, top: 0, bottom: grid.height, scale });
+  };
+  paint(false, 1);
+  model.setColumns(1);
+  paint(false, 1);
+  paint(true, 0.4);
+  expect(prepare).not.toHaveBeenCalled();
+  expect(model.columns.every(column => column.tickLabels.length === 0)).toBe(true);
+  paint(true, 1);
+  paint(true, 1);
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(ctx.fillText.mock.calls.map(([text]) => text)).toEqual(['×5', '×5']);
+  model.setColumns(2);
+  expect(prepare).toHaveBeenCalledTimes(1);
+  paint(true, 1);
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(ctx.fillText.mock.lastCall?.[0]).toBe('×5');
+});
+
+it('repositions the long-note total when a taller official note occupies its old position', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t0\t48\t4\t4\t192\nTAP\t0\t265\t4\t4'), 1);
+  const { ctx, canvasContext } = recordCanvas();
+  const grid = overviewGrid(model);
+  const paint = () => {
+    drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
+      { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 0.5 });
+    return ctx.fillText.mock.lastCall!;
+  };
+  const tail = playheadBounds(model.columns[0], 0, 240, grid);
+  const [flatTotal, flatX, flatY] = paint();
+  expect(flatTotal).toBe('×5');
+  expect(flatY).toBeLessThan(tail.y * 0.5);
+  model.setSkin('official');
+  const [officialTotal, officialX, officialY] = paint();
+  expect(officialTotal).toBe('×5');
+  expect(officialX).toBeGreaterThan(flatX);
+  expect(officialY).toBeGreaterThan(tail.y * 0.5);
+});
+
+it('keeps a total in the body column when its hold ends just before a seam', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t0\t192\t4\t4\t190\nTAP\t1\t80\t0\t2'), 1);
+  const { ctx, canvasContext } = recordCanvas();
+  const grid = overviewGrid(model);
+  const [first, next] = model.columns;
+  expect(first.endTick).toBe(384);
+  expect(model.ribbons[0].points.at(-1)?.resTick).toBe(382);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
+  expect(ctx.fillText).toHaveBeenCalledTimes(1);
+  const [label, x, y] = ctx.fillText.mock.lastCall!;
+  const bodyTop = playheadBounds(first, 0, first.endTick, grid);
+  expect(label).toBe('×5');
+  expect(x).toBeGreaterThan(bodyTop.x);
+  expect(x).toBeLessThan(bodyTop.x + FIELD_WIDTH);
+  expect(y).toBeGreaterThan(bodyTop.y);
+  expect(next.tickLabels).toHaveLength(0);
 });
 
 it('keeps dense rungs thin when zoomed out and leaves out totals when all nearby label positions are occupied', () => {
@@ -1676,7 +1772,14 @@ it('exports the enabled long-note ticks and totals after repacking columns for a
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
   vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
   const meta = new StudioStore().getState().activeChart;
+  const prepare = vi.spyOn(model, 'prepareTickLabels');
+  const viewColumns = model.columns;
+  const grid = overviewGrid(model);
+  const viewport = recordCanvas();
+  const paintView = () => drawOverview(viewport.canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
   for (const enabled of [false, true]) {
+    if (enabled) paintView();
     fills.length = 0;
     tile.ctx.fillText.mockClear();
     getContext.mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
@@ -1684,8 +1787,11 @@ it('exports the enabled long-note ticks and totals after repacking columns for a
     // A rung on a tile edge is painted in both tiles.
     expect(new Set(fills.filter(fill => fill.color === '#ffdbb1').map(({ y }) => y)).size).toBe(enabled ? 3 : 0);
     expect(tile.ctx.fillText.mock.calls.map(([label]) => label)).toEqual(enabled ? ['×5'] : []);
-    expect(model.columns.every(column => column.endMeasure - column.firstMeasure === 1)).toBe(true);
+    expect(model.columns).toBe(viewColumns);
+    if (enabled) paintView();
+    expect(prepare).toHaveBeenCalledTimes(enabled ? 2 : 0);
   }
+  expect(viewport.ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['×5', '×5']);
 });
 
 it.each([

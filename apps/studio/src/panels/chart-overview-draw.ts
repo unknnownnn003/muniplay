@@ -1,6 +1,6 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
-  AIR_ACTION_BAR_HEIGHT, CRUSH_FRAME, LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick,
+  AIR_ACTION_BAR_HEIGHT, CRUSH_FRAME, LANE_WIDTH, MIN_TICK_LABEL_SCALE, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick,
   firstIndex, isAirAction, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon, type OverviewRung,
 } from './chart-overview-model.js';
@@ -496,7 +496,7 @@ function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x:
     if (moving) ctx.restore();
   }
   ctx.globalAlpha = 1;
-  if (scale < 0.5 || tickLabels.length === 0) return;
+  if (scale < MIN_TICK_LABEL_SCALE || tickLabels.length === 0) return;
   ctx.save();
   ctx.scale(1 / scale, 1 / scale);
   ctx.font = TICK_FONT;
@@ -504,9 +504,10 @@ function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x:
   ctx.strokeStyle = '#111824';
   ctx.lineWidth = 2.6;
   ctx.lineJoin = 'round';
-  for (let i = 0; i < tickLabels.length; i++) {
+  for (let i = firstIndex(tickLabels, low, atTick); i < tickLabels.length; i++) {
     const label = tickLabels[i];
-    if (scale < label.minScale || label.resTick < low || label.resTick > high) continue;
+    if (label.resTick > high) break;
+    if (scale < label.minScale) continue;
     const px = (x + label.left * LANE_WIDTH + label.width / (2 * label.minScale)) * scale;
     const py = tickY(base, label.resTick) * scale;
     const text = label.ribbon.judgements.text;
@@ -757,6 +758,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
 
   const firstRow = Math.max(0, Math.floor(view.top / grid.rowHeight));
   const lastRow = Math.min(grid.rows, Math.ceil(view.bottom / grid.rowHeight));
+  let prepareTickLabels = layers.ticks && view.scale >= MIN_TICK_LABEL_SCALE && !model.tickLabelsReady;
   for (let row = firstRow; row < lastRow; row++) {
     const rowStart = row * grid.columnsPerRow;
     const rowEnd = Math.min(columns.length, rowStart + end);
@@ -769,10 +771,14 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       const fieldTop = tickY(tickBase, contextEnd);
       const fieldBottom = tickY(tickBase, contextStart);
       const height = fieldBottom - fieldTop;
-      const inkTop = tickY(tickBase, column.markEnd);
-      const inkBottom = tickY(tickBase, column.markStart);
+      const inkTop = Math.max(row * grid.rowHeight, fieldTop - OVERVIEW_MARK_REACH);
+      const inkBottom = Math.min((row + 1) * grid.rowHeight, fieldBottom + OVERVIEW_MARK_REACH);
       const margin = Math.max(OVERVIEW_MARK_REACH, textHeight);
       if (Math.min(inkTop, top - textHeight) > view.bottom || Math.max(inkBottom, base + textHeight) < view.top) continue;
+      if (prepareTickLabels && column.ribbons.length > 0 && top < view.bottom && base > view.top) {
+        model.prepareTickLabels();
+        prepareTickLabels = false;
+      }
       const x = leftOf(i, grid);
       const low = startTick + (base - view.bottom - margin) / TICK_HEIGHT;
       const high = startTick + (base - view.top + margin) / TICK_HEIGHT;
@@ -884,8 +890,12 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         let shade = false;
         if (earlier) {
           if (view.bottom > base) {
-            ctx.rect(x, base, FIELD_WIDTH, inkBottom - base);
+            ctx.rect(x, base, FIELD_WIDTH, fieldBottom - base);
             shade = true;
+          }
+          if (view.bottom > fieldBottom) {
+            shade = shadeMarkSpill(ctx, marks, firstMark, firstBody, fieldBottom, false, x, tickBase,
+              pixelScale, pixelScaleX, pixelOffsetY, clipTop, clipBottom, sprites) || shade;
           }
           if (view.top < base) {
             shade = shadeMarkSpill(ctx, marks, firstMark, firstBody, base, true, x, tickBase, pixelScale, pixelScaleX, pixelOffsetY,
@@ -894,8 +904,12 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         }
         if (later) {
           if (view.top < top) {
-            ctx.rect(x, inkTop, FIELD_WIDTH, top - inkTop);
+            ctx.rect(x, fieldTop, FIELD_WIDTH, top - fieldTop);
             shade = true;
+          }
+          if (view.top < fieldTop) {
+            shade = shadeMarkSpill(ctx, marks, firstLater, marks.length, fieldTop, true, x, tickBase,
+              pixelScale, pixelScaleX, pixelOffsetY, clipTop, clipBottom, sprites) || shade;
           }
           if (view.bottom > top) {
             shade = shadeMarkSpill(ctx, marks, firstLater, marks.length, top, false, x, tickBase, pixelScale, pixelScaleX, pixelOffsetY,
@@ -957,8 +971,8 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   const base = baseOf(row, grid) + column.startTick * TICK_HEIGHT;
   const resTick = (base - y) / TICK_HEIGHT;
   if (lane < 0 || lane >= 16) return null;
-  const inkTop = tickY(base, column.markEnd);
-  const inkBottom = tickY(base, column.markStart);
+  const inkTop = Math.max(row * grid.rowHeight, tickY(base, column.contextEnd) - OVERVIEW_MARK_REACH);
+  const inkBottom = Math.min((row + 1) * grid.rowHeight, tickY(base, column.contextStart) + OVERVIEW_MARK_REACH);
   if (y < inkTop || y > inkBottom) return null;
   const slop = touch ? Math.min(8, 3 / scale) : 0;
   let best: OverviewMark | undefined;
