@@ -12,6 +12,7 @@ import { GRADES, GRADE_LABELS, isAirRange, rangeBands, type OverviewRange } from
 import { FIELD_INK, GROUND_RIBBON_OPACITY, type OverviewRibbonSkin, type RibbonStamp } from './chart-overview-ribbon-skin.js';
 import { drawGroupMembers, drawGroupZones } from './chart-overview-groups.js';
 import { drawMine } from './chart-overview-mine.js';
+import type { OverviewHitStack } from './chart-overview-hit-stack.js';
 
 export { GRADES, GRADE_LABELS, TICK_HEIGHT };
 
@@ -1165,12 +1166,42 @@ export interface OverviewMarkBounds {
   bottom: number;
 }
 
+const ribbonPick = { lane: 0, width: 0 };
+
+function hitsRibbon(ribbon: OverviewRibbon, tick: number, lane: number): boolean {
+  const j = firstIndex(ribbon.points, tick, atTick);
+  const a = ribbon.points[j - 1];
+  const b = ribbon.points[j];
+  if (!a || !b || b.resTick <= a.resTick) return false;
+  const u = (tick - a.resTick) / (b.resTick - a.resTick);
+  const start = a.lane + (b.lane - a.lane) * u;
+  const width = a.width + (b.width - a.width) * u;
+  ribbonPick.lane = start;
+  ribbonPick.width = width;
+  return Math.abs(lane - start - width / 2) <= ribbonWidth(ribbon.kind, width) / 2;
+}
+
+function addAttachedAir(hits: OverviewHitStack, marks: readonly OverviewMark[]): void {
+  const count = hits.count;
+  for (let i = 0; i < count; i++) {
+    const head = hits.markAt(i);
+    if (head.style !== 'head' || (head.kind !== 'TAP' && head.kind !== 'EXTAP')) continue;
+    // The arrow is raised above its head, but shares the head's exact chart position.
+    for (let j = firstIndex(marks, head.resTick, atTick); j < marks.length; j++) {
+      const arrow = marks[j];
+      if (arrow.resTick !== head.resTick) break;
+      if (arrow.style === 'arrow' && arrow.height > 0 && arrow.lane === head.lane && arrow.width === head.width) hits.add(arrow, -1);
+    }
+  }
+}
+
 export function hitOverview(model: OverviewModel, x: number, y: number, grid: OverviewGrid, scale: number,
   pixelScale = scale, pixelScaleX = pixelScale, pixelOffsetY = 0, sprites?: OverviewSprites, touch = false, ticks = false,
-  hitColumn?: { index: number }): {
+  hitColumn?: { index: number }, hits?: OverviewHitStack): {
   resTick: number;
   mark?: OverviewMark;
 } | null {
+  hits?.reset();
   const row = Math.floor(y / grid.rowHeight);
   const slot = Math.floor((x - INSET) / COLUMN_WIDTH);
   if (row < 0 || row >= grid.rows || slot < 0 || slot >= grid.columnsPerRow) return null;
@@ -1234,18 +1265,24 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     if (!ink && !emptyFrame && (arrow || (mark.framesNote && !airFrame) || !touch)) continue;
     const body = mark.resTick >= column.startTick && mark.resTick < column.endTick;
     const rank = ink ? 2 + markLayer(mark) + (body ? MARK_LAYERS : 0) : emptyFrame ? 0.5 : 1;
+    if (ink || emptyFrame) hits?.add(mark, rank, delta, true);
     if (rank > priority || (rank === priority && delta <= distance)) {
       best = mark;
       distance = delta;
       priority = rank;
     }
   }
-  if (best && (!ticks || priority > 1)) return { resTick: best.resTick, mark: best };
-  if (y < tickY(base, column.contextEnd) || y > tickY(base, column.contextStart)) return best ? { resTick: best.resTick, mark: best } : null;
+  if (hits) addAttachedAir(hits, column.marks);
+  const frontMark = best && (!ticks || priority > 1) ? best : undefined;
+  if (frontMark && !hits) return { resTick: frontMark.resTick, mark: frontMark };
+  if (y < tickY(base, column.contextEnd) || y > tickY(base, column.contextStart)) {
+    return best ? hits?.finish(best.resTick, best) ?? { resTick: best.resTick, mark: best } : null;
+  }
   let body: OverviewRibbon | undefined;
   let bodyTick = resTick;
   let bodyLane = 0;
   let bodyWidth = 0;
+  let firstRung: OverviewRung | undefined;
   let touchRung: OverviewRung | undefined;
   let touchGap = Infinity;
   for (let i = column.ribbons.length - 1; i >= 0; i--) {
@@ -1254,14 +1291,11 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     const picksEnd = ribbon.judgements.idleTicks > 0 && tail <= column.contextEnd &&
       Math.abs(tail - resTick) * TICK_HEIGHT <= Math.max(0.8, 1 / scale);
     const at = picksEnd ? tail : resTick;
-    const j = firstIndex(ribbon.points, at, atTick);
-    const a = ribbon.points[j - 1];
-    const b = ribbon.points[j];
-    if (!a || !b || b.resTick <= a.resTick) continue;
-    const u = (at - a.resTick) / (b.resTick - a.resTick);
-    const start = a.lane + (b.lane - a.lane) * u;
-    const width = a.width + (b.width - a.width) * u;
-    if (Math.abs(lane - start - width / 2) > ribbonWidth(ribbon.kind, width) / 2) continue;
+    const snaps = at !== resTick;
+    const direct = hits && snaps && hitsRibbon(ribbon, resTick, lane);
+    if (direct) hits.add(hits.body(ribbon, resTick, ribbonPick.lane, ribbonPick.width), 0);
+    if (!hitsRibbon(ribbon, at, lane)) continue;
+    const { lane: start, width } = ribbonPick;
     if (ticks) {
       const rungs = ribbon.rungs;
       const heightLimit = rungHeightLimit(scale, pixelScale, isAirMark(ribbon.kind));
@@ -1272,25 +1306,33 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
         const inset = rungInset(rung, scale);
         if (lane < rung.lane + inset || lane > rung.lane + rung.width - inset) continue;
         const gap = Math.abs(rung.resTick - resTick) * TICK_HEIGHT - Math.min(rung.maxHeight, heightLimit) / 2;
-        if (gap <= 0) return { resTick: rung.resTick, mark: rung.mark };
+        if (gap <= 0) {
+          if (!hits) return { resTick: rung.resTick, mark: rung.mark };
+          firstRung ??= rung;
+          if (!snaps || direct) hits.add(rung.mark, 1.5);
+          break;
+        }
         if (gap <= slop && gap < touchGap) {
           touchRung = rung;
           touchGap = gap;
         }
       }
     }
+    if (hits && !snaps) hits.add(hits.body(ribbon, at, start, width), 0);
     if (!body) {
       body = ribbon;
       bodyTick = at;
       bodyLane = start;
       bodyWidth = width;
     }
-    if (!ticks) break;
+    if (!ticks && !hits) break;
   }
-  if (best) return { resTick: best.resTick, mark: best };
-  if (touchRung) return { resTick: touchRung.resTick, mark: touchRung.mark };
-  if (body) return { resTick: bodyTick, mark: { resTick: bodyTick, lane: bodyLane, width: bodyWidth, kind: body.kind, style: 'checkpoint',
-    tickIndex: -1, color: body.color, height: 1.6, longJudgements: body.judgements } };
+  const mark = frontMark ?? firstRung?.mark ?? best ?? touchRung?.mark;
+  if (mark) return hits?.finish(mark.resTick, mark) ?? { resTick: mark.resTick, mark };
+  if (body) return hits ? hits.finish(bodyTick, hits.body(body, bodyTick, bodyLane, bodyWidth))
+    : { resTick: bodyTick, mark: { resTick: bodyTick, lane: bodyLane, width: bodyWidth, kind: body.kind, style: 'checkpoint',
+      tickIndex: -1, color: body.color, height: 1.6, longJudgements: body.judgements } };
+  if (hits) return hits.finish(resTick);
   return { resTick };
 }
 

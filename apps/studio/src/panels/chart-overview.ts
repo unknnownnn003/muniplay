@@ -13,8 +13,10 @@ import {
 } from './chart-overview-draw.js';
 import { overviewDetail } from './chart-overview-detail.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
+import { OverviewHitStack, sameOverviewNote } from './chart-overview-hit-stack.js';
 import { OverviewModel, type OverviewColumn, type OverviewMark } from './chart-overview-model.js';
 import { OverviewSprites } from './chart-overview-sprites.js';
+import { OverviewStackPicker } from './chart-overview-stack.js';
 
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, groups: false, density: false, ticks: false, judge: false };
 const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-height: 500px)';
@@ -107,11 +109,20 @@ export class ChartOverview {
   private readonly detailBody = node('div', 'overview-detail-body');
   private readonly detailScrollHint = node('div', 'overview-detail-scroll-hint');
   private readonly detailStatus = node('span', 'overview-detail-status');
+  private readonly hitStack = new OverviewHitStack();
+  private readonly detailStack = new OverviewStackPicker((index) => this.switchStack(this.detailStack.select(index)));
   private readonly detailSeek = createButton({ className: 'overview-detail-seek', onClick: () => {
     if (this.pinned) this.seek(this.pinned.resTick);
   } });
   private readonly hitColumn = { index: 0 };
   private readonly detailBounds: OverviewMarkBounds = { left: 0, top: 0, right: 0, bottom: 0 };
+  private readonly stackAnchorBounds: OverviewMarkBounds = { left: 0, top: 0, right: 0, bottom: 0 };
+  private stackAnchor?: OverviewMark;
+  private stackPickX = 0;
+  private stackPickY = 0;
+  private stackPickTouch = false;
+  private cycleX = NaN;
+  private cycleY = NaN;
   private detailColumn?: OverviewColumn;
   private detailColumnIndex = 0;
   private detailX = NaN;
@@ -239,7 +250,7 @@ export class ChartOverview {
     this.detailScrollHint.hidden = true;
     this.detailScrollHint.setAttribute('aria-hidden', 'true');
     this.detailBody.addEventListener('scroll', this.updateDetailScrollCue, { passive: true });
-    this.detail.append(detailHeading, this.detailBody, this.detailScrollHint);
+    this.detail.append(detailHeading, this.detailStack.hint, this.detailStack.rail, this.detailBody, this.detailScrollHint);
     this.detailStatus.setAttribute('role', 'status');
     this.zoomControls.dataset.testid = 'overview-control-group';
     this.layerControls.dataset.testid = 'overview-layers';
@@ -379,6 +390,7 @@ export class ChartOverview {
         if (layer === 'groups') this.renderDetail();
         if (layer === 'ticks') {
           this.tickLegend.hidden = !this.layers.ticks;
+          this.refreshPinnedStack();
           this.requestViewDraw();
           return;
         }
@@ -511,6 +523,7 @@ export class ChartOverview {
     this.viewport.removeAttribute('data-keyboard');
     this.mouseX = NaN;
     this.pinned = this.inspected = undefined;
+    this.hitStack.release();
     this.model = null;
     this.cancelExport();
     this.cancelAtlasLoad();
@@ -640,6 +653,7 @@ export class ChartOverview {
     }
     this.syncViewActions();
     this.syncExport();
+    this.detailStack.localize(copy);
     this.renderDetail();
   }
 
@@ -681,6 +695,7 @@ export class ChartOverview {
     this.sprites.prepareRibbons(this.model?.ribbons ?? []);
     this.syncSpritePack(true);
     this.pinned = this.inspected = undefined;
+    this.hitStack.release();
     this.dockInset = 0;
     this.empty.hidden = !!this.model;
     this.canvas.tabIndex = this.model ? 0 : -1;
@@ -756,6 +771,7 @@ export class ChartOverview {
       if (!this.model) return true;
       const ready = this.sprites.prepare(this.model.marks, pack, atlas);
       this.model.setSkin(this.sprites.hasNotes ? 'official' : 'flat');
+      this.refreshPinnedStack();
       this.requestViewDraw();
       return ready;
     } finally {
@@ -787,6 +803,7 @@ export class ChartOverview {
       this.cancelRibbonLoad();
       this.sprites.clearNotes();
       this.model?.setSkin('flat');
+      this.refreshPinnedStack();
       this.requestViewDraw();
       return;
     }
@@ -950,6 +967,7 @@ export class ChartOverview {
   }
 
   private requestViewDraw(): void {
+    this.cycleX = NaN;
     this.detailHoldPosition = false;
     if (this.pinned) {
       if (this.compactDetail) this.updateNoteOutline();
@@ -1054,11 +1072,11 @@ export class ChartOverview {
     this.playhead.style.width = `${width}px`;
   }
 
-  private screenHit(x: number, y: number, touch = false, hitColumn?: { index: number }) {
+  private screenHit(x: number, y: number, touch = false, hitColumn?: { index: number }, hits?: OverviewHitStack) {
     if (!this.model || !this.width || !this.height) return null;
     const ry = this.canvas.height / this.height;
     return hitOverview(this.model, (x - this.x) / this.scale, (y - this.y) / this.scale, this.grid, this.scale,
-      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch, this.layers.ticks, hitColumn);
+      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch, this.layers.ticks, hitColumn, hits);
   }
 
   private clearHover(): void {
@@ -1082,15 +1100,18 @@ export class ChartOverview {
       this.inspect(this.pinned, redraw);
       return;
     }
-    const mark = this.screenHit(x, y, false, this.hitColumn)?.mark;
+    const hit = this.screenHit(x, y, false, this.hitColumn, this.hitStack);
+    const mark = this.hitStack.hoverMark(hit?.mark, this.inspected);
+    const hintChanged = this.detailStack.showHover(hit ? this.hitStack.count : 0, this.copy);
+    if (hintChanged) this.detailSizeDirty = true;
     const movedAnchor = movedView || this.hitColumn.index !== this.detailColumnIndex;
     if (mark && (movedAnchor || mark !== this.inspected)) this.anchorDetail();
     const previous = this.inspected;
     this.inspect(mark, redraw);
-    if (mark && mark === previous && movedAnchor) this.positionDetail();
+    if (mark && mark === previous && (movedAnchor || hintChanged)) this.positionDetail();
   }
 
-  private inspect(mark: OverviewMark | undefined, redraw = true): boolean {
+  private inspect(mark: OverviewMark | undefined, redraw = true, keepPosition = false): boolean {
     const previous = this.inspected;
     if (mark === previous) return false;
     const previousTick = previous?.tickIndex ?? -1;
@@ -1104,21 +1125,24 @@ export class ChartOverview {
       this.requestDetailPosition();
       return false;
     }
-    this.detailSide = undefined;
-    this.renderDetail();
+    if (!keepPosition) this.detailSide = undefined;
+    this.renderDetail(keepPosition);
     return true;
   }
 
-  private renderDetail(): void {
+  private renderDetail(keepPosition = false): void {
     const model = this.model;
     const mark = this.inspected;
     this.detailSizeDirty = true;
-    this.detailHoldPosition = false;
+    this.detailHoldPosition = keepPosition;
     this.detailWindow = undefined;
     this.cancelDetailPosition();
     this.detail.hidden = !mark;
     this.detail.toggleAttribute('data-long', !!mark?.longJudgements);
     if (!model || !mark) {
+      this.detailStack.clear(this.copy);
+      this.stackAnchor = undefined;
+      this.cycleX = NaN;
       this.detailCard = undefined;
       this.detailColumn = undefined;
       this.noteOutline.hidden = true;
@@ -1138,6 +1162,7 @@ export class ChartOverview {
     setButtonLabel(this.detailSeek, this.copy.detailSeek);
     this.syncDetailPin();
     this.positionDetail();
+    if (this.pinned) this.announceDetail();
   }
 
   private updateDetailPoint(mark: OverviewMark): void {
@@ -1161,6 +1186,7 @@ export class ChartOverview {
 
   private syncDetailPin(): void {
     this.detail.dataset.pinned = String(!!this.pinned);
+    this.detail.toggleAttribute('data-stack', !this.detailStack.rail.hidden);
     this.noteOutline.toggleAttribute('data-pinned', !!this.pinned);
     const hideSeek = !this.pinned;
     if (this.detailSeek.hidden !== hideSeek) {
@@ -1187,11 +1213,8 @@ export class ChartOverview {
     return main;
   }
 
-  private updateNoteOutline(): void {
-    const mark = this.inspected;
-    const columns = this.model?.columns;
-    if (!mark || !columns || !this.width || !this.height) return;
-    const bounds = this.detailBounds;
+  private screenMarkBounds(mark: OverviewMark, bounds: OverviewMarkBounds): void {
+    const columns = this.model!.columns;
     const col = this.outlineColumn(columns, mark.resTick);
     const ry = this.canvas.height / this.height;
     overviewMarkBounds(mark, columns[col], col, this.grid, this.scale, this.scale * ry,
@@ -1200,7 +1223,13 @@ export class ChartOverview {
     bounds.right = this.x + bounds.right * this.scale;
     bounds.top = this.y + bounds.top * this.scale;
     bounds.bottom = this.y + bounds.bottom * this.scale;
-    const { left, right, top, bottom } = bounds;
+  }
+
+  private updateNoteOutline(): void {
+    const mark = this.inspected;
+    if (!mark || !this.model || !this.width || !this.height) return;
+    this.screenMarkBounds(mark, this.detailBounds);
+    const { left, right, top, bottom } = this.detailBounds;
     const width = right - left;
     const height = bottom - top;
     this.noteOutline.hidden = width <= 0 || height <= 0 || right <= 0 || left >= this.width || bottom <= 0 || top >= this.height;
@@ -1260,12 +1289,16 @@ export class ChartOverview {
   private positionDetail(): void {
     this.cancelDetailPosition();
     const mark = this.inspected;
-    if (!mark) return;
+    if (!mark || !this.width || !this.height) return;
     this.updateNoteOutline();
+    const anchor = this.detailStack.rail.hidden ? undefined : this.stackAnchor;
+    const anchorBounds = !anchor || anchor === mark || this.compactDetail ? this.detailBounds : this.stackAnchorBounds;
+    if (anchor && anchorBounds === this.stackAnchorBounds) this.screenMarkBounds(anchor, anchorBounds);
     if (!this.compactDetail && this.detailHoldPosition) {
       if (this.detailSizeDirty) {
         this.measureDetail();
-        const room = Math.max(0, this.height - this.detailY - DETAIL_GAP);
+        const bottom = anchor && this.detailSide === 'above' ? anchorBounds.top : this.height;
+        const room = Math.max(0, bottom - this.detailY - DETAIL_GAP);
         this.limitDetailHeight(room < this.detailHeight ? room : Infinity);
       }
       return;
@@ -1273,12 +1306,14 @@ export class ChartOverview {
     const keepPosition = this.pinned && this.noteOutline.hidden && Number.isFinite(this.detailX);
     if (keepPosition && !this.compactDetail && !this.detailSizeDirty) return;
     if (this.detailSizeDirty) this.measureDetail();
-    const { left, right, top, bottom } = this.detailBounds;
+    const { left, right, top, bottom } = anchorBounds;
     if (this.compactDetail) {
       const room = this.height - this.dockInset;
       if (bottom > room && top < this.height) {
+        const oldY = this.y;
         this.y -= bottom - room;
         this.constrain();
+        this.cycleY += this.y - oldY;
         this.updateNoteOutline();
         this.requestDraw();
       }
@@ -1339,10 +1374,25 @@ export class ChartOverview {
   }
 
   private activateAt(x: number, y: number, touch = false): void {
-    const hit = this.screenHit(x, y, touch, this.hitColumn);
+    const hit = this.screenHit(x, y, touch, this.hitColumn, this.hitStack);
     const closeDock = this.compactDetail && !!this.pinned && !hit?.mark;
     this.mouseX = NaN;
-    this.pinned = hit?.mark;
+    if (this.pinned && hit?.mark && Math.hypot(x - this.cycleX, y - this.cycleY) <= (touch ? 12 : 5) &&
+      this.detailStack.matches(this.hitStack)) {
+      this.switchStack(this.detailStack.step(1));
+      return;
+    }
+    if (hit?.mark) {
+      this.detailStack.pin(this.hitStack, this.copy);
+      this.stackAnchor = this.detailStack.first;
+      this.stackPickX = (x - this.x) / this.scale;
+      this.stackPickY = (y - this.y) / this.scale;
+      this.stackPickTouch = touch;
+      this.cycleX = x;
+      this.cycleY = y;
+    } else this.detailStack.clear(this.copy);
+    this.detailSizeDirty = true;
+    this.pinned = hit?.mark && this.detailStack.first;
     if (this.pinned) this.anchorDetail();
     else if (this.dockInset) {
       this.dockInset = 0;
@@ -1351,14 +1401,46 @@ export class ChartOverview {
     }
     if (!this.inspect(this.pinned)) {
       this.syncDetailPin();
-      if (this.pinned) this.positionDetail();
+      if (this.pinned) {
+        this.positionDetail();
+        this.announceDetail();
+      }
     }
-    if (this.pinned) {
-      this.detailStatus.textContent = [this.detailType.textContent, this.detailRole.textContent, this.detailPosition.textContent].filter(Boolean).join(' · ');
-    } else {
-      this.detailStatus.textContent = '';
-      if (hit && !closeDock) this.seek(hit.resTick);
+    if (!this.pinned && hit && !closeDock) this.seek(hit.resTick);
+  }
+
+  private switchStack(mark: OverviewMark | undefined): void {
+    if (!mark || !this.pinned) return;
+    this.pinned = mark;
+    if (!this.inspect(mark, true, true)) {
+      this.detail.toggleAttribute('data-stack', !this.detailStack.rail.hidden);
+      this.announceDetail();
     }
+  }
+
+  private refreshPinnedStack(): void {
+    const pinned = this.pinned;
+    if (!pinned || this.model?.columns[this.detailColumnIndex] !== this.detailColumn) return;
+    const hit = this.screenHit(this.x + this.stackPickX * this.scale, this.y + this.stackPickY * this.scale,
+      this.stackPickTouch, this.hitColumn, this.hitStack);
+    if (this.detailStack.rail.hidden && (!hit?.mark || this.hitStack.count < 2)) return;
+    for (let i = 0; hit?.mark && i < this.hitStack.count; i++) {
+      if (!sameOverviewNote(pinned, this.hitStack.markAt(i))) continue;
+      this.detailStack.pin(this.hitStack, this.copy, i);
+      this.detailSizeDirty = true;
+      this.switchStack(this.detailStack.current);
+      return;
+    }
+    this.detailStack.clear(this.copy);
+    this.detail.removeAttribute('data-stack');
+    this.detailSizeDirty = true;
+    this.announceDetail();
+  }
+
+  private announceDetail(): void {
+    const status = [this.detailType.textContent, this.detailRole.textContent, this.detailPosition.textContent,
+      this.detailStack.position].filter(Boolean).join(' · ');
+    if (this.detailStatus.textContent !== status) this.detailStatus.textContent = status;
   }
 
   private readonly handleKey = (event: KeyboardEvent): void => {
@@ -1370,7 +1452,16 @@ export class ChartOverview {
       return;
     }
     if (event.key === 'Tab') this.viewport.setAttribute('data-keyboard', '');
-    if (event.target !== this.canvas || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (this.pinned && !this.settings.open && (event.key === '[' || event.key === ']')) {
+      const mark = this.detailStack.step(event.key === '[' ? -1 : 1);
+      if (mark) {
+        event.preventDefault();
+        this.switchStack(mark);
+      }
+      return;
+    }
+    if (event.target !== this.canvas) return;
     switch (event.key) {
       case 'ArrowUp': this.pan(0, 64); break;
       case 'ArrowDown': this.pan(0, -64); break;

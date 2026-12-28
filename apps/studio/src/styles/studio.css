@@ -3260,6 +3260,52 @@ select {
   margin-left: var(--space-2);
 }
 
+.overview-detail-stack[hidden],
+.overview-detail-stack-hint[hidden] {
+  display: none;
+}
+
+.overview-detail-stack,
+.overview-detail-stack-hint {
+  flex: none;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.overview-detail-stack-hint {
+  padding: var(--space-1) var(--space-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-detail-stack {
+  position: relative;
+  display: flex;
+  padding: var(--space-1) var(--space-2);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.overview-stack-choice.btn {
+  flex: none;
+  gap: 0;
+  height: 26px;
+  padding: 0 var(--space-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.overview-stack-choice + .overview-stack-choice {
+  margin-left: var(--space-1);
+}
+
+.overview-stack-swatch {
+  width: 6px;
+  height: 6px;
+  margin-right: var(--space-1);
+  border-radius: 50%;
+  background: var(--overview-stack-ink);
+}
+
 .overview-detail-body {
   display: flex;
   flex-direction: column;
@@ -3598,6 +3644,12 @@ select {
     margin: 0 auto;
   }
 
+  .overview-detail[data-stack] {
+    --overview-stack-height: calc(var(--overview-control-size) + 2 * var(--space-1));
+    max-height: min(calc(288px + var(--overview-stack-height)), calc(40vh + var(--overview-stack-height)),
+      calc(45% + var(--overview-stack-height)));
+  }
+
   .overview-detail-heading,
   .overview-detail-body {
     padding: var(--space-2);
@@ -3615,6 +3667,11 @@ select {
 @media (any-pointer: coarse), (max-width: 720px), (orientation: landscape) and (max-height: 500px) {
   .chart-overview {
     --overview-control-size: 40px;
+  }
+
+  .overview-stack-choice.btn {
+    min-width: var(--overview-control-size);
+    min-height: var(--overview-control-size);
   }
 }
 

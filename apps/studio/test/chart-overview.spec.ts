@@ -12,6 +12,7 @@ import {
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
 import { layoutOverviewColumns } from '../src/panels/chart-overview-columns.js';
+import { OverviewHitStack } from '../src/panels/chart-overview-hit-stack.js';
 import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { formatOverviewFraction } from '../src/panels/chart-overview-rhythm.js';
@@ -47,6 +48,10 @@ function recordCanvas() {
 
 function pixelData(width: number, height: number): ImageData {
   return { width, height, data: new Uint8ClampedArray(width * height * 4), colorSpace: 'srgb' };
+}
+
+function stackMarks(hits: OverviewHitStack) {
+  return Array.from({ length: hits.count }, (_, i) => hits.markAt(i));
 }
 
 it('draws aligned ticks for every visible moment and emphasizes changes in note values', () => {
@@ -363,6 +368,12 @@ it('keeps ink spill from eligible marks without admitting notes beyond a four-ti
   expect(hitOverview(model, outside.x + 10 * LANE_WIDTH, outside.y, grid, 2)).toBeNull();
   const original = playheadBounds(third, 2, ghost.resTick, grid);
   expect(hitOverview(model, original.x + 10 * LANE_WIDTH, original.y, grid, 2)?.mark).toBe(ghost);
+  const hits = new OverviewHitStack();
+  const head = first.marks.find(mark => mark.kind === 'TAP' && mark.resTick === first.contextEnd)!;
+  hitOverview(model, edge.x + 2 * LANE_WIDTH, edge.y, grid, 2, 2, 2, 0, undefined, false, false, undefined, hits);
+  expect(stackMarks(hits)).toEqual([head, arrow]);
+  hitOverview(model, outside.x + 10 * LANE_WIDTH, outside.y, grid, 2, 2, 2, 0, undefined, false, false, undefined, hits);
+  expect(hits.count).toBe(0);
 });
 
 const splitMeasureText = [
@@ -1469,6 +1480,11 @@ it.each(['flat', 'official'] as const)('draws and picks a thin Air-Action frame 
     expect(pick(top.y + top.h / 2)).toEqual({ resTick: 96, mark: action });
     expect(pick(purple[0].y + purple[0].h / 2)?.mark).toBe(crush);
     expect(pick(line.y, true)?.mark).toBe(note);
+    const hits = new OverviewHitStack();
+    const center = hitOverview(model, line.x + 4 * LANE_WIDTH, line.y, grid, scale, pixelScale, pixelScale, pixelOffsetY,
+      sprites, true, false, undefined, hits);
+    expect(center?.mark).toBe(note);
+    expect(stackMarks(hits)).toEqual([note, action]);
     expect(ctx.drawImage).not.toHaveBeenCalled();
   }
 });
@@ -1809,6 +1825,40 @@ it('stacks notes in the layer order of the game', () => {
     NOTE_COLORS.EXTAP, 'line #6dff0b', '#ff01b4'].map(ink => inks.lastIndexOf(ink));
   expect(order).not.toContain(-1);
   expect(order).toEqual([...order].sort((a, b) => a - b));
+});
+
+it.each([false, true])('picks fully covered taps and distinct long notes with the tick layer set to %s', (ticks) => {
+  const model = new OverviewModel(parseC2s([
+    'HLD\t0\t48\t4\t4\t192', 'SLD\t0\t48\t4\t4\t192\t4\t4',
+    'TAP\t0\t144\t4\t4', 'TAP\t0\t144\t4\t4', 'CHR\t0\t144\t4\t4\tCE',
+    'TAP\t0\t144\t8\t4', 'TAP\t0\t149\t4\t4',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 144, grid);
+  const hits = new OverviewHitStack();
+  const x = line.x + 6 * LANE_WIDTH;
+  const pick = (y: number, stack?: OverviewHitStack) =>
+    hitOverview(model, x, y, grid, 2, 2, 2, 0, undefined, false, ticks, undefined, stack);
+  const original = pick(line.y);
+  expect(pick(line.y, hits)?.mark).toBe(original?.mark);
+  const candidates = stackMarks(hits);
+  expect(candidates.map(mark => mark.kind)).toEqual(['EXTAP', 'TAP', 'TAP', 'SLIDE', 'HOLD']);
+  expect(candidates.every(mark => mark.resTick === 144 && mark.tickIndex >= 0)).toBe(true);
+  expect(candidates[1].tickIndex).not.toBe(candidates[2].tickIndex);
+  pick(line.y + 12, hits);
+  expect(stackMarks(hits).map(mark => [mark.kind, mark.tickIndex])).toEqual([['SLIDE', -1], ['HOLD', -1]]);
+});
+
+it.each([
+  ['TAP\t0\t96\t4\t4\nAHD\t0\t96\t4\t4\tTAP\t192\tDEF', ['TAP', 'AIR_HOLD']],
+  ['CHR\t0\t96\t4\t4\tCE\nAIR\t0\t96\t4\t4\tCHR\tDEF', ['EXTAP', 'AIR']],
+] as const)('offers the attached arrow from its exact head without adding nearby arrows', (head, kinds) => {
+  const model = new OverviewModel(parseC2s(`${head}\nTAP\t0\t120\t4\t4\nAIR\t0\t120\t4\t4\tTAP\tDEF`), 1);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 96, grid);
+  const hits = new OverviewHitStack();
+  hitOverview(model, line.x + 6 * LANE_WIDTH, line.y, grid, 2, 2, 2, 0, undefined, false, false, undefined, hits);
+  expect(stackMarks(hits).map(mark => [mark.kind, mark.resTick])).toEqual(kinds.map(kind => [kind, 96]));
 });
 
 it('draws a Crush as a hollow frame and a Flick as a solid bar', () => {
@@ -3377,6 +3427,118 @@ it('pins the center note with Enter, announces it and lets Escape close the over
   detail.querySelector('button')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   expect(panel.element.open).toBe(false);
   expect(panel.seek).not.toHaveBeenCalled();
+});
+
+it('cycles a pinned stack with clicks, focusable buttons and brackets while keeping the card anchored', () => {
+  const chart = 'CHR\t0\t192\t6\t4\tCE\nTAP\t0\t192\t4\t8\nTAP\t0\t192\t4\t8\nTAP\t0\t260\t6\t4';
+  const panel = assetPanel(chart, null);
+  document.body.append(panel.element);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 192, 8);
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  const hint = detail.querySelector<HTMLElement>('.overview-detail-stack-hint')!;
+  const rail = detail.querySelector<HTMLElement>('.overview-detail-stack')!;
+  Object.defineProperties(detail, { offsetWidth: { value: 300 }, offsetHeight: { value: 135 } });
+  const tap = (offset = 0) => {
+    mouseAt(panel.canvas, 'pointerdown', x + offset, y);
+    mouseAt(panel.canvas, 'pointerup', x + offset, y);
+  };
+  const selected = () => rail.querySelector('[aria-pressed="true"]')?.textContent;
+  const position = () => ['--overview-detail-x', '--overview-detail-y'].map(key => detail.style.getPropertyValue(key));
+  const status = () => panel.element.querySelector('.overview-detail-status')?.textContent;
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  expect(detail.querySelector('strong')?.textContent).toBe('ExTAP');
+  expect(hint.textContent).toBe('1 / 3 · 点击固定后切换');
+  expect(rail.hidden).toBe(true);
+
+  tap();
+  const buttons = [...rail.querySelectorAll('button')];
+  const anchor = position();
+  const width = noteOutline(panel).width;
+  expect(hint.hidden).toBe(true);
+  expect(rail.getAttribute('aria-label')).toBe('重叠音符');
+  expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual(['ExTAP', 'TAP · 5–12 轨 · #2', 'TAP · 5–12 轨 · #3']);
+  expect(selected()).toBe('ExTAP');
+  tap(3);
+  expect(selected()).toBe(buttons[1].textContent);
+  expect(noteOutline(panel).width).toBeGreaterThan(width);
+  expect(status()).toContain('2 / 3');
+  buttons[2].focus();
+  expect(document.activeElement).toBe(buttons[2]);
+  buttons[2].click();
+  expect(selected()).toBe(buttons[2].textContent);
+  expect(status()).toContain('3 / 3');
+  tap();
+  expect(selected()).toBe('ExTAP');
+  buttons[0].dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true }));
+  expect(selected()).toBe(buttons[2].textContent);
+  panel.canvas.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+  expect(selected()).toBe('ExTAP');
+  expect(position()).toEqual(anchor);
+
+  panel.canvas.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, clientX: x, clientY: y }));
+  panel.paint();
+  tap();
+  expect(selected()).toBe('ExTAP');
+  mouseAt(panel.canvas, 'pointerdown', x, y - 28);
+  mouseAt(panel.canvas, 'pointerup', x, y - 28);
+  expect(detail.hidden).toBe(true);
+  expect(status()).toBe('');
+  panel.close();
+});
+
+it('keeps a dense touch stack in one strip and cycles at the note after the dock reveals it', () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const chart = Array(30).fill('HLD\t0\t24\t4\t4\t192').join('\n');
+  const panel = assetPanel(chart, null, { width: 390 });
+  panel.open();
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  Object.defineProperty(detail, 'offsetHeight', { value: 110 });
+  const tap = () => {
+    const { x, y } = noteScreenPosition(panel, chart, 24, 6);
+    mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
+    mouseAt(panel.canvas, 'pointerup', x, y, 'touch');
+  };
+  tap();
+  panel.paint();
+  const rail = detail.querySelector<HTMLElement>('.overview-detail-stack')!;
+  const buttons = [...rail.querySelectorAll('button')];
+  expect(detail.dataset.pinned).toBe('true');
+  expect(detail.hasAttribute('data-stack')).toBe(true);
+  expect(rail.hidden).toBe(false);
+  expect(buttons).toHaveLength(30);
+  expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
+  tap();
+  expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
+  buttons[29].click();
+  expect(buttons[29].getAttribute('aria-pressed')).toBe('true');
+  tap();
+  expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
+  expect(detail.hidden).toBe(false);
+  panel.close();
+});
+
+it('keeps a selected long note in the stack and picks its rung when the tick layer is enabled', () => {
+  const chart = 'HLD\t0\t48\t4\t4\t192\nTAP\t0\t96\t4\t4';
+  const panel = assetPanel(chart, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 96, 5.5);
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  const role = () => panel.element.querySelector('.overview-detail-role')?.textContent;
+  const buttons = [...panel.element.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  expect(buttons.map(button => button.textContent)).toEqual(['TAP', 'HOLD']);
+  buttons[1].click();
+  expect(role()).toBe('长条中段');
+  overviewButton(panel, chartOverviewText('zh-CN').ticks).click();
+  expect(role()).toBe('中途判定点');
+  expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
+  overviewButton(panel, chartOverviewText('zh-CN').ticks).click();
+  expect(role()).toBe('长条中段');
+  panel.close();
 });
 
 it.each(['zoom', 'follow'] as const)('clears stale hover when stationary %s moves the note away', (change) => {
