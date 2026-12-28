@@ -2772,6 +2772,22 @@ select {
   min-width: 0;
 }
 
+.overview-heading-labels {
+  flex: 1;
+}
+
+.overview-jacket {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+}
+
+.overview-jacket[hidden] {
+  display: none;
+}
+
 .overview-heading h2 {
   margin: 0;
   color: var(--ink-secondary);

@@ -128,30 +128,41 @@ function drawTickLegend(ctx: CanvasRenderingContext2D, copy: ReturnType<typeof c
   ctx.fillText(copy.tickTotalWithEnds, textX, y, right - textX);
 }
 
+function drawJacket(ctx: CanvasRenderingContext2D, image: HTMLImageElement, x: number, y: number, size: number): void {
+  const { naturalWidth: w, naturalHeight: h } = image;
+  const side = Math.min(w, h);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(image, (w - side) / 2, (h - side) / 2, side, side, x, y, size, size);
+}
+
 function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers,
-  meta: ActiveChartMetadata, copy: ReturnType<typeof chartOverviewText>, width: number, height: number): void {
+  meta: ActiveChartMetadata, copy: ReturnType<typeof chartOverviewText>, width: number, height: number,
+  jacket: HTMLImageElement | null): void {
   const unit = headerUnit(width);
   const compact = width < COMPACT_WIDTH;
   const pad = unit * 1.45;
   const right = width - pad;
   const split = width * (compact ? 0.54 : 0.65);
-  const creditWidth = split - pad;
+  const art = jacket ? unit * (compact ? 5.4 : 6.2) : 0;
+  const left = art ? pad + art + unit * 1.3 : pad;
+  const creditWidth = split - left;
   const statsWidth = right - split - unit;
 
   ctx.fillStyle = '#121824';
   ctx.fillRect(0, 0, width, height);
   ctx.fillStyle = '#475368';
   ctx.fillRect(pad, height - unit * 0.11, width - 2 * pad, unit * 0.11);
+  if (jacket) drawJacket(ctx, jacket, pad, unit * (compact ? 1.6 : 1), art);
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
   ctx.fillStyle = '#eef2f9';
   ctx.font = `700 ${unit * 2.85}px ${OVERVIEW_FONT_FAMILY}`;
-  drawFittedText(ctx, meta.title.trim() || '—', pad, unit * 2.5, compact ? right - pad : creditWidth);
+  drawFittedText(ctx, meta.title.trim() || '—', left, unit * 2.5, compact ? right - left : creditWidth);
 
   ctx.fillStyle = '#a4b1c6';
   ctx.font = `500 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
-  drawFittedText(ctx, `${copy.artist} · ${meta.artist.trim() || '—'}`, pad, unit * 4.9, creditWidth);
-  drawFittedText(ctx, `${copy.designer} · ${meta.designer.trim() || '—'}`, pad, unit * 6.4, creditWidth);
+  drawFittedText(ctx, `${copy.artist} · ${meta.artist.trim() || '—'}`, left, unit * 4.9, creditWidth);
+  drawFittedText(ctx, `${copy.designer} · ${meta.designer.trim() || '—'}`, left, unit * 6.4, creditWidth);
 
   ctx.textAlign = 'right';
   ctx.fillStyle = '#eef2f9';
@@ -181,6 +192,7 @@ export function exportChartOverview(
   meta: ActiveChartMetadata,
   copy: ReturnType<typeof chartOverviewText>,
   sprites: OverviewSprites,
+  jacket: HTMLImageElement | null = null,
 ): Promise<Blob> {
   const { grid, bitmap, header, columns } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
     window.matchMedia('(pointer: coarse)').matches, layers.ticks);
@@ -218,7 +230,7 @@ export function exportChartOverview(
   }
   tile.width = tile.height = 1;
   ctx.scale(scale, scale);
-  drawPngHeader(ctx, model, layers, meta, copy, grid.width, chartTop / scale);
+  drawPngHeader(ctx, model, layers, meta, copy, grid.width, chartTop / scale, jacket);
   return new Promise((resolve, reject) => output.toBlob((blob) => {
     output.width = output.height = 1;
     if (blob) resolve(blob);

@@ -4,7 +4,7 @@ import {
 import type { MuniPlayer } from '@muniplay/player';
 import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
 import { chartOverviewText } from '../i18n/index.js';
-import { resolveGameAssetUrl } from '../official-charts.js';
+import { loadJacketImage, resolveGameAssetUrl } from '../official-charts.js';
 import type { StudioStore } from '../store.js';
 import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
@@ -105,6 +105,7 @@ export class ChartOverview {
   private readonly toolbarContent = node('div', 'overview-toolbar-content');
   private readonly empty = node('p', 'overview-empty');
   private readonly status = node('span', 'overview-status');
+  private readonly jacket = node('img', 'overview-jacket');
   private readonly song = node('span', 'overview-song');
   private readonly difficulty = node('span', 'overview-difficulty');
   private readonly title = node('h2');
@@ -191,7 +192,11 @@ export class ChartOverview {
     this.close = this.button('close', () => this.dismiss(), icon('M4 4l8 8m0-8-8 8'));
     this.close.classList.add('overview-icon', 'overview-close');
     headerActions.append(this.exportButton, this.close);
-    heading.append(labels, headerActions);
+    this.jacket.alt = '';
+    this.jacket.hidden = true;
+    this.jacket.addEventListener('load', () => { this.jacket.hidden = false; });
+    this.jacket.addEventListener('error', () => { this.jacket.hidden = true; });
+    heading.append(this.jacket, labels, headerActions);
 
     const actions = node('div', 'overview-controls');
     this.zoomControls.setAttribute('role', 'group');
@@ -420,6 +425,7 @@ export class ChartOverview {
     const copy = this.copy = chartOverviewText(state.locale);
     this.title.textContent = copy.title;
     const meta = state.activeChart;
+    this.showJacket(meta.jacketUrl ?? null);
     this.song.textContent = this.song.title = meta.title;
     this.difficulty.textContent = `${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`.trim();
     this.difficulty.dataset.diff = String(meta.difficulty);
@@ -564,6 +570,13 @@ export class ChartOverview {
     } finally {
       if (atlas) atlas.width = atlas.height = 1;
     }
+  }
+
+  private showJacket(url: string | null): void {
+    if (this.jacket.getAttribute('src') === url) return;
+    this.jacket.hidden = true;
+    if (url) this.jacket.src = url;
+    else this.jacket.removeAttribute('src');
   }
 
   private syncSpritePack(refresh = false): void {
@@ -1055,6 +1068,10 @@ export class ChartOverview {
       this.syncSpritePack();
       // A stalled download must not block the export. The drawn notes are ready by then.
       const deadline = performance.now() + ATLAS_EXPORT_WAIT_MS;
+      let jacket: HTMLImageElement | null = null;
+      const url = meta.jacketUrl;
+      // An imported song's address is revoked when the chart changes, so it must not stay in the cache.
+      const art = url ? loadJacketImage(url, !url.startsWith('blob:')).then((image) => { jacket = image; }) : null;
       for (;;) {
         // A pack can arrive while the art is baked, which starts the downloads again.
         const load = performance.now() < deadline ? this.atlasLoad ?? this.ribbonLoad : null;
@@ -1066,7 +1083,9 @@ export class ChartOverview {
         if (signal.aborted) return;
         this.syncSpritePack();
       }
-      const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
+      if (art) await waitForExportAtlas(art, Math.max(0, deadline - performance.now()), signal);
+      if (signal.aborted) return;
+      const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites, jacket);
       if (signal.aborted) return;
       await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
     } catch {

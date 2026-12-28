@@ -2068,6 +2068,30 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
   expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(false);
 });
 
+it('puts the jacket beside the song details in the PNG and keeps the old layout without one', async () => {
+  const model = new OverviewModel(parseC2s('TAP\t0\t0\t0\t4\nTAP\t9\t0\t0\t4'), 1);
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
+  const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext');
+  const meta = { ...new StudioStore().getState().activeChart, title: 'Song' };
+  const wide = Object.defineProperties(new Image(), { naturalWidth: { value: 400 }, naturalHeight: { value: 300 } });
+  const titleX: number[] = [];
+  for (const jacket of [null, wide]) {
+    const bitmap = recordCanvas();
+    getContext.mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(recordCanvas().canvasContext);
+    await exportChartOverview(model, NO_LAYERS, meta, chartOverviewText('en'), new OverviewSprites(), jacket);
+    titleX.push(bitmap.ctx.fillText.mock.calls.find(([text]) => text === 'Song')![1]);
+    const art = bitmap.ctx.drawImage.mock.calls.filter(([source]) => source === wide);
+    expect(art).toHaveLength(jacket ? 1 : 0);
+    if (!jacket) continue;
+    const [, sx, sy, sw, sh, x, , w, h] = art[0];
+    expect([sx, sy, sw, sh]).toEqual([50, 0, 300, 300]);
+    expect(w).toBe(h);
+    expect(x).toBe(titleX[0]);
+    expect(titleX[1]).toBeGreaterThan(x + w);
+  }
+});
+
 it('exports the enabled long-note ticks and totals after repacking columns for a touch device', async () => {
   const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t1\t48\t2\t4\t192\nTAP\t3\t0\t0\t2'), 1);
   const bitmap = recordCanvas();
@@ -2246,6 +2270,7 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
     close: () => panel.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })),
     setPack: (next: GameAssetPack | null) => { pack = next; },
     setLocale: (locale: StudioLocale) => store.setLocale(locale),
+    setJacket: (jacketUrl: string | null) => store.setActiveChart({ ...store.getState().activeChart, jacketUrl }),
     setChart: (text: string) => { chart = parseC2s(text); refreshChart(); },
     paint: () => {
       field.ctx.drawImage.mockClear();
@@ -2302,6 +2327,25 @@ function noteScreenPosition(panel: ReturnType<typeof assetPanel>, chartText: str
   const [sx, , , sy, tx, ty] = panel.field.ctx.setTransform.mock.lastCall!;
   return { x: (line.x + lane * LANE_WIDTH) * sx + tx, y: line.y * sy + ty, sx, sy };
 }
+
+it('shows the jacket once it loads and leaves no gap for a missing or broken one', () => {
+  const panel = assetPanel('TAP\t0\t48\t0\t4', null);
+  panel.setJacket('/art/a.png');
+  panel.open();
+  const jacket = panel.element.querySelector<HTMLImageElement>('.overview-jacket')!;
+  expect(jacket.getAttribute('src')).toBe('/art/a.png');
+  expect(jacket.hidden).toBe(true);
+  jacket.dispatchEvent(new Event('load'));
+  expect(jacket.hidden).toBe(false);
+  panel.setJacket('/art/broken.png');
+  expect(jacket.hidden).toBe(true);
+  jacket.dispatchEvent(new Event('error'));
+  expect(jacket.hidden).toBe(true);
+  panel.setJacket(null);
+  expect(jacket.hasAttribute('src')).toBe(false);
+  expect(jacket.hidden).toBe(true);
+  panel.close();
+});
 
 it('defaults to flat without copying or decoding the note atlas and persists the toolbar selection', () => {
   const load = vi.spyOn(renderer, 'loadCanvasImage');
