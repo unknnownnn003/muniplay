@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import {
   DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, MS_PER_FRAME, SPACE, calcPosZ, findChartColumn,
-  getDcmMultiplier, getEffectiveDeltaFrame, layoutChartColumns, parseC2s, parseSus, resolveSpeedValue,
+  getDcmMultiplier, getEffectiveDeltaFrame, layoutChartColumns, parseC2s, parseSus, resolveSpeedValue, transformChartMirror,
+  type PlayOptions,
 } from '@muniplay/core';
 import type { MuniPlayer, MuniPlayerEventMap } from '@muniplay/player';
 import * as renderer from '@muniplay/renderer';
@@ -2425,14 +2426,17 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null, { widt
   const baked = recordCanvas();
   let chart = parseC2s(chartText);
   let pack = initialPack;
+  let playOptions = DEFAULT_PLAY_OPTIONS;
   let refreshChart: () => void;
+  let refreshOptions: () => void;
   let snapshot: (value: { curMs: number }) => void;
   const seek = vi.fn();
   const player = {
-    seek, getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getPlayOptions: () => DEFAULT_PLAY_OPTIONS,
+    seek, getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getPlayOptions: () => playOptions,
     getAudioEngine: () => ({ getMediaMs: () => 0, getDurationMs: () => chart.finalMsec }),
     on: (key: string, listener: (...args: never[]) => void) => {
       if (key === 'load') refreshChart = listener;
+      if (key === 'optionschange') refreshOptions = listener;
       if (key === 'snapshot') snapshot = listener as typeof snapshot;
       return () => {};
     },
@@ -2464,12 +2468,17 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null, { widt
     setLocale: (locale: StudioLocale) => store.setLocale(locale),
     setJacket: (jacketUrl: string | null) => store.setActiveChart({ ...store.getState().activeChart, jacketUrl }),
     setChart: (text: string) => { chart = parseC2s(text); refreshChart(); },
-    paint: () => {
+    setOptions: (next: Partial<PlayOptions>) => {
+      if (next.mirror !== undefined && next.mirror !== playOptions.mirror) chart = transformChartMirror(chart);
+      playOptions = { ...playOptions, ...next };
+      refreshOptions();
+    },
+    paint: (time = 0) => {
       field.ctx.drawImage.mockClear();
       for (const id of [...frames.keys()]) {
         const callback = frames.get(id);
         frames.delete(id);
-        callback?.(0);
+        callback?.(time);
       }
       return field.ctx.drawImage.mock.calls.map(([source]) => source as HTMLCanvasElement);
     },
@@ -2889,11 +2898,11 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   const yAtCursor = () => Number(cursor.getAttribute('y1'));
   expect(yAtCursor()).toBe(89);
   expect(route).not.toBeNull();
-  expect(route?.getAttribute('d')).toBe('M18.5 89L32 7L38.75 7L32 89Z');
-  expect(detail.querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 64 96');
+  expect(route?.getAttribute('d')).toBe('M35 89L64 7L78.5 7L64 89Z');
+  expect(detail.querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 128 96');
   moveTo(96, 6);
-  expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(23);
-  expect(Number(cursor.getAttribute('x2'))).toBeCloseTo(34.25);
+  expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(44.6667);
+  expect(Number(cursor.getAttribute('x2'))).toBeCloseTo(68.8333);
   const summary = detail.querySelector('.overview-detail-long');
   moveTo(120, 8);
   panel.paint();
@@ -2962,6 +2971,142 @@ it('keeps the slide card anchored without remeasuring while the pointer follows 
   panel.close();
 });
 
+it('shows sliding contact, scrubs immediately and loops from the picked time after a pause', () => {
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t0\t4\t192\t12\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const hover = (tick: number) => {
+    const { x, y } = noteScreenPosition(panel, text, tick, 2 + (tick - 48) / 16);
+    mouseAt(panel.canvas, 'pointermove', x, y);
+  };
+  const figure = () => panel.element.querySelector('.overview-slide-figure')!;
+  const keys = (state: string) => [...figure().querySelectorAll('.overview-slide-keys rect')]
+    .flatMap((key, i) => key.getAttribute('data-state') === state ? [i + 1] : []);
+  hover(96);
+  expect(figure().hasAttribute('data-ready')).toBe(false);
+  vi.advanceTimersByTime(40);
+  expect(figure().querySelector('.overview-detail-diagram')?.getAttribute('aria-label')).toBe('1–4 滑到 13–16');
+  expect(panel.element.querySelector('.overview-slide-speed')?.textContent).toBe('0.5×');
+  expect(keys('counting')).toEqual([4, 5, 6, 7]);
+  expect(keys('open')).toEqual([3, 8]);
+  expect(keys('wait')).toEqual([9]);
+  panel.paint();
+  vi.advanceTimersByTime(359);
+  expect(panel.hasFrame()).toBe(false);
+  vi.advanceTimersByTime(1);
+  panel.paint(400);
+  panel.paint(1000);
+  expect(keys('counting')).toEqual([8, 9, 10, 11]);
+  panel.paint(3054.1666667);
+  expect(keys('counting')).toEqual([8, 9, 10, 11]);
+  hover(144);
+  expect(keys('counting')).toEqual([7, 8, 9, 10]);
+  panel.paint();
+  expect(panel.hasFrame()).toBe(false);
+  vi.advanceTimersByTime(400);
+  panel.paint(3500);
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  try {
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(panel.hasFrame()).toBe(false);
+  } finally {
+    Reflect.deleteProperty(document, 'hidden');
+  }
+  document.dispatchEvent(new Event('visibilitychange'));
+  vi.advanceTimersByTime(1);
+  expect(panel.hasFrame()).toBe(true);
+  mouseAt(panel.canvas, 'pointerleave', 0, 0);
+  panel.paint();
+  expect(panel.hasFrame()).toBe(false);
+  panel.close();
+});
+
+it('shows an early held key separately from counting keys and explains the rule only when pinned', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('prefers-reduced-motion') }));
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t192\t8\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 48, 6);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  vi.advanceTimersByTime(40);
+  const rule = panel.element.querySelector<HTMLElement>('.overview-slide-rule')!;
+  expect(rule.hidden).toBe(true);
+  expect(panel.element.querySelector('.overview-slide-conclusion')?.textContent).toBe('按住 6–9 不动');
+  const keys = panel.element.querySelectorAll('.overview-slide-keys rect');
+  expect(keys[7].getAttribute('data-state')).toBe('counting');
+  expect(keys[8].getAttribute('data-state')).toBe('held-wait');
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  expect(rule.hidden).toBe(false);
+  expect(rule.textContent).toContain('一直按着不算');
+  const next = noteScreenPosition(panel, text, 96, 7);
+  mouseAt(panel.canvas, 'pointermove', next.x, next.y);
+  expect(keys[8].getAttribute('data-state')).toBe('counting');
+  panel.paint();
+  vi.advanceTimersByTime(1500);
+  expect(panel.hasFrame()).toBe(false);
+  expect(keys[8].getAttribute('data-state')).toBe('counting');
+  panel.close();
+});
+
+it('caches an ExTAP slide guide, recalculates timing changes and uses the mirrored chart', () => {
+  const text = 'BPM\t0\t0\t120\nSXD\t0\t48\t4\t4\t192\t4\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const move = (lane: number) => {
+    const { x, y } = noteScreenPosition(panel, text, 48, lane);
+    mouseAt(panel.canvas, 'pointermove', x, y);
+  };
+  const detail = panel.element.querySelector('.overview-detail')!;
+  const conclusion = () => detail.querySelector('.overview-slide-conclusion')?.textContent;
+  move(6);
+  expect(detail.querySelector('strong')?.textContent).toBe('ExTAP · SLIDE');
+  expect(conclusion()).toBe('正在找划法…');
+  vi.advanceTimersByTime(40);
+  expect(conclusion()).toBe('按住 5–8 不动');
+  const trackTransform = () => detail.querySelector('.overview-diagram-route')?.parentElement?.getAttribute('transform');
+  const before = trackTransform();
+  mouseAt(panel.canvas, 'pointerleave', 0, 0);
+  move(6);
+  expect(conclusion()).toBe('按住 5–8 不动');
+  panel.setOptions({ judgePreset: 'lv2', offsetB: 1.4, offsetA: 0.7, applyOffsetA: true });
+  expect(conclusion()).toBe('正在找划法…');
+  vi.advanceTimersByTime(40);
+  expect(conclusion()).toBe('按住 5–8 不动');
+  expect(trackTransform()).not.toBe(before);
+  panel.setOptions({ mirror: true });
+  panel.paint();
+  move(10);
+  expect(conclusion()).toBe('正在找划法…');
+  vi.advanceTimersByTime(40);
+  expect(conclusion()).toBe('按住 9–12 不动');
+  vi.advanceTimersByTime(360);
+  expect(panel.hasFrame()).toBe(true);
+  panel.close();
+  expect(panel.hasFrame()).toBe(false);
+});
+
+it('keeps the original path and offers no demonstration for an impossible slide', () => {
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t16\t1\t192\t8\t1';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 144, 12.5);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  const route = panel.element.querySelector('.overview-diagram-route');
+  expect(route).not.toBeNull();
+  vi.advanceTimersByTime(1000);
+  expect(panel.element.querySelector('.overview-slide-conclusion')?.textContent).toBe('这根 SLIDE 无法单手全 JHV。');
+  expect(panel.element.querySelector('.overview-diagram-route')).toBe(route);
+  expect(panel.element.querySelector('.overview-slide-figure')?.hasAttribute('data-ready')).toBe(false);
+  panel.paint();
+  expect(panel.hasFrame()).toBe(false);
+  panel.close();
+});
+
 it('keeps the full slide and its card in place as the selected point crosses columns', () => {
   const text = [
     'BPM\t0\t0\t120', 'SLD\t1\t0\t0\t4\t384\t12\t2', 'SLD\t2\t0\t12\t2\t384\t0\t6',
@@ -2977,7 +3122,7 @@ it('keeps the full slide and its card in place as the selected point crosses col
   const width = summary?.querySelector('.overview-detail-span span + span');
   expect(width?.textContent).toBe('4 → 6 格宽');
   expect(width?.getAttribute('title')).toBe('1–4 轨 → 1–6 轨 · 4 → 6 格宽 · 2–6 格宽');
-  expect(summary?.textContent).toContain('左右折返 1 次 · 横移 11 格');
+  expect(summary?.querySelector('.overview-slide-conclusion')?.textContent).toBe('正在找划法…');
   const x = detail.style.getPropertyValue('--overview-detail-x');
   const y = detail.style.getPropertyValue('--overview-detail-y');
   const second = noteScreenPosition(panel, text, 960, 8, 1);
@@ -2988,6 +3133,10 @@ it('keeps the full slide and its card in place as the selected point crosses col
   expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(y);
   expect(noteOutline(panel).x).toBeCloseTo(second.x);
   expect(Number(summary?.querySelector('.overview-diagram-cursor')?.getAttribute('y1'))).toBeCloseTo(27.5);
+  vi.advanceTimersByTime(40);
+  expect([...summary!.querySelectorAll('.overview-slide-step')].map(step => step.textContent))
+    .toEqual(['① 1–4 滑到 12–15', '② 滑到 2–5']);
+  expect(summary!.querySelectorAll('.overview-slide-number')).toHaveLength(2);
   panel.close();
 });
 
@@ -3042,7 +3191,7 @@ it.each([
     expect(card.updateLocation(hover!)).toBe(beat);
     const slide = model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!;
     const shortCard = overviewDetail(model, slide, copy).content[0];
-    expect(shortCard.querySelector('.overview-detail-primary')?.textContent).toContain(shortLength);
+    expect(shortCard.querySelector('.overview-detail-facts > div')?.textContent).toContain(shortLength);
     expect(shortCard.querySelector('.overview-detail-span span')?.textContent).toMatch(/ \+ 1\/96 → .+ \+ 1\/48$/);
   },
 );
@@ -3065,6 +3214,7 @@ it('describes Air Slide height and action positions from the attached note', () 
   const action = model.marks.find(mark => model.chart.judgeTicks[mark.tickIndex]?.category === 'AIR_ACTION')!;
   const card = overviewDetail(model, arrow, chartOverviewText('zh-CN'));
   const summary = card.content[0];
+  expect(card.slide).toBeUndefined();
   expect(summary.textContent).toContain('抬手保持 1.5 秒 · 挥手 1 次');
   expect(summary.textContent).toContain('接在 TAP 上');
   expect(summary.textContent).toContain('高度 5 → 3');
@@ -3123,7 +3273,7 @@ it.each([
   const hold = model.marks.find(mark => mark.kind === 'HOLD')!;
   const slide = model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!;
   expect(overviewDetail(model, hold, copy).content[0].querySelector('.overview-detail-primary')?.textContent).toContain(mixed);
-  expect(overviewDetail(model, slide, copy).content[0].querySelector('.overview-detail-primary')?.textContent).toBe(onlyStart);
+  expect(overviewDetail(model, slide, copy).content[0].querySelector('.overview-detail-facts > div')?.textContent).toBe(onlyStart);
 });
 
 it('defaults to merged JC windows, splits JHV on demand and persists the display setting', () => {

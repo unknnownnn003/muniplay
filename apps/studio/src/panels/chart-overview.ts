@@ -15,6 +15,7 @@ import { overviewDetail } from './chart-overview-detail.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewHitStack, sameOverviewNote } from './chart-overview-hit-stack.js';
 import { OverviewModel, type OverviewColumn, type OverviewMark } from './chart-overview-model.js';
+import { OverviewSlideLoader } from './chart-overview-slide-loader.js';
 import { OverviewSprites } from './chart-overview-sprites.js';
 import { OverviewStackPicker } from './chart-overview-stack.js';
 
@@ -135,6 +136,9 @@ export class ChartOverview {
   private detailHoldPosition = false;
   private detailFrame = 0;
   private detailCard?: ReturnType<typeof overviewDetail>;
+  private readonly slideLoader = new OverviewSlideLoader();
+  private readonly slideHoverColumn = { index: 0 };
+  private readonly slideHoverBase = { x: 0, y: 0, width: 0 };
   private detailWindow?: HTMLElement;
   private dockInset = 0;
   private compactDetail = false;
@@ -525,6 +529,7 @@ export class ChartOverview {
     this.pinned = this.inspected = undefined;
     this.hitStack.release();
     this.model = null;
+    this.slideLoader.reset();
     this.cancelExport();
     this.cancelAtlasLoad();
     this.cancelRibbonLoad();
@@ -685,6 +690,7 @@ export class ChartOverview {
     this.closeSettings();
     this.cancelExport();
     this.cancelRibbonRequests();
+    this.slideLoader.reset();
     const chart = this.player.getChart();
     if (!this.columnsOverridden) {
       this.measuresPerColumn = this.viewport.clientHeight < 480 ? 1 : 2;
@@ -847,7 +853,9 @@ export class ChartOverview {
 
   private syncPlayerOptions(): void {
     if (this.model && this.model.chart !== this.player.getChart()) this.refreshChart();
-    else if (this.layers.judge || this.inspected) {
+    else if (this.model) {
+      this.slideLoader.configure(this.model.chart, this.player.getPlayOptions());
+      if (!this.layers.judge && !this.inspected) return;
       this.updateRanges();
       this.renderDetail();
       this.requestDraw();
@@ -1085,7 +1093,22 @@ export class ChartOverview {
   }
 
   private hoverAt(event: PointerEvent): void {
-    if (this.pinned || this.compactDetail) return;
+    if (this.compactDetail) return;
+    if (this.pinned) {
+      const slide = this.detailCard?.slide;
+      if (!slide) return;
+      const { left, top } = this.canvas.getBoundingClientRect();
+      const y = event.clientY - top;
+      const hit = this.screenHit(event.clientX - left, y, false, this.slideHoverColumn, this.hitStack);
+      if (!hit?.mark) return;
+      for (let i = 0; i < this.hitStack.count; i++) {
+        if (sameOverviewNote(this.pinned, this.hitStack.markAt(i))) {
+          slide.select(this.slidePositionAt(y, this.slideHoverColumn.index), true);
+          break;
+        }
+      }
+      return;
+    }
     this.mouseX = event.clientX;
     this.mouseY = event.clientY;
     this.updateHover();
@@ -1108,7 +1131,15 @@ export class ChartOverview {
     if (mark && (movedAnchor || mark !== this.inspected)) this.anchorDetail();
     const previous = this.inspected;
     this.inspect(mark, redraw);
+    if (mark && this.detailCard?.slide) {
+      this.detailCard.slide.select(this.slidePositionAt(y, this.hitColumn.index), !movedView);
+    }
     if (mark && mark === previous && (movedAnchor || hintChanged)) this.positionDetail();
+  }
+
+  private slidePositionAt(y: number, index: number): number {
+    const base = playheadBounds(this.model!.columns[index], index, 0, this.grid, this.slideHoverBase);
+    return (base.y - (y - this.y) / this.scale) / TICK_HEIGHT;
   }
 
   private inspect(mark: OverviewMark | undefined, redraw = true, keepPosition = false): boolean {
@@ -1121,6 +1152,7 @@ export class ChartOverview {
     if (redraw && this.layers.judge && previousTick !== tick) this.requestDraw();
     if (mark?.longJudgements && mark.longJudgements === previous?.longJudgements && this.detailCard) {
       this.updateDetailPoint(mark);
+      if (this.pinned) this.detailCard.slide?.select(mark.resTick);
       if (tick !== previousTick) this.updateDetailWindow(mark);
       this.requestDetailPosition();
       return false;
@@ -1133,10 +1165,13 @@ export class ChartOverview {
   private renderDetail(keepPosition = false): void {
     const model = this.model;
     const mark = this.inspected;
+    const previousSlide = this.detailCard?.slide;
     this.detailSizeDirty = true;
     this.detailHoldPosition = keepPosition;
     this.detailWindow = undefined;
     this.cancelDetailPosition();
+    previousSlide?.detach();
+    this.slideLoader.hide();
     this.detail.hidden = !mark;
     this.detail.toggleAttribute('data-long', !!mark?.longJudgements);
     if (!model || !mark) {
@@ -1144,6 +1179,7 @@ export class ChartOverview {
       this.stackAnchor = undefined;
       this.cycleX = NaN;
       this.detailCard = undefined;
+      this.detail.removeAttribute('data-slide-guide');
       this.detailColumn = undefined;
       this.noteOutline.hidden = true;
       this.detailScrollHint.hidden = true;
@@ -1153,6 +1189,7 @@ export class ChartOverview {
       return;
     }
     const card = this.detailCard = overviewDetail(model, mark, this.copy, this.layers.groups);
+    this.detail.toggleAttribute('data-slide-guide', !!card.slide);
     this.detailType.textContent = card.title;
     this.detailType.style.color = card.color;
     this.detailBody.replaceChildren(...card.content);
@@ -1162,6 +1199,14 @@ export class ChartOverview {
     setButtonLabel(this.detailSeek, this.copy.detailSeek);
     this.syncDetailPin();
     this.positionDetail();
+    if (card.slide) {
+      const play = this.player.getPlayOptions();
+      const note = mark.longJudgements!.note;
+      card.slide.attach(play);
+      card.slide.select(previousSlide?.positionOn(note) ?? mark.resTick);
+      this.slideLoader.configure(model.chart, play);
+      this.slideLoader.show(note, card.slide.receive);
+    }
     if (this.pinned) this.announceDetail();
   }
 
@@ -1194,6 +1239,7 @@ export class ChartOverview {
       this.detailSizeDirty = true;
     }
     this.detailBody.tabIndex = this.pinned ? 0 : -1;
+    if (this.detailCard?.slide) this.detailCard.slide.rule.hidden = !this.pinned;
   }
 
   private anchorDetail(): void {

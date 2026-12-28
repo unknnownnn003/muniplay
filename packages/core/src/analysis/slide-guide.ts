@@ -330,7 +330,7 @@ class RouteCheck {
   }
 }
 
-function selectTicks(chart: ChartData, note: NoteData): JudgeTick[] {
+function selectTicks(chart: Pick<ChartData, 'judgeTicks'>, note: NoteData): JudgeTick[] {
   const ticks = chart.judgeTicks;
   let lo = 0;
   let hi = ticks.length;
@@ -564,7 +564,7 @@ function toSteps(route: readonly Point[], first: number, width: number, check: R
 }
 
 /** Recommends one hand for the ground portion of an isolated SLIDE. */
-export function buildSlideGuide(chart: ChartData, note: NoteData, options?: SlideGuideOptions): SlideGuide {
+export function buildSlideGuide(chart: Pick<ChartData, 'header' | 'judgeTicks'>, note: NoteData, options?: SlideGuideOptions): SlideGuide {
   const empty: SlideGuide = {
     lanes: [], hand: [], steps: [], possible: false, status: 'unresolved', verified: false,
     tolerance: null, bodyTolerance: null,

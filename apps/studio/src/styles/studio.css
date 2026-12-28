@@ -4033,6 +4033,184 @@ select {
   height: 98px;
 }
 
+.overview-detail-slide {
+  --slide-hand-ink: var(--ink-primary);
+  --slide-contact-ink: #80d8f1;
+  grid-template-columns: 128px minmax(0, 1fr);
+  column-gap: var(--space-2);
+  align-items: start;
+}
+
+.overview-slide-figure {
+  min-width: 0;
+  min-height: 130px;
+}
+
+.overview-slide-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.overview-slide-intro {
+  min-width: 0;
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-slide-conclusion {
+  font-weight: 600;
+  line-height: 14px;
+}
+
+.overview-slide-step + .overview-slide-step {
+  margin-top: 1px;
+}
+
+.overview-slide-meta {
+  display: flex;
+  gap: 6px;
+  color: var(--ink-secondary);
+  font-size: 10px;
+  line-height: 12px;
+}
+
+.overview-detail-slide .overview-detail-facts {
+  line-height: 13px;
+}
+
+.overview-detail-slide .overview-detail-facts > div + div {
+  margin-top: 1px;
+}
+
+.overview-slide-speed:empty,
+.overview-slide-intro:not([data-tight]) .overview-slide-tight {
+  display: none;
+}
+
+.overview-slide-keys {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 14px;
+  margin-top: 2px;
+  border: 1px solid transparent;
+}
+
+.overview-slide-figure:not([data-ready]) .overview-slide-keys,
+.overview-slide-figure:not([data-ready]) .overview-slide-legend {
+  visibility: hidden;
+}
+
+.overview-slide-legend {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 3px;
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.overview-slide-legend-item {
+  display: inline-flex;
+  align-items: center;
+}
+
+.overview-slide-swatch {
+  width: 7px;
+  height: 7px;
+  margin-right: 3px;
+  border: 1px solid var(--ink-tertiary);
+  border-radius: 1px;
+}
+
+.overview-slide-keys rect {
+  fill: var(--stage-abyss);
+  stroke: var(--ink-muted);
+  stroke-width: 0.8px;
+}
+
+.overview-slide-keys [data-state='held'],
+.overview-slide-keys [data-state='held-wait'],
+.overview-slide-keys [data-state='counting'] {
+  fill: var(--slide-hand-ink);
+}
+
+.overview-slide-swatch.is-held {
+  background: var(--slide-hand-ink);
+}
+
+.overview-slide-keys [data-state='open'],
+.overview-slide-keys [data-state='counting'] {
+  stroke: var(--slide-contact-ink);
+  stroke-width: 1.6px;
+}
+
+.overview-slide-swatch.is-open {
+  border-color: var(--slide-contact-ink);
+}
+
+.overview-slide-keys [data-state='wait'],
+.overview-slide-keys [data-state='held-wait'] {
+  stroke: var(--ink-secondary);
+  stroke-dasharray: 1.6 1.4;
+}
+
+.overview-slide-swatch.is-wait {
+  border-color: var(--ink-secondary);
+  border-style: dashed;
+}
+
+.overview-slide-rule {
+  grid-column: 1 / -1;
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--hairline);
+  color: var(--ink-secondary);
+  font-size: 11px;
+}
+
+.overview-slide-band {
+  fill: var(--slide-hand-ink);
+  fill-opacity: 0.17;
+}
+
+.overview-slide-band-edge {
+  fill: none;
+  stroke: var(--slide-hand-ink);
+  stroke-width: 0.8px;
+  stroke-opacity: 0.85;
+}
+
+.overview-slide-playhead {
+  stroke: var(--slide-contact-ink);
+  stroke-width: 0.9px;
+  stroke-dasharray: 2 2;
+}
+
+.overview-slide-hand {
+  fill: var(--slide-hand-ink);
+  stroke: var(--stage-abyss);
+  stroke-width: 0.9px;
+}
+
+.overview-slide-hand.is-lifted {
+  visibility: hidden;
+}
+
+.overview-slide-number circle {
+  fill: var(--rail-slate);
+  stroke: var(--ink-secondary);
+  stroke-width: 0.7px;
+}
+
+.overview-slide-number text {
+  fill: var(--ink-primary);
+  font-size: 8px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
 .overview-diagram-guides,
 .overview-diagram-base {
   fill: none;
@@ -4185,6 +4363,10 @@ select {
   .overview-detail[data-stack] {
     --overview-stack-height: calc(var(--overview-control-size) + 2 * var(--space-1));
     max-height: min(calc(288px + var(--overview-stack-height)), 40vh, calc(45% + var(--overview-stack-height)));
+  }
+
+  .overview-detail[data-slide-guide] {
+    max-height: min(288px, 40vh, 45%);
   }
 
   .overview-detail-heading,
