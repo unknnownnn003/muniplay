@@ -177,6 +177,8 @@ test.describe('landscape controls', () => {
     expect(searchBox.y).toBeGreaterThanOrEqual(drawerBox.y);
     expect(searchBox.y + searchBox.height).toBeLessThan(drawerBox.y + drawerBox.height);
     await page.getByTestId('drawer-tab-charts').tap();
+    await page.getByTestId('show-demo-charts').tap();
+    await page.getByTestId('show-demo-formats').tap();
     await page.getByTestId('load-demo-prism-c2s').tap();
     await expect(shell).toHaveAttribute('data-theater', 'true');
     const pause = page.getByTestId('touch-pause');
@@ -239,6 +241,8 @@ test.describe('portrait workbench', () => {
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await page.getByTestId('official-charts-quick').tap();
     await page.getByTestId('drawer-trigger-charts').tap();
+    await page.getByTestId('show-demo-charts').tap();
+    await page.getByTestId('show-demo-formats').tap();
     await page.getByTestId('load-demo-prism-sus').tap();
     await expect.poll(() => page.evaluate(() => window.__MUNIPLAY__!.getActiveChartMeta().format)).toBe('sus');
     await page.reload();

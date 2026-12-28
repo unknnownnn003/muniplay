@@ -238,6 +238,12 @@ describe('ZIP song packs', () => {
     const first = makeZip('Dawn.zip', [{ path: 'Cloud/chart.sus', data: sus }]);
     const next = makeZip('dawn.ZIP', [{ path: 'Cloud/chart.sus', data: sus.replace('雨帘电台', 'Lantern Echo') }]);
     const original = await library.import(first);
+    const checkReplacement = vi.fn(() => false);
+    const cancelled = await library.import(next, undefined, undefined, checkReplacement);
+    expect(checkReplacement).toHaveBeenCalledWith(original.pack);
+    expect(cancelled.cancelled).toBe(true);
+    expect(library.list()).toEqual([original.pack]);
+    expect(disk.get(original.pack.id)?.songs[0].title).toBe('雨帘电台');
     const replaced = await library.import(next);
     expect(library.list()).toHaveLength(1);
     expect(replaced.saved).toBe(true);

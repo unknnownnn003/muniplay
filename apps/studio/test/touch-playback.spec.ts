@@ -99,6 +99,8 @@ it('fits legacy touch layouts and suspends Studio UI work during phone and table
 
   click('official-charts-quick');
   click('drawer-trigger-charts');
+  click('show-demo-charts');
+  click('show-demo-formats');
   click('load-demo-prism-sus');
   await vi.waitFor(() => expect(studio.store.getState().theaterMode).toBe(true));
   expect(studio.store.getState().activeChart.format).toBe('sus');
@@ -263,8 +265,8 @@ it('keeps loading visible and waits for a chart selected during startup', async 
     configurable: true,
   });
   fileInput.dispatchEvent(new Event('change'));
-  await vi.waitFor(() => expect(document.querySelector('.stage-status-toast')!.textContent)
-    .toBe('Audio replaced. Press Play to continue.'));
+  await vi.waitFor(() => expect(document.querySelector('[data-testid="local-import-status"]')!.textContent)
+    .toContain('replacement.wav. Press Play to listen.'));
   expect(replaceBgm).toHaveBeenCalledTimes(1);
   expect(studio.player.getState()).toBe('paused');
   expect(audio.getMediaMs()).toBeGreaterThanOrEqual(mark);

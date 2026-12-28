@@ -71,18 +71,24 @@ export interface I18nDictionary {
   readonly packsDeflateUnavailable: string;
   readonly packsDeleteFailed: string;
   readonly packsDone: string;
+  readonly packsDoneSkipped: string;
   readonly packsNotSaved: string;
   readonly packsManage: string;
   readonly packsSummary: string;
   readonly packsSessionOnly: string;
   readonly packsDelete: string;
   readonly packsDeleteName: string;
+  readonly packsConfirmDelete: string;
+  readonly packsConfirmReplace: string;
+  readonly packsReplaceCancelled: string;
+  readonly packsRemoved: string;
   readonly packsGuide: string;
-  readonly packsLoaded: string;
-  readonly packsLoadError: string;
   readonly libraryNext: string;
   readonly libraryPrevious: string;
   readonly libraryPage: string;
+  readonly libraryFirst: string;
+  readonly libraryLast: string;
+  readonly libraryClearSearch: string;
   readonly officialQuickOpenDrawer: string;
   readonly songPickerLoading: string;
   readonly songPickerEmpty: string;
@@ -125,16 +131,7 @@ export interface I18nDictionary {
   readonly toastPitchOn: string;
   readonly toastPitchOff: string;
   readonly toastLoadedDemo: string;
-  readonly toastLoadedOfficial: string;
-  readonly toastLoadedLocal: string;
-  readonly toastAttachedBgm: string;
-  readonly shellAudioError: string;
-  readonly shellAudioChartChanged: string;
-  readonly shellReplayWrongChart: string;
-  readonly shellReplayInvalid: string;
-  readonly toastAppliedOffsetB: string;
-  readonly toastLoadedReplay: string;
-  readonly toastOfficialLoadError: string;
+  readonly toastLoadedLibrary: string;
 
   // Options Drawer — Section 1: Scroll & Gameplay
   readonly optSecScrollTitle: string;
@@ -252,7 +249,6 @@ export interface I18nDictionary {
   readonly optProfileDefault: string;
   readonly openingTrackStart: string;
   readonly loadSearchPlaceholder: string;
-  readonly loadShowMore: string;
   readonly loadNoResults: string;
   readonly optFieldWallLabel: string;
   readonly optFieldWallOff: string;
@@ -324,58 +320,74 @@ export interface I18nDictionary {
   readonly sliderResetTitle: string;
 
   // Charts Drawer (Loader Panel)
-  readonly chartsSecOfficialTitle: string;
-  readonly chartsSecOfficialTag: string;
-  readonly chartsOfficialLoading: string;
+  readonly chartsLibraryLoadFailed: string;
+  readonly chartsLoadSuperseded: string;
   readonly chartsOfficialAttachBgm: string;
-  readonly chartsOfficialBgmReady: string;
-  readonly chartsOfficialGuideAudio: string;
-  readonly chartsOfficialDesignerPrefix: string;
+  readonly chartsAudioForTitle: string;
+  readonly chartsAudioForSong: string;
+  readonly chartsAudioTarget: string;
+  readonly chartsAudioNeedsChart: string;
+  readonly chartsAudioTargetChanged: string;
+  readonly chartsAudioInvalid: string;
+  readonly chartsAudioFile: string;
+  readonly chartsAudioSong: string;
+  readonly chartsAudioSilent: string;
+  readonly chartsAudioDemo: string;
+  readonly chartsAudioChoose: string;
+  readonly chartsAudioWaiting: string;
   readonly chartsSecDemosTitle: string;
-  readonly chartsSecDemosTag: string;
+  readonly chartsDemoFormats: string;
+  readonly demoPrismSubtitle: string;
+  readonly demoParallaxSubtitle: string;
+  readonly demoHyperionSubtitle: string;
   readonly chartsLoadDemoBtn: string;
   readonly chartsSecLocalTitle: string;
-  readonly chartsSecLocalTag: string;
   readonly chartsDropzoneDesc: string;
   readonly chartsSelectFilesBtn: string;
   readonly chartsSelectFolderBtn: string;
   readonly chartsSecFumenTitle: string;
-  readonly chartsSecFumenTag: string;
   readonly chartsFumenMissing: string;
-  readonly chartsFolderCount: string;
+  readonly chartsFileUnsupported: string;
+  readonly chartsFileUnreadable: string;
+  readonly chartsFileInvalid: string;
+  readonly chartsMetadataInvalid: string;
+  readonly chartsImportFailed: string;
+  readonly chartsFilesReading: string;
   readonly chartsStatusBgm: string;
   readonly chartsStatusLoaded: string;
-  readonly chartsStatusXmlOnly: string;
-  readonly chartsStatusNoneFound: string;
   readonly chartsSecStatsTitle: string;
-  readonly chartsSecStatsTag: string;
   readonly statJudges: string;
-  readonly statNotes: string;
   readonly statDuration: string;
-  readonly statBpmSegs: string;
   readonly statSoflan: string;
-  readonly statDcmGates: string;
   readonly localChartArtist: string;
 
   // Analytics Drawer
   readonly anaSecBreakdownTitle: string;
-  readonly anaSecBreakdownTag: string;
-  readonly anaCeilingSummary: string;
+  readonly anaBreakdownEmpty: string;
   readonly anaSecTimingTitle: string;
-  readonly anaSecTimingTag: string;
-  readonly anaMeanOffset: string;
-  readonly anaStdDev: string;
-  readonly anaSamples: string;
+  readonly anaTimingEmpty: string;
+  readonly anaTimingOnTime: string;
+  readonly anaTimingFast: string;
+  readonly anaTimingLate: string;
+  readonly anaTimingSamples: string;
+  readonly anaTimingMoreTaps: string;
+  readonly anaHistogramCount: string;
   readonly anaApplyOffsetBBtn: string;
+  readonly anaUndoOffset: string;
+  readonly anaOffsetApplied: string;
+  readonly anaOffsetUndone: string;
+  readonly anaOffsetAtLimit: string;
+  readonly anaOffsetNoChange: string;
   readonly anaSecReplayTitle: string;
-  readonly anaSecReplayTag: string;
   readonly anaExportBtn: string;
   readonly anaImportBtn: string;
-  readonly anaVerifyBtn: string;
-  readonly anaVerifyIdle: string;
-  readonly anaVerifyNoReplay: string;
   readonly anaVerifyNoChart: string;
   readonly anaVerifyNothingToExport: string;
+  readonly anaReplayReady: string;
+  readonly anaReplaySaving: string;
+  readonly anaReplaySaveFailed: string;
+  readonly anaReplayChecking: string;
+  readonly anaReplayWrongChart: string;
   readonly anaVerifyExported: string;
   readonly anaVerifyImportErr: string;
   readonly anaVerifyPass: string;
@@ -471,7 +483,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   shellManualDeck: '点按滑条击键，在两侧滑动触发 AIR。',
   shellPlayfield: '游玩区',
   dropOverlayTitle: '拖入 ZIP 曲包、CHUNITHM 谱面或音频文件',
-  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a / .opus / .aac',
 
   // Header Bar
   headerGaugeLabel: '血条',
@@ -493,29 +505,35 @@ export const ZH_CN_DICT: I18nDictionary = {
   officialQuickBtn: '选曲',
   officialQuickTitle: '选曲',
   officialQuickHeader: '选曲',
-  packsImport: '导入曲包 (.zip)',
-  packsEmpty: '选择或拖入 ZIP 曲包，即可把歌曲加入曲库。',
+  packsImport: '导入曲包',
+  packsEmpty: '曲库为空。导入 ZIP 曲包即可选曲。',
   packsSource: '曲包 · {name}',
   packsStorageUnavailable: '此处无法使用持久存储，导入的曲包仅在本次会话可用。',
   packsReading: '正在读取 {name}…',
   packsChecking: '正在校验 {name}（{done}/{total} 首）…',
   packsSaving: '正在保存 {name}…',
-  packsInvalid: '无法读取 {name}。请检查 ZIP 和 songs.json（如有）。',
+  packsInvalid: '无法导入 {name}。请确认 ZIP 中包含有效谱面。',
   packsDeflateUnavailable: '当前浏览器无法解压 {name}。请更新浏览器，或用「仅存储（不压缩）」方式重新打包 ZIP。',
-  packsDeleteFailed: '无法删除曲包 {name}。',
-  packsDone: '已导入 {count} 首，跳过 {skipped} 首。',
+  packsDeleteFailed: '无法删除「{name}」。请重试。',
+  packsDone: '已导入 {count} 首。',
+  packsDoneSkipped: '已导入 {count} 首。有 {skipped} 首无有效谱面，已跳过。',
   packsNotSaved: '存储空间不足或无法保存，曲包仅在本次会话可用。',
   packsManage: '管理曲包（{count}）',
   packsSummary: '{name} · {count} 首',
   packsSessionOnly: '仅本次会话',
   packsDelete: '删除',
   packsDeleteName: '删除曲包 {name}',
-  packsGuide: '音频缺失或无法播放，已使用节拍引导音。',
-  packsLoaded: '已加载谱面：{title} [{diff} {lv}]',
-  packsLoadError: '无法加载曲包谱面。',
+  packsConfirmDelete: '从此设备的曲库移除「{name}」？',
+  packsConfirmReplace: '用新导入的曲包替换「{name}」？',
+  packsReplaceCancelled: '已保留原曲包。未导入 {name}。',
+  packsRemoved: '已从曲库移除「{name}」。',
+  packsGuide: '当前使用节拍引导音。可更换为歌曲音频。',
   libraryNext: '下一页',
   libraryPrevious: '上一页',
   libraryPage: '第 {page} / {pages} 页',
+  libraryFirst: '首页',
+  libraryLast: '末页',
+  libraryClearSearch: '清除搜索',
   officialQuickOpenDrawer: '全部曲目 / 导入谱面',
   songPickerLoading: '正在读取曲库…',
   songPickerEmpty: '曲库为空。打开完整曲库可选示例或导入。',
@@ -557,17 +575,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   toastLoopCleared: '已清除 A-B 循环区间',
   toastPitchOn: '变速保调：开启',
   toastPitchOff: '变速模式：跟随变调 (Varispeed)',
-  toastLoadedDemo: '已加载《{title}》。',
-  toastLoadedOfficial: '已加载官方谱面：{title} [{diff} {lv}]',
-  toastLoadedLocal: '已加载《{name}》。',
-  toastAttachedBgm: '已更换音频，按播放继续。',
-  shellAudioError: '无法更换音频。请重新选择音频。',
-  shellAudioChartChanged: '曲目已切换。请选好谱面后再添加音频。',
-  shellReplayWrongChart: '请先打开录制时使用的谱面。',
-  shellReplayInvalid: '回放校验失败。请重新导入有效回放。',
-  toastAppliedOffsetB: '已应用判定偏移 B = {val}f',
-  toastLoadedReplay: '回放已就绪，按播放开始。',
-  toastOfficialLoadError: '无法加载谱面。请重试或另选一首。',
+  toastLoadedDemo: '已选中 {title}。',
+  toastLoadedLibrary: '已选中 {title}（{diff} {lv}）。',
 
   // Options Drawer — Section 1: Scroll & Gameplay
   optSecScrollTitle: '游玩',
@@ -684,9 +693,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   optVoiceLabel: '系统语音',
   optProfileDefault: '默认',
   openingTrackStart: 'TRACK START',
-  loadSearchPlaceholder: '搜索曲名 / 曲师 / 曲包 / ID…',
-  loadShowMore: '加载更多 ({count})',
-  loadNoResults: '没有匹配的曲目',
+  loadSearchPlaceholder: '搜索曲名、曲师、难度或等级',
+  loadNoResults: '没有匹配的曲目。试试部分曲名或清除搜索。',
   optFieldWallLabel: '挡板高度',
   optFieldWallOff: '关闭',
   optFieldWallSkinLabel: '挡板样式',
@@ -757,62 +765,78 @@ export const ZH_CN_DICT: I18nDictionary = {
   sliderResetTitle: '双击滑块或数值恢复默认值',
 
   // Charts Drawer (Loader Panel)
-  chartsSecOfficialTitle: '曲库',
-  chartsSecOfficialTag: '选曲',
-  chartsOfficialLoading: '正在加载 CHUNITHM MATE 官方示例谱面目录...',
-  chartsOfficialAttachBgm: '挂载原曲音频',
-  chartsOfficialBgmReady: '已挂载原曲',
-  chartsOfficialGuideAudio: '合成节拍引导音',
-  chartsOfficialDesignerPrefix: '谱师',
-  chartsSecDemosTitle: '内置测试谱面',
-  chartsSecDemosTag: '3 首内置',
-  chartsLoadDemoBtn: '加载谱面',
-  chartsSecLocalTitle: '本地谱面与音频加载',
-  chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
-  chartsDropzoneDesc: '拖入 .zip 曲包、.c2s、.sus、.ugc、Music.xml 或音频（.mp3/.ogg/.wav/.flac/.m4a），支持整目录拖入。',
+  chartsLibraryLoadFailed: '无法加载《{title}》。请重试或选择另一张谱。',
+  chartsLoadSuperseded: '已选了其他谱面。可重新选择《{title}》。',
+  chartsOfficialAttachBgm: '更换音频',
+  chartsAudioForTitle: '为《{title}》更换音频',
+  chartsAudioForSong: '已为《{title}》选用 {name}。选曲后可试听。',
+  chartsAudioTarget: '音频当前作用于《{title}》 {diff}',
+  chartsAudioNeedsChart: '请先选谱，再添加音频。',
+  chartsAudioTargetChanged: '《{title}》已切走。请选回原谱再添加音频。',
+  chartsAudioInvalid: '无法播放 {name}。请换一个音频文件。',
+  chartsAudioFile: '当前音频：{name}',
+  chartsAudioSong: '当前使用曲库音频。',
+  chartsAudioSilent: '当前无歌曲音频。',
+  chartsAudioDemo: '当前使用示例音频。',
+  chartsAudioChoose: '为《{title}》选一个音频。',
+  chartsAudioWaiting: '已为《{title}》暂存音频。请补齐对应谱面。',
+  chartsSecDemosTitle: '示例谱面',
+  chartsDemoFormats: '其他谱面格式',
+  demoPrismSubtitle: '多种音符',
+  demoParallaxSubtitle: '变速与倒流',
+  demoHyperionSubtitle: '高密度谱面',
+  chartsLoadDemoBtn: '选用',
+  chartsSecLocalTitle: '导入本地谱面',
+  chartsDropzoneDesc: '可拖入谱面文件夹，也可先选谱面，再单独添加音频。',
   chartsSelectFilesBtn: '选择文件',
-  chartsSelectFolderBtn: '选择曲目文件夹',
-  chartsSecFumenTitle: 'Music.xml 多难度列表',
-  chartsSecFumenTag: '多难度切换',
-  chartsFumenMissing: '缺少谱面',
-  chartsFolderCount: '目录内共 {count} 张谱面',
-  chartsStatusBgm: '已加载背景音频：{name}',
-  chartsStatusLoaded: '已加载 {name}',
-  chartsStatusXmlOnly: '已解析 Music.xml（{title}）— 请拖入对应的 .c2s 文件以游玩。',
-  chartsStatusNoneFound: '未检测到受支持的 .c2s / .sus / .ugc / Music.xml 或音频文件。',
-  chartsSecStatsTitle: '当前谱面结构概览',
-  chartsSecStatsTag: 'IR 统计',
+  chartsSelectFolderBtn: '选择文件夹',
+  chartsSecFumenTitle: '已导入的谱面',
+  chartsFumenMissing: '缺少 {name}。请选择对应谱面。',
+  chartsFileUnsupported: '不支持 {name} 的文件格式。请选择谱面、音频或 ZIP 曲包。',
+  chartsFileUnreadable: '无法读取 {name}。请重新选择该文件。',
+  chartsFileInvalid: '无法解析谱面 {name}。请检查内容后重试。',
+  chartsMetadataInvalid: '无法读取 {name} 的曲目信息。请检查对应谱面是否已填写。',
+  chartsImportFailed: '导入中断。请重新选择文件。',
+  chartsFilesReading: '正在读取本地文件…',
+  chartsStatusBgm: '已为《{title}》换用 {name}。点播放可试听。',
+  chartsStatusLoaded: '已加载《{name}》。点播放开始。',
+  chartsSecStatsTitle: '谱面概况',
   statJudges: '总物量',
-  statNotes: '音符对象',
-  statDuration: '谱面时长',
-  statBpmSegs: 'BPM 段数',
-  statSoflan: '变速区间',
-  statDcmGates: 'DCM 门控',
+  statDuration: '时长',
+  statSoflan: '变速范围',
   localChartArtist: '本地谱面',
 
   // Analytics Drawer
-  anaSecBreakdownTitle: '实时判定分布',
-  anaSecBreakdownTag: '实时统计',
-  anaCeilingSummary: '理论上限：{ceiling} · 扣分：-{deduction} · 连击 {combo}/{maxCombo}',
-  anaSecTimingTitle: '打击偏移分布图',
-  anaSecTimingTag: '2ms 分桶',
-  anaMeanOffset: '平均偏移',
-  anaStdDev: '标准差',
-  anaSamples: '有效样本',
-  anaApplyOffsetBBtn: '一键应用推荐判定偏移 B',
-  anaSecReplayTitle: '确定性回放校验',
-  anaSecReplayTag: 'VERIFYREPLAY()',
-  anaExportBtn: '导出 .json',
-  anaImportBtn: '导入 .json',
-  anaVerifyBtn: '校验回放',
-  anaVerifyIdle: '在「手动游玩」模式游玩或导入 .json 回放文件后，即可执行逐帧确定性校验。',
-  anaVerifyNoReplay: '当前暂无已录制或导入的回放数据。',
-  anaVerifyNoChart: '请先加载谱面后再执行回放校验。',
-  anaVerifyNothingToExport: '暂无可导出的回放，请先加载谱面。',
-  anaVerifyExported: '已导出回放（共 {inputs} 帧输入，分数 {score}）。',
-  anaVerifyImportErr: '导入失败：{msg}',
-  anaVerifyPass: '校验通过 · 分数 {score} · 最大连击 {maxCombo} · 逐位完全一致',
-  anaVerifyFail: '校验未通过 · {reason}（实测 {actual} / 预期 {expected}）',
+  anaSecBreakdownTitle: '判定统计',
+  anaBreakdownEmpty: '开始游玩后可查看判定次数。',
+  anaSecTimingTitle: '击键早晚',
+  anaTimingEmpty: '手动游玩并击中 TAP 后可查看早晚分布。',
+  anaTimingOnTime: '平均击键时机接近 0 ms。',
+  anaTimingFast: '平均早 {ms} ms',
+  anaTimingLate: '平均晚 {ms} ms',
+  anaTimingSamples: '{count} 个手动 TAP 样本',
+  anaTimingMoreTaps: '再击中 {count} 个 TAP，即可查看偏移建议。',
+  anaHistogramCount: '峰值 {count} 次',
+  anaApplyOffsetBBtn: '应用偏移 B：{old} → {next} ms',
+  anaUndoOffset: '撤销偏移',
+  anaOffsetApplied: '偏移已改为 {offset} ms。继续游玩可获得新建议。',
+  anaOffsetUndone: '已恢复 {offset} ms。继续游玩可获得新建议。',
+  anaOffsetAtLimit: '偏移已达上限（{offset} ms）。可在设置中检查同步。',
+  anaOffsetNoChange: '当前偏移 {offset} ms，无需调整。',
+  anaSecReplayTitle: '回放',
+  anaExportBtn: '保存本局回放',
+  anaImportBtn: '打开回放',
+  anaVerifyNoChart: '先加载谱面，再打开或录制回放。',
+  anaVerifyNothingToExport: '完成一局手动游玩后即可保存。',
+  anaReplayReady: '本局回放可保存。',
+  anaReplaySaving: '正在准备保存回放…',
+  anaReplaySaveFailed: '保存回放失败。请重试。',
+  anaReplayChecking: '正在检查回放…',
+  anaReplayWrongChart: '回放与当前谱面不匹配。请选择录制时的谱面和难度。',
+  anaVerifyExported: '已发起保存。按系统提示选择位置，或查看下载。',
+  anaVerifyImportErr: '无法打开 {name}。请选择 MuniPlay 保存的回放。',
+  anaVerifyPass: '分数 {score}、最大连击 {maxCombo} 和判定次数一致。点播放查看回放。',
+  anaVerifyFail: '分数、最大连击或判定次数不一致。请检查谱面版本或重新录制。',
 
   // Input & Controller Drawer
   inpSecDeckTitle: '触摸',
@@ -904,7 +928,7 @@ export const EN_DICT: I18nDictionary = {
   shellManualDeck: 'Tap the slider. Slide on either side for AIR.',
   shellPlayfield: 'Playfield',
   dropOverlayTitle: 'Drop a ZIP Song Pack, CHUNITHM Chart, or Audio',
-  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a',
+  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a / .opus / .aac',
 
   // Header Bar
   headerGaugeLabel: 'GAUGE',
@@ -926,29 +950,35 @@ export const EN_DICT: I18nDictionary = {
   officialQuickBtn: 'Songs',
   officialQuickTitle: 'Choose a song',
   officialQuickHeader: 'Choose a song',
-  packsImport: 'Import song pack (.zip)',
-  packsEmpty: 'Choose or drop a ZIP song pack to add its songs to your library.',
+  packsImport: 'Import song pack',
+  packsEmpty: 'Your library is empty. Import a ZIP song pack to choose a song.',
   packsSource: 'Pack · {name}',
   packsStorageUnavailable: 'Persistent storage is unavailable. Imported packs are available for this session.',
   packsReading: 'Reading {name}…',
   packsChecking: 'Checking {name} ({done}/{total} songs)…',
   packsSaving: 'Saving {name}…',
-  packsInvalid: 'Could not read {name}. Check the ZIP and songs.json, if included.',
+  packsInvalid: 'Could not import {name}. Check that the ZIP contains valid charts.',
   packsDeflateUnavailable: 'This browser cannot decompress {name}. Update your browser or recreate the ZIP with Store (no compression).',
-  packsDeleteFailed: 'Could not delete {name}.',
-  packsDone: 'Imported {count} songs, skipped {skipped}.',
+  packsDeleteFailed: 'Could not remove “{name}”. Try again.',
+  packsDone: 'Songs added: {count}.',
+  packsDoneSkipped: 'Added {count} songs. Skipped {skipped} without valid charts.',
   packsNotSaved: 'Storage is full or unavailable. This pack is available for this session.',
   packsManage: 'Manage song packs ({count})',
   packsSummary: '{name} · {count} songs',
   packsSessionOnly: 'This session',
   packsDelete: 'Delete',
   packsDeleteName: 'Delete song pack {name}',
-  packsGuide: 'Using guide audio. The song audio is missing or could not play.',
-  packsLoaded: 'Loaded chart: {title} [{diff} {lv}]',
-  packsLoadError: 'Could not load the song pack chart.',
+  packsConfirmDelete: 'Remove “{name}” from this device’s library?',
+  packsConfirmReplace: 'Replace the existing “{name}” pack with this import?',
+  packsReplaceCancelled: 'Kept the existing pack and skipped {name}.',
+  packsRemoved: 'Removed “{name}” from the library.',
+  packsGuide: 'Using a guide track. You can replace it with the song audio.',
   libraryNext: 'Next page',
   libraryPrevious: 'Previous page',
   libraryPage: 'Page {page} of {pages}',
+  libraryFirst: 'First page',
+  libraryLast: 'Last page',
+  libraryClearSearch: 'Clear search',
   officialQuickOpenDrawer: 'All songs / Import charts',
   songPickerLoading: 'Loading the song library…',
   songPickerEmpty: 'Open the library to choose a demo or import charts.',
@@ -990,17 +1020,8 @@ export const EN_DICT: I18nDictionary = {
   toastLoopCleared: 'A–B Loop cleared',
   toastPitchOn: 'Pitch Preservation ON',
   toastPitchOff: 'Varispeed Mode',
-  toastLoadedDemo: 'Loaded {title}.',
-  toastLoadedOfficial: 'Loaded Official: {title} [{diff} {lv}]',
-  toastLoadedLocal: 'Loaded {name}.',
-  toastAttachedBgm: 'Audio replaced. Press Play to continue.',
-  shellAudioError: 'Could not replace audio. Choose the audio file again.',
-  shellAudioChartChanged: 'The song changed. Select the chart before adding audio.',
-  shellReplayWrongChart: 'Open the chart used for this replay first.',
-  shellReplayInvalid: 'Replay verification failed. Import a valid replay.',
-  toastAppliedOffsetB: 'Applied Offset B = {val}f',
-  toastLoadedReplay: 'Replay ready. Press Play to start.',
-  toastOfficialLoadError: 'Could not load the chart. Try again or choose another song.',
+  toastLoadedDemo: 'Selected {title}.',
+  toastLoadedLibrary: 'Selected {title} ({diff} {lv}).',
 
   // Options Drawer — Section 1: Scroll & Gameplay
   optSecScrollTitle: 'Play',
@@ -1117,9 +1138,8 @@ export const EN_DICT: I18nDictionary = {
   optVoiceLabel: 'System voice',
   optProfileDefault: 'Default',
   openingTrackStart: 'TRACK START',
-  loadSearchPlaceholder: 'Search title / artist / pack / ID…',
-  loadShowMore: 'Show more ({count})',
-  loadNoResults: 'No matching songs',
+  loadSearchPlaceholder: 'Search title, artist, difficulty or level',
+  loadNoResults: 'No matching songs. Try part of a title or clear the search.',
   optFieldWallLabel: 'Lane cover height',
   optFieldWallOff: 'Off',
   optFieldWallSkinLabel: 'Lane cover style',
@@ -1190,62 +1210,78 @@ export const EN_DICT: I18nDictionary = {
   sliderResetTitle: 'Double-click to reset to default',
 
   // Charts Drawer (Loader Panel)
-  chartsSecOfficialTitle: 'Song Library',
-  chartsSecOfficialTag: 'CHARTS',
-  chartsOfficialLoading: 'Loading CHUNITHM MATE official showcase catalog...',
-  chartsOfficialAttachBgm: 'Attach BGM',
-  chartsOfficialBgmReady: 'BGM Attached',
-  chartsOfficialGuideAudio: 'Synth Guide Track',
-  chartsOfficialDesignerPrefix: 'Chart',
-  chartsSecDemosTitle: 'Clean-Room Showcase Demos',
-  chartsSecDemosTag: '3 BUILT-IN',
-  chartsLoadDemoBtn: 'Load Demo',
-  chartsSecLocalTitle: 'Local Chart & Audio Loader',
-  chartsSecLocalTag: '.C2S / .SUS / .UGC / XML',
-  chartsDropzoneDesc: 'Drop a .zip song pack, .c2s, .sus, .ugc, Music.xml, or audio (.mp3/.ogg/.wav/.flac/.m4a) files or an entire song folder.',
-  chartsSelectFilesBtn: 'Select Files',
-  chartsSelectFolderBtn: 'Select Folder',
-  chartsSecFumenTitle: 'Music.xml Difficulties',
-  chartsSecFumenTag: 'MULTI-CHART',
-  chartsFumenMissing: 'missing',
-  chartsFolderCount: '{count} charts in folder',
-  chartsStatusBgm: 'Loaded BGM: {name}',
-  chartsStatusLoaded: 'Loaded {name}',
-  chartsStatusXmlOnly: 'Parsed Music.xml ({title}) — drop matching .c2s files to play.',
-  chartsStatusNoneFound: 'No supported .c2s/.sus/.ugc/Music.xml/audio files found.',
-  chartsSecStatsTitle: 'Active Chart Telemetry',
-  chartsSecStatsTag: 'IR SUMMARY',
-  statJudges: 'Judges',
-  statNotes: 'Notes',
+  chartsLibraryLoadFailed: 'Could not load {title}. Try again or choose another chart.',
+  chartsLoadSuperseded: 'Another chart was selected. Choose {title} again to load it.',
+  chartsOfficialAttachBgm: 'Replace audio',
+  chartsAudioForTitle: 'Replace audio for {title}',
+  chartsAudioForSong: 'Selected {name} for {title}. Load the song to listen.',
+  chartsAudioTarget: 'Audio target: {title} {diff}',
+  chartsAudioNeedsChart: 'Choose a chart before adding audio.',
+  chartsAudioTargetChanged: 'Audio was not changed for {title}. Reselect that chart and try again.',
+  chartsAudioInvalid: 'Could not play {name}. Choose another audio file.',
+  chartsAudioFile: 'Current audio: {name}',
+  chartsAudioSong: 'Using the library audio.',
+  chartsAudioSilent: 'No song audio loaded.',
+  chartsAudioDemo: 'Using the demo audio.',
+  chartsAudioChoose: 'Choose an audio file for {title}.',
+  chartsAudioWaiting: 'Audio for {title} is ready. Choose its matching chart.',
+  chartsSecDemosTitle: 'Demo charts',
+  chartsDemoFormats: 'Chart formats',
+  demoPrismSubtitle: 'Note variety',
+  demoParallaxSubtitle: 'Speed changes and reverse scroll',
+  demoHyperionSubtitle: 'High-density chart',
+  chartsLoadDemoBtn: 'Select',
+  chartsSecLocalTitle: 'Import local chart',
+  chartsDropzoneDesc: 'Drop a chart folder here, or choose a chart first and add audio separately.',
+  chartsSelectFilesBtn: 'Choose files',
+  chartsSelectFolderBtn: 'Choose folder',
+  chartsSecFumenTitle: 'Imported charts',
+  chartsFumenMissing: 'Missing {name}. Choose the matching chart.',
+  chartsFileUnsupported: 'Unsupported file: {name}. Choose a chart, audio file or ZIP song pack.',
+  chartsFileUnreadable: 'Could not read {name}. Select the file again.',
+  chartsFileInvalid: 'Could not read the chart in {name}. Check its contents and try again.',
+  chartsMetadataInvalid: 'Could not read song details from {name}. Check that it lists the matching charts.',
+  chartsImportFailed: 'Import interrupted. Choose the files again.',
+  chartsFilesReading: 'Reading local files…',
+  chartsStatusBgm: 'Replaced audio for {title} with {name}. Press Play to listen.',
+  chartsStatusLoaded: 'Loaded {name}. Press Play to start.',
+  chartsSecStatsTitle: 'Chart summary',
+  statJudges: 'Total',
   statDuration: 'Duration',
-  statBpmSegs: 'BPM Segs',
-  statSoflan: 'Soflan',
-  statDcmGates: 'DCM Gates',
+  statSoflan: 'Scroll speed range',
   localChartArtist: 'Local Chart',
 
   // Analytics Drawer
-  anaSecBreakdownTitle: 'Judgement Breakdown',
-  anaSecBreakdownTag: 'LIVE COUNTS',
-  anaCeilingSummary: 'Ceiling: {ceiling} · Deduction: -{deduction} · Combo {combo}/{maxCombo}',
-  anaSecTimingTitle: 'Timing Offset Distribution',
-  anaSecTimingTag: '2MS BINS',
-  anaMeanOffset: 'Mean Offset',
-  anaStdDev: 'Std Dev',
-  anaSamples: 'Samples',
-  anaApplyOffsetBBtn: 'Apply Suggested Offset B',
-  anaSecReplayTitle: 'Deterministic Replay',
-  anaSecReplayTag: 'VERIFYREPLAY()',
-  anaExportBtn: 'Export .json',
-  anaImportBtn: 'Import .json',
-  anaVerifyBtn: 'verifyReplay()',
-  anaVerifyIdle: 'Play in PLAY mode or import a .json replay to verify determinism.',
-  anaVerifyNoReplay: 'No replay recorded or imported yet.',
-  anaVerifyNoChart: 'Load a chart before running verifyReplay().',
-  anaVerifyNothingToExport: 'Nothing to export — load a chart first.',
-  anaVerifyExported: 'Exported replay ({inputs} input frames, score {score}).',
-  anaVerifyImportErr: 'Import error: {msg}',
-  anaVerifyPass: 'PASS · Score {score} · MaxCombo {maxCombo} · Exact bit-for-bit match',
-  anaVerifyFail: 'FAIL · {reason} (actual {actual} vs expected {expected})',
+  anaSecBreakdownTitle: 'Judgements',
+  anaBreakdownEmpty: 'Start playing to see judgement counts.',
+  anaSecTimingTitle: 'Hit timing',
+  anaTimingEmpty: 'Hit TAP notes in manual play to see your timing.',
+  anaTimingOnTime: 'Your average hit timing is close to 0 ms.',
+  anaTimingFast: 'Average: {ms} ms early',
+  anaTimingLate: 'Average: {ms} ms late',
+  anaTimingSamples: 'Manual TAP hits: {count}',
+  anaTimingMoreTaps: 'Hit {count} more TAP notes for an offset suggestion.',
+  anaHistogramCount: 'Peak: {count} hits',
+  anaApplyOffsetBBtn: 'Apply offset B · {old} → {next} ms',
+  anaUndoOffset: 'Undo offset',
+  anaOffsetApplied: 'Offset set to {offset} ms. Keep playing for a new suggestion.',
+  anaOffsetUndone: 'Restored {offset} ms. Keep playing for a new suggestion.',
+  anaOffsetAtLimit: 'Offset is at its limit ({offset} ms). Check timing in Settings.',
+  anaOffsetNoChange: 'Keep the current offset of {offset} ms.',
+  anaSecReplayTitle: 'Replay',
+  anaExportBtn: 'Save this replay',
+  anaImportBtn: 'Open replay',
+  anaVerifyNoChart: 'Load a chart to open or record a replay.',
+  anaVerifyNothingToExport: 'Finish a manual run to save its replay.',
+  anaReplayReady: 'This run is ready to save.',
+  anaReplaySaving: 'Preparing the replay for saving…',
+  anaReplaySaveFailed: 'Could not save the replay. Try again.',
+  anaReplayChecking: 'Checking the replay…',
+  anaReplayWrongChart: 'This replay is for a different chart. Load the chart and difficulty used to record it.',
+  anaVerifyExported: 'Save started. Follow the system prompt or check your downloads.',
+  anaVerifyImportErr: 'Could not open {name}. Choose a replay saved by MuniPlay.',
+  anaVerifyPass: 'Score {score}, max combo {maxCombo} and judgement counts match. Press Play to watch.',
+  anaVerifyFail: 'Score, max combo or judgement counts differ. Check the chart version or record a new replay.',
 
   // Input & Controller Drawer
   inpSecDeckTitle: 'Touch',

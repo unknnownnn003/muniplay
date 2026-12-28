@@ -3,7 +3,7 @@ import type { OfficialChartMeta } from '@muniplay/renderer';
 import { chartOverviewText, type StudioLocale, t } from '../i18n/index.js';
 import { formatChartLevel } from '../official-charts.js';
 import type { SongPackControls } from '../song-pack/controls.js';
-import { LibraryJackets, searchLibrary } from '../song-pack/gallery.js';
+import { LibraryJackets, librarySearch, searchLibrary } from '../song-pack/gallery.js';
 import { isPackSong, libraryChartId } from '../song-pack/indexer.js';
 import type { ActiveChartMetadata, DrawerTab, StudioState } from '../store.js';
 import {
@@ -506,6 +506,7 @@ export class HeaderBar {
     this.officialPopoverListEl.replaceChildren();
 
     const query = this.officialSearchEl.value;
+    const search = librarySearch(query);
     const matches = searchLibrary(this.officialCatalog, query);
     const songs = matches.slice(0, 36);
     const remaining = matches.length - songs.length;
@@ -543,6 +544,7 @@ export class HeaderBar {
       const pills = document.createElement('div');
       pills.className = 'official-diff-pills';
       song.difficulties.forEach((diff, idx) => {
+        if (!search.matchesDifficulty(song, diff)) return;
         const pill = document.createElement('button');
         pill.type = 'button';
         pill.className = 'diff-pill-btn tabular';

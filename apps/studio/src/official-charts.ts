@@ -198,6 +198,7 @@ export interface LoadOfficialChartResult {
   readonly jacketUrl: string | null;
   readonly jacketImage: HTMLImageElement | null;
   readonly usedGuideAudio: boolean;
+  readonly attachedBgmFile: File | null;
 }
 
 /**
@@ -258,16 +259,14 @@ export async function loadOfficialChart(
     }
 
     applyPlayerStageId(options.player, targetStageId);
-    const bgm = options.attachedBgmFile ?? (source
-      ? await source.audio()
-      : songMeta.bgmFile ? resolveGameAssetUrl(baseUrl, songMeta.bgmFile) : undefined);
     let chart: ChartData | undefined;
-    if (bgm) {
-      try {
-        chart = await options.player.load(parsed ?? input, bgm);
-      } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') throw error;
-      }
+    try {
+      const bgm = options.attachedBgmFile ?? (source
+        ? await source.audio()
+        : songMeta.bgmFile ? resolveGameAssetUrl(baseUrl, songMeta.bgmFile) : undefined);
+      if (bgm) chart = await options.player.load(parsed ?? input, bgm);
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error;
     }
 
     const usedGuideAudio = !chart;
@@ -296,7 +295,10 @@ export async function loadOfficialChart(
       jacketImage,
       jacketUrl,
     });
-    return { chart, difficulty: diff, stageId: targetStageId, jacketUrl, jacketImage, usedGuideAudio };
+    return {
+      chart, difficulty: diff, stageId: targetStageId, jacketUrl, jacketImage, usedGuideAudio,
+      attachedBgmFile: usedGuideAudio ? null : options.attachedBgmFile ?? null,
+    };
   } catch (error) {
     if (ownedJacket) URL.revokeObjectURL(ownedJacket);
     throw error;

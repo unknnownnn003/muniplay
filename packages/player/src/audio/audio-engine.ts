@@ -564,14 +564,14 @@ export class AudioEngine {
   /**
    * Loads a BGM source (`AudioBuffer`, `ArrayBuffer`, `Blob`, URL string, or `null` for silent chart-only mode).
    */
-  async loadBgm(source: AudioSourceInput | null, keepCurrentUntilReady = false): Promise<void> {
+  async loadBgm(source: AudioSourceInput | null): Promise<void> {
     if (this.disposed) return;
     const id = ++this.bgmLoadId;
-    if (!source || !keepCurrentUntilReady) {
+    if (!source) {
       this.stop();
       this.clearBgm();
+      return;
     }
-    if (!source) return;
 
     let url = typeof source === 'string' ? source : null;
     let blob = typeof Blob !== 'undefined' && source instanceof Blob ? source : null;
@@ -597,16 +597,16 @@ export class AudioEngine {
         if (bytes) buffer = await ctx.decodeAudioData(bytes);
       }
     }
-    // Commit all fields together. No owned URL exists while a request can fail or be superseded.
+    // Keep the current source until its replacement is ready.
     if (this.disposed || id !== this.bgmLoadId) return;
-    if (keepCurrentUntilReady) {
-      this.stop();
-      this.clearBgm();
-    }
+    let ownsUrl = false;
     if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       url = URL.createObjectURL(blob);
-      this.bgmObjectUrlOwned = true;
+      ownsUrl = true;
     }
+    this.stop();
+    this.clearBgm();
+    this.bgmObjectUrlOwned = ownsUrl;
     this.bgmSourceUrl = url;
     this.bgmBuffer = buffer;
     this.bgmDurationMs = (buffer?.duration ?? 0) * 1000;

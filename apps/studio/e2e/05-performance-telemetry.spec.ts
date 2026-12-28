@@ -17,6 +17,7 @@ test.describe('05 — Performance Telemetry on Demo 3 (Hyperion 120, 3,000 Judge
     // Load Demo 3 (Hyperion 120) via the Charts drawer UI
     await page.getByTestId('official-charts-quick').click();
     await page.locator('[data-testid="drawer-trigger-charts"]').click();
+    await page.getByTestId('show-demo-charts').click();
     await page.locator('[data-testid="load-demo-hyperion-120"]').click();
     await expect(page.locator('[data-testid="header-song-title"]')).toHaveText('Hyperion 120');
     await page.keyboard.press('Escape');

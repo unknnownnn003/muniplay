@@ -13,7 +13,6 @@ import {
   type SimulationMode,
   type SimulationSnapshot,
   type StepResult,
-  detectChartFormat,
 } from '@muniplay/core';
 import {
   type AudioSourceInput,
@@ -43,6 +42,7 @@ import {
   DEMO_CATALOG,
   type DemoAudioPcm,
   type DemoEntry,
+  demoSubtitle,
   getDemoById,
 } from './demos/index.js';
 import { type I18nKey, type StudioLocale, t } from './i18n/index.js';
@@ -473,6 +473,7 @@ function bootstrapStudio(): void {
   // One song at a time: music decodes slowly enough for two loads to mix chart and sound.
   let songLoad: Promise<unknown> = Promise.resolve();
   let songLoadToken = 0;
+  let replayChartKey = '';
   let localRead: { done: Promise<void>; finish: () => void } | undefined;
 
   /** Resolves to null when another song was chosen before this one began to load. */
@@ -583,7 +584,8 @@ function bootstrapStudio(): void {
       appliedStageId = res.stageId;
       const diff = res.difficulty;
       const chartId = libraryChartId(song, song.difficulties.indexOf(diff));
-      best.select(res.chart, pack ? chartId : `official.${song.musicId}.${diff.id}`);
+      replayChartKey = pack ? chartId : `official.${song.musicId}.${diff.id}`;
+      best.select(res.chart, replayChartKey);
       const bpm = pack ? res.chart.bpmTable[0]?.bpm ?? res.chart.header.bpmDef[0] : diff.bpmDef;
       const levelDisplay = formatChartLevel(song, diff);
       if (packJacketUrl) URL.revokeObjectURL(packJacketUrl);
@@ -612,15 +614,16 @@ function bootstrapStudio(): void {
       });
       bottomDock.setChart(res.chart, player.getAudioEngine().getDurationMs());
       loaderPanel.updateChartTelemetry(res.chart);
+      loaderPanel.setAudioSource(res.usedGuideAudio ? 'guide' : res.attachedBgmFile ?? 'song', song.musicId);
       refreshSnapshot();
-      const loaded = t(locale, pack ? 'packsLoaded' : 'toastLoadedOfficial', {
+      const loaded = t(locale, 'toastLoadedLibrary', {
         title: song.title, diff: getDifficultyCode(diff.id), lv: levelDisplay,
       });
-      showToast(pack && res.usedGuideAudio ? `${loaded} ${t(locale, 'packsGuide')}` : loaded);
+      showToast(res.usedGuideAudio ? `${loaded} ${t(locale, 'packsGuide')}` : loaded);
       return res.chart;
     } catch (err) {
       const locale = store.getState().locale;
-      showToast(t(locale, 'toastOfficialLoadError'));
+      showToast(t(locale, 'chartsLibraryLoadFailed', { title: song.title }));
       throw err;
     }
   }
@@ -629,12 +632,13 @@ function bootstrapStudio(): void {
   // The chart loads before its title and difficulty reach the store.
   let metadataPending = false;
   let importedReplay: ReplayData | undefined;
+  function activateReplay(replay: ReplayData): void {
+    player.stop();
+    player.setMode('replay', replay);
+    store.setMode('replay');
+  }
   store.subscribe((next, prev) => {
-    if (next.activeChart !== prev.activeChart) {
-      metadataPending = false;
-      importedReplay = undefined;
-      headerBar.setReplayAvailable(false);
-    }
+    if (next.activeChart !== prev.activeChart) metadataPending = false;
   });
   const headerBar = new HeaderBar(initialState, {
     onOpenOverview: (origin) => {
@@ -646,11 +650,10 @@ function bootstrapStudio(): void {
     },
     onModeChange: (mode) => {
       if (mode === 'replay') {
-        if (!importedReplay || songBusy) return;
-        player.stop();
-        player.setMode(mode, importedReplay);
+        if (importedReplay && !songBusy) activateReplay(importedReplay);
+      } else {
+        store.setMode(mode);
       }
-      store.setMode(mode);
     },
     onToggleDrawer: (tab, origin) => {
       if (store.getState().activeDrawerTab !== tab) drawerOrigin = origin;
@@ -659,7 +662,7 @@ function bootstrapStudio(): void {
     onOpenLibrary: (query, origin) => {
       drawerOrigin = origin;
       store.setDrawerTab('charts');
-      loaderPanel.setLibraryQuery(query);
+      loaderPanel.setLibrarySearch(query);
       drawerTabBtns.get('charts')?.focus();
     },
     onOpenShortcuts: (origin) => openShortcuts(origin),
@@ -777,7 +780,8 @@ function bootstrapStudio(): void {
       bgm,
     );
 
-    best.select(chart, `demo.${demo.id}.${actualFormat}.${demo.difficulty}`);
+    replayChartKey = `demo.${demo.id}.${actualFormat}.${demo.difficulty}`;
+    best.select(chart, replayChartKey);
     const activeStageId =
       store.getState().stageIdOverride !== 'auto'
         ? store.getState().stageIdOverride
@@ -800,7 +804,7 @@ function bootstrapStudio(): void {
     store.setActiveChart({
       id: `${demo.id}.${actualFormat}`,
       title: demo.title,
-      subtitle: demo.subtitle,
+      subtitle: demoSubtitle(demo, store.getState().locale),
       artist: demo.artist,
       designer: demo.artist,
       difficulty: demo.difficulty,
@@ -814,38 +818,34 @@ function bootstrapStudio(): void {
     });
     bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
     loaderPanel.updateChartTelemetry(chart);
+    loaderPanel.setAudioSource('demo');
     refreshSnapshot();
     showToast(
       t(store.getState().locale, 'toastLoadedDemo', {
         title: demo.title,
-        fmt: actualFormat.toUpperCase(),
       }),
     );
     return chart;
   }
 
-  function replaceAudio(audioFile: File): Promise<void> {
-    const chart = player.getChart();
+  function replaceCurrentAudio(file: File, target: typeof initialState.activeChart): Promise<boolean> {
     const token = songLoadToken;
     const replace = songLoad.then(async () => {
-      const locale = store.getState().locale;
-      if (!chart || chart !== player.getChart() || token !== songLoadToken) {
-        showToast(t(locale, 'shellAudioChartChanged'));
-        throw new Error(t(locale, 'shellAudioChartChanged'));
-      }
+      if (!player.getChart() || store.getState().activeChart !== target || token !== songLoadToken) return false;
+      const audio = player.getAudioEngine();
       songBusy = true;
       player.pause();
       syncStageActions();
-      const audio = player.getAudioEngine();
       const position = audio.getMediaMs();
       try {
-        await audio.loadBgm(audioFile, true);
+        await audio.loadBgm(file);
+        if (store.getState().activeChart !== target) return false;
+        if (player.getState() === 'playing') player.pause();
         audio.seek(position);
         bottomDock.updateAudioDuration(audio.getDurationMs(), position);
-        showToast(t(locale, 'toastAttachedBgm'));
-      } catch (error) {
-        showToast(t(locale, 'shellAudioError'));
-        throw error;
+        loaderPanel.setAudioSource(file, target.musicId);
+        analyticsPanel.resetTiming();
+        return true;
       } finally {
         if (token === songLoadToken) {
           songBusy = false;
@@ -879,31 +879,39 @@ function bootstrapStudio(): void {
         },
       };
       localRead = read;
-      return { isCurrent: () => token === songLoadToken, finish: read.finish };
+      return { done, isCurrent: () => token === songLoadToken, finish: read.finish };
     },
-    onLoadOfficialChart: async (song, diffIdx, attachedBgm) => {
-      await loadOfficialSong(song, diffIdx, attachedBgm, true).catch(() => undefined);
-    },
-    onAttachOfficialBgm: async (song, audioFile) => {
-      const active = store.getState().activeChart;
-      if (active.musicId === song.musicId) await replaceAudio(audioFile);
+    onLoadOfficialChart: (song, diffIdx) => loadOfficialSong(song, diffIdx, null, true),
+    onAttachOfficialBgm: async (_song, audioFile, target) => {
+      if (target) return replaceCurrentAudio(audioFile, target);
+      const audio = player.getAudioEngine();
+      const ctx = audio.getAudioContext() ?? await audio.unlock();
+      if (!ctx) throw new Error('Audio unavailable');
+      await ctx.decodeAudioData(await audioFile.arrayBuffer());
+      return true;
     },
     onLoadDemo: async (demo, format) => {
       await queueSongLoad(() => loadDemoByEntry(demo, format), true, demo.title);
     },
-    onLoadLocalChart: async (text, filename, metaOverride, audioFile) => {
-      await queueSongLoad(async () => {
-        const detected = detectChartFormat(text, filename);
-        const format: ChartFormat = detected === 'unknown' ? 'c2s' : detected;
-        const chart = await player.load(
-          { text, filename, format },
-          audioFile !== undefined ? audioFile : undefined,
-        );
+    onLoadLocalChart: async (entry, metaOverride, audioFile) => {
+      let audioRejected = false;
+      const loaded = await queueSongLoad(async () => {
+        const { name: filename, parsed, text } = entry;
+        const format = parsed.header.format;
+        let chart: ChartData;
+        try {
+          chart = await player.load(parsed, audioFile);
+        } catch (error) {
+          if (!audioFile || (error instanceof Error && error.name === 'AbortError')) throw error;
+          audioRejected = true;
+          chart = await player.load(parsed, null);
+        }
         const bpm0 = chart.bpmTable[0]?.bpm ?? chart.header.bpmDef[0] ?? 120;
         const diff = metaOverride?.difficulty ?? chart.header.difficulty ?? 3;
-        best.select(chart, localChartKey(text, format, diff));
+        replayChartKey = localChartKey(text, format, diff);
+        best.select(chart, replayChartKey);
         const title =
-          metaOverride?.title ?? chart.header.title ?? filename.replace(/\.(c2s|sus|ugc)$/i, '');
+          metaOverride.title || chart.header.title || (filename.split('/').pop() ?? filename).replace(/\.(c2s|sus|ugc)$/i, '');
         const artist =
           metaOverride?.artist ?? chart.header.artist ?? t(store.getState().locale, 'localChartArtist');
         const level = metaOverride?.level ?? chart.header.level ?? 0;
@@ -928,7 +936,7 @@ function bootstrapStudio(): void {
         store.setActiveChart({
           id: filename,
           title,
-          subtitle: filename,
+          subtitle: '',
           artist,
           designer: metaOverride?.designer ?? chart.header.creator ?? '',
           difficulty: diff,
@@ -942,12 +950,13 @@ function bootstrapStudio(): void {
         });
         bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
         loaderPanel.updateChartTelemetry(chart);
+        loaderPanel.setAudioSource(audioRejected ? 'silent' : audioFile ?? 'silent');
         refreshSnapshot();
-        showToast(t(store.getState().locale, 'toastLoadedLocal', { name: title }));
         return chart;
-      }, false, metaOverride?.title);
+      }, false, metaOverride.title || entry.parsed.header.title);
+      return loaded ? { audioRejected } : null;
     },
-    onLoadLocalAudio: replaceAudio,
+    onLoadLocalAudio: replaceCurrentAudio,
     onImportSongPacks: async (files) => {
       store.setDrawerTab('charts');
       await songPacks.importFiles(files);
@@ -956,20 +965,21 @@ function bootstrapStudio(): void {
 
   function publishSongLibrary() {
     const songs = [...songPacks.songs, ...officialCatalog];
-    loaderPanel.setOfficialCatalog(songs);
+    loaderPanel.setOfficialCatalog(songs, catalogReady);
     headerBar.setOfficialCatalog(songs, catalogReady);
   }
   songPacks.onCatalogChange(publishSongLibrary);
 
   const analyticsPanel = new AnalyticsPanel(initialState.locale, {
-    getChart: () => player.getChart(),
+    getChart: () => player?.getChart() ?? null,
+    getChartKey: () => replayChartKey,
+    getReplayName: () => {
+      const chart = store.getState().activeChart;
+      return `${chart.title} - ${getDifficultyCode(chart.difficulty)}`;
+    },
     getJudgeHistory: () => player.getJudgeHistory(),
     getOffsetB: () => store.getState().playOptions.offsetB,
-    onApplyOffsetB: (nextOffsetB) => {
-      store.setPlayOptions({ offsetB: nextOffsetB });
-      const formatted = `${nextOffsetB >= 0 ? '+' : ''}${nextOffsetB.toFixed(1)}`;
-      showToast(t(store.getState().locale, 'toastAppliedOffsetB', { val: formatted }));
-    },
+    onApplyOffsetB: (offsetB) => store.setPlayOptions({ offsetB }),
     onExportReplay: () => {
       const replay = player.exportReplay();
       // Only a BEST skip needs the target to reproduce the run.
@@ -977,22 +987,18 @@ function bootstrapStudio(): void {
       return replay;
     },
     onImportReplay: (replay) => {
-      const locale = store.getState().locale;
-      const header = player.getChart()?.header;
-      if (!header || songBusy || replay.chartId !== `${header.musicId}_${header.difficulty}`) {
-        throw new Error(t(locale, 'shellReplayWrongChart'));
-      }
-      const verification = player.verifyReplay(replay);
-      if (!verification?.valid) throw new Error(t(locale, 'shellReplayInvalid'));
+      if (songBusy) throw new Error('Chart selection in progress');
+      activateReplay(replay);
       importedReplay = replay;
-      headerBar.setReplayAvailable(true);
-      player.stop();
-      player.setMode('replay', replay);
-      store.setMode('replay');
-      showToast(t(locale, 'toastLoadedReplay'));
-      return verification;
     },
     onVerifyReplay: (replay) => player.verifyReplay(replay),
+    onReplayAvailabilityChange: (available) => {
+      headerBar.setReplayAvailable(available);
+      if (!available) {
+        importedReplay = undefined;
+        if (store.getState().mode === 'replay') store.setMode('autoplay');
+      }
+    },
   });
 
   const controllerPanel = new ControllerPanel(store, previewTouchAir);
@@ -1014,7 +1020,12 @@ function bootstrapStudio(): void {
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
   player = playerEl.player!;
   mountJudgeRangeLegend(playerEl, store);
-  player.on('load', () => { metadataPending = true; });
+  player.on('load', () => {
+    metadataPending = true;
+    replayChartKey = '';
+    analyticsPanel.replay.chartChanged();
+    analyticsPanel.resetTiming();
+  });
   syncDiagnostics();
 
   const best = new BestScores(player);
@@ -1500,6 +1511,14 @@ function bootstrapStudio(): void {
     syncStageActions();
     optionsPanel.syncState(next);
     loaderPanel.syncState(next);
+    const now = next.playOptions;
+    const before = prev.playOptions;
+    if (now.offsetA !== before.offsetA || now.applyOffsetA !== before.applyOffsetA ||
+        now.offsetB !== before.offsetB || now.judgePreset !== before.judgePreset ||
+        now.inputRateHz !== before.inputRateHz || now.mirror !== before.mirror ||
+        next.playbackRate !== prev.playbackRate || next.pitchMode !== prev.pitchMode) {
+      analyticsPanel.resetTiming();
+    }
     controllerPanel.syncState(next);
     if (next.debugOverlay !== prev.debugOverlay) {
       syncDiagnostics();
@@ -1595,24 +1614,29 @@ function bootstrapStudio(): void {
     const visible = !state.theaterMode && !portraitTouch?.matches && !document.hidden;
     headerVisible = visible;
     deckVisible = visible && state.touchDeckVisible;
-    analyticsVisible = !state.theaterMode && !document.hidden && state.activeDrawerTab === 'analytics';
-    inputVisible = !state.theaterMode && !document.hidden && state.activeDrawerTab === 'input';
-    optionsPanel.performance.setVisible(!state.theaterMode && !document.hidden && state.activeDrawerTab === 'options');
+    const drawerVisible = !state.theaterMode && !document.hidden;
+    const nextAnalyticsVisible = drawerVisible && state.activeDrawerTab === 'analytics';
+    if (analyticsVisible !== nextAnalyticsVisible) analyticsPanel.setVisible(nextAnalyticsVisible);
+    analyticsVisible = nextAnalyticsVisible;
+    inputVisible = drawerVisible && state.activeDrawerTab === 'input';
+    optionsPanel.performance.setVisible(drawerVisible && state.activeDrawerTab === 'options');
     syncDebugOverlay();
     bottomDock.setTimelineVisibility(visible);
-    if (visible) {
+    if (visible || analyticsVisible) {
       unsubscribeSnapshot ??= player.on('snapshot', onSnapshot);
-      const playing = player.getState() === 'playing';
-      const now = performance.now();
-      const curMs = player.getAudioEngine().getMediaMs(now);
       refreshSnapshot();
-      bottomDock.updatePlaybackTime(curMs);
-      if (inputVisible) controllerPanel.updateTouchStats(player.getTouchContactStats());
-      updateInputLights(now, playing, curMs);
     } else {
       unsubscribeSnapshot?.();
       unsubscribeSnapshot = undefined;
     }
+    if (visible) {
+      const playing = player.getState() === 'playing';
+      const now = performance.now();
+      const curMs = player.getAudioEngine().getMediaMs(now);
+      bottomDock.updatePlaybackTime(curMs);
+      updateInputLights(now, playing, curMs);
+    }
+    if (inputVisible) controllerPanel.updateTouchStats(player.getTouchContactStats());
     if (deckVisible) unsubscribeJudge ??= player.on('judge', onJudge);
     else {
       unsubscribeJudge?.();
@@ -1644,7 +1668,15 @@ function bootstrapStudio(): void {
     showToast(t(store.getState().locale, 'touchInterrupted'), 6500);
   };
 
+  player.on('modechange', () => {
+    analyticsPanel.resetTiming();
+    refreshSnapshot();
+  });
   player.on('play', () => {
+    loaderPanel.setPlaybackActive(true);
+    if (player.getMode() === 'play' && !player.getJudgeHistory().length) {
+      analyticsPanel.replay.clearRecording();
+    }
     if (portraitTouch?.matches) {
       player.pause();
       return;
@@ -1723,15 +1755,21 @@ function bootstrapStudio(): void {
     refreshSnapshot(snapshot);
   };
   player.on('pause', ({ curMs }) => {
+    loaderPanel.setPlaybackActive(false);
     showTouchInterruptionHint();
     leaveTouchTheater();
     finishPlaybackUi(curMs);
   });
   player.on('stop', () => {
+    loaderPanel.setPlaybackActive(false);
+    analyticsPanel.resetTiming();
+    analyticsPanel.replay.clearRecording();
     leaveTouchTheater();
     finishPlaybackUi(0);
   });
   player.on('ended', ({ snapshot }) => {
+    loaderPanel.setPlaybackActive(false);
+    if (snapshot.mode === 'play' && snapshot.finished) analyticsPanel.replay.captureFinishedRun();
     showTouchInterruptionHint();
     finishPlaybackUi(snapshot.curMs, snapshot);
     // The result screen opens after this event and keeps the theater.
@@ -1740,6 +1778,7 @@ function bootstrapStudio(): void {
     });
   });
   player.on('seek', ({ curMs }) => {
+    analyticsPanel.resetTiming();
     clearAutoHits();
     bottomDock.updatePlaybackTime(curMs);
     refreshSnapshot();
@@ -1765,9 +1804,11 @@ function bootstrapStudio(): void {
     ev.preventDefault();
     dragDepth = 0;
     dropOverlay.dataset.visible = 'false';
+    const target = store.getState().activeChart;
     void extractDroppedFiles(ev.dataTransfer).then((files) => {
       if (files.length > 0) {
-        void loaderPanel.handleFiles(files);
+        store.setDrawerTab('charts');
+        void loaderPanel.handleFiles(files, target);
       }
     });
   });
