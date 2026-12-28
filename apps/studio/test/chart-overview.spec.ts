@@ -1096,6 +1096,56 @@ it('draws a Crush as a hollow frame and a Flick as a solid bar', () => {
   expect(bars).not.toContain(markColor(crush));
 });
 
+it.each(['flat', 'official'] as const)('frames a ground note with the Crush on top of it in the %s skin', (skin) => {
+  // Chaotic Order MASTER, bar 43: both start together, and the Crush used to turn the ExTap orange.
+  const model = new OverviewModel(parseC2s([
+    'CHR\t0\t96\t1\t6\tCE', 'AIR\t0\t96\t1\t6\tCHR\tDEF', 'ALD\t0\t96\t1\t6\t38400\t5.0\t1\t1\t6\t1.0\tRED',
+    'ALD\t0\t192\t1\t6\t38400\t5.0\t1\t1\t6\t1.0\tRED',
+  ].join('\n')), 1);
+  model.setSkin(skin);
+  const note = model.marks.find(({ kind }) => kind === 'EXTAP')!;
+  const [crush, alone] = model.marks.filter(({ kind }) => kind === 'AIR_CRUSH');
+  const arrow = model.marks.find(({ style }) => style === 'arrow')!;
+  expect([crush.framesNote, alone.framesNote]).toEqual([true, false]);
+  expect(crush.height).toBeGreaterThan(note.height);
+  expect(arrow.above! - arrow.height / 2).toBeGreaterThanOrEqual(crush.height / 2);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 96, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  const frame = fills.filter(({ color, y, h }) => color === markColor(crush) && Math.abs(y + h / 2 - line.y) < crush.height);
+  expect(frame).toHaveLength(4);
+  // The top and bottom bars leave the middle of the note alone.
+  for (const { y, h } of frame.slice(0, 2)) expect(Math.abs(y + h / 2 - line.y)).toBeGreaterThan(note.height / 2 - 0.5);
+});
+
+it('brings the sides of a long note back over the judgement fills and leaves the middle alone', () => {
+  const model = new OverviewModel(parseC2s('SLD\t0\t48\t4\t8\t96\t4\t8\nTAP\t0\t96\t4\t8'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 0, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const rims: { order: number; xs: number[] }[] = [];
+  let xs: number[] = [];
+  ctx.beginPath.mockImplementation(() => { xs = []; });
+  ctx.moveTo.mockImplementation((x) => xs.push(x));
+  ctx.lineTo.mockImplementation((x) => xs.push(x));
+  ctx.fill.mockImplementation(() => {
+    if (ctx.fillStyle !== '#409dae' || ctx.globalAlpha !== 0.8) return;
+    rims.push({ order: ctx.fill.mock.invocationCallOrder.at(-1)!, xs });
+  });
+  drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  expect(rims).toHaveLength(1);
+  const lastFill = fills.map(({ color }) => color).lastIndexOf(CRITICAL_FILL);
+  expect(rims[0].order).toBeGreaterThan(ctx.fillRect.mock.invocationCallOrder[lastFill]);
+  const middle = line.x + 8 * LANE_WIDTH;
+  expect(rims[0].xs).toHaveLength(8);
+  for (const x of rims[0].xs) expect(Math.abs(x - middle)).toBeGreaterThanOrEqual(4 * LANE_WIDTH * 0.6 - 1e-6);
+});
+
 it('marks only tightly sweeping slides as zigzags', () => {
   const sweep = Array.from({ length: 12 }, (_, i) =>
     `${i === 11 ? 'SLD' : 'SLC'}\t0\t${i * 4}\t${i % 2 ? 12 : 0}\t4\t4\t${i % 2 ? 0 : 12}\t4`).join('\n');

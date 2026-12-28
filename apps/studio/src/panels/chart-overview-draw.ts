@@ -1,6 +1,6 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
-  LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
+  CRUSH_FRAME, LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewMark, type OverviewModel, type OverviewRibbon,
 } from './chart-overview-model.js';
 import {
@@ -102,6 +102,7 @@ const MARK_LAYERS = 13;
 /** The game's own alpha over the notes. The rest goes under them, so the band stands out without recolouring notes. */
 const AIR_BAND_OVER = 27 / 255;
 const AIR_BAND_UNDER = 0.17;
+const BODY_RIM = 9;
 const GROUND_RIBBONS = ['HOLD', 'SLIDE'] as const;
 
 /** Back to front, as in the game's layer table (docs/SPECIFICATION.md). Air ribbons go right before AIR_LAYER. */
@@ -120,7 +121,7 @@ function snapPixel(value: number, pixelScale: number, pixelOffset: number): numb
 }
 
 function markHeight(mark: OverviewMark, pixels: number, pixelScale: number, textured: boolean): number {
-  return textured ? pixels / pixelScale : Math.min(mark.height, nominalMarkHeight(mark.kind, mark.style, 'flat'));
+  return textured ? pixels / pixelScale : mark.framesNote ? mark.height : Math.min(mark.height, nominalMarkHeight(mark.kind, mark.style, 'flat'));
 }
 
 function markTop(center: number, height: number, pixelScale: number, pixelOffset: number, textured: boolean): number {
@@ -157,7 +158,7 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
   const x = left + LANE_WIDTH * markCenter(mark) - width / 2;
   const center = y - (mark.above ?? 0);
   const pixels = Math.floor(mark.height * pixelScale + 1e-8);
-  const sprite = pixels >= 2 ? sprites?.get(mark) : undefined;
+  const sprite = pixels >= 2 && !mark.framesNote ? sprites?.get(mark) : undefined;
   const height = markHeight(mark, pixels, pixelScale, !!sprite);
   const top = markTop(center, height, pixelScale, pixelOffsetY, !!sprite);
   ctx.globalAlpha = mark.style === 'checkpoint' || mark.kind === 'AIR_CRUSH' ? 0.68 : 1;
@@ -180,12 +181,15 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
       }
     } else if (mark.style === 'checkpoint') {
       ctx.fillRect(x, top, width, height);
-    } else if (mark.kind === 'AIR_CRUSH' && height * pixelScale >= 3) {
+    } else if (mark.kind === 'AIR_CRUSH' && (mark.framesNote || height * pixelScale >= 3)) {
       // Hollow, to tell it from a Mine and to show the notes under it.
-      const edge = Math.max(1 / pixelScale, height * 0.2);
+      const edge = mark.framesNote ? Math.min(height / 3, Math.max(1 / pixelScale, CRUSH_FRAME * 0.8))
+        : Math.max(1 / pixelScale, height * 0.2);
       const side = Math.min(edge * pixelScale / pixelScaleX, width / 4);
-      ctx.globalAlpha = 0.22;
-      ctx.fillRect(x + side, top + edge, width - 2 * side, height - 2 * edge);
+      if (!mark.framesNote) {
+        ctx.globalAlpha = 0.22;
+        ctx.fillRect(x + side, top + edge, width - 2 * side, height - 2 * edge);
+      }
       ctx.globalAlpha = 1;
       ctx.fillRect(x, top, width, edge);
       ctx.fillRect(x, top + height - edge, width, edge);
@@ -425,6 +429,38 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   ctx.stroke();
 }
 
+/**
+ * Brings the sides of the long notes back over the judgement fills, and leaves the middle to the grade colours.
+ * One path per kind, so stacked notes are not painted twice.
+ */
+function drawBodyRims(ctx: CanvasRenderingContext2D, ribbons: readonly OverviewRibbon[], kind: OverviewRibbon['kind'],
+  x: number, base: number, low: number, high: number): void {
+  let any = false;
+  for (let j = 0; j < ribbons.length; j++) {
+    const ribbon = ribbons[j];
+    const { points } = ribbon;
+    if (ribbon.kind !== kind || ribbon.zigzag || points[0].resTick > high || points[points.length - 1].resTick < low) continue;
+    const from = Math.max(0, firstIndex(points, low, atTick) - 1);
+    const to = Math.min(points.length - 1, firstIndex(points, high, atTick));
+    if (to <= from) continue;
+    let widest = 0;
+    for (let i = from; i <= to; i++) widest = Math.max(widest, points[i].width);
+    const rim = Math.min(0.2, BODY_RIM / (widest * LANE_WIDTH));
+    if (!any) ctx.beginPath();
+    any = true;
+    ribbonSide(ctx, ribbon, from, to, -0.5, x, base, true);
+    ribbonSide(ctx, ribbon, to, from, rim - 0.5, x, base, false);
+    ctx.closePath();
+    ribbonSide(ctx, ribbon, from, to, 0.5 - rim, x, base, true);
+    ribbonSide(ctx, ribbon, to, from, 0.5, x, base, false);
+    ctx.closePath();
+  }
+  if (!any) return;
+  ctx.globalAlpha = 0.8;
+  ctx.fillStyle = kind === 'SLIDE' ? '#409dae' : '#ca834b';
+  ctx.fill();
+}
+
 /** Outlines a ground long note. Drawn after the judgement fills, which would otherwise hide where it runs. */
 function drawRibbonEdges(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
   low: number, high: number, scale: number): void {
@@ -618,6 +654,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       }
       if (layers.judge) {
         drawRanges(ctx, model, column, x, tickBase, from, to, view);
+        for (const kind of GROUND_RIBBONS) drawBodyRims(ctx, ribbons, kind, x, tickBase, from, to);
         // The fills would hide where the long notes run. Ribbons are sorted, so Slide edges stay over Hold edges.
         for (let j = 0; j < ribbons.length; j++) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, view.scale);
       }
@@ -709,7 +746,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     if (mark.resTick > high) break;
     if (mark.height <= 0) continue;
     const pixels = Math.floor(mark.height * pixelScale + 1e-8);
-    const sprite = pixels >= 2 ? sprites?.get(mark) : undefined;
+    const sprite = pixels >= 2 && !mark.framesNote ? sprites?.get(mark) : undefined;
     const height = markHeight(mark, pixels, pixelScale, !!sprite);
     const top = markTop(tickY(base, mark.resTick) - (mark.above ?? 0), height, pixelScale, pixelOffsetY, !!sprite);
     const dy = y - top - height / 2;

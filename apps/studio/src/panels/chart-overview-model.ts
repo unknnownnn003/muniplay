@@ -39,6 +39,8 @@ export interface OverviewMark extends LanePoint {
   arrowLane?: number;
   arrowWidth?: number;
   darkEdge?: boolean;
+  /** A Crush over a ground note. Both share one spot here, though not in the game, so the Crush only frames the note. */
+  framesNote?: boolean;
 }
 
 export interface OverviewRibbon {
@@ -146,6 +148,27 @@ function fitArrowSpans(marks: readonly OverviewMark[]): void {
   }
 }
 
+/** Room for the frame above and below the note inside it. */
+export const CRUSH_FRAME = 1.5;
+
+function fitCrush(marks: readonly OverviewMark[], index: number): void {
+  const crush = marks[index];
+  crush.framesNote = false;
+  let height = crush.height;
+  for (const step of [-1, 1]) {
+    for (let i = index + step; i >= 0 && i < marks.length; i += step) {
+      const note = marks[i];
+      const gap = Math.abs(note.resTick - crush.resTick) * TICK_HEIGHT;
+      if (gap >= OFFICIAL_HEIGHT) break;
+      if (isAirMark(note.kind) || note.style === 'checkpoint' || gap >= (note.height + crush.height) / 2 ||
+        note.lane >= crush.lane + crush.width || crush.lane >= note.lane + note.width) continue;
+      crush.framesNote = true;
+      if (gap < TICK_HEIGHT) height = Math.max(height, note.height + 2 * CRUSH_FRAME);
+    }
+  }
+  crush.height = height;
+}
+
 function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void {
   for (const mark of marks) mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
   for (let i = 0; i < marks.length; i++) {
@@ -163,6 +186,8 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
       b.height = Math.min(b.height, height);
     }
   }
+
+  for (let i = 0; i < marks.length; i++) if (marks[i].kind === 'AIR_CRUSH') fitCrush(marks, i);
 
   for (const arrow of marks) {
     if (arrow.style !== 'arrow') continue;
