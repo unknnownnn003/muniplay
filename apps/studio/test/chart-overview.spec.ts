@@ -2,7 +2,7 @@
 import {
   DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, MS_PER_FRAME, SPACE, calcPosZ, findChartColumn,
   getDcmMultiplier, getEffectiveDeltaFrame, layoutChartColumns, parseC2s, parseSus, resolveSpeedValue, transformChartMirror,
-  type PlayOptions,
+  type PlayOptions, type SlideGuideStep,
 } from '@muniplay/core';
 import type { MuniPlayer, MuniPlayerEventMap } from '@muniplay/player';
 import * as renderer from '@muniplay/renderer';
@@ -16,6 +16,7 @@ import { layoutOverviewColumns } from '../src/panels/chart-overview-columns.js';
 import { OverviewHitStack } from '../src/panels/chart-overview-hit-stack.js';
 import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
+import { describeSlideGuide } from '../src/panels/chart-overview-slide-steps.js';
 import { formatOverviewFraction } from '../src/panels/chart-overview-rhythm.js';
 import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, markColor, overviewSpriteFamily } from '../src/panels/chart-overview-sprites.js';
 import { ChartOverview, overviewDetail } from '../src/panels/chart-overview.js';
@@ -2896,24 +2897,25 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   const route = detail.querySelector('.overview-diagram-route');
   const cursor = detail.querySelector('.overview-diagram-cursor')!;
   const yAtCursor = () => Number(cursor.getAttribute('y1'));
-  expect(yAtCursor()).toBe(89);
+  expect(yAtCursor()).toBe(108);
   expect(route).not.toBeNull();
-  expect(route?.getAttribute('d')).toBe('M35 89L64 7L78.5 7L64 89Z');
-  expect(detail.querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 128 96');
+  expect(route?.getAttribute('d')).toBe('M45 108L78 26L94.5 26L78 108Z');
+  expect(detail.querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 156 115');
   moveTo(96, 6);
-  expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(44.6667);
-  expect(Number(cursor.getAttribute('x2'))).toBeCloseTo(68.8333);
+  expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(56);
+  expect(Number(cursor.getAttribute('x2'))).toBeCloseTo(83.5);
   const summary = detail.querySelector('.overview-detail-long');
   moveTo(120, 8);
   panel.paint();
   expect(detail.querySelector('.overview-detail-position')?.textContent).toBe('第 0 小节 · 第 2 拍 + 1/4');
   expect(detail.querySelector('.overview-detail-span span')?.textContent).toBe('第 1 拍 + 1/2 → 第 3 拍');
   expect(detail.querySelector('.overview-detail-span')?.getAttribute('title')).toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍');
-  expect(yAtCursor()).toBeCloseTo(48);
+  expect(yAtCursor()).toBeCloseTo(67);
   expect(detail.querySelector('.overview-detail-track')).toBeNull();
   expect(detail.querySelector('.overview-detail-long')).toBe(summary);
   expect(detail.querySelector('.overview-diagram-cursor')).toBe(cursor);
-  expect(summary?.querySelector('.overview-detail-facts')?.children).toHaveLength(4);
+  expect(summary?.querySelector('.overview-detail-facts')?.children).toHaveLength(5);
+  expect(summary?.querySelector('.overview-slide-width')?.textContent).toBe('4 → 2 格宽');
   moveTo(96, 6);
   overviewButton(panel, '长条判定点').click();
   panel.paint();
@@ -2928,7 +2930,7 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   moveTo(192, 9);
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('终点不判定');
   expect(detail.querySelector('.overview-diagram-route')).toBe(route);
-  expect(yAtCursor()).toBe(7);
+  expect(yAtCursor()).toBe(26);
   expect(detail.querySelector('table')).toBeNull();
   panel.close();
 });
@@ -2987,7 +2989,8 @@ it('shows sliding contact, scrubs immediately and loops from the picked time aft
   expect(figure().hasAttribute('data-ready')).toBe(false);
   vi.advanceTimersByTime(40);
   expect(figure().querySelector('.overview-detail-diagram')?.getAttribute('aria-label')).toBe('1–4 滑到 13–16');
-  expect(panel.element.querySelector('.overview-slide-speed')?.textContent).toBe('0.5×');
+  expect(figure().querySelector('.overview-slide-speed')?.textContent).toBe('慢放 0.5×');
+  expect(figure().querySelector('.overview-slide-legend')?.textContent).toBe('按住有效先空着');
   expect(keys('counting')).toEqual([4, 5, 6, 7]);
   expect(keys('open')).toEqual([3, 8]);
   expect(keys('wait')).toEqual([9]);
@@ -3022,6 +3025,54 @@ it('shows sliding contact, scrubs immediately and loops from the picked time aft
   panel.close();
 });
 
+it('lists the stops of a slide with quick shifts and highlights the matching number as it plays', () => {
+  const text = [
+    'BPM\t0\t0\t120', 'SLD\t0\t48\t0\t4\t96\t0\t4', 'SLD\t0\t144\t0\t4\t6\t9\t4',
+    'SLD\t0\t150\t9\t4\t96\t9\t4', 'SLD\t0\t246\t9\t4\t6\t2\t4', 'SLD\t0\t252\t2\t4\t96\t2\t4',
+    'SLD\t0\t348\t2\t4\t6\t11\t4', 'SLD\t0\t354\t11\t4\t96\t11\t4',
+    'SLD\t1\t66\t11\t4\t6\t4\t4', 'SLD\t1\t72\t4\t4\t96\t4\t4',
+  ].join('\n');
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 90, 2);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  vi.advanceTimersByTime(40);
+  const card = panel.element.querySelector('.overview-detail-slide')!;
+  expect(card.querySelector('.overview-slide-chain')?.textContent)
+    .toBe('① 1–4 → ② 7–10 → ③ 6–9 → ④ 9–12 → ⑤ 8–11');
+  const numbers = card.querySelectorAll('.overview-slide-number');
+  expect(Array.from(numbers, item => item.textContent)).toEqual(['1', '2', '3', '4', '5']);
+  expect(numbers[0].parentElement?.lastElementChild?.classList.contains('overview-slide-hand')).toBe(true);
+  expect(card.querySelector('.overview-slide-step.is-current')?.textContent).toBe('① 1–4');
+  vi.advanceTimersByTime(360);
+  panel.paint(400);
+  panel.paint(920);
+  expect(card.querySelector('.overview-slide-step.is-current')?.textContent).toBe('② 7–10');
+  expect(card.querySelector('.overview-slide-number.is-current')).toBe(numbers[1]);
+  panel.close();
+});
+
+it('folds brief pauses into the surrounding motion and preserves a quick shift between real holds', () => {
+  const copy = chartOverviewText('zh-CN');
+  const describe = (parts: Array<[SlideGuideStep['kind'], number, number, number]>) => {
+    let ms = 0;
+    const steps = parts.map(([kind, fromLane, toLane, duration]) => {
+      const fromMs = ms;
+      ms += duration;
+      return { kind, fromMs, toMs: ms, fromLane, toLane, fromWidth: 4, toWidth: 4 };
+    });
+    return describeSlideGuide({ status: 'ready', possible: true, verified: false, steps, hand: [], lanes: [],
+      tolerance: null, bodyTolerance: null }, copy).lines;
+  };
+  expect(describe([['hold', 12, 12, 38], ['slide', 12, 5, 64], ['hold', 5, 5, 17]]))
+    .toEqual(['13–16 滑到 6–9']);
+  expect(describe([['slide', 12, 8, 100], ['hold', 8, 8, 45], ['slide', 8, 3, 90],
+    ['hold', 3, 3, 19], ['slide', 3, 9, 100]])).toEqual(['① 13–16 滑到 4–7', '② 滑到 10–13']);
+  expect(describe([['hold', 0, 0, 77], ['slide', 0, 8, 17], ['hold', 8, 8, 383]]))
+    .toEqual(['① 按住 1–4', '② 换到 9–12', '③ 按住到尾']);
+});
+
 it('shows an early held key separately from counting keys and explains the rule only when pinned', () => {
   vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('prefers-reduced-motion') }));
   const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t192\t8\t4';
@@ -3040,7 +3091,7 @@ it('shows an early held key separately from counting keys and explains the rule 
   mouseAt(panel.canvas, 'pointerdown', x, y);
   mouseAt(panel.canvas, 'pointerup', x, y);
   expect(rule.hidden).toBe(false);
-  expect(rule.textContent).toContain('一直按着不算');
+  expect(rule.textContent).toBe('蓝条到之前，这个键要先空着。一直按着不算。');
   const next = noteScreenPosition(panel, text, 96, 7);
   mouseAt(panel.canvas, 'pointermove', next.x, next.y);
   expect(keys[8].getAttribute('data-state')).toBe('counting');
@@ -3089,6 +3140,28 @@ it('caches an ExTAP slide guide, recalculates timing changes and uses the mirror
   expect(panel.hasFrame()).toBe(false);
 });
 
+it('pins a mirrored ExTAP slide guide on the official skin in the landscape dock', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('orientation: landscape') }));
+  const text = 'BPM\t0\t0\t120\nSXD\t0\t48\t4\t4\t192\t4\t4';
+  const panel = assetPanel(text, testPack('/pack/', atlasCanvas()), { width: 844, height: 390 });
+  panel.open();
+  panel.chooseSkin('official');
+  panel.setOptions({ mirror: true });
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  const { x, y } = noteScreenPosition(panel, text, 48, 10, 0, 1);
+  mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
+  mouseAt(panel.canvas, 'pointerup', x, y, 'touch');
+  vi.advanceTimersByTime(40);
+  expect(panel.skin.value).toBe('official');
+  expect(detail.dataset.pinned).toBe('true');
+  expect(detail.hasAttribute('data-slide-guide')).toBe(true);
+  expect(detail.querySelector('strong')?.textContent).toBe('ExTAP · SLIDE');
+  expect(detail.querySelector('.overview-slide-conclusion')?.textContent).toBe('按住 9–12 不动');
+  expect(detail.querySelectorAll('.overview-slide-keys rect[data-state="counting"]')).toHaveLength(4);
+  panel.close();
+});
+
 it('keeps the original path and offers no demonstration for an impossible slide', () => {
   const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t16\t1\t192\t8\t1';
   const panel = assetPanel(text, null);
@@ -3119,7 +3192,8 @@ it('keeps the full slide and its card in place as the selected point crosses col
   const first = noteScreenPosition(panel, text, 576, 7.5);
   mouseAt(panel.canvas, 'pointermove', first.x, first.y);
   const summary = detail.querySelector('.overview-detail-long');
-  const width = summary?.querySelector('.overview-detail-span span + span');
+  expect(summary?.querySelector('.overview-detail-span')?.textContent).toBe('第 1 小节 → 第 3 小节');
+  const width = summary?.querySelector('.overview-slide-width');
   expect(width?.textContent).toBe('4 → 6 格宽');
   expect(width?.getAttribute('title')).toBe('1–4 轨 → 1–6 轨 · 4 → 6 格宽 · 2–6 格宽');
   expect(summary?.querySelector('.overview-slide-conclusion')?.textContent).toBe('正在找划法…');
@@ -3132,7 +3206,7 @@ it('keeps the full slide and its card in place as the selected point crosses col
   expect(detail.style.getPropertyValue('--overview-detail-x')).toBe(x);
   expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(y);
   expect(noteOutline(panel).x).toBeCloseTo(second.x);
-  expect(Number(summary?.querySelector('.overview-diagram-cursor')?.getAttribute('y1'))).toBeCloseTo(27.5);
+  expect(Number(summary?.querySelector('.overview-diagram-cursor')?.getAttribute('y1'))).toBeCloseTo(46.5);
   vi.advanceTimersByTime(40);
   expect([...summary!.querySelectorAll('.overview-slide-step')].map(step => step.textContent))
     .toEqual(['① 1–4 滑到 12–15', '② 滑到 2–5']);

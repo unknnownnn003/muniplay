@@ -318,10 +318,14 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
   rangeText.setAttribute('aria-label', range.title);
   range.append(rangeText);
   if (route?.width) {
-    const width = node('span');
-    width.textContent = route.width;
-    width.title = [route.lanePath, route.width, route.widthRange].filter(Boolean).join(' · ');
-    range.append(width);
+    const hint = [route.lanePath, route.width, route.widthRange].filter(Boolean).join(' · ');
+    if (slide) row(route.width, 'overview-slide-width', hint);
+    else {
+      const width = node('span');
+      width.textContent = route.width;
+      width.title = hint;
+      range.append(width);
+    }
   }
 
   const spacing = detailSpacing(long, model.chart.header.resolution, copy, crush);

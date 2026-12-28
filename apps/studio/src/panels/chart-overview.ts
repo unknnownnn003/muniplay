@@ -1199,13 +1199,18 @@ export class ChartOverview {
     setButtonLabel(this.detailSeek, this.copy.detailSeek);
     this.syncDetailPin();
     this.positionDetail();
-    if (card.slide) {
+    const slide = card.slide;
+    if (slide) {
       const play = this.player.getPlayOptions();
       const note = mark.longJudgements!.note;
-      card.slide.attach(play);
-      card.slide.select(previousSlide?.positionOn(note) ?? mark.resTick);
+      slide.attach(play);
+      slide.select(previousSlide?.positionOn(note) ?? mark.resTick);
       this.slideLoader.configure(model.chart, play);
-      this.slideLoader.show(note, card.slide.receive);
+      this.slideLoader.show(note, demo => {
+        slide.receive(demo);
+        this.detailSizeDirty = true;
+        this.requestDetailPosition();
+      });
     }
     if (this.pinned) this.announceDetail();
   }
