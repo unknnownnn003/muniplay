@@ -10,6 +10,7 @@ import {
   OpenithmFrameDecoder,
   SegaSliderFrameDecoder,
   VirtualTouchDeckAdapter,
+  WebHidControllerAdapter,
   WebSerialControllerAdapter,
   WebUsbControllerAdapter,
   type UsbTransferInResultLike,
@@ -453,6 +454,43 @@ describe('Hardware Controller Protocol Parsers', () => {
     expect(hub.getGroundMask()).toBe(0);
     expect(hub.getAirMask()).toBe(0);
     adapter.dispose();
+  });
+
+  it.each(['hid', 'usb', 'serial'] as const)('cleans up a %s device that opens after disposal', async (kind) => {
+    const hub = new InputHub();
+    const adapter = kind === 'hid' ? new WebHidControllerAdapter(hub)
+      : kind === 'usb' ? new WebUsbControllerAdapter(hub)
+        : new WebSerialControllerAdapter(hub, { protocol: 'openithm' });
+    const eventTarget = new EventTarget();
+    Object.defineProperty(navigator, kind, { configurable: true, value: eventTarget });
+    const addDisconnect = vi.spyOn(eventTarget, 'addEventListener');
+    let finishOpen!: () => void;
+    const device = {
+      vendorId: 1, productId: 2, opened: false,
+      open: vi.fn(() => new Promise<void>(resolve => {
+        finishOpen = () => { device.opened = true; resolve(); };
+      })),
+      close: vi.fn(async () => { device.opened = false; }),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      selectConfiguration: vi.fn(async () => {}), claimInterface: vi.fn(async () => {}),
+      transferIn: vi.fn(), transferOut: vi.fn(),
+      readable: new ReadableStream<Uint8Array>(), writable: null,
+    };
+    try {
+      const opening = adapter instanceof WebSerialControllerAdapter ? adapter.attachPort(device) : adapter.attachDevice(device);
+      const rejected = expect(opening).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => expect(device.open).toHaveBeenCalledOnce());
+      adapter.dispose();
+      finishOpen();
+      await rejected;
+      expect(device.close).toHaveBeenCalledOnce();
+      expect(device.opened).toBe(false);
+      expect(device.readable.locked).toBe(false);
+      expect(device.addEventListener).not.toHaveBeenCalled();
+      expect(addDisconnect).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(navigator, kind);
+    }
   });
 
   it('parses Brokenithm binary packets and encodes LED frames', () => {

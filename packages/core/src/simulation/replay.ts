@@ -51,8 +51,8 @@ export function deserializeReplay(json: string): ReplayData {
       jus: Number(parsed.expectedCounts?.jus) || 0,
       atk: Number(parsed.expectedCounts?.atk) || 0,
       mis: Number(parsed.expectedCounts?.mis) || 0,
-      fast: Number(parsed.expectedCounts?.fast) || 0,
-      late: Number(parsed.expectedCounts?.late) || 0,
+      fast: parsed.expectedCounts?.fast,
+      late: parsed.expectedCounts?.late,
     },
   };
 }

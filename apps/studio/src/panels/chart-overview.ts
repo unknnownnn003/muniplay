@@ -195,6 +195,7 @@ export class ChartOverview {
   });
   private readonly columnLabel = node('span');
   private readonly columnSelect = node('select');
+  private readonly skinControl = node('label', 'overview-select overview-skin-select');
   private readonly skinLabel = node('span');
   private readonly skinSelect = node('select');
   private readonly close: HTMLButtonElement;
@@ -229,13 +230,17 @@ export class ChartOverview {
   private moved = false;
   private exportJob: AbortController | null = null;
   private exportFailed = false;
+  private inspectedBefore = false;
   private copy = chartOverviewText('en');
 
   constructor(
     private readonly player: MuniPlayer,
     private readonly store: StudioStore,
     private readonly metadataReady: () => boolean,
+    private readonly onExportCancelled?: (message: string) => void,
   ) {
+    try { this.inspectedBefore = localStorage.getItem('muniplay.studio.overview-inspected') === '1'; }
+    catch { /* Storage can be blocked. */ }
     this.element.dataset.testid = 'chart-overview';
     this.canvas.dataset.testid = 'overview-canvas';
     this.detail.dataset.testid = 'overview-detail';
@@ -347,7 +352,6 @@ export class ChartOverview {
     });
     columns.append(this.columnLabel, select);
 
-    const skin = node('label', 'overview-select overview-skin-select');
     for (const value of ['flat', 'official']) {
       const option = node('option');
       option.value = value;
@@ -356,12 +360,12 @@ export class ChartOverview {
     this.skinSelect.addEventListener('change', () => {
       if (!this.skinSelect.disabled) this.store.setOverviewNoteSkin(this.skinSelect.value === 'official' ? 'official' : 'flat');
     });
-    skin.append(this.skinLabel, this.skinSelect);
+    this.skinControl.append(this.skinLabel, this.skinSelect);
 
     this.zoomLabel.setAttribute('aria-hidden', 'true');
     this.zoomSetting.append(this.zoomLabel);
     this.layoutControls.setAttribute('role', 'group');
-    this.layoutControls.append(columns, skin, this.zoomSetting);
+    this.layoutControls.append(columns, this.skinControl, this.zoomSetting);
 
     this.layerControls.setAttribute('role', 'group');
     this.tickLegend.setAttribute('role', 'group');
@@ -530,7 +534,7 @@ export class ChartOverview {
     this.hitStack.release();
     this.model = null;
     this.slideLoader.reset();
-    this.cancelExport();
+    if (this.cancelExport()) this.onExportCancelled?.(this.copy.exportCancelled);
     this.cancelAtlasLoad();
     this.cancelRibbonLoad();
     this.spritePack = null;
@@ -670,20 +674,28 @@ export class ChartOverview {
     else this.heavenSwatch.remove();
   }
 
-  private syncExport(): void {
+  syncExport(): void {
     this.exportButton.disabled = !this.model || !!this.exportJob || !this.metadataReady();
     this.exportButton.setAttribute('aria-busy', String(!!this.exportJob));
-    this.exportButton.textContent = this.exportJob ? this.copy.saving : this.copy.png;
+    const label = this.exportJob ? this.copy.saving : this.copy.png;
+    if (this.exportButton.textContent !== label) {
+      this.exportButton.textContent = this.exportButton.title = label;
+      this.exportButton.setAttribute('aria-label', label);
+    }
     this.status.toggleAttribute('data-saving', !!this.exportJob);
-    this.status.textContent = this.exportJob ? this.copy.saving : this.exportFailed ? this.copy.failed : '';
+    const hint = !!this.model && !this.inspectedBefore && !this.exportJob && !this.exportFailed;
+    this.status.toggleAttribute('data-hint', hint);
+    const status = this.exportJob ? this.copy.saving : this.exportFailed ? this.copy.failed : hint ? this.copy.firstNoteHint : '';
+    if (this.status.textContent !== status) this.status.textContent = status;
   }
 
-  private cancelExport(): void {
-    if (!this.exportJob) return;
+  private cancelExport(): boolean {
+    if (!this.exportJob) return false;
     const job = this.exportJob;
     this.exportJob = null;
     job.abort();
     this.syncExport();
+    return true;
   }
 
   private refreshChart(): void {
@@ -802,6 +814,7 @@ export class ChartOverview {
     }
     this.spritePack = pack;
     const skin = pack ? this.store.getState().overviewNoteSkin : 'flat';
+    this.skinControl.hidden = !pack;
     this.skinSelect.disabled = !pack;
     this.skinSelect.value = skin;
     if (!pack || !this.model || skin === 'flat') {
@@ -925,7 +938,7 @@ export class ChartOverview {
     const whole = this.layoutMode === 'whole';
     const compact = this.compact?.matches;
     const label = compact && whole ? this.copy.fitHeight : this.copy.fit;
-    this.fitButton.textContent = compact ? (whole ? this.copy.fitHeightCompact : this.copy.fitCompact) : label;
+    this.fitButton.textContent = label;
     this.fitButton.title = label;
     this.fitButton.setAttribute('aria-label', label);
     if (compact) this.fitButton.removeAttribute('aria-pressed');
@@ -1420,7 +1433,7 @@ export class ChartOverview {
   private seek(tick: number): void {
     const model = this.model;
     if (!model) return;
-    const end = this.player.getAudioEngine().getDurationMs() || model.chart.finalMsec;
+    const end = Math.max(this.player.getAudioEngine().getDurationMs(), model.chart.finalMsec);
     const ms = model.axis.toMs(tick);
     this.player.seek(Math.max(0, Math.min(end, ms)));
   }
@@ -1435,6 +1448,12 @@ export class ChartOverview {
       return;
     }
     if (hit?.mark) {
+      if (!this.inspectedBefore) {
+        this.inspectedBefore = true;
+        try { localStorage.setItem('muniplay.studio.overview-inspected', '1'); }
+        catch { /* Storage can be blocked. */ }
+        this.syncExport();
+      }
       this.detailStack.pin(this.hitStack, this.copy);
       this.stackAnchor = this.detailStack.first;
       this.stackPickX = (x - this.x) / this.scale;
@@ -1615,7 +1634,7 @@ export class ChartOverview {
       if (signal.aborted) return;
       const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites, jacket);
       if (signal.aborted) return;
-      await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
+      await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob, signal);
     } catch {
       if (this.exportJob === job) this.exportFailed = true;
     } finally {

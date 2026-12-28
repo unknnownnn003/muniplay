@@ -24,7 +24,7 @@ for (const [width, height, touch, dpr] of [
 
       const frame = page.getByTestId('stage-frame');
       if (height > width && width <= 600) {
-        await expect(page.getByText('请横屏')).toBeVisible();
+        await expect(page.getByTestId('portrait-rotate-hint')).toBeVisible();
         await expect(frame).toBeHidden();
       } else {
         await expect(frame).toBeVisible();

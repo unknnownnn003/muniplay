@@ -1,4 +1,5 @@
 import type { InputHub } from '../hub.js';
+import { assertConnecting, ControllerConnection } from './connection.js';
 
 export interface UsbTransferInResultLike {
   readonly status: 'ok' | 'stall' | 'babble';
@@ -106,6 +107,7 @@ export class WebUsbControllerAdapter {
   private readonly reverseTasollerOrder: boolean;
 
   private device: UsbDeviceLike | null = null;
+  private readonly connection = new ControllerConnection(() => this.close());
   private disconnectSource: EventTarget | null = null;
   private readonly onDisconnect?: () => void;
   private readonly pressureScratch = new Float32Array(32);
@@ -154,12 +156,21 @@ export class WebUsbControllerAdapter {
     return device;
   }
 
-  async attachDevice(device: UsbDeviceLike): Promise<void> {
-    await this.disconnect();
+  attachDevice(device: UsbDeviceLike): Promise<void> {
+    return this.connection.attach(signal => this.open(device, signal));
+  }
+
+  private async open(device: UsbDeviceLike, signal: AbortSignal): Promise<void> {
     try {
       if (!device.opened) await device.open();
+      assertConnecting(signal);
       await device.selectConfiguration(this.configurationValue);
+      assertConnecting(signal);
       await device.claimInterface(this.interfaceNumber);
+      if (signal.aborted) {
+        await device.releaseInterface?.(this.interfaceNumber).catch(() => {});
+      }
+      assertConnecting(signal);
     } catch (error) {
       if (device.opened) await device.close().catch(() => {});
       throw error;
@@ -176,7 +187,11 @@ export class WebUsbControllerAdapter {
     await this.device.transferOut(this.endpointOut, payload);
   }
 
-  async disconnect(): Promise<void> {
+  disconnect(): Promise<void> {
+    return this.connection.disconnect();
+  }
+
+  private async close(): Promise<void> {
     const device = this.device;
     this.device = null;
     this.disconnectSource?.removeEventListener?.('disconnect', this.onDeviceRemoved);
@@ -195,8 +210,7 @@ export class WebUsbControllerAdapter {
   };
 
   dispose(): void {
-    void this.disconnect();
-    this.hub.unregisterAdapter(this.slotId);
+    if (this.connection.dispose()) this.hub.unregisterAdapter(this.slotId);
   }
 
   private async pollLoop(device: UsbDeviceLike): Promise<void> {

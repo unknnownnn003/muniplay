@@ -20,6 +20,7 @@ export function librarySearch(query: string) {
   const difficultyIds = words.map((word) => DIFFICULTY_NAMES.findIndex((names) => names.includes(word)));
   const levels = words.map((word) => /^\d{1,2}\+?$/.test(word));
   const text = words.filter((_, i) => difficultyIds[i] < 0 && !levels[i]);
+  const numberTitle = words.length === 1 && /^\d{1,2}$/.test(words[0]) ? words[0] : undefined;
   return {
     matchesSong(song: OfficialChartMeta): boolean {
       if (!text.length) return true;
@@ -30,7 +31,8 @@ export function librarySearch(query: string) {
     matchesDifficulty(song: OfficialChartMeta, diff: OfficialChartDifficultyMeta): boolean {
       return words.every((word, i) => {
         if (difficultyIds[i] >= 0) return diff.id === difficultyIds[i];
-        return !levels[i] || formatChartLevel(song, diff) === word;
+        return !levels[i] || formatChartLevel(song, diff) === word ||
+          (numberTitle !== undefined && normalizeSearch(song.title).includes(numberTitle));
       });
     },
   };

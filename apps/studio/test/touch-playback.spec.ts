@@ -264,7 +264,14 @@ it('keeps loading visible and waits for a chart selected during startup', async 
   expect(studio.player.getState()).toBe('ready');
   expect(loading.hidden).toBe(true);
   expect(localStorage.getItem('muniplay.studio.last-chart.v1')).toBeNull();
-  await studio.loadDemo('prism-calibration', 'sus');
+  const switched = studio.loadDemo('prism-calibration', 'sus');
+  const transport = document.querySelector<HTMLButtonElement>('[data-testid="transport-play"]')!;
+  expect(transport.disabled).toBe(true);
+  expect(loading.hidden).toBe(true);
+  expect(studio.store.getState().activeChart.id).toBe('practice.c2s');
+  await switched;
+  expect(loading.hidden).toBe(true);
+  expect(transport.disabled).toBe(false);
   expect(localStorage.getItem('muniplay.studio.last-chart.v1')).toBe('prism-calibration.sus');
 
   const audio = studio.player.getAudioEngine();
@@ -336,7 +343,53 @@ it('displays hit timing from the live manual playback loop and from stepped TAP 
     .toBe('Average: 8.0 ms late'));
   expect(histogram.hidden).toBe(false);
 
+  studio.store.setDrawerTab(null);
+  const stage = document.querySelector<HTMLElement>('[data-testid="stage-viewport"]')!;
+  stage.focus();
+  hub.clearSlot('test-slider');
+  stage.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyA', bubbles: true, cancelable: true }));
+  expect(hub.getLanesMask() & 1).toBe(1);
+  expect(studio.store.getState().activeDrawerTab).toBeNull();
+  stage.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyA', bubbles: true }));
+  expect(hub.getLanesMask() & 1).toBe(0);
+  studio.store.setPlayOptions({ offsetB: 1 });
+  expect(studio.getPlayOptions().offsetB).toBe(0);
+  expect(document.querySelector('.stage-status-toast')?.textContent).toBe('Judgement settings apply on the next run.');
+
+  await studio.player.play();
+  expect(hub.getQueuedEventCount()).toBe(0);
+  stage.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true, cancelable: true }));
+  expect(studio.player.getState()).toBe('playing');
+  expect(hub.getAirMask()).toBeGreaterThan(0);
+  stage.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+  clock.mockReturnValue(chart.finalMsec + 300);
+  frame();
+  clock.mockReturnValue(chart.finalMsec + 8000);
+  frame();
+  expect(studio.player.getState()).toBe('ended');
+  const save = analysis.querySelector<HTMLButtonElement>('[data-testid="replay-export-btn"]')!;
+  expect(save.disabled).toBe(false);
+  expect(studio.verifyCurrentReplay()?.valid).toBe(true);
+  const replay = studio.player.exportReplay()!;
   studio.player.stop();
+  expect(save.disabled).toBe(false);
+  expect(studio.getPlayOptions().offsetB).toBe(1);
+
+  const replayInput = analysis.querySelector('input[type=file]')!;
+  Object.defineProperty(replayInput, 'files', {
+    value: [new File([JSON.stringify(replay)], 'recording.json')], configurable: true,
+  });
+  replayInput.dispatchEvent(new Event('change'));
+  await vi.waitFor(() => expect(studio.player.getMode()).toBe('replay'));
+  studio.store.setPlayOptions({ offsetB: -1, mirror: true, speed: 'SONIC', tapSeVolume: 3 });
+  expect(studio.getPlayOptions()).toMatchObject({ offsetB: 0, mirror: false, speed: 'SONIC', tapSeVolume: 3 });
+  expect(studio.player.exportReplay()?.options).toMatchObject({ offsetB: 0, mirror: false, speed: replay.options.speed });
+  studio.setMode('play');
+  expect(studio.getPlayOptions()).toMatchObject({ offsetB: -1, mirror: true });
+  studio.store.setPlayOptions({ mirror: false });
+
+  studio.store.setPlayOptions({ offsetB: 0 });
+  studio.store.setDrawerTab('analytics');
   studio.stepFrame(hitMs / (1000 / 60), {
     frame: hitMs / (1000 / 60), touch: { lanesMask: 1, pressMask: 1 }, air: {},
   }, false);

@@ -16,7 +16,8 @@ import {
 
 export { extractDroppedFiles };
 
-interface LocalChartRead {
+export interface LocalChartRead {
+  readonly signal: AbortSignal;
   done: Promise<void>;
   isCurrent(): boolean;
   finish(): void;
@@ -26,7 +27,7 @@ export interface LoaderPanelCallbacks {
   onReadLocalCharts?: () => LocalChartRead;
   onLoadOfficialChart: (song: OfficialChartMeta, difficultyIndex: number) => Promise<unknown>;
   onLoadDemo: (demo: DemoEntry, format: ChartFormat) => Promise<unknown>;
-  onLoadLocalChart: (entry: LocalChartFile, metadata: Partial<ActiveChartMetadata>, file: File | null) =>
+  onLoadLocalChart: (entry: LocalChartFile, metadata: Partial<ActiveChartMetadata>, file: File | null, request?: LocalChartRead) =>
     Promise<{ audioRejected: boolean } | null>;
   onLoadLocalAudio: (file: File, target: ActiveChartMetadata) => Promise<boolean>;
   onImportSongPacks: (files: File[]) => Promise<void>;
@@ -494,9 +495,14 @@ export class LoaderPanel {
     this.updateChartTelemetry(this.chart);
   }
 
-  handleFiles(files: File[], target = this.activeChartMeta): Promise<void> {
-    if (!files.length) return Promise.resolve();
-    const request = files.some((file) => CHART_EXT.test(file.name)) ? this.callbacks.onReadLocalCharts?.() : undefined;
+  handleFiles(files: File[], target = this.activeChartMeta, request?: LocalChartRead): Promise<void> {
+    if (!files.length) {
+      request?.finish();
+      return Promise.resolve();
+    }
+    if (!request && files.some((file) => CHART_EXT.test(file.name) || /\.xml$/i.test(file.name))) {
+      request = this.callbacks.onReadLocalCharts?.();
+    }
     return this.enqueueLocal(async () => {
       try {
         await this.importFiles(files, target, request);
@@ -561,7 +567,7 @@ export class LoaderPanel {
     const preferred = matched.find((choice) => this.currentLocal?.entry === choice.entry) ??
       FUMEN_ORDER.map((difficulty) => matched.find((choice) => choice.slot?.typeId === difficulty)).find(Boolean);
     const choice = preferred ?? matched[0] ?? choices[0];
-    if (choice) await this.loadLocalChoice(choice, this.messages);
+    if (choice) await this.loadLocalChoice(choice, this.messages, request);
     else this.renderImportMessages();
   }
 
@@ -621,11 +627,16 @@ export class LoaderPanel {
         button.appendChild(pill);
       }
       button.addEventListener('click', () => {
+        const request = this.callbacks.onReadLocalCharts?.();
         void this.enqueueLocal(async () => {
-          if (this.bundle !== bundle) return;
-          this.messages = [];
-          this.reportMissingCharts();
-          await this.loadLocalChoice(choice, this.messages);
+          try {
+            if (this.bundle !== bundle || (request && !request.isCurrent())) return;
+            this.messages = [];
+            this.reportMissingCharts();
+            await this.loadLocalChoice(choice, this.messages, request);
+          } finally {
+            request?.finish();
+          }
         });
       });
       this.fumenList.appendChild(button);
@@ -633,7 +644,7 @@ export class LoaderPanel {
     return choices;
   }
 
-  private async loadLocalChoice(choice: LocalChartChoice, messages: ImportMessage[]): Promise<void> {
+  private async loadLocalChoice(choice: LocalChartChoice, messages: ImportMessage[], request?: LocalChartRead): Promise<void> {
     const { entry, metadata, slot } = choice;
     const bundle = this.bundle!;
     const music = metadata?.music;
@@ -657,7 +668,7 @@ export class LoaderPanel {
         level: slot.level,
         bpmDisplay: slot.defaultBpm > 0 ? String(slot.defaultBpm) : undefined,
         musicXml: music,
-      } : {}, file);
+      } : {}, file, request);
       if (!result) {
         messages.push(['chartsLoadSuperseded', { title }]);
       } else {

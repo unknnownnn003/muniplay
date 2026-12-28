@@ -25,6 +25,7 @@ export class PortraitSong {
     this.status.className = 'portrait-song-status';
     this.status.setAttribute('role', 'status');
     this.hint.className = 'portrait-song-hint';
+    this.hint.dataset.testid = 'portrait-rotate-hint';
     const cover = document.createElement('div');
     cover.className = 'portrait-cover library-jacket';
     cover.setAttribute('aria-hidden', 'true');
@@ -47,9 +48,10 @@ export class PortraitSong {
     this.element.append(this.details, this.status, actions, this.hint);
   }
 
-  update(meta: ActiveChartMetadata | null, locale: StudioLocale, status: string): void {
+  update(meta: ActiveChartMetadata | null, locale: StudioLocale, status: string, available: boolean): void {
     this.details.hidden = !meta;
     this.overview.hidden = !meta;
+    this.overview.disabled = !available;
     this.hint.hidden = !meta;
     if (this.status.textContent !== status) this.status.textContent = status;
     if (meta) {

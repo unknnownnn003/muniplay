@@ -1,15 +1,16 @@
 import {
   type ChartData, type ReplayData, type ReplayVerificationResult,
-  deserializeReplay,
+  deserializeReplay, MS_PER_FRAME,
 } from '@muniplay/core';
 import { type I18nKey, type StudioLocale, t } from '../i18n/index.js';
+import { replayChartFingerprint } from '../replay-chart.js';
 import { saveFile } from '../ui/save-file.js';
 import { createButton, createSection, formatScore, setButtonLabel } from '../ui/primitives.js';
 import { readLocalText } from './local-chart-import.js';
 
 export interface ReplayCallbacks {
   getChart: () => ChartData | null;
-  getChartKey: () => string;
+  getAudioDuration: () => number;
   getReplayName: () => string;
   onExportReplay: () => ReplayData | null;
   onImportReplay: (replay: ReplayData) => void;
@@ -17,9 +18,11 @@ export interface ReplayCallbacks {
   onReplayAvailabilityChange: (available: boolean) => void;
 }
 
-function decodeReplay(text: string): { replay: ReplayData; studioChartKey?: string } {
-  const raw = JSON.parse(text) as Partial<ReplayData> & { studioChartKey?: string };
-  if (!raw || typeof raw.chartId !== 'string' || !raw.chartId || !raw.options ||
+function decodeReplay(text: string, chart: ChartData, audioDuration: number) {
+  const raw = JSON.parse(text) as Partial<ReplayData> & { chartFingerprint?: string };
+  const minFrame = Math.min(0, chart.firstMsec) / MS_PER_FRAME - 15_000 / MS_PER_FRAME;
+  const maxFrame = (Math.max(chart.finalMsec, audioDuration) + 10_000) / MS_PER_FRAME;
+  if (!raw || !raw.options ||
       !Number.isSafeInteger(raw.expectedScore) || !Number.isSafeInteger(raw.expectedMaxCombo) ||
       !raw.expectedCounts || !Array.isArray(raw.inputs) || !raw.inputs.length) {
     throw new Error('Incomplete replay');
@@ -29,16 +32,29 @@ function decodeReplay(text: string): { replay: ReplayData; studioChartKey?: stri
       throw new Error('Invalid judgement counts');
     }
   }
-  let previousFrame = -Number.MAX_SAFE_INTEGER;
+  for (const key of ['fast', 'late'] as const) {
+    const count = raw.expectedCounts[key];
+    if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) {
+      throw new Error('Invalid timing counts');
+    }
+  }
+  let previousFrame = minFrame;
+  if (raw.startFrame !== undefined &&
+      (!Number.isFinite(raw.startFrame) || raw.startFrame < minFrame || raw.startFrame > maxFrame)) {
+    throw new Error('Invalid replay start');
+  }
   for (const input of raw.inputs) {
-    if (!input || !Number.isFinite(input.frame) || Math.abs(input.frame) >= Number.MAX_SAFE_INTEGER / 2 ||
+    if (!input || !Number.isFinite(input.frame) || input.frame > maxFrame ||
         input.frame < previousFrame || !input.touch || !Number.isInteger(input.touch.lanesMask) ||
         !Number.isInteger(input.touch.pressMask) || !input.air) {
       throw new Error('Invalid replay input');
     }
     previousFrame = input.frame;
   }
-  return { replay: deserializeReplay(text), studioChartKey: raw.studioChartKey };
+  if (raw.chartFingerprint !== undefined && typeof raw.chartFingerprint !== 'string') {
+    throw new Error('Invalid chart fingerprint');
+  }
+  return { replay: deserializeReplay(text), fingerprint: raw.chartFingerprint };
 }
 
 export class ReplayPanel {
@@ -113,13 +129,6 @@ export class ReplayPanel {
     this.render();
   }
 
-  clearRecording(): void {
-    if (!this.recording) return;
-    this.recording = null;
-    if (!this.busy) this.feedback = null;
-    this.render();
-  }
-
   private report(key: I18nKey, status?: 'pass' | 'fail', params?: Record<string, string | number>): void {
     this.feedback = { key, status, params };
     this.render();
@@ -141,14 +150,15 @@ export class ReplayPanel {
 
   private async saveRecording(): Promise<void> {
     const replay = this.recording;
-    if (this.busy || !replay) return;
+    const chart = this.callbacks.getChart();
+    if (this.busy || !replay || !chart) return;
     const generation = this.generation;
     this.busy = true;
     this.report('anaReplaySaving');
     try {
       const name = this.callbacks.getReplayName().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().slice(0, 100);
       await saveFile(`${name || 'MuniPlay'}.json`, new Blob([JSON.stringify({
-        ...replay, studioChartKey: this.callbacks.getChartKey() || undefined,
+        ...replay, chartFingerprint: replayChartFingerprint(chart),
       })], { type: 'application/json' }));
       if (generation === this.generation) this.report('anaVerifyExported', 'pass');
     } catch {
@@ -170,15 +180,15 @@ export class ReplayPanel {
     try {
       const text = await readLocalText(file);
       if (generation !== this.generation) return;
-      const { replay, studioChartKey } = decodeReplay(text);
-      if (replay.chartId !== `${chart.header.musicId}_${chart.header.difficulty}` ||
-          (studioChartKey && this.callbacks.getChartKey() && studioChartKey !== this.callbacks.getChartKey())) {
+      const { replay, fingerprint } = decodeReplay(text, chart, this.callbacks.getAudioDuration());
+      const legacy = fingerprint === undefined;
+      if (!legacy && fingerprint !== replayChartFingerprint(chart)) {
         this.report('anaReplayWrongChart', 'fail');
         return;
       }
       const result = this.callbacks.onVerifyReplay(replay);
       if (!result?.valid) {
-        this.report('anaVerifyFail', 'fail');
+        this.report(legacy ? 'anaVerifyLegacyFail' : 'anaVerifyFail', 'fail');
         return;
       }
       const first = !this.available;
@@ -190,7 +200,7 @@ export class ReplayPanel {
         throw error;
       }
       this.available = true;
-      this.report('anaVerifyPass', 'pass', {
+      this.report(legacy ? 'anaVerifyLegacyPass' : 'anaVerifyPass', 'pass', {
         score: formatScore(result.actualScore), maxCombo: result.actualMaxCombo,
       });
     } catch {

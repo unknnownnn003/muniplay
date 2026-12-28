@@ -18,6 +18,7 @@ export default defineConfig({
   reporter: 'list',
   use: {
     baseURL: 'http://127.0.0.1:4173',
+    locale: 'zh-CN',
     viewport: { width: 1920, height: 1080 },
     headless: true,
     ...(hasBundledChromium ? {} : { channel: 'chrome' }),

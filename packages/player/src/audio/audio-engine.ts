@@ -564,8 +564,8 @@ export class AudioEngine {
   /**
    * Loads a BGM source (`AudioBuffer`, `ArrayBuffer`, `Blob`, URL string, or `null` for silent chart-only mode).
    */
-  async loadBgm(source: AudioSourceInput | null): Promise<void> {
-    if (this.disposed) return;
+  async loadBgm(source: AudioSourceInput | null, signal?: AbortSignal): Promise<void> {
+    if (this.disposed || signal?.aborted) return;
     const id = ++this.bgmLoadId;
     if (!source) {
       this.stop();
@@ -583,22 +583,22 @@ export class AudioEngine {
       if (ctx) {
         let bytes: ArrayBuffer | undefined;
         if (url && typeof fetch === 'function') {
-          const resp = await fetch(url);
+          const resp = await fetch(url, { signal });
           if (!resp.ok) throw new Error(`Failed to fetch BGM from ${url}: ${resp.status}`);
           bytes = await resp.arrayBuffer();
-          if (this.disposed || id !== this.bgmLoadId) return;
+          if (this.disposed || id !== this.bgmLoadId || signal?.aborted) return;
           if (typeof Blob !== 'undefined') blob = new Blob([bytes], { type: 'audio/mpeg' });
         } else if (blob) {
           bytes = await blob.arrayBuffer();
         } else if (source instanceof ArrayBuffer) {
           bytes = source.slice(0);
         }
-        if (this.disposed || id !== this.bgmLoadId) return;
+        if (this.disposed || id !== this.bgmLoadId || signal?.aborted) return;
         if (bytes) buffer = await ctx.decodeAudioData(bytes);
       }
     }
     // Keep the current source until its replacement is ready.
-    if (this.disposed || id !== this.bgmLoadId) return;
+    if (this.disposed || id !== this.bgmLoadId || signal?.aborted) return;
     let ownsUrl = false;
     if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       url = URL.createObjectURL(blob);

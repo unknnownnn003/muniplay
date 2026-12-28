@@ -235,7 +235,7 @@ async function collectEntryFiles(entry: FsEntryLike, out: File[], parent = ''): 
   }
 }
 
-export async function extractDroppedFiles(transfer: DataTransfer | null): Promise<File[]> {
+export async function extractDroppedFiles(transfer: DataTransfer | null, onChartCandidate?: () => void): Promise<File[]> {
   if (!transfer) return [];
   const entries: FsEntryLike[] = [];
   const directFiles: File[] = [];
@@ -252,7 +252,14 @@ export async function extractDroppedFiles(transfer: DataTransfer | null): Promis
     const file = item.getAsFile();
     if (file) directFiles.push(file);
   }
-  if (!entries.length) return Array.from(transfer.files ?? []);
+  const chartCandidate = (name: string) => CHART_EXT.test(name) || /\.xml$/i.test(name);
+  if (!entries.length) {
+    const files = Array.from(transfer.files ?? []);
+    if (files.some(file => chartCandidate(file.name))) onChartCandidate?.();
+    return files;
+  }
+  if (entries.some(entry => entry.isDirectory || chartCandidate(entry.name)) ||
+      directFiles.some(file => chartCandidate(file.name))) onChartCandidate?.();
   const out: File[] = directFiles;
   for (const entry of entries) await collectEntryFiles(entry, out);
   return out;

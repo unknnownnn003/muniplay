@@ -1,4 +1,5 @@
 import type { InputHub } from '../hub.js';
+import { assertConnecting, ControllerConnection } from './connection.js';
 
 export type SerialProtocolMode = 'sega-slider' | 'openithm';
 
@@ -201,6 +202,7 @@ export class WebSerialControllerAdapter {
   private readonly openithmDecoder: OpenithmFrameDecoder;
 
   private port: SerialPortLike | null = null;
+  private readonly connection = new ControllerConnection(() => this.close());
   private disconnectSource: EventTarget | null = null;
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private readonly onDisconnect?: () => void;
@@ -237,20 +239,25 @@ export class WebSerialControllerAdapter {
     return port;
   }
 
-  async attachPort(port: SerialPortLike): Promise<void> {
-    await this.disconnect();
+  attachPort(port: SerialPortLike): Promise<void> {
+    return this.connection.attach(signal => this.open(port, signal));
+  }
+
+  private async open(port: SerialPortLike, signal: AbortSignal): Promise<void> {
     await port.open({ baudRate: this.baudRate });
-    this.port = port;
     try {
+      assertConnecting(signal);
       if (this.protocol === 'sega-slider' && port.writable) {
-        await this.writeBytes(SegaSliderFrameDecoder.encodeFrame(0x03, new Uint8Array(0)));
+        await this.writeBytes(SegaSliderFrameDecoder.encodeFrame(0x03, new Uint8Array(0)), port);
+        assertConnecting(signal);
       }
       if (!port.readable) throw new Error('Serial port has no readable stream.');
       this.reader = port.readable.getReader();
     } catch (error) {
-      await this.disconnect();
+      await port.close().catch(() => {});
       throw error;
     }
+    this.port = port;
     this.disconnectSource = typeof navigator === 'undefined' ? null
       : (navigator as Navigator & { serial?: EventTarget }).serial ?? null;
     this.disconnectSource?.addEventListener?.('disconnect', this.onPortRemoved);
@@ -270,7 +277,11 @@ export class WebSerialControllerAdapter {
     }
   }
 
-  async disconnect(): Promise<void> {
+  disconnect(): Promise<void> {
+    return this.connection.disconnect();
+  }
+
+  private async close(): Promise<void> {
     const reader = this.reader;
     const port = this.port;
     this.reader = null;
@@ -293,13 +304,12 @@ export class WebSerialControllerAdapter {
   };
 
   dispose(): void {
-    void this.disconnect();
-    this.hub.unregisterAdapter(this.slotId);
+    if (this.connection.dispose()) this.hub.unregisterAdapter(this.slotId);
   }
 
-  private async writeBytes(bytes: Uint8Array): Promise<void> {
-    if (!this.port?.writable) return;
-    const writer = this.port.writable.getWriter();
+  private async writeBytes(bytes: Uint8Array, port = this.port): Promise<void> {
+    if (!port?.writable) return;
+    const writer = port.writable.getWriter();
     try {
       await writer.write(bytes);
     } finally {

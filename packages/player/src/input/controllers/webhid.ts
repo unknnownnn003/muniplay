@@ -1,4 +1,5 @@
 import type { InputHub } from '../hub.js';
+import { assertConnecting, ControllerConnection } from './connection.js';
 
 export interface HidDeviceLike {
   readonly opened: boolean;
@@ -130,6 +131,7 @@ export class WebHidControllerAdapter {
   private readonly slotId: string;
   private profile: HidControllerProfile;
   private device: HidDeviceLike | null = null;
+  private readonly connection = new ControllerConnection(() => this.close());
   private disconnectSource: EventTarget | null = null;
   private readonly onDisconnect?: () => void;
   private readonly pressureScratch = new Float32Array(32);
@@ -191,9 +193,18 @@ export class WebHidControllerAdapter {
     return devices[0];
   }
 
-  async attachDevice(device: HidDeviceLike): Promise<void> {
-    await this.disconnect();
-    if (!device.opened) await device.open();
+  attachDevice(device: HidDeviceLike): Promise<void> {
+    return this.connection.attach(signal => this.open(device, signal));
+  }
+
+  private async open(device: HidDeviceLike, signal: AbortSignal): Promise<void> {
+    try {
+      if (!device.opened) await device.open();
+      assertConnecting(signal);
+    } catch (error) {
+      if (device.opened) await device.close().catch(() => {});
+      throw error;
+    }
     device.addEventListener('inputreport', this.onInputReport);
     this.device = device;
     this.disconnectSource = typeof navigator === 'undefined' ? null
@@ -207,7 +218,11 @@ export class WebHidControllerAdapter {
     await this.device.sendReport(reportId, rgb);
   }
 
-  async disconnect(): Promise<void> {
+  disconnect(): Promise<void> {
+    return this.connection.disconnect();
+  }
+
+  private async close(): Promise<void> {
     const device = this.device;
     this.device = null;
     this.disconnectSource?.removeEventListener?.('disconnect', this.onDeviceRemoved);
@@ -226,8 +241,7 @@ export class WebHidControllerAdapter {
   };
 
   dispose(): void {
-    void this.disconnect();
-    this.hub.unregisterAdapter(this.slotId);
+    if (this.connection.dispose()) this.hub.unregisterAdapter(this.slotId);
   }
 
   private readonly onInputReport = (ev: HidInputReportEventLike): void => {

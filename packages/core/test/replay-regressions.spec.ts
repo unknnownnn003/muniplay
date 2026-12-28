@@ -48,6 +48,33 @@ it.each([
   expect(verifySerializedReplay(taps, json).valid).toBe(true);
 });
 
+it('checks recorded FAST/LATE counts and accepts legacy omissions', () => {
+  const e = new SimulationEngine(taps, { mode: 'play' });
+  e.step(121.4, { ...sample(121.4, 1), touch: { lanesMask: 1, pressMask: 1 } });
+  e.step(130);
+  e.step(240, { ...sample(240, 1), touch: { lanesMask: 1, pressMask: 1 } });
+  e.step(260);
+  const replay = e.exportReplay();
+  expect(replay.expectedCounts.late).toBe(1);
+  expect(verifySerializedReplay(taps, serializeReplay(replay)).valid).toBe(true);
+  for (const key of ['fast', 'late'] as const) {
+    const bad = { ...replay, expectedCounts: { ...replay.expectedCounts, [key]: 3 } };
+    expect(verifySerializedReplay(taps, serializeReplay(bad)).valid).toBe(false);
+  }
+  const old = { ...replay, expectedCounts: { ...replay.expectedCounts, fast: undefined, late: undefined } };
+  expect(verifySerializedReplay(taps, serializeReplay(old)).valid).toBe(true);
+});
+
+it('rejects verification that would need excessive synthetic tail samples', () => {
+  const e = new SimulationEngine(taps, { mode: 'play' });
+  e.step(260);
+  const replay = e.exportReplay();
+  replay.inputs[0].frame = -10_000_000;
+  expect(e.verifyReplay(replay)).toMatchObject({
+    valid: false, mismatchReason: expect.stringContaining('frame budget'),
+  });
+});
+
 it('stops verification at recorded skill death', () => {
   const e = new SimulationEngine(taps, { mode: 'play', skill: {
     id: '990001', name: 'loss', category: 'Test', maxLv: 1,

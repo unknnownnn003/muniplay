@@ -96,6 +96,9 @@ export interface I18nDictionary {
   readonly shortcutHelp: string;
   readonly shortcutClose: string;
   readonly shortcutSpace: string;
+  readonly shortcutSpacePlayAir: string;
+  readonly judgementNextRun: string;
+  readonly replayJudgementLocked: string;
   readonly shortcutPauseInPlay: string;
 
   // Bottom Dock & Transport
@@ -391,7 +394,9 @@ export interface I18nDictionary {
   readonly anaVerifyExported: string;
   readonly anaVerifyImportErr: string;
   readonly anaVerifyPass: string;
+  readonly anaVerifyLegacyPass: string;
   readonly anaVerifyFail: string;
+  readonly anaVerifyLegacyFail: string;
 
   // Input & Controller Drawer
   readonly inpSecDeckTitle: string;
@@ -541,11 +546,14 @@ export const ZH_CN_DICT: I18nDictionary = {
   shortcutHelp: '快捷键',
   shortcutClose: '关闭快捷键',
   shortcutSpace: '空格',
+  shortcutSpacePlayAir: '播放／游玩时 AIR',
+  judgementNextRun: '判定设置下局生效。',
+  replayJudgementLocked: '回放沿用录制时的判定设置。',
   shortcutPauseInPlay: '暂停游玩',
 
   // Bottom Dock & Transport
-  leftIrWingTitle: '左侧 AIR（上下拖动）',
-  rightIrWingTitle: '右侧 AIR（上下拖动）',
+  leftIrWingTitle: '左侧 AIR（上下滑动）',
+  rightIrWingTitle: '右侧 AIR（上下滑动）',
   sliderGridAria: '屏幕滑条',
   restartTitle: '重新开始',
   restartAria: '重新开始当前谱面',
@@ -836,7 +844,9 @@ export const ZH_CN_DICT: I18nDictionary = {
   anaVerifyExported: '已发起保存。按系统提示选择位置，或查看下载。',
   anaVerifyImportErr: '无法打开 {name}。请选择 MuniPlay 保存的回放。',
   anaVerifyPass: '分数 {score}、最大连击 {maxCombo} 和判定次数一致。点播放查看回放。',
+  anaVerifyLegacyPass: '旧回放无法确认谱面身份。分数 {score}、最大连击 {maxCombo} 和判定次数一致，可播放。',
   anaVerifyFail: '分数、最大连击或判定次数不一致。请检查谱面版本或重新录制。',
+  anaVerifyLegacyFail: '旧回放无法确认谱面身份，且与当前谱面的校验结果不一致。',
 
   // Input & Controller Drawer
   inpSecDeckTitle: '触摸',
@@ -986,6 +996,9 @@ export const EN_DICT: I18nDictionary = {
   shortcutHelp: 'Keyboard shortcuts',
   shortcutClose: 'Close keyboard shortcuts',
   shortcutSpace: 'Space',
+  shortcutSpacePlayAir: 'Play / AIR during play',
+  judgementNextRun: 'Judgement settings apply on the next run.',
+  replayJudgementLocked: 'This replay uses its recorded judgement settings.',
   shortcutPauseInPlay: 'Pause gameplay',
 
   // Bottom Dock & Transport
@@ -1281,7 +1294,9 @@ export const EN_DICT: I18nDictionary = {
   anaVerifyExported: 'Save started. Follow the system prompt or check your downloads.',
   anaVerifyImportErr: 'Could not open {name}. Choose a replay saved by MuniPlay.',
   anaVerifyPass: 'Score {score}, max combo {maxCombo} and judgement counts match. Press Play to watch.',
+  anaVerifyLegacyPass: 'Chart identity is unconfirmed for this older replay. Score {score}, max combo {maxCombo} and judgement counts match. Press Play to watch.',
   anaVerifyFail: 'Score, max combo or judgement counts differ. Check the chart version or record a new replay.',
+  anaVerifyLegacyFail: 'Chart identity is unconfirmed for this older replay, and the results differ on the current chart.',
 
   // Input & Controller Drawer
   inpSecDeckTitle: 'Touch',
@@ -1309,7 +1324,7 @@ export const EN_DICT: I18nDictionary = {
   inpAirAction: 'AIR ACTION',
   inpIrStepUp: 'Raise AIR',
   inpIrStepDown: 'Lower AIR',
-  inpResetKeybindsBtn: 'Reset Default Keybinds',
+  inpResetKeybindsBtn: 'Reset key bindings',
   inpSecHwTitle: 'Controllers',
   inpWsTitle: 'Brokenithm',
   inpHidTitle: 'Tasoller / Yuancon',
@@ -1471,13 +1486,14 @@ export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{
 const OVERVIEW_TEXT_EN = {
   title: 'Chart overview', close: 'Close', empty: 'Open a chart to see its notes here.',
   settings: 'Display settings', settingsCompact: 'Display', closeSettings: 'Close display settings', layout: 'Chart layout',
-  fitCompact: 'Fit chart', fitHeightCompact: 'Fit height', followCompact: 'Follow', scrollSettings: 'More below',
+  followCompact: 'Follow', scrollSettings: 'More below',
   zoom: 'Zoom', layers: 'Chart layers',
-  zoomIn: 'Zoom in', zoomOut: 'Zoom out', fitHeight: 'Fit height', fit: 'Fit chart', columns: 'Column length (measures)',
+  zoomIn: 'Zoom in', zoomOut: 'Zoom out', fitHeight: 'Fit column height', fit: 'Whole chart', columns: 'Column length (measures)',
   skin: 'Skin', skinFlat: 'Flat', skinOfficial: 'Official',
-  follow: 'Follow playhead', png: 'Save PNG', saving: 'Saving…', failed: 'Could not save the chart image.',
+  follow: 'Follow playhead', png: 'Save full chart PNG', saving: 'Saving…', failed: 'Could not save the chart image. Try again.',
+  exportCancelled: 'Chart export cancelled.', firstNoteHint: 'Tap a note for details.',
   rhythm: 'Note values', measures: 'Measure numbers', tempo: 'BPM & meter', lanes: 'Lane grid', groups: 'Timing groups',
-  judge: 'Judge windows', heaven: 'Show JHV', air: 'Show AIR', density: 'Density', ticks: 'Long note ticks',
+  judge: 'Judge windows', heaven: 'Show JHV', air: 'Show AIR judgement windows', density: 'Density', ticks: 'Long note ticks',
   tickOnce: 'One judgement', tickTotal: 'Long-note total', tickTotalWithEnds: 'Long-note total (incl. scored starts and ends)', tickIdle: 'Not judged', tickIdleHint: 'The long note continues through this section without further judgements',
   longLength: '{duration}', longTickIdle: 'Last {duration} unjudged',
   longTickCount: '{count} judgements', longTickOnce: '1 judgement',
@@ -1531,13 +1547,14 @@ const OVERVIEW_TEXT: Record<StudioLocale | 'ja', OverviewText> = {
   'zh-CN': {
     title: '谱面总览', close: '关闭', empty: '打开谱面后，可在这里查看音符。',
     settings: '显示设置', settingsCompact: '显示设置', closeSettings: '关闭显示设置', layout: '谱面布局',
-    fitCompact: '适应屏幕', fitHeightCompact: '适应高度', followCompact: '跟随播放', scrollSettings: '向下滑动查看更多',
+    followCompact: '跟随播放', scrollSettings: '向下滑动查看更多',
     zoom: '缩放', layers: '谱面图层',
-    zoomIn: '放大', zoomOut: '缩小', fitHeight: '适应高度', fit: '适应屏幕', columns: '列长（按小节）',
+    zoomIn: '放大', zoomOut: '缩小', fitHeight: '列高铺满', fit: '查看全谱', columns: '列长（按小节）',
     skin: '皮肤', skinFlat: '扁平', skinOfficial: '官方',
-    follow: '跟随播放', png: '保存 PNG', saving: '正在保存…', failed: '无法保存谱面图片。',
+    follow: '跟随播放', png: '保存全谱 PNG', saving: '正在保存…', failed: '无法保存谱面图，请重试。',
+    exportCancelled: '已取消导出谱面图。', firstNoteHint: '点按音符查看详情。',
     rhythm: '音分', measures: '小节号', tempo: 'BPM 与拍号', lanes: '轨道网格', groups: '时间组',
-    judge: '判定区间', heaven: '显示 JHV', air: '显示 AIR', density: '物量密度', ticks: '长条判定点',
+    judge: '判定区间', heaven: '显示 JHV', air: '显示 AIR 判定区间', density: '物量密度', ticks: '长条判定点',
     tickOnce: '判定一次', tickTotal: '整条判定总数', tickTotalWithEnds: '整条判定总数（含计分头尾）', tickIdle: '不判定', tickIdleHint: '长条仍在延伸，但这段不再判定',
     longLength: '全长 {duration}', longTickIdle: '最后 {duration}不判定',
     longTickCount: '共判定 {count} 次', longTickOnce: '共判定 1 次',
@@ -1586,13 +1603,14 @@ const OVERVIEW_TEXT: Record<StudioLocale | 'ja', OverviewText> = {
   ja: {
     title: '譜面全体', close: '閉じる', empty: '譜面を開くと、ここにノーツが表示されます。',
     settings: '表示設定', settingsCompact: '表示設定', closeSettings: '表示設定を閉じる', layout: '譜面のレイアウト',
-    fitCompact: '全体表示', fitHeightCompact: '高さに調整', followCompact: '再生追従', scrollSettings: '下にスクロール',
+    followCompact: '再生追従', scrollSettings: '下にスクロール',
     zoom: 'ズーム', layers: '譜面レイヤー',
-    zoomIn: '拡大', zoomOut: '縮小', fitHeight: '高さに合わせる', fit: '画面に合わせる', columns: '列の長さ（小節）',
+    zoomIn: '拡大', zoomOut: '縮小', fitHeight: '列の高さに合わせる', fit: '譜面全体', columns: '列の長さ（小節）',
     skin: 'スキン', skinFlat: 'フラット', skinOfficial: '公式',
-    follow: '再生位置を追従', png: 'PNG を保存', saving: '保存中…', failed: '譜面画像を保存できませんでした。',
+    follow: '再生位置を追従', png: '譜面全体を PNG で保存', saving: '保存中…', failed: '譜面画像を保存できませんでした。再試行してください。',
+    exportCancelled: '譜面画像の書き出しを中止しました。', firstNoteHint: 'ノーツをタップすると詳細を表示できます。',
     rhythm: '音価', measures: '小節番号', tempo: 'BPM と拍子', lanes: 'レーンの目盛', groups: '速度グループ',
-    judge: '判定範囲', heaven: 'JHV を表示', air: 'AIR を表示', density: 'ノーツ密度', ticks: 'ロングノーツの判定点',
+    judge: '判定範囲', heaven: 'JHV を表示', air: 'AIR の判定範囲を表示', density: 'ノーツ密度', ticks: 'ロングノーツの判定点',
     tickOnce: '判定1回', tickTotal: '全体の判定数', tickTotalWithEnds: '全体の判定数（判定のある始点・終点を含む）', tickIdle: '判定なし', tickIdleHint: 'ロングノーツはこの区間も続きますが、判定はありません',
     longLength: '長さ {duration}', longTickIdle: '最後の {duration} は判定なし',
     longTickCount: '判定は計 {count} 回', longTickOnce: '判定は計 1 回',

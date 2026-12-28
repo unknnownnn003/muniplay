@@ -669,13 +669,15 @@ export class MuniPlayer {
   async load(
     chartSourceOrIR: ChartSourceInput,
     bgm?: AudioSourceInput | null,
+    signal?: AbortSignal,
   ): Promise<ChartData> {
     this.assertNotDestroyed();
+    if (signal?.aborted) throw new DOMException('Load superseded', 'AbortError');
     this.hideResult();
     this.pause();
     const id = ++this.chartLoadId;
     const checkCurrent = () => {
-      if (this.destroyed || id !== this.chartLoadId) throw new DOMException('Load superseded', 'AbortError');
+      if (this.destroyed || id !== this.chartLoadId || signal?.aborted) throw new DOMException('Load superseded', 'AbortError');
     };
 
     try {
@@ -708,7 +710,7 @@ export class MuniPlayer {
 
       checkCurrent();
       if (bgm !== undefined) {
-        await this.audio.loadBgm(bgm);
+        await this.audio.loadBgm(bgm, signal);
         checkCurrent();
       }
 
@@ -753,7 +755,7 @@ export class MuniPlayer {
       return this.sim.getChart();
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
-      this.emit('error', error);
+      if (!signal?.aborted) this.emit('error', error);
       throw error;
     }
   }
@@ -949,6 +951,7 @@ export class MuniPlayer {
       this.hudRenderer?.setSkill?.(this.sim.getSkill());
       if (mode === 'replay' && replay) {
         this.playOptions = this.sim.getOptions();
+        this.renderFrameScratch.options = this.playOptions;
       }
       this.renderer.setChart(this.sim.getChart());
       this.syncJudgeRanges(this.judgeRangeOptionsChanged(previous));
@@ -968,10 +971,19 @@ export class MuniPlayer {
   }
 
   setPlayOptions(partial: Partial<PlayOptions>): void {
+    this.applyPlayOptions(partial, true);
+  }
+
+  /** Apply display and audio options without updating the simulation. */
+  setPresentationOptions(partial: Partial<PlayOptions>): void {
+    this.applyPlayOptions(partial, false);
+  }
+
+  private applyPlayOptions(partial: Partial<PlayOptions>, updateSimulation: boolean): void {
     this.assertNotDestroyed();
     const previous = this.playOptions;
     this.playOptions = normalizePlayOptions({ ...this.playOptions, ...partial });
-    if (this.sim) {
+    if (this.sim && updateSimulation) {
       this.sim.updateOptions(this.playOptions);
       if (this.playOptions.mirror !== previous.mirror) {
         this.renderer.setChart(this.sim.getChart());
@@ -1373,6 +1385,10 @@ export class MuniPlayer {
 
   getMode(): SimulationMode {
     return this.mode;
+  }
+
+  getBaseChart(): ChartData | null {
+    return this.baseChart;
   }
 
   getChart(): ChartData | null {

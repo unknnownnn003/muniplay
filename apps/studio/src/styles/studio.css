@@ -3811,6 +3811,14 @@ select {
   pointer-events: none;
 }
 
+.overview-status[data-hint] {
+  color: var(--ink-primary);
+}
+
+.overview-skin-select[hidden] {
+  display: none;
+}
+
 .overview-status:empty {
   padding: 0;
 }

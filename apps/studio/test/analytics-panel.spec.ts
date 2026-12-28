@@ -5,6 +5,7 @@ import {
 } from '@muniplay/core';
 import type { JudgeHistoryEntry } from '@muniplay/player';
 import { AnalyticsPanel } from '../src/panels/analytics-panel.js';
+import { replayChartFingerprint } from '../src/replay-chart.js';
 import { saveFile } from '../src/ui/save-file.js';
 
 vi.mock('../src/ui/save-file.js', () => ({ saveFile: vi.fn() }));
@@ -23,10 +24,11 @@ function fixture() {
   const availability = vi.fn();
   const panel = new AnalyticsPanel('en', {
     getChart: () => chart,
-    getChartKey: () => 'chart-key',
+    getAudioDuration: () => 0,
     getReplayName: () => 'Example - MAS',
     getJudgeHistory: () => history,
     getOffsetB: () => offset,
+    getAppliedOffsetB: () => offset,
     onApplyOffsetB: apply,
     onExportReplay: () => engine.exportReplay(),
     onImportReplay: imported,
@@ -101,24 +103,33 @@ it('verifies the opened file and only publishes a matching replay', async () => 
   expect(replay.expectedScore).toBeGreaterThan(0);
   const input = panel.replay.element.querySelector('input')!;
   const status = find('replay-verify-status');
-  function open(recording: ReplayData) {
+  function open(recording: ReplayData & { chartFingerprint?: string }) {
     const file = new File([JSON.stringify(recording)], 'replay.json');
     Object.defineProperty(input, 'files', { configurable: true, value: [file] });
     input.dispatchEvent(new Event('change'));
   }
-  open({ ...replay, chartId: 'different_3' });
+  const otherChart = parseC2s('BPM\t0\t0\t120\nTAP\t1\t0\t4\t2');
+  open({ ...replay, chartFingerprint: replayChartFingerprint(otherChart) });
   await vi.waitFor(() => expect(status.textContent).toContain('different chart'));
+  expect(verified).not.toHaveBeenCalled();
+  open({ ...replay, inputs: [{ ...replay.inputs[0], frame: -1_000_000 }] });
+  await vi.waitFor(() => expect(status.textContent).toContain('Could not'));
   expect(verified).not.toHaveBeenCalled();
   open({ ...replay, expectedMaxCombo: replay.expectedMaxCombo + 1 });
   await vi.waitFor(() => expect(status.textContent).toContain('differ'));
   expect(imported).not.toHaveBeenCalled();
   expect(availability).not.toHaveBeenCalled();
-  open(replay);
+  const renamedChart = { ...chart, header: { ...chart.header, title: 'Renamed', level: 14 } };
+  open({ ...replay, chartId: 'different_3', chartFingerprint: replayChartFingerprint(renamedChart) });
   await vi.waitFor(() => expect(status.dataset.status).toBe('pass'));
+  expect(status.textContent).not.toContain('unconfirmed');
   expect(imported).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ expectedScore: replay.expectedScore }));
   expect(availability).toHaveBeenLastCalledWith(true);
   panel.replay.chartChanged();
   expect(availability).toHaveBeenLastCalledWith(false);
+  open({ ...replay, chartId: 'unknown' });
+  await vi.waitFor(() => expect(status.textContent).toContain('Chart identity is unconfirmed'));
+  expect(imported).toHaveBeenCalledTimes(2);
 });
 
 it('enables saving only after a recording and reports export errors before success', async () => {

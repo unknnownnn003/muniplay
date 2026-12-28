@@ -1829,14 +1829,18 @@ export function verifyReplay(
   let cur = -60;
   const inputs = replay.inputs;
 
-  for (let idx = 0; idx < inputs.length; idx++) {
-    cur = inputs[idx].frame;
-    engine.step(cur);
-  }
-
-  while (cur < finalFrame) {
-    cur += 1.0;
-    engine.step(cur);
+  const tailStart = inputs.length ? lastInputFrame : cur;
+  const tailOk = Number.isFinite(finalFrame) && Math.abs(tailStart) < Number.MAX_SAFE_INTEGER / 2 &&
+    finalFrame - tailStart <= 10 * 60_000 / MS_PER_FRAME;
+  if (tailOk) {
+    for (let idx = 0; idx < inputs.length; idx++) {
+      cur = inputs[idx].frame;
+      engine.step(cur);
+    }
+    while (cur < finalFrame) {
+      cur += 1.0;
+      engine.step(cur);
+    }
   }
 
   const snap = engine.getSnapshot();
@@ -1850,12 +1854,15 @@ export function verifyReplay(
     c.jcr === exp.jcr &&
     c.jus === exp.jus &&
     c.atk === exp.atk &&
-    c.mis === exp.mis;
+    c.mis === exp.mis &&
+    (exp.fast === undefined || c.fast === exp.fast) &&
+    (exp.late === undefined || c.late === exp.late);
 
-  const valid = scoreOk && comboOk && countsOk;
+  const valid = tailOk && scoreOk && comboOk && countsOk;
   let mismatchReason: string | undefined;
   if (!valid) {
     const parts: string[] = [];
+    if (!tailOk) parts.push('Replay exceeds the verification frame budget');
     if (!scoreOk) parts.push(`score ${snap.score} !== ${replay.expectedScore}`);
     if (!comboOk) parts.push(`maxCombo ${snap.maxCombo} !== ${replay.expectedMaxCombo}`);
     if (!countsOk) parts.push(`counts ${JSON.stringify(c)} !== ${JSON.stringify(exp)}`);

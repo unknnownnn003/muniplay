@@ -23,6 +23,16 @@ function setup() {
   return { store, panel, find };
 }
 
+it('keeps Tab available for navigation when restoring old keyboard bindings', () => {
+  localStorage.setItem('muniplay.studio.prefs.v1', JSON.stringify({
+    keyboardBindings: { lanes: { Tab: { lanes: [1] }, KeyA: { lanes: [0] } }, air: { Tab: 'hold-raise' } },
+  }));
+  const { keyboardBindings } = new StudioStore().getState();
+  expect(keyboardBindings.lanes.Tab).toBeUndefined();
+  expect(keyboardBindings.air.Tab).toBeUndefined();
+  expect(keyboardBindings.lanes.KeyA.lanes).toEqual([0]);
+});
+
 it('keeps the full binding map on cancel and on unconfirmed key collisions', () => {
   const { store, panel, find } = setup();
   const lane = find<HTMLButtonElement>('keybind-lane-0');

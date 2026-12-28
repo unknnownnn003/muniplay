@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { parseC2s, serializeReplay, verifySerializedReplay } from '@muniplay/core';
+import { SimulationEngine, parseC2s, serializeReplay, verifySerializedReplay } from '@muniplay/core';
 import { WebGL2FieldRenderer, type GameAssetPack, type IFieldRenderer } from '@muniplay/renderer';
 import { MuniPlayer } from '../src/player.js';
 
@@ -40,6 +40,23 @@ it('drops queued releases and consumed lanes on reload', async () => {
   hub.setSlotState('keys', 4, 0, undefined, 119);
   expect(hub.drainEvents(120)).toHaveLength(1);
   expect(hub.sampleCurrentState(120).touch.lanesMask).toBe(2);
+});
+
+it('changes replay presentation without rewriting recorded judgement and hold admission', async () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nDCM\t1\t0\t384\t4\nHLD\t1\t0\t4\t1\t192');
+  const manual = new SimulationEngine(chart, { mode: 'play', playOptions: { offsetB: 1, applyDcm: false } });
+  for (let frame = 0; frame <= 196; frame++) {
+    manual.step(frame, { frame, touch: { lanesMask: frame >= 80 ? 16 : 0, pressMask: 0 }, air: {} });
+  }
+  const replay = manual.exportReplay();
+  expect(replay.expectedScore).toBeGreaterThan(0);
+  await setup(chart);
+  player.setMode('replay', replay);
+  player.setPresentationOptions({ speed: 'SONIC', applyDcm: true, tapSeVolume: 2 });
+  expect(player.getPlayOptions()).toMatchObject({ offsetB: 1, speed: 'SONIC', applyDcm: true, tapSeVolume: 2 });
+  expect(player.exportReplay()?.options).toMatchObject({ offsetB: 1, speed: 6, applyDcm: false });
+  player.seek(196 * 1000 / 60);
+  expect(player.getSnapshot()?.score).toBe(replay.expectedScore);
 });
 
 it('does not score autoplay input after switching to play', async () => {

@@ -65,13 +65,14 @@ import {
   loadSystemVoiceSource,
 } from './catalog.js';
 import { BestScores, localChartKey } from './best-scores.js';
+import { judgementChanged, judgementOptions, presentationOptions } from './play-option-scope.js';
 import { ChartOverview } from './panels/chart-overview.js';
 import { AnalyticsPanel } from './panels/analytics-panel.js';
 import { BottomDock } from './panels/bottom-dock.js';
 import { ControllerPanel } from './panels/controller-panel.js';
 import { HeaderBar } from './panels/header-bar.js';
 import { PortraitSong } from './panels/portrait-song.js';
-import { LoaderPanel, extractDroppedFiles } from './panels/loader-panel.js';
+import { LoaderPanel, extractDroppedFiles, type LocalChartRead } from './panels/loader-panel.js';
 import { SongPackControls } from './song-pack/controls.js';
 import { isPackSong, libraryChartId } from './song-pack/indexer.js';
 import { OptionsPanel } from './panels/options-drawer.js';
@@ -451,27 +452,58 @@ function bootstrapStudio(): void {
   let player!: MuniPlayer;
 
   let wantedStageId: string | null = null;
-  async function syncStageForChart(chartStageId?: string): Promise<void> {
+  async function prepareStageForChart(chartStageId?: string): Promise<() => void> {
     const override = store.getState().stageIdOverride;
     const targetStageId = resolveStageId(assetPack, override !== 'auto' ? override : chartStageId);
     wantedStageId = targetStageId;
-    if (targetStageId === appliedStageId) return;
-    if (assetPack) {
-      await loadStageBackdropImage(assetPack, targetStageId);
-      if (wantedStageId !== targetStageId) return; // a later choice took over while loading
-    }
-    appliedStageId = targetStageId;
-    applyPlayerStageId(player, targetStageId);
-    if (player.getState() !== 'playing') {
-      player.renderNow();
-    }
+    if (assetPack && targetStageId !== appliedStageId) await loadStageBackdropImage(assetPack, targetStageId);
+    return () => {
+      if (wantedStageId !== targetStageId || targetStageId === appliedStageId) return;
+      appliedStageId = targetStageId;
+      applyPlayerStageId(player, targetStageId);
+      if (player.getState() !== 'playing') player.renderNow();
+    };
+  }
+
+  async function syncStageForChart(chartStageId?: string): Promise<void> {
+    const apply = await prepareStageForChart(chartStageId);
+    apply();
   }
 
   // One song at a time: music decodes slowly enough for two loads to mix chart and sound.
   let songLoad: Promise<unknown> = Promise.resolve();
   let songLoadToken = 0;
-  let replayChartKey = '';
-  let localRead: { done: Promise<void>; finish: () => void } | undefined;
+  let currentLoad: LocalChartRead | undefined;
+  let loadingTimer: ReturnType<typeof setTimeout> | undefined;
+  let loadingVisible = false;
+
+  function startSongLoad(title = ''): LocalChartRead {
+    const token = ++songLoadToken;
+    currentLoad?.finish();
+    const controller = new AbortController();
+    let resolve!: () => void;
+    const done = new Promise<void>(finish => { resolve = finish; });
+    const request: LocalChartRead = {
+      done,
+      signal: controller.signal,
+      isCurrent: () => token === songLoadToken,
+      finish: () => {
+        resolve();
+        if (token !== songLoadToken) controller.abort();
+        if (currentLoad !== request || token !== songLoadToken) return;
+        currentLoad = undefined;
+        songBusy = false;
+        loadingTitle = '';
+        syncStageActions();
+      },
+    };
+    currentLoad = request;
+    loadingTitle = title;
+    songBusy = true;
+    player.pause();
+    syncStageActions();
+    return request;
+  }
 
   /** Resolves to null when another song was chosen before this one began to load. */
   function loadOfficialSong(
@@ -480,7 +512,7 @@ function bootstrapStudio(): void {
     attachedBgm?: File | null,
     fromPicker = false,
   ): Promise<ChartData | null> {
-    return queueSongLoad(() => loadOfficialSongNow(song, difficultyIndex, attachedBgm), fromPicker, song.title);
+    return queueSongLoad(signal => loadOfficialSongNow(song, difficultyIndex, attachedBgm, signal), fromPicker, song.title);
   }
 
   function syncStageActions(): void {
@@ -489,12 +521,27 @@ function bootstrapStudio(): void {
     const loading = booting || songBusy;
     headerBar.setChartAvailable(available);
     bottomDock.setReady(available && !portraitTouch?.matches);
-    stageViewport.dataset.loading = String(loading);
-    loadingStatus.hidden = available;
-    loadingStatus.textContent = available ? '' : t(state.locale, loading
+    if (!loading) {
+      clearTimeout(loadingTimer);
+      loadingTimer = undefined;
+      loadingVisible = false;
+    } else if (booting || !player.getChart()) {
+      loadingVisible = true;
+    } else if (!loadingVisible && loadingTimer === undefined) {
+      loadingTimer = setTimeout(() => {
+        loadingTimer = undefined;
+        loadingVisible = true;
+        syncStageActions();
+      }, 200);
+    }
+    stageViewport.dataset.loading = String(loading && loadingVisible);
+    loadingStatus.hidden = available || (loading && !loadingVisible);
+    loadingStatus.textContent = loadingStatus.hidden ? '' : t(state.locale, loading
       ? loadingTitle ? 'shellLoadingSong' : 'shellLoading' : 'shellLoadError', { title: loadingTitle });
+    chartOverview?.syncExport();
     if (portraitTouch?.matches) {
-      portraitSong.update(available ? state.activeChart : null, state.locale, loadingStatus.textContent);
+      portraitSong.update(available || (loading && !loadingVisible) ? state.activeChart : null,
+        state.locale, loadingStatus.textContent, available);
     }
     manualHint.hidden = !available || state.theaterMode || state.mode !== 'play' ||
       player.getState() !== 'ready' || manualHintsSeen >= 3;
@@ -510,33 +557,33 @@ function bootstrapStudio(): void {
     }
   }
 
-  function queueSongLoad(loadChart: () => Promise<ChartData>, fromPicker: boolean, title = ''): Promise<ChartData | null> {
+  function queueSongLoad(
+    loadChart: (signal: AbortSignal) => Promise<ChartData>, fromPicker: boolean, title = '',
+    request = startSongLoad(title),
+  ): Promise<ChartData | null> {
+    if (!request.isCurrent()) return Promise.resolve(null);
+    loadingTitle = title;
+    syncStageActions();
     const autoStart = fromPicker && compactTouch?.matches && !portraitTouch?.matches &&
       store.getState().mode === 'autoplay';
     if (autoStart) void player.getAudioEngine().unlock();
-    const token = ++songLoadToken;
-    localRead?.finish();
-    loadingTitle = title;
-    songBusy = true;
-    player.pause();
-    syncStageActions();
     const load = songLoad.then(async () => {
-      await assetsReady;
-      if (token !== songLoadToken) return null;
       let chart: ChartData;
       try {
+        await assetsReady;
+        if (!request.isCurrent()) return null;
         if (store.getState().mode === 'replay') store.setMode('autoplay');
-        chart = await loadChart();
+        chart = await loadChart(request.signal);
+        if (!request.isCurrent()) return null;
+      } catch (error) {
+        if (!request.isCurrent()) return null;
+        throw error;
       } finally {
-        if (token === songLoadToken) {
-          songBusy = false;
-          loadingTitle = '';
-          syncStageActions();
-        }
+        request.finish();
       }
-      if (autoStart && token === songLoadToken && !portraitTouch?.matches && store.getState().mode === 'autoplay') {
+      if (autoStart && !portraitTouch?.matches && store.getState().mode === 'autoplay') {
         await player.play();
-      } else if (fromPicker && token === songLoadToken && (compactTouch?.matches || portraitTouch?.matches) &&
+      } else if (fromPicker && (compactTouch?.matches || portraitTouch?.matches) &&
           store.getState().activeDrawerTab === 'charts') {
         store.setDrawerTab(null);
       }
@@ -549,7 +596,21 @@ function bootstrapStudio(): void {
   function togglePlay(): void {
     if (!player.getChart() || songBusy || booting || portraitTouch?.matches) return;
     if (player.getState() === 'playing') player.pause();
-    else void player.play();
+    else void playFromStudio();
+  }
+
+  function manualRunActive(): boolean {
+    const playback = player.getState();
+    return store.getState().mode === 'play' && (playback === 'playing' || playback === 'paused' || playback === 'ended');
+  }
+
+  function playFromStudio(): Promise<void> {
+    const state = store.getState();
+    if (state.mode === 'play' && player.getState() === 'ended') {
+      player.setPlayOptions({ ...state.playOptions, trackSkipBestScore: best.score });
+      applySkillFromState();
+    }
+    return player.play();
   }
 
   function stepMeasure(direction: number): void {
@@ -559,16 +620,17 @@ function bootstrapStudio(): void {
   async function finishSongLoads(): Promise<void> {
     for (;;) {
       const pending = songLoad;
-      await localRead?.done;
+      await currentLoad?.done;
       await pending;
-      if (pending === songLoad && !localRead) return;
+      if (pending === songLoad && !currentLoad) return;
     }
   }
 
   async function loadOfficialSongNow(
     song: OfficialChartMeta,
     difficultyIndex: number,
-    attachedBgm?: File | null,
+    attachedBgm: File | null | undefined,
+    signal: AbortSignal,
   ): Promise<ChartData> {
     try {
       const pack = isPackSong(song) ? song : null;
@@ -578,14 +640,14 @@ function bootstrapStudio(): void {
         assetPack,
         stageIdOverride: store.getState().stageIdOverride,
         attachedBgmFile: bgmFile,
+        signal,
         baseUrl: DEFAULT_GAME_ASSETS_BASE_URL,
         source: pack ? songPacks.library.source(pack) : undefined,
       });
       appliedStageId = res.stageId;
       const diff = res.difficulty;
       const chartId = libraryChartId(song, song.difficulties.indexOf(diff));
-      replayChartKey = pack ? chartId : `official.${song.musicId}.${diff.id}`;
-      best.select(res.chart, replayChartKey);
+      best.select(res.chart, pack ? chartId : `official.${song.musicId}.${diff.id}`);
       const bpm = pack ? res.chart.bpmTable[0]?.bpm ?? res.chart.header.bpmDef[0] : diff.bpmDef;
       const levelDisplay = formatChartLevel(song, diff);
       if (packJacketUrl) URL.revokeObjectURL(packJacketUrl);
@@ -623,7 +685,7 @@ function bootstrapStudio(): void {
       return res.chart;
     } catch (err) {
       const locale = store.getState().locale;
-      showToast(t(locale, 'chartsLibraryLoadFailed', { title: song.title }));
+      if (!signal.aborted) showToast(t(locale, 'chartsLibraryLoadFailed', { title: song.title }));
       throw err;
     }
   }
@@ -636,13 +698,14 @@ function bootstrapStudio(): void {
     player.stop();
     player.setMode('replay', replay);
     store.setMode('replay');
+    player.setPresentationOptions(presentationOptions(store.getState().playOptions));
   }
   store.subscribe((next, prev) => {
     if (next.activeChart !== prev.activeChart) metadataPending = false;
   });
   function openOverview(origin: HTMLElement): void {
     if (!chartOverview) {
-      chartOverview = new ChartOverview(player, store, () => !metadataPending && !songBusy);
+      chartOverview = new ChartOverview(player, store, () => !metadataPending && !songBusy, showToast);
       root!.append(chartOverview.element);
     }
     chartOverview.open(origin);
@@ -762,7 +825,7 @@ function bootstrapStudio(): void {
     },
   });
 
-  async function loadDemoByEntry(demo: DemoEntry, format: ChartFormat): Promise<ChartData> {
+  async function loadDemoByEntry(demo: DemoEntry, format: ChartFormat, signal: AbortSignal): Promise<ChartData> {
     const srcText =
       format === 'sus' && demo.sources.sus
         ? demo.sources.sus
@@ -777,19 +840,18 @@ function bootstrapStudio(): void {
           : 'c2s';
 
     const bgm = getDemoAudio(demo);
+    const applyStage = await prepareStageForChart(DEFAULT_STAGE_ID);
     const chart = await player.load(
       { text: srcText, format: actualFormat, filename: `${demo.id}.${actualFormat}` },
-      bgm,
+      bgm, signal,
     );
+    applyStage();
 
-    replayChartKey = `demo.${demo.id}.${actualFormat}.${demo.difficulty}`;
-    best.select(chart, replayChartKey);
+    best.select(chart, `demo.${demo.id}.${actualFormat}.${demo.difficulty}`);
     const activeStageId =
       store.getState().stageIdOverride !== 'auto'
         ? store.getState().stageIdOverride
         : DEFAULT_STAGE_ID;
-    await syncStageForChart(DEFAULT_STAGE_ID);
-
     applyPlayerHudSongInfo(player, {
       title: demo.title,
       artist: demo.artist,
@@ -860,57 +922,35 @@ function bootstrapStudio(): void {
   }
 
   const loaderPanel = new LoaderPanel(initialState, {
-    onReadLocalCharts: () => {
-      const token = ++songLoadToken;
-      localRead?.finish();
-      songBusy = true;
-      loadingTitle = '';
-      player.pause();
-      syncStageActions();
-      let resolve!: () => void;
-      const done = new Promise<void>((finish) => { resolve = finish; });
-      const read = {
-        done,
-        finish: () => {
-          resolve();
-          if (localRead === read) localRead = undefined;
-          if (token === songLoadToken) {
-            songBusy = false;
-            syncStageActions();
-          }
-        },
-      };
-      localRead = read;
-      return { done, isCurrent: () => token === songLoadToken, finish: read.finish };
-    },
+    onReadLocalCharts: startSongLoad,
     onLoadOfficialChart: (song, diffIdx) => loadOfficialSong(song, diffIdx, null, true),
     onLoadDemo: async (demo, format) => {
-      await queueSongLoad(() => loadDemoByEntry(demo, format), true, demo.title);
+      await queueSongLoad(signal => loadDemoByEntry(demo, format, signal), true, demo.title);
     },
-    onLoadLocalChart: async (entry, metaOverride, audioFile) => {
+    onLoadLocalChart: async (entry, metaOverride, audioFile, request) => {
       let audioRejected = false;
-      const loaded = await queueSongLoad(async () => {
+      const loaded = await queueSongLoad(async (signal) => {
         const { name: filename, parsed, text } = entry;
         const format = parsed.header.format;
+        const applyStage = await prepareStageForChart(DEFAULT_STAGE_ID);
         let chart: ChartData;
         try {
-          chart = await player.load(parsed, audioFile);
+          chart = await player.load(parsed, audioFile, signal);
         } catch (error) {
-          if (!audioFile || (error instanceof Error && error.name === 'AbortError')) throw error;
+          if (signal.aborted || !audioFile || (error instanceof Error && error.name === 'AbortError')) throw error;
           audioRejected = true;
-          chart = await player.load(parsed, null);
+          chart = await player.load(parsed, null, signal);
         }
+        applyStage();
         const bpm0 = chart.bpmTable[0]?.bpm ?? chart.header.bpmDef[0] ?? 120;
         const diff = metaOverride?.difficulty ?? chart.header.difficulty ?? 3;
-        replayChartKey = localChartKey(text, format, diff);
-        best.select(chart, replayChartKey);
+        best.select(chart, localChartKey(text, format, diff));
         const title =
           metaOverride.title || chart.header.title || (filename.split('/').pop() ?? filename).replace(/\.(c2s|sus|ugc)$/i, '');
         const artist =
           metaOverride?.artist ?? chart.header.artist ?? t(store.getState().locale, 'localChartArtist');
         const level = metaOverride?.level ?? chart.header.level ?? 0;
 
-        await syncStageForChart(DEFAULT_STAGE_ID);
         applyPlayerHudSongInfo(player, {
           title,
           artist,
@@ -947,7 +987,7 @@ function bootstrapStudio(): void {
         loaderPanel.setAudioSource(audioRejected ? 'silent' : audioFile ?? 'silent');
         refreshSnapshot();
         return chart;
-      }, false, metaOverride.title || entry.parsed.header.title);
+      }, false, metaOverride.title || entry.parsed.header.title, request);
       return loaded ? { audioRejected } : null;
     },
     onLoadLocalAudio: replaceCurrentAudio,
@@ -965,14 +1005,15 @@ function bootstrapStudio(): void {
   songPacks.onCatalogChange(publishSongLibrary);
 
   const analyticsPanel = new AnalyticsPanel(initialState.locale, {
-    getChart: () => player?.getChart() ?? null,
-    getChartKey: () => replayChartKey,
+    getChart: () => player?.getBaseChart() ?? null,
+    getAudioDuration: () => player.getAudioEngine().getDurationMs(),
     getReplayName: () => {
       const chart = store.getState().activeChart;
       return `${chart.title} - ${getDifficultyCode(chart.difficulty)}`;
     },
     getJudgeHistory: () => player.getJudgeHistory(),
     getOffsetB: () => store.getState().playOptions.offsetB,
+    getAppliedOffsetB: () => player?.getPlayOptions().offsetB ?? initialState.playOptions.offsetB,
     onApplyOffsetB: (offsetB) => store.setPlayOptions({ offsetB }),
     onExportReplay: () => {
       const replay = player.exportReplay();
@@ -1016,12 +1057,19 @@ function bootstrapStudio(): void {
   mountJudgeRangeLegend(playerEl, store);
   player.on('load', () => {
     metadataPending = true;
-    replayChartKey = '';
     analyticsPanel.replay.chartChanged();
+    const state = store.getState();
+    if (state.mode === 'play') {
+      player.setPlayOptions({ ...state.playOptions, trackSkipBestScore: 0 });
+      applySkillFromState();
+    }
     analyticsPanel.resetTiming();
   });
   syncDiagnostics();
 
+  player.on('ended', ({ snapshot }) => {
+    if (snapshot.mode === 'play' && snapshot.finished) analyticsPanel.replay.captureFinishedRun();
+  });
   const best = new BestScores(player);
   player.setAutoResult(true);
   const resultActions = document.createElement('div');
@@ -1066,7 +1114,7 @@ function bootstrapStudio(): void {
     openLibraryFromStage();
   };
   resultDetails.addEventListener('click', toggleResultDetails);
-  resultRetry.addEventListener('click', () => { void player.play(); });
+  resultRetry.addEventListener('click', () => { void playFromStudio(); });
   resultBack.addEventListener('click', exitResult);
 
   // Apply persisted preferences onto the live player
@@ -1146,18 +1194,17 @@ function bootstrapStudio(): void {
 
   async function applyProfileFromState(): Promise<void> {
     const gen = ++profileApplyGen;
-    const st = store.getState();
     const profile = await buildHudProfileFromState();
     if (gen !== profileApplyGen) return;
     applyPlayerHudProfile(player, profile);
-    if (st.skillId === '000000') {
-      player.setSkill(null, 1);
-    } else {
-      const def = studioCatalog.skills.find((sk) => sk.id === st.skillId);
-      if (def) player.setSkill(def, st.skillGrade);
-      else player.setSkill(st.skillId, st.skillGrade);
-    }
     if (player.getState() !== 'playing') player.renderNow();
+  }
+
+  function applySkillFromState(): void {
+    const { skillId, skillGrade } = store.getState();
+    const def = studioCatalog.skills.find((sk) => sk.id === skillId);
+    if (skillId === '000000') player.setSkill(null, 1);
+    else player.setSkill(def ?? skillId, skillGrade);
   }
 
   function showOpeningSequence(): void {
@@ -1165,8 +1212,7 @@ function bootstrapStudio(): void {
     const meta = st.activeChart;
     const assetUrl = (rel: string | null | undefined) =>
       rel ? resolveGameAssetUrl(DEFAULT_GAME_ASSETS_BASE_URL, rel) : '';
-    const skillDef = studioCatalog.skills.find((sk) => sk.id === st.skillId);
-    const hudSkill = mapSkillHudIcon(skillDef ?? ({ id: st.skillId } as never));
+    const hudSkill = player.getSkill()?.hudSkill ?? 'none';
     const q = <T extends Element>(sel: string) => openingOverlay.querySelector<T>(sel);
     const jacketEl = q<HTMLImageElement>('.opening-jacket');
     const kicker = q<HTMLDivElement>('.opening-kicker');
@@ -1196,7 +1242,7 @@ function bootstrapStudio(): void {
 
     const audio = player.getAudioEngine();
     const cue =
-      st.skillId === '000000'
+      hudSkill === 'none'
         ? 'transition'
         : hudSkill === 'hard'
           ? 'skillStartDanger'
@@ -1339,8 +1385,8 @@ function bootstrapStudio(): void {
   const syncKeyboardEnabled = () => {
     const s = store.getState();
     const shouldCapture = !player.isResultVisible() && !controllerPanel.isListeningForKey() &&
-      (s.mode === 'play' && player.getState() === 'playing' ||
-        s.activeDrawerTab === 'input' && drawerEl.contains(document.activeElement));
+      !document.querySelector('dialog[open]') &&
+      (s.mode === 'play' || s.activeDrawerTab === 'input' && drawerEl.contains(document.activeElement));
     player.getKeyboardAdapter()?.setEnabled(shouldCapture);
   };
 
@@ -1428,12 +1474,31 @@ function bootstrapStudio(): void {
     if (next.mode !== prev.mode && player.getMode() !== next.mode) {
       player.setMode(next.mode);
     }
-    if (next.playOptions !== prev.playOptions || (next.mode !== prev.mode && next.mode !== 'replay')) {
-      // A replay owns its recorded skip target. Restore this chart's local target on exit.
-      const target = next.mode === 'replay' ? player.getPlayOptions().trackSkipBestScore : best.score;
-      player.setPlayOptions({ ...next.playOptions, trackSkipBestScore: target });
+    const modeChanged = next.mode !== prev.mode;
+    const skillChanged = next.skillId !== prev.skillId || next.skillGrade !== prev.skillGrade;
+    const ongoingManual = !modeChanged && manualRunActive();
+    if (modeChanged || skillChanged) {
+      if (next.mode !== 'replay' && !ongoingManual) applySkillFromState();
+      else if (skillChanged) showToast(t(next.locale, ongoingManual ? 'judgementNextRun' : 'replayJudgementLocked'));
     }
-    if (next.mode !== prev.mode || next.activeDrawerTab !== prev.activeDrawerTab) {
+    if (next.playOptions !== prev.playOptions || (modeChanged && next.mode !== 'replay')) {
+      const changedJudgement = judgementChanged(prev.playOptions, next.playOptions);
+      if (next.mode === 'replay') {
+        player.setPresentationOptions(presentationOptions(next.playOptions));
+        if (changedJudgement) showToast(t(next.locale, 'replayJudgementLocked'));
+      } else {
+        const options = { ...next.playOptions, trackSkipBestScore: best.score };
+        if (ongoingManual) {
+          Object.assign(options, judgementOptions(player.getPlayOptions()));
+          if (changedJudgement) showToast(t(next.locale, 'judgementNextRun'));
+        }
+        player.setPlayOptions(options);
+      }
+    }
+    if (modeChanged || next.activeDrawerTab !== prev.activeDrawerTab) {
+      if (modeChanged && next.mode === 'play' && player.getState() === 'playing') {
+        stageViewport.focus({ preventScroll: true });
+      }
       syncKeyboardEnabled();
     }
     if (next.stagePalette !== prev.stagePalette) {
@@ -1681,7 +1746,6 @@ function bootstrapStudio(): void {
     loaderPanel.setPlaybackActive(true);
     if (player.getMode() === 'play' && !player.getJudgeHistory().length) {
       analyticsPanel.resetTiming();
-      analyticsPanel.replay.clearRecording();
     }
     if (portraitTouch?.matches) {
       player.pause();
@@ -1690,6 +1754,9 @@ function bootstrapStudio(): void {
     root.dataset.playing = 'true';
     const mode = store.getState().mode;
     if (mode === 'play') {
+      // Input previews while paused must not become presses on the play clock.
+      player.getKeyboardAdapter()?.releaseAll();
+      player.getInputHub().drainEvents();
       if (!manualHint.hidden) {
         manualHintsSeen++;
         try { localStorage.setItem(hintKey, String(manualHintsSeen)); } catch { /* Storage can be disabled. */ }
@@ -1762,20 +1829,24 @@ function bootstrapStudio(): void {
   };
   player.on('pause', ({ curMs }) => {
     loaderPanel.setPlaybackActive(false);
+    player.getKeyboardAdapter()?.releaseAll();
     showTouchInterruptionHint();
     leaveTouchTheater();
     finishPlaybackUi(curMs);
   });
   player.on('stop', () => {
     loaderPanel.setPlaybackActive(false);
+    const state = store.getState();
+    if (state.mode === 'play') {
+      player.setPlayOptions({ ...state.playOptions, trackSkipBestScore: best.score });
+      applySkillFromState();
+    }
     analyticsPanel.resetTiming();
-    analyticsPanel.replay.clearRecording();
     leaveTouchTheater();
     finishPlaybackUi(0);
   });
   player.on('ended', ({ snapshot }) => {
     loaderPanel.setPlaybackActive(false);
-    if (snapshot.mode === 'play' && snapshot.finished) analyticsPanel.replay.captureFinishedRun();
     showTouchInterruptionHint();
     finishPlaybackUi(snapshot.curMs, snapshot);
     // The result screen opens after this event and keeps the theater.
@@ -1811,12 +1882,16 @@ function bootstrapStudio(): void {
     dragDepth = 0;
     dropOverlay.dataset.visible = 'false';
     const target = store.getState().activeChart;
-    void extractDroppedFiles(ev.dataTransfer).then((files) => {
+    let request: LocalChartRead | undefined;
+    void extractDroppedFiles(ev.dataTransfer, () => { request = startSongLoad(); }).then((files) => {
       if (files.length > 0) {
         store.setDrawerTab('charts');
         drawerBody.scrollTop = 0;
-        void loaderPanel.handleFiles(files, target);
       }
+      return loaderPanel.handleFiles(files, target, request);
+    }).catch(() => {
+      request?.finish();
+      showToast(t(store.getState().locale, 'chartsImportFailed'));
     });
   });
 
@@ -1844,21 +1919,38 @@ function bootstrapStudio(): void {
   ];
   const resultShortcuts: readonly Shortcut[] = [
     ['KeyD', 'D', 'resultNotes', toggleResultDetails],
-    ['KeyR', 'R', 'resultRetry', () => { void player.play(); }],
+    ['KeyR', 'R', 'resultRetry', () => { void playFromStudio(); }],
   ];
   const pauseShortcut: Shortcut = ['KeyP', 'P', 'shortcutPauseInPlay', () => player.pause()];
 
+  function boundInManual(code: string): boolean {
+    const { mode, keyboardBindings: { lanes, air } } = store.getState();
+    return mode === 'play' && !!(lanes[code] || air[code]);
+  }
+
   function availableShortcuts(): readonly Shortcut[] {
     const state = store.getState();
-    if (player.isResultVisible()) return resultShortcuts;
-    if (state.mode === 'play' && player.getState() === 'playing') {
-      const { lanes, air } = state.keyboardBindings;
-      return lanes.KeyP || air.KeyP ? [] : [pauseShortcut];
-    }
-    if (state.theaterMode) return playbackShortcuts;
-    return player.getChart() && !booting && !songBusy && !portraitTouch?.matches
-      ? [...uiShortcuts, ...playbackShortcuts] : uiShortcuts;
+    const playing = player.getState() === 'playing';
+    const ready = player.getChart() && !booting && !songBusy && !portraitTouch?.matches;
+    const shortcuts = player.isResultVisible() ? resultShortcuts
+      : state.mode === 'play' && playing ? [pauseShortcut]
+        : state.theaterMode ? ready ? playbackShortcuts : []
+          : ready ? [...uiShortcuts, ...playbackShortcuts] : uiShortcuts;
+    return shortcuts.filter(([code]) => !boundInManual(code) || (code === 'Space' && !playing));
   }
+
+  function isStageKeyTarget(target: EventTarget | null): boolean {
+    return !target || target === document.body || target === stageViewport || target === playerEl;
+  }
+
+  // Keep transport Space ahead of the keyboard adapter while a manual run is stopped.
+  window.addEventListener('keydown', (ev) => {
+    if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey ||
+        ev.code !== 'Space' || store.getState().mode !== 'play' || player.isResultVisible() ||
+        player.getState() === 'playing' || !isStageKeyTarget(ev.target)) return;
+    ev.preventDefault();
+    if (!ev.repeat) togglePlay();
+  }, true);
 
   function openShortcuts(origin: HTMLElement): void {
     if (shortcutHelp.close()) return;
@@ -1870,7 +1962,8 @@ function bootstrapStudio(): void {
       : player.isResultVisible() ? 'resultBack' : playing ? 'transportPause' : 'shortcutClose';
     const rows: [string, string][] = [['Esc', t(state.locale, exitLabel)]];
     for (const [code, key, label] of availableShortcuts()) {
-      const copy = label === 'transportPlay' && playing ? 'transportPause'
+      const copy = code === 'Space' && boundInManual(code) && state.keyboardBindings.air.Space
+        ? 'shortcutSpacePlayAir' : label === 'transportPlay' && playing ? 'transportPause'
         : code === 'KeyF' && state.theaterMode ? 'exitTheater'
         : code === 'KeyD' && showResultDetails ? 'resultSummary' : label;
       rows.push([code === 'Space' ? t(state.locale, 'shortcutSpace') : key, t(state.locale, copy)]);
@@ -1903,9 +1996,9 @@ function bootstrapStudio(): void {
     }
 
     if (target?.isContentEditable || target?.closest('input, textarea, select, [role="slider"]')) return;
-    const onStage = !target || target === document.body || target === stageViewport || target === playerEl;
+    const onStage = isStageKeyTarget(target);
     const manualPlay = state.mode === 'play' && player.getState() === 'playing';
-    if (ev.key === '?' && !manualPlay) {
+    if (ev.key === '?' && !manualPlay && !boundInManual(ev.code)) {
       ev.preventDefault();
       openShortcuts(target && target !== document.body ? target : stageViewport);
       return;
@@ -1959,6 +2052,7 @@ function bootstrapStudio(): void {
       }
     }
     if (pack) await applySystemVoice(false);
+    applySkillFromState();
     await applyProfileFromState();
   })().catch((error: unknown) => {
     console.warn('Could not initialize Studio assets', error);
@@ -1983,7 +2077,7 @@ function bootstrapStudio(): void {
           const format = restoredChart?.endsWith('.sus') ? 'sus' : restoredChart?.endsWith('.ugc') ? 'ugc' : 'c2s';
           if (demo) {
             bootToken = 1;
-            await queueSongLoad(() => loadDemoByEntry(demo, format), false, demo.title);
+            await queueSongLoad(signal => loadDemoByEntry(demo, format, signal), false, demo.title);
           }
         }
       } catch {
@@ -1998,7 +2092,7 @@ function bootstrapStudio(): void {
     try {
       if (!player.getChart()) {
         const demo = DEMO_CATALOG[0];
-        await queueSongLoad(() => loadDemoByEntry(demo, 'c2s'), false, demo.title);
+        await queueSongLoad(signal => loadDemoByEntry(demo, 'c2s', signal), false, demo.title);
       }
       await finishSongLoads();
       if (player.getState() !== 'playing') player.renderNow();
@@ -2019,7 +2113,7 @@ function bootstrapStudio(): void {
     async loadDemo(id, format = 'c2s') {
       const entry = getDemoById(id);
       if (!entry) throw new Error(`Unknown demo id "${id}"`);
-      const chart = await queueSongLoad(() => loadDemoByEntry(entry, format), false, entry.title);
+      const chart = await queueSongLoad(signal => loadDemoByEntry(entry, format, signal), false, entry.title);
       if (!chart) throw new DOMException('Load superseded', 'AbortError');
       return chart;
     },

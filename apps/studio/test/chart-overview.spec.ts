@@ -2443,7 +2443,9 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null, { widt
     },
   } as unknown as MuniPlayer;
   const store = new StudioStore();
-  const panel = new ChartOverview(player, store, () => true);
+  let ready = true;
+  const exportCancelled = vi.fn();
+  const panel = new ChartOverview(player, store, () => ready, exportCancelled);
   panel.element.showModal = () => { panel.element.open = true; };
   panel.element.close = () => { panel.element.open = false; };
   const viewport = panel.element.querySelector('.overview-viewport')!;
@@ -2456,7 +2458,8 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null, { widt
   });
   const origin = document.createElement('button');
   return {
-    field, baked, skin, canvas, seek, element: panel.element,
+    field, baked, skin, canvas, seek, element: panel.element, exportCancelled,
+    setReady: (value: boolean) => { ready = value; panel.syncExport(); },
     hasFrame: () => frames.size > 0,
     snapshot: (curMs: number) => snapshot({ curMs }),
     chooseSkin: (value: 'official' | 'flat') => {
@@ -3091,7 +3094,7 @@ it('shows an early held key separately from counting keys and explains the rule 
   mouseAt(panel.canvas, 'pointerdown', x, y);
   mouseAt(panel.canvas, 'pointerup', x, y);
   expect(rule.hidden).toBe(false);
-  expect(rule.textContent).toBe('蓝条到之前，这个键要先空着。一直按着不算。');
+  expect(rule.textContent).toBe('键要在蓝条到之前空着，提前压住不算。');
   const next = noteScreenPosition(panel, text, 96, 7);
   mouseAt(panel.canvas, 'pointermove', next.x, next.y);
   expect(keys[8].getAttribute('data-state')).toBe('counting');
@@ -3391,7 +3394,7 @@ it('defaults to merged JC windows, splits JHV on demand and persists the display
   expect(windows()).toEqual([['JC', '±100']]);
   expect(new StudioStore().getState().overviewShowHeaven).toBe(false);
 
-  const air = overviewButton(panel, '显示 AIR');
+  const air = overviewButton(panel, '显示 AIR 判定区间');
   expect(air.getAttribute('aria-pressed')).toBe('false');
   panel.paint();
   air.click();
@@ -3907,7 +3910,7 @@ it('waits for official ribbon pixels before encoding the PNG', async () => {
   panel.open();
   panel.chooseSkin('official');
   expect(load).toHaveBeenCalledExactlyOnceWith('/pack/hold.png', expect.any(AbortSignal));
-  overviewButton(panel, '保存 PNG').click();
+  overviewButton(panel, '保存全谱 PNG').click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
   expect(encode).not.toHaveBeenCalled();
@@ -3971,7 +3974,7 @@ it('yields during the PNG ribbon bake and encodes only after its last batch', as
   });
   panel.open();
   panel.chooseSkin('official');
-  overviewButton(panel, '保存 PNG').click();
+  overviewButton(panel, '保存全谱 PNG').click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
   ribbon.resolve(atlasCanvas());
@@ -4001,7 +4004,7 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   panel.open();
   if (change === 'heaven') overviewButton(panel, '判定区间').click();
   panel.chooseSkin('official');
-  const png = overviewButton(panel, '保存 PNG');
+  const png = overviewButton(panel, '保存全谱 PNG');
   png.click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -4012,9 +4015,13 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   if (change === 'close') {
     panel.close();
     expect(vi.getTimerCount()).toBe(0);
+    expect(panel.exportCancelled).toHaveBeenCalledExactlyOnceWith('已取消导出谱面图。');
     panel.open();
   } else if (change === 'chart') {
+    panel.setReady(false);
     panel.setChart('TAP\t0\t96\t4\t4');
+    expect(png.disabled).toBe(true);
+    panel.setReady(true);
   } else if (change === 'skin') {
     panel.chooseSkin('flat');
   } else {
@@ -4022,7 +4029,7 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   }
   expect(clearWait).toHaveBeenCalledOnce();
   expect(png.disabled).toBe(false);
-  expect(png.textContent).toBe('保存 PNG');
+  expect(png.textContent).toBe('保存全谱 PNG');
   png.click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -4044,9 +4051,9 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   const blob = new Blob(['png'], { type: 'image/png' });
   toBlob.mock.calls[0][0](blob);
   await vi.advanceTimersByTimeAsync(0);
-  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob);
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob, expect.anything());
   expect(png.disabled).toBe(false);
-  expect(png.textContent).toBe('保存 PNG');
+  expect(png.textContent).toBe('保存全谱 PNG');
   panel.close();
 });
 
@@ -4056,7 +4063,7 @@ it('ignores obsolete PNG encoder callbacks after reopening', async () => {
   const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
   const panel = assetPanel('TAP\t0\t48\t0\t4', null);
   panel.open();
-  const png = overviewButton(panel, '保存 PNG');
+  const png = overviewButton(panel, '保存全谱 PNG');
   png.click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -4077,7 +4084,7 @@ it('ignores obsolete PNG encoder callbacks after reopening', async () => {
   const blob = new Blob(['new']);
   toBlob.mock.calls[1][0](blob);
   await vi.advanceTimersByTimeAsync(0);
-  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob);
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob, expect.anything());
   expect(png.disabled).toBe(false);
   panel.close();
 });
@@ -4087,11 +4094,12 @@ it('reports mobile PNG progress and failure in the overview', async () => {
   const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
   const panel = assetPanel('TAP\t0\t48\t0\t4', null);
   panel.open();
-  const png = overviewButton(panel, '保存 PNG');
+  const png = overviewButton(panel, '保存全谱 PNG');
   const status = panel.element.querySelector('.overview-status')!;
   png.click();
   expect(png.disabled).toBe(true);
   expect(png.textContent).toBe('正在保存…');
+  expect(png.getAttribute('aria-label')).toBe('正在保存…');
   expect(status.textContent).toBe('正在保存…');
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -4099,8 +4107,26 @@ it('reports mobile PNG progress and failure in the overview', async () => {
   encode.mock.calls[0][0](null);
   await vi.advanceTimersByTimeAsync(0);
   expect(png.disabled).toBe(false);
-  expect(status.textContent).toBe('无法保存谱面图片。');
+  expect(status.textContent).toBe('无法保存谱面图，请重试。');
   panel.close();
+});
+
+it('remembers the first note inspection across overview instances', () => {
+  const text = 'BPM\t0\t0\t120\nTAP\t0\t48\t0\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  const status = () => panel.element.querySelector('.overview-status')!.textContent;
+  expect(status()).toBe('点按音符查看详情。');
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 48, 2);
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  expect(status()).toBe('');
+  panel.close();
+  const reopened = assetPanel(text, null);
+  reopened.open();
+  expect(reopened.element.querySelector('.overview-status')?.textContent).toBe('');
+  reopened.close();
 });
 
 it('seeks from a blank chart position and detaches playback listeners and restores focus on Escape', () => {
@@ -4175,7 +4201,7 @@ it('keeps the same display controls across layouts and closes the mobile sheet b
   const close = overviewButton(panel, '关闭显示设置');
   const heading = sheet.querySelector('h3')!;
   const judge = overviewButton(panel, '判定区间');
-  const fit = overviewButton(panel, '适应屏幕');
+  const fit = overviewButton(panel, '查看全谱');
   const zoom = overviewButton(panel, '放大');
   const legend = panel.element.querySelector<HTMLElement>('.overview-judge-legend')!;
   const tickLegend = panel.element.querySelector<HTMLElement>('.overview-tick-legend')!;
@@ -4190,11 +4216,11 @@ it('keeps the same display controls across layouts and closes the mobile sheet b
 
   fit.click();
   expect(fit.getAttribute('aria-pressed')).toBeNull();
-  expect(fit.textContent).toBe('适应高度');
-  expect(fit.getAttribute('aria-label')).toBe('适应高度');
+  expect(fit.textContent).toBe('列高铺满');
+  expect(fit.getAttribute('aria-label')).toBe('列高铺满');
   fit.click();
-  expect(fit.textContent).toBe('适应屏幕');
-  expect(fit.getAttribute('aria-label')).toBe('适应屏幕');
+  expect(fit.textContent).toBe('查看全谱');
+  expect(fit.getAttribute('aria-label')).toBe('查看全谱');
   fit.click();
   trigger.click();
   expect(sheet.open).toBe(true);
@@ -4227,7 +4253,7 @@ it('keeps the same display controls across layouts and closes the mobile sheet b
   expect(document.activeElement).toBe(judge);
   expect(judge.getAttribute('aria-pressed')).toBe('true');
   expect(fit.getAttribute('aria-pressed')).toBe('true');
-  expect(fit.textContent).toBe('适应屏幕');
+  expect(fit.textContent).toBe('查看全谱');
 
   media.matches = true;
   media.dispatchEvent(new Event('change'));
@@ -4411,7 +4437,7 @@ it('tracks the picked seam copy across zoom and transfers to the note when the s
   const select = panel.element.querySelector<HTMLSelectElement>('.overview-column-select select')!;
   select.value = '4';
   select.dispatchEvent(new Event('change'));
-  overviewButton(panel, '适应屏幕').click();
+  overviewButton(panel, '查看全谱').click();
   panel.paint();
   const merged = noteScreenPosition(panel, text, tick, 10, 0, 4);
   expect(noteOutline(panel).element.hidden).toBe(false);

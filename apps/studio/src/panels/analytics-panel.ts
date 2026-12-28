@@ -8,6 +8,7 @@ import { MIN_CALIBRATION_TAPS, TIMING_BIN_MS, TimingSamples, ZERO_BIN } from './
 export interface AnalyticsPanelCallbacks extends ReplayCallbacks {
   getJudgeHistory: () => readonly JudgeHistoryEntry[];
   getOffsetB: () => number;
+  getAppliedOffsetB: () => number;
   onApplyOffsetB: (nextOffsetBFrames: number) => void;
 }
 
@@ -167,6 +168,7 @@ export class AnalyticsPanel {
 
   private applySuggestion(): void {
     const current = this.callbacks.getOffsetB();
+    if (current !== this.callbacks.getAppliedOffsetB()) return;
     const next = this.samples.suggestedOffset(current);
     if (next === current) return;
     this.undoOffset = { old: current, next };
@@ -218,7 +220,8 @@ export class AnalyticsPanel {
     }
 
     const current = this.callbacks.getOffsetB();
-    const next = count ? this.samples.suggestedOffset(current) : current;
+    const pending = current !== this.callbacks.getAppliedOffsetB();
+    const next = count && !pending ? this.samples.suggestedOffset(current) : current;
     this.apply.hidden = this.apply.disabled = next === current;
     setButtonLabel(this.apply, t(loc, 'anaApplyOffsetBBtn', { old: offsetMs(current), next: offsetMs(next) }));
     if (this.undoOffset && current !== this.undoOffset.next) {
@@ -230,7 +233,9 @@ export class AnalyticsPanel {
     let status = '';
     const tapCount = mode === 'play' ? this.samples.tapCount : 0;
     if (tapCount >= MIN_CALIBRATION_TAPS) this.notice = null;
-    if (this.notice) {
+    if (mode === 'play' && pending) {
+      status = t(loc, 'judgementNextRun');
+    } else if (this.notice) {
       status = t(loc, this.notice === 'applied' ? 'anaOffsetApplied' : 'anaOffsetUndone', { offset: offsetMs(current) });
     } else if (count && tapCount < MIN_CALIBRATION_TAPS) {
       status = t(loc, 'anaTimingMoreTaps', { count: MIN_CALIBRATION_TAPS - tapCount });

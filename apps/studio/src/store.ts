@@ -227,12 +227,12 @@ export function resolveJudgeDetailToPlayOptions(
 function cloneBindings(src: KeyboardBindingConfig): KeyboardBindingConfig {
   const lanes: KeyboardBindingConfig['lanes'] = {};
   for (const [k, v] of Object.entries(src.lanes)) {
-    lanes[k] = { lanes: [...v.lanes], row: v.row };
+    if (k !== 'Tab' && k !== 'Escape') lanes[k] = { lanes: [...v.lanes], row: v.row };
   }
-  return {
-    lanes,
-    air: { ...src.air },
-  };
+  const air = { ...src.air };
+  delete air.Tab;
+  delete air.Escape;
+  return { lanes, air };
 }
 
 function loadPersisted(): PersistedPreferences {

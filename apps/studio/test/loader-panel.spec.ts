@@ -17,7 +17,7 @@ const file = (path: string, text: string) => {
   return file;
 };
 
-function fixture() {
+function fixture(overrides: Partial<LoaderPanelCallbacks> = {}) {
   const store = new StudioStore();
   store.setLocale('en');
   const loads: { path: string; meta: Partial<ActiveChartMetadata>; audio: File | null }[] = [];
@@ -38,6 +38,7 @@ function fixture() {
     onLoadLocalChart: load,
     onLoadLocalAudio: replace,
     onImportSongPacks: packs,
+    ...overrides,
   }, new SongPackControls());
   store.subscribe((next) => loader.syncState(next));
   document.body.appendChild(loader.element);
@@ -75,6 +76,19 @@ it('filters the visible difficulties with folded width, case, kana and combined 
   loader.setLibrarySearch('mas 14');
   expect(find('official-charts-gallery').children).toHaveLength(0);
   expect(loader.element.querySelector('.library-status')!.textContent).toContain('clear the search');
+});
+
+it('matches a standalone number as both a title and a level', () => {
+  const { loader, find } = fixture();
+  loader.setOfficialCatalog([song('1000', '7', 13), song('1001', 'Another', 7)]);
+  loader.setLibrarySearch('7');
+  expect(find('load-official-1000-3')).not.toBeNull();
+  expect(find('load-official-1000-4')).not.toBeNull();
+  expect(find('load-official-1001-3')).toBeNull();
+  expect(find('load-official-1001-4')).not.toBeNull();
+  loader.setLibrarySearch('ULT 7');
+  expect(find('load-official-1000-4')).toBeNull();
+  expect(find('load-official-1001-4')).not.toBeNull();
 });
 
 it('distinguishes loading and empty libraries, pages to either end and keeps a jacket placeholder', () => {
@@ -139,6 +153,36 @@ it('keeps path-specific difficulties, reports bad files separately, and pairs au
   store.setActiveChart({ ...old, id: 'another', title: 'Another' });
   await loader.handleFiles([replacement], old);
   expect(find('local-import-status').textContent).toContain('Reselect that chart');
+});
+
+it('reserves local difficulty choices at click time and drops a superseded queued choice', async () => {
+  let generation = 0;
+  const load = vi.fn<LoaderPanelCallbacks['onLoadLocalChart']>().mockResolvedValue({ audioRejected: false });
+  const { loader, find } = fixture({
+    onReadLocalCharts: () => {
+      const token = ++generation;
+      return {
+        done: new Promise<void>(() => {}), signal: new AbortController().signal,
+        isCurrent: () => generation === token, finish: () => {},
+      };
+    },
+    onLoadLocalChart: load,
+    onLoadOfficialChart: async () => { generation++; },
+  });
+  await loader.handleFiles([file('chart.c2s', c2s), file('ultima.c2s', c2s), file('Music.xml', musicXml('Local'))]);
+  load.mockClear();
+  let release!: (result: { audioRejected: boolean }) => void;
+  load.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const chart = loader.element.querySelector<HTMLButtonElement>('[data-fumen-file="chart.c2s"]')!;
+  const ultima = loader.element.querySelector<HTMLButtonElement>('[data-fumen-file="ultima.c2s"]')!;
+  loader.setOfficialCatalog([song('1000', 'Library', 13)]);
+  chart.click();
+  await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+  ultima.click();
+  find('load-official-1000-3').click();
+  release({ audioRejected: false });
+  await loader.handleFiles([file('ignored.txt', '')]);
+  expect(load).toHaveBeenCalledOnce();
 });
 
 it('reports every failure and leaves ZIP-only feedback with song pack import', async () => {

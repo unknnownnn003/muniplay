@@ -53,7 +53,7 @@ async function loadOfficialViaUi(
   // Close drawer so the 16:9 arcade stage is completely unobstructed
   await page.keyboard.press('Escape');
   await expect(drawer).toHaveAttribute('data-open', 'false');
-  await page.waitForTimeout(260);
+  await expect(page.getByTestId('transport-play')).toBeEnabled({ timeout: 15_000 });
 
   // Verify stage ID matched the official song's extracted stage
   const activeStage = await page.evaluate(() => {
@@ -117,6 +117,8 @@ async function stepToDenseFrame(
 }
 
 test.describe('07 — Arcade Assets, 2D Surfboard HUD, Bilingual i18n & Official 1080p Showcase', () => {
+  test.use({ locale: 'zh-CN' });
+
   test('verifies zh-CN/en toggle, 4-quadrant Surfboard HUD pixels, 4 official charts at 1080p, and AJC clear banner', async ({
     page,
   }) => {
@@ -130,9 +132,6 @@ test.describe('07 — Arcade Assets, 2D Surfboard HUD, Bilingual i18n & Official
 
     mkdirSync(SHOWCASE_DIR, { recursive: true });
     await page.setViewportSize({ width: 1920, height: 1080 });
-    await page.addInitScript(() => {
-      Object.defineProperty(navigator, 'language', { get: () => 'zh-CN' });
-    });
     await page.goto('/');
     await page.waitForFunction(() => Boolean(window.__MUNIPLAY__));
     await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);

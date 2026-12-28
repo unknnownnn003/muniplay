@@ -183,6 +183,7 @@ export interface LoadOfficialChartOptions {
   readonly assetPack: GameAssetPack | null;
   readonly stageIdOverride: string | 'auto';
   readonly attachedBgmFile?: File | null;
+  readonly signal?: AbortSignal;
   readonly baseUrl?: string;
   readonly source?: {
     chart(index: number): Promise<{ text: string; filename: string }>;
@@ -234,7 +235,7 @@ export async function loadOfficialChart(
         const url = resolveGameAssetUrl(baseUrl, diff.file);
         let text = c2sTextCache.get(url);
         if (text === undefined) {
-          const resp = await fetch(url);
+          const resp = await fetch(url, { signal: options.signal });
           if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
           text = await resp.text();
           c2sTextCache.set(url, text);
@@ -258,19 +259,19 @@ export async function loadOfficialChart(
       else URL.revokeObjectURL(ownedJacket);
     }
 
-    applyPlayerStageId(options.player, targetStageId);
     let chart: ChartData | undefined;
     try {
       const bgm = options.attachedBgmFile ?? (source
         ? await source.audio()
         : songMeta.bgmFile ? resolveGameAssetUrl(baseUrl, songMeta.bgmFile) : undefined);
-      if (bgm) chart = await options.player.load(parsed ?? input, bgm);
+      if (bgm) chart = await options.player.load(parsed ?? input, bgm, options.signal);
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw error;
+      if (options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
     }
 
     const usedGuideAudio = !chart;
     if (!chart) {
+      if (options.signal?.aborted) throw new DOMException('Load superseded', 'AbortError');
       const guideChart = parsed ?? parseC2s(input.text, { difficulty: diff.id });
       const cacheKey = `${songMeta.musicId}:${diff.id}`;
       let guide = source ? undefined : guideAudioCache.get(cacheKey);
@@ -278,9 +279,10 @@ export async function loadOfficialChart(
         guide = synthesizeChartGuideAudio(guideChart) ?? encodePcmToWavBlob(synthesizeChartGuidePcm(guideChart));
         if (!source) guideAudioCache.set(cacheKey, guide);
       }
-      chart = await options.player.load(guideChart, guide);
+      chart = await options.player.load(guideChart, guide, options.signal);
     }
 
+    applyPlayerStageId(options.player, targetStageId);
     applyPlayerHudSongInfo(options.player, {
       musicId: songMeta.musicId,
       title: songMeta.title,
