@@ -5,7 +5,7 @@ import * as renderer from '@muniplay/renderer';
 import type { GameAssetPack } from '@muniplay/renderer';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
-  COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeInk, hitOverview, overviewGrid, playheadBounds,
+  COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds,
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
 import { OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
@@ -218,7 +218,7 @@ it.each([1, 9, 50, 100, 400])('exports %s bars in one row with columns tall enou
 const gradeRgb = (grade: keyof typeof JUDGE_GRADE_COLORS) =>
   `rgb(${JUDGE_GRADE_COLORS[grade].map(channel => Math.round(channel * 255)).join(',')})`;
 const HEAVEN_INK = '#c3889b';
-const CRITICAL_FILL = '#776839';
+const CRITICAL_FILL = '#67654a';
 const FOCUS_ALPHA = 0.46;
 
 function trackFills(ctx: ReturnType<typeof recordCanvas>['ctx']) {
@@ -419,8 +419,8 @@ it('brightens the vertical grade edges smoothly as note spacing increases', () =
     return fills.find(fill => fill.color === gradeRgb('critical') && fill.w < LANE_WIDTH)?.alpha ?? 0;
   });
   expect(alpha[0]).toBe(0);
-  expect(alpha[8]).toBeCloseTo(0.35);
-  expect(alpha[9]).toBeCloseTo(0.35);
+  expect(alpha[8]).toBeCloseTo(0.23);
+  expect(alpha[9]).toBeCloseTo(0.23);
   for (let i = 1; i <= 8; i++) expect(alpha[i]).toBeGreaterThan(alpha[i - 1]);
   expect(alpha[5] - alpha[3]).toBeLessThan(0.01);
 });
@@ -1229,7 +1229,7 @@ it.each([
   const legend = bitmap.ctx.fillText.mock.calls.filter(([, , y]) => y > header * 0.8);
   expect(legend.map(([label]) => label)).toEqual(labels);
   const swatches = fills.filter(fill => fill.w === fill.h);
-  expect(swatches.map(fill => fill.color)).toEqual(grades.map(gradeInk));
+  expect(swatches.map(fill => fill.color)).toEqual(grades.map(gradeFill));
   for (let i = 0; i < legend.length; i++) {
     const [, x, y] = legend[i];
     expect(swatches[i].x + swatches[i].w).toBeLessThan(x);
@@ -1857,8 +1857,12 @@ it('seeks from a blank chart position and detaches playback listeners and restor
   expect(legend.hidden).toBe(false);
   expect(legend.textContent).toBe('JCJUSTICEATTACKMISS');
   const swatches = Array.from(legend.querySelectorAll<HTMLElement>('span > i'));
-  expect(swatches.map(swatch => swatch.style.backgroundColor.replaceAll(' ', '')))
-    .toEqual((['critical', 'justice', 'attack', 'miss'] as const).map(gradeRgb));
+  // The same colours as the windows on the chart. The browser turns hex into rgb().
+  const expected = document.createElement('i');
+  expect(swatches.map(swatch => swatch.style.backgroundColor)).toEqual((['critical', 'justice', 'attack', 'miss'] as const).map(grade => {
+    expected.style.backgroundColor = gradeFill(grade);
+    return expected.style.backgroundColor;
+  }));
   const canvas = panel.element.querySelector('canvas')!;
   canvas.focus();
   canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));

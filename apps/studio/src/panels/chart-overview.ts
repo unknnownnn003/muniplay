@@ -10,7 +10,7 @@ import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
   GRADE_LABELS, GRADES, INSET, LAYERS, TICK_HEIGHT,
-  drawOverview, gradeInk, hitOverview, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
+  drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
@@ -257,7 +257,7 @@ export class ChartOverview {
       const item = GRADES[i] === 'heaven' ? this.heavenSwatch : node('span');
       const swatch = node('i');
       swatch.setAttribute('aria-hidden', 'true');
-      swatch.style.backgroundColor = gradeInk(GRADES[i]);
+      swatch.style.backgroundColor = gradeFill(GRADES[i]);
       item.append(swatch, GRADE_LABELS[i]);
       if (item !== this.heavenSwatch) this.legend.append(item);
     }

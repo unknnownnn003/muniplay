@@ -1,7 +1,7 @@
 import type { ChartColumn, ChartLayout } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
-import { GRADE_LABELS, GRADES, drawOverview, gradeInk, overviewGrid, type Layers, type OverviewGrid } from './chart-overview-draw.js';
+import { GRADE_LABELS, GRADES, drawOverview, gradeFill, overviewGrid, type Layers, type OverviewGrid } from './chart-overview-draw.js';
 import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
 
@@ -85,8 +85,11 @@ function drawGradeLegend(ctx: CanvasRenderingContext2D, showHeaven: boolean, rig
     ctx.fillStyle = '#a4b1c6';
     ctx.fillText(label, right, y);
     const left = right - ctx.measureText(label).width - unit * 0.4 - swatch;
-    ctx.fillStyle = gradeInk(grade);
+    ctx.fillStyle = gradeFill(grade);
     ctx.fillRect(left, y - swatch / 2, swatch, swatch);
+    ctx.strokeStyle = '#8b98ab';
+    ctx.lineWidth = unit * 0.05;
+    ctx.strokeRect(left, y - swatch / 2, swatch, swatch);
     right = left - unit * 0.85;
   }
 }

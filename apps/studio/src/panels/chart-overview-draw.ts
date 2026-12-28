@@ -21,9 +21,9 @@ export type Layers = Readonly<Record<Layer, boolean>>;
 
 const RANGE_INK = Object.fromEntries(Object.entries(JUDGE_GRADE_COLORS).map(([grade, channels]) =>
   [grade, grade === 'heaven' ? '#c3889b' : `rgb(${channels.map((value) => Math.round(value * 255)).join(',')})`]));
-// Muted enough to stay behind the notes, at high opacity to keep their hue on the blue field.
+// Greyed and turned away from the note colours (khaki, mauve, teal), so a window is not taken for a note.
 const RANGE_FILL: Record<keyof typeof JUDGE_GRADE_COLORS, string> = {
-  miss: '#3e485a', attack: '#2d5048', justice: '#6e4636', critical: '#776839', heaven: '#5e4a5a', mine: '#63414d',
+  miss: '#364052', attack: '#28494d', justice: '#59424b', critical: '#67654a', heaven: '#54465a', mine: '#6b3c44',
 };
 const FOCUS_DIM = 0.72;
 const FIELD_INK = '#1b2637';
@@ -32,6 +32,12 @@ const BAR_NUMBER_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
 const LABEL_FONT = `500 10px ${OVERVIEW_FONT_FAMILY}`;
 const LABEL_HEIGHT = 12;
 
+/** The colour a grade's window is filled with, for the legends. */
+export function gradeFill(grade: keyof typeof JUDGE_GRADE_COLORS): string {
+  return RANGE_FILL[grade];
+}
+
+/** The bright colour of a window's lines and of the window of a focused note. */
 export function gradeInk(grade: keyof typeof JUDGE_GRADE_COLORS): string {
   return RANGE_INK[grade];
 }
@@ -334,7 +340,7 @@ function drawRangeFrames(ctx: CanvasRenderingContext2D, model: OverviewModel, co
     if (isAirRange(kind) !== air) continue;
     if (ranges.tickIndex[row] === selectedTick && width === ranges.width[row]) continue;
     const opacity = air ? 0.68 * ramp((gap * view.scale - 4) / 7)
-      : ramp((span * TICK_HEIGHT * view.scale - 10) / 24) * (0.12 + 0.23 * ramp((gap * view.scale - 10) / 18));
+      : ramp((span * TICK_HEIGHT * view.scale - 10) / 24) * (0.1 + 0.13 * ramp((gap * view.scale - 10) / 18));
     if (opacity <= 0) continue;
     drawRange(ctx, model.rangeTicks, row * JUDGE_RANGE_BOUNDS, kind, model.showHeaven,
       x + lane * LANE_WIDTH, width * LANE_WIDTH, base, low, high, view, opacity * dim, false, track, tracks);
