@@ -1,15 +1,16 @@
 import {
-  JUDGE_RANGE_BOUNDS, JudgeRangeKind, chartTickAtMs, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction, resTickToMsec,
+  JUDGE_RANGE_BOUNDS, JudgeRangeKind, findChartColumn, formatNoteFraction, getBpmAtMsec, noteFraction,
 } from '@muniplay/core';
 import type { MuniPlayer } from '@muniplay/player';
 import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
 import { chartOverviewText } from '../i18n/index.js';
 import { resolveGameAssetUrl } from '../official-charts.js';
 import type { StudioStore } from '../store.js';
+import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
   GRADE_LABELS, GRADES, INSET, LAYERS, TICK_HEIGHT,
-  drawOverview, gradeInk, hitOverview, overviewFont, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
+  drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
@@ -19,13 +20,29 @@ const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true,
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
 const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
-const signed = (value: number) => `${value > 0 ? '+' : ''}${compact(value)}`;
+const signedMs = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}${compact(Math.abs(value), 1)}`;
 type CopyKey = keyof ReturnType<typeof chartOverviewText>;
+
+function icon(path: string): string {
+  return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+    stroke-width="1.5" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="${path}"/></svg>`;
+}
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
   const element = document.createElement(tag);
   if (className) element.className = className;
   return element;
+}
+
+function appendWindowRow(body: HTMLTableSectionElement, name: string, color: string, early: string, late: string): void {
+  const row = body.insertRow();
+  const label = node('th');
+  label.scope = 'row';
+  label.textContent = name;
+  label.style.color = color;
+  row.append(label);
+  row.insertCell().textContent = early;
+  row.insertCell().textContent = late;
 }
 
 function waitForExportFrame(signal: AbortSignal): Promise<void> {
@@ -64,15 +81,21 @@ export class ChartOverview {
   private readonly playhead = node('div', 'overview-playhead');
   private readonly detail = node('aside', 'overview-detail');
   private readonly legend = node('div', 'overview-judge-legend');
+  private readonly judgeTools = node('div', 'overview-judge-tools');
+  private readonly heavenSwatch = node('span');
+  private readonly toolbar = node('div', 'overview-toolbar');
+  private readonly toolbarScroll = node('div', 'overview-toolbar-scroll');
+  private readonly toolbarContent = node('div', 'overview-toolbar-content');
   private readonly empty = node('p', 'overview-empty');
   private readonly status = node('span', 'overview-status');
-  private readonly song = node('div', 'overview-song');
+  private readonly song = node('span', 'overview-song');
+  private readonly difficulty = node('span', 'overview-difficulty');
   private readonly title = node('h2');
-  private readonly buttonCopy: Array<{ button: HTMLButtonElement; key: CopyKey; symbol?: string }> = [];
+  private readonly buttonCopy: Array<{ button: HTMLButtonElement; key: CopyKey; iconOnly: boolean }> = [];
   private readonly layers = { ...DEFAULT_LAYERS };
   private readonly sprites = new OverviewSprites();
   private readonly drawArea: DrawArea = {
-    left: 0, right: 0, top: 0, bottom: 0, scale: 1, font: overviewFont(1), queueSpriteHeights: true,
+    left: 0, right: 0, top: 0, bottom: 0, scale: 1, queueSpriteHeights: true,
   };
   private readonly playheadArea = { x: 0, y: 0, width: 0 };
   private spritePack: GameAssetPack | null = null;
@@ -83,7 +106,10 @@ export class ChartOverview {
   private mouseY = 0;
   private hoverDirty = false;
   private readonly releases: Array<() => void> = [];
-  private readonly resize = new ResizeObserver(() => this.resizeCanvas());
+  private readonly resize = new ResizeObserver((entries) => {
+    if (entries.some((entry) => entry.target === this.viewport)) this.resizeCanvas();
+    this.syncToolbarScroll();
+  });
   private readonly columnLabel = node('span');
   private readonly columnSelect = node('select');
   private readonly skinLabel = node('span');
@@ -92,6 +118,10 @@ export class ChartOverview {
   private readonly followButton: HTMLButtonElement;
   private readonly exportButton: HTMLButtonElement;
   private readonly seekButton: HTMLButtonElement;
+  private readonly heavenButton: HTMLButtonElement;
+  private readonly airButton: HTMLButtonElement;
+  private readonly zoomControls = node('div', 'overview-control-group overview-zoom');
+  private readonly layerControls = node('div', 'overview-layers');
   private model: OverviewModel | null = null;
   private origin: HTMLElement | null = null;
   private pinned: OverviewMark | undefined;
@@ -121,6 +151,10 @@ export class ChartOverview {
     private readonly metadataReady: () => boolean,
   ) {
     this.element.dataset.testid = 'chart-overview';
+    this.canvas.dataset.testid = 'overview-canvas';
+    this.detail.dataset.testid = 'overview-detail';
+    this.zoomControls.dataset.testid = 'overview-control-group';
+    this.layerControls.dataset.testid = 'overview-layers';
     this.title.id = 'chart-overview-heading';
     this.element.setAttribute('aria-labelledby', this.title.id);
     this.canvas.tabIndex = 0;
@@ -128,16 +162,22 @@ export class ChartOverview {
     this.playhead.setAttribute('aria-hidden', 'true');
     this.status.setAttribute('role', 'status');
     const heading = node('header', 'overview-heading');
-    const labels = node('div');
-    labels.append(this.title, this.song);
-    this.close = this.button('close', () => this.dismiss(), '×');
-    heading.append(labels, this.close);
+    const labels = node('div', 'overview-heading-labels');
+    const songRow = node('div', 'overview-song-row');
+    songRow.append(this.song, this.difficulty);
+    labels.append(this.title, songRow);
+    const headerActions = node('div', 'overview-header-actions');
+    this.exportButton = this.button('png', () => void this.savePng());
+    this.close = this.button('close', () => this.dismiss(), icon('M4 4l8 8m0-8-8 8'));
+    this.close.classList.add('overview-icon', 'overview-close');
+    headerActions.append(this.exportButton, this.close);
+    heading.append(labels, headerActions);
 
     const actions = node('div', 'overview-controls');
-    const zoom = node('div', 'overview-control-group');
-    zoom.append(
-      this.button('zoomOut', () => this.zoom(1 / 1.35, this.width / 2, this.height / 2), '−'),
-      this.button('zoomIn', () => this.zoom(1.35, this.width / 2, this.height / 2), '+'),
+    this.zoomControls.setAttribute('role', 'group');
+    this.zoomControls.append(
+      this.button('zoomOut', () => this.zoom(1 / 1.35, this.width / 2, this.height / 2), icon('M4 8h8')),
+      this.button('zoomIn', () => this.zoom(1.35, this.width / 2, this.height / 2), icon('M4 8h8M8 4v8')),
       this.button('fitHeight', () => this.fit('height')),
       this.button('fit', () => this.fit('whole')),
     );
@@ -186,37 +226,53 @@ export class ChartOverview {
     this.seekButton = this.button('seek', () => {
       if (this.inspected) this.seek(this.inspected.resTick);
     });
-    this.exportButton = this.button('png', () => void this.savePng());
-    transport.append(this.followButton, this.seekButton, this.exportButton);
-    actions.append(zoom, columns, transport, skin, this.status);
+    transport.append(this.followButton, this.seekButton);
+    actions.append(this.zoomControls, columns, skin, transport);
 
-    const layers = node('div', 'overview-layers');
-    for (const layer of LAYERS) {
+    this.layerControls.setAttribute('role', 'group');
+    this.legend.setAttribute('role', 'group');
+    this.judgeTools.id = 'overview-judge-tools';
+    this.heavenButton = this.button('heaven', () => this.store.setOverviewShowHeaven(!this.store.getState().overviewShowHeaven));
+    this.heavenButton.classList.add('overview-chip');
+    this.airButton = this.button('air', () => this.store.setOverviewShowAir(!this.store.getState().overviewShowAir));
+    this.airButton.classList.add('overview-chip');
+    this.judgeTools.append(this.airButton, this.heavenButton, this.legend);
+    this.judgeTools.hidden = this.legend.hidden = true;
+    for (const layer of [...LAYERS.filter((layer) => layer !== 'judge'), 'judge'] as const) {
       const button = this.button(layer, () => {
         this.layers[layer] = !this.layers[layer];
         button.setAttribute('aria-pressed', String(this.layers[layer]));
         if (layer === 'judge') {
-          this.legend.hidden = !this.layers.judge;
+          this.judgeTools.hidden = this.legend.hidden = !this.layers.judge;
           if (this.layers.judge) this.updateRanges();
         }
         this.requestDraw();
       });
+      button.classList.add('overview-chip');
       button.setAttribute('aria-pressed', String(this.layers[layer]));
-      layers.append(button);
+      if (layer === 'judge') button.setAttribute('aria-controls', this.judgeTools.id);
+      this.layerControls.append(button);
     }
-    this.legend.hidden = true;
     for (let i = GRADES.length - 1; i >= 0; i--) {
-      const item = node('span');
+      const item = GRADES[i] === 'heaven' ? this.heavenSwatch : node('span');
       const swatch = node('i');
-      swatch.style.backgroundColor = gradeInk(GRADES[i]);
+      swatch.setAttribute('aria-hidden', 'true');
+      swatch.style.backgroundColor = gradeFill(GRADES[i]);
       item.append(swatch, GRADE_LABELS[i]);
-      this.legend.append(item);
+      if (item !== this.heavenSwatch) this.legend.append(item);
     }
-    const layerControls = node('div');
-    layerControls.append(layers, this.legend);
+    this.layerControls.append(this.judgeTools);
+    this.toolbarContent.append(actions, this.layerControls);
+    this.toolbarScroll.append(this.toolbarContent);
+    const scrollLeftHint = node('span', 'overview-scroll-hint overview-scroll-left');
+    const scrollRightHint = node('span', 'overview-scroll-hint overview-scroll-right');
+    scrollLeftHint.innerHTML = icon('M9 5 6 8l3 3');
+    scrollRightHint.innerHTML = icon('M7 5l3 3-3 3');
+    this.toolbar.append(this.toolbarScroll, scrollLeftHint, scrollRightHint);
+    this.toolbarScroll.addEventListener('scroll', this.syncToolbarScroll, { passive: true });
 
-    this.viewport.append(this.canvas, this.playhead, this.empty, this.detail);
-    this.element.append(heading, actions, layerControls, this.viewport);
+    this.viewport.append(this.canvas, this.playhead, this.empty, this.detail, this.status);
+    this.element.append(heading, this.toolbar, this.viewport);
     this.element.addEventListener('cancel', (event) => { event.preventDefault(); this.dismiss(); });
     this.element.addEventListener('keydown', this.handleKey);
     this.canvas.addEventListener('wheel', (event) => {
@@ -254,11 +310,19 @@ export class ChartOverview {
     this.fitOnResize = true;
     this.mediaMs = this.player.getAudioEngine().getMediaMs();
     this.updateCopy();
+    this.updateLegend();
     this.refreshChart();
     this.resize.observe(this.viewport);
+    this.resize.observe(this.toolbarScroll);
+    this.resize.observe(this.toolbarContent);
     // The player has no asset-pack event, and a pack can arrive while paused.
     const checkPack = window.setInterval(() => this.syncSpritePack(), 500);
+    // Web fonts load on first use, so text already on the canvas may use a fallback.
+    const fonts = document.fonts as FontFaceSet | undefined;
+    const redraw = () => this.requestDraw();
+    fonts?.addEventListener('loadingdone', redraw);
     this.releases.push(
+      () => fonts?.removeEventListener('loadingdone', redraw),
       () => window.clearInterval(checkPack),
       this.player.on('snapshot', ({ curMs }) => this.updateTime(curMs)),
       this.player.on('seek', ({ curMs }) => this.updateTime(curMs)),
@@ -269,6 +333,13 @@ export class ChartOverview {
         if (next.overviewNoteSkin !== prev.overviewNoteSkin) {
           this.cancelExport();
           this.syncSpritePack(true);
+        }
+        if (next.overviewShowHeaven !== prev.overviewShowHeaven || next.overviewShowAir !== prev.overviewShowAir) {
+          this.cancelExport();
+          this.updateRanges();
+          this.updateLegend();
+          this.renderDetail();
+          this.requestDraw();
         }
         if (next.locale !== prev.locale || next.activeChart !== prev.activeChart) {
           this.updateCopy();
@@ -298,11 +369,9 @@ export class ChartOverview {
     this.origin = null;
   }
 
-  private button(key: CopyKey, onClick: () => void, symbol?: string): HTMLButtonElement {
-    const button = node('button', 'btn');
-    button.type = 'button';
-    button.addEventListener('click', onClick);
-    this.buttonCopy.push({ button, key, symbol });
+  private button(key: CopyKey, onClick: () => void, iconSvg?: string): HTMLButtonElement {
+    const button = createButton({ iconSvg, onClick });
+    this.buttonCopy.push({ button, key, iconOnly: !!iconSvg });
     return button;
   }
 
@@ -311,22 +380,40 @@ export class ChartOverview {
     const copy = this.copy = chartOverviewText(state.locale);
     this.title.textContent = copy.title;
     const meta = state.activeChart;
-    this.song.textContent = `${meta.title} · ${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`;
+    this.song.textContent = this.song.title = meta.title;
+    this.difficulty.textContent = `${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`.trim();
+    this.difficulty.dataset.diff = String(meta.difficulty);
     this.columnLabel.textContent = copy.columns;
     this.skinLabel.textContent = copy.skin;
     this.skinSelect.options[0].textContent = copy.skinFlat;
     this.skinSelect.options[1].textContent = copy.skinOfficial;
     this.canvas.setAttribute('aria-label', copy.canvas);
+    this.zoomControls.setAttribute('aria-label', copy.zoom);
+    this.layerControls.setAttribute('aria-label', copy.layers);
     this.legend.setAttribute('aria-label', copy.judge);
     this.empty.textContent = copy.empty;
-    for (const { button, key, symbol } of this.buttonCopy) {
-      button.textContent = symbol ?? copy[key];
+    for (const { button, key, iconOnly } of this.buttonCopy) {
+      if (!iconOnly) button.textContent = copy[key];
       button.title = copy[key];
       button.setAttribute('aria-label', copy[key]);
     }
     this.syncExport();
     this.renderDetail();
   }
+
+  private updateLegend(): void {
+    const { overviewShowHeaven: showHeaven, overviewShowAir } = this.store.getState();
+    this.airButton.setAttribute('aria-pressed', String(overviewShowAir));
+    this.heavenButton.setAttribute('aria-pressed', String(showHeaven));
+    if (showHeaven) this.legend.prepend(this.heavenSwatch);
+    else this.heavenSwatch.remove();
+  }
+
+  private readonly syncToolbarScroll = (): void => {
+    const { scrollLeft, scrollWidth, clientWidth } = this.toolbarScroll;
+    this.toolbar.toggleAttribute('data-overflow-left', scrollLeft > 1);
+    this.toolbar.toggleAttribute('data-overflow-right', scrollWidth - clientWidth - scrollLeft > 1);
+  };
 
   private syncExport(): void {
     this.exportButton.disabled = !this.model || !!this.exportJob || !this.metadataReady();
@@ -427,11 +514,10 @@ export class ChartOverview {
   }
 
   private updateRanges(): void {
-    this.model?.setRanges(this.player.getPlayOptions());
-    if (this.layers.judge && this.model) {
-      const ctx = this.canvas.getContext('2d', this.canvasOptions);
-      if (ctx) this.model.measureRangeLabels(ctx);
-    }
+    if (!this.model) return;
+    const { overviewShowHeaven, overviewShowAir } = this.store.getState();
+    this.model.showAir = overviewShowAir;
+    this.model.setRanges(this.player.getPlayOptions(), overviewShowHeaven);
   }
 
   private syncPlayerOptions(): void {
@@ -553,10 +639,7 @@ export class ChartOverview {
       area.right = (this.width - this.x) / this.scale;
       area.top = -this.y / this.scale;
       area.bottom = (this.height - this.y) / this.scale;
-      if (area.scale !== this.scale) {
-        area.scale = this.scale;
-        area.font = overviewFont(this.scale);
-      }
+      area.scale = this.scale;
       const pixelScale = ry * this.scale;
       if (area.pixelScale !== pixelScale) this.sprites.clearPendingHeights();
       area.pixelScale = pixelScale;
@@ -579,7 +662,7 @@ export class ChartOverview {
   private currentTick(): number {
     const model = this.model;
     if (!model) return 0;
-    return Math.max(0, Math.min(model.layout.endTick - 1, chartTickAtMs(model.chart, this.mediaMs)));
+    return Math.max(0, Math.min(model.layout.endTick - 1, model.axis.atMs(this.mediaMs)));
   }
 
   private centerAt(tick: number): void {
@@ -594,7 +677,7 @@ export class ChartOverview {
   private updatePlayhead(canFollow: boolean): void {
     const model = this.model;
     if (!model) { this.playhead.hidden = true; return; }
-    const tick = chartTickAtMs(model.chart, this.mediaMs);
+    const tick = model.axis.atMs(this.mediaMs);
     if (tick < 0 || tick >= model.layout.endTick) { this.playhead.hidden = true; return; }
     const index = findChartColumn(model.columns, tick);
     const line = playheadBounds(model.columns[index], index, tick, this.grid, this.playheadArea);
@@ -674,17 +757,19 @@ export class ChartOverview {
     const model = this.model;
     const mark = this.inspected;
     if (!model || !mark) return;
-    const { layout, chart } = model;
+    const { layout, source, chart } = model;
     const copy = this.copy;
-    const ms = chart.judgeTicks[mark.tickIndex]?.msec ?? resTickToMsec(chart.bpmTable, mark.resTick, chart.header.resolution);
-    const bar = layout.measures[Math.min(firstIndex(layout.measures, mark.resTick + 1e-7, atMeasureEnd), layout.measures.length - 1)];
-    const beat = 1 + (mark.resTick - bar.startTick) * bar.denominator / chart.header.resolution;
+    const ms = chart.judgeTicks[mark.tickIndex]?.msec ?? model.axis.toMs(mark.resTick);
+    const at = chart.judgeTicks[mark.tickIndex]?.resTick ?? model.axis.toTick(mark.resTick);
+    const bar = source.measures[Math.min(firstIndex(layout.measures, mark.resTick + 1e-7, atMeasureEnd), layout.measures.length - 1)];
+    const beat = 1 + (at - bar.startTick) * bar.denominator / chart.header.resolution;
     const i = firstIndex(layout.moments, mark.resTick, atTick);
-    const prevTick = layout.moments[i - 1]?.resTick;
-    const nextTick = layout.moments[layout.moments[i]?.resTick === mark.resTick ? i + 1 : i]?.resTick;
+    const prevTick = source.moments[i - 1]?.resTick;
+    const nextTick = source.moments[layout.moments[i]?.resTick === mark.resTick ? i + 1 : i]?.resTick;
     const interval = (tick: number | undefined) => tick === undefined ? '—'
-      : formatNoteFraction(noteFraction(Math.abs(tick - mark.resTick), chart.header.resolution));
+      : formatNoteFraction(noteFraction(Math.abs(tick - at), chart.header.resolution));
     const type = node('strong');
+    const info = node('div', 'overview-detail-info');
     const tick = chart.judgeTicks[mark.tickIndex];
     const parent = tick && model.notesById.get(tick.noteId);
     const combined = mark.kind === 'EXTAP' && (parent?.kind === 'HOLD' || parent?.kind === 'SLIDE');
@@ -695,17 +780,19 @@ export class ChartOverview {
     type.textContent = [copy[mark.kind], combined ? copy[parent.kind] : '', direction].filter(Boolean).join(' · ');
     type.style.color = markColor(mark);
     const lines = [
-      `${copy.position.replace('{bar}', String(bar.number)).replace('{beat}', compact(beat, 3))} · ${compact(ms)} ms`,
+      `${copy.position.replace('{bar}', String(bar.number)).replace('{beat}', compact(beat, 3))} · ${compact(ms, 1)} ms`,
       `${copy.lane.replace('{lane}', compact(mark.lane + 1)).replace('{width}', compact(mark.width))} · BPM ${compact(getBpmAtMsec(chart.bpmTable, ms))}`,
       copy.intervals.replace('{prev}', interval(prevTick)).replace('{next}', interval(nextTick)),
     ];
-    this.detail.append(type);
+    info.append(type);
     for (const text of lines) {
       const line = node('div');
       line.textContent = text;
-      this.detail.append(line);
+      info.append(line);
     }
-    if (!model.ranges) return;
+    this.detail.append(info);
+    const ranges = model.ranges;
+    if (!ranges) return;
     const rows = model.rowsForMark(mark);
     if (!rows?.length) return;
     const table = node('table');
@@ -717,41 +804,42 @@ export class ChartOverview {
       cell.textContent = label;
       header.append(cell);
     }
-    const body = table.createTBody();
     for (const row of rows) {
+      const body = table.createTBody();
       if (rows.length > 1) {
-        const span = body.insertRow().insertCell();
+        const heading = body.insertRow();
+        heading.className = 'overview-detail-lanes';
+        const span = node('th');
+        span.scope = 'rowgroup';
         span.colSpan = 3;
-        span.textContent = copy.lane.replace('{lane}', compact(model.ranges.lane[row] + 1)).replace('{width}', compact(model.ranges.width[row]));
+        span.textContent = copy.lane.replace('{lane}', compact(ranges.lane[row] + 1)).replace('{width}', compact(ranges.width[row]));
+        heading.append(span);
       }
       const first = row * JUDGE_RANGE_BOUNDS;
-      const b = model.ranges.bounds;
-      if (model.ranges.kind[row] === JudgeRangeKind.MINE) {
-        const tr = body.insertRow();
-        const label = tr.insertCell();
-        label.textContent = copy.MINE;
-        label.style.color = gradeInk('mine');
-        tr.insertCell().textContent = signed(b[first]);
-        tr.insertCell().textContent = signed(b[first + 1]);
+      const b = ranges.bounds;
+      if (ranges.kind[row] === JudgeRangeKind.MINE) {
+        appendWindowRow(body, copy.MINE, gradeInk('mine'), signedMs(b[first]), signedMs(b[first + 1]));
         continue;
       }
-      for (let j = 4; j >= 0; j--) {
-        const tr = body.insertRow();
-        const grade = tr.insertCell();
-        grade.textContent = GRADE_LABELS[j];
-        grade.style.color = gradeInk(GRADES[j]);
-        tr.insertCell().textContent = b[first + j] < b[first + j + 1] ? signed(b[first + j]) : '—';
-        tr.insertCell().textContent = b[first + 8 - j] < b[first + 9 - j] ? signed(b[first + 9 - j]) : '—';
+      for (let j = model.showHeaven ? 4 : 3; j >= 0; j--) {
+        const early = b[first + j];
+        const late = b[first + 9 - j];
+        const merged = j === 3 && !model.showHeaven;
+        const hasEarly = early < (merged ? late : b[first + j + 1]);
+        const hasLate = (merged ? early : b[first + 8 - j]) < late;
+        if (hasEarly || hasLate) {
+          appendWindowRow(body, GRADE_LABELS[j], gradeInk(GRADES[j]), hasEarly ? signedMs(early) : '—', hasLate ? signedMs(late) : '—');
+        }
       }
     }
     this.detail.append(table);
   }
 
   private seek(tick: number): void {
-    const chart = this.model?.chart;
-    if (!chart) return;
-    const end = this.player.getAudioEngine().getDurationMs() || chart.finalMsec;
-    const ms = resTickToMsec(chart.bpmTable, tick, chart.header.resolution);
+    const model = this.model;
+    if (!model) return;
+    const end = this.player.getAudioEngine().getDurationMs() || model.chart.finalMsec;
+    const ms = model.axis.toMs(tick);
     this.player.seek(Math.max(0, Math.min(end, ms)));
   }
 

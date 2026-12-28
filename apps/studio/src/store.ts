@@ -60,6 +60,8 @@ export interface ActiveChartMetadata {
 export interface StudioState {
   readonly locale: StudioLocale;
   readonly overviewNoteSkin: OverviewNoteSkin;
+  readonly overviewShowHeaven: boolean;
+  readonly overviewShowAir: boolean;
   readonly quality: StudioQuality;
   readonly debugOverlay: boolean;
   readonly arcadeHudVisible: boolean;
@@ -105,6 +107,8 @@ export interface StudioState {
 interface PersistedPreferences {
   locale?: StudioLocale;
   overviewNoteSkin?: OverviewNoteSkin;
+  overviewShowHeaven?: boolean;
+  overviewShowAir?: boolean;
   quality?: StudioQuality;
   debugOverlay?: boolean;
   arcadeHudVisible?: boolean;
@@ -234,6 +238,8 @@ function savePersisted(state: StudioState): void {
     const payload: PersistedPreferences = {
       locale: state.locale,
       overviewNoteSkin: state.overviewNoteSkin,
+      overviewShowHeaven: state.overviewShowHeaven,
+      overviewShowAir: state.overviewShowAir,
       quality: state.quality,
       debugOverlay: state.debugOverlay,
       arcadeHudVisible: state.arcadeHudVisible,
@@ -338,6 +344,8 @@ export class StudioStore {
     this.state = {
       locale,
       overviewNoteSkin: saved.overviewNoteSkin === 'official' ? 'official' : 'flat',
+      overviewShowHeaven: saved.overviewShowHeaven === true,
+      overviewShowAir: saved.overviewShowAir === true,
       quality: saved.quality === 'minimal' || isPlayerQuality(saved.quality) ? saved.quality : 'auto',
       debugOverlay: saved.debugOverlay === true,
       arcadeHudVisible: saved.arcadeHudVisible ?? true,
@@ -506,6 +514,16 @@ export class StudioStore {
   setOverviewNoteSkin(overviewNoteSkin: OverviewNoteSkin): void {
     if (overviewNoteSkin === this.state.overviewNoteSkin) return;
     this.commit({ ...this.state, overviewNoteSkin }, true);
+  }
+
+  setOverviewShowHeaven(overviewShowHeaven: boolean): void {
+    if (overviewShowHeaven === this.state.overviewShowHeaven) return;
+    this.commit({ ...this.state, overviewShowHeaven }, true);
+  }
+
+  setOverviewShowAir(overviewShowAir: boolean): void {
+    if (overviewShowAir === this.state.overviewShowAir) return;
+    this.commit({ ...this.state, overviewShowAir }, true);
   }
 
   setArcadeHudVisible(arcadeHudVisible: boolean): void {
