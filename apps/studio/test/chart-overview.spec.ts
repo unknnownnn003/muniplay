@@ -5,7 +5,7 @@ import * as renderer from '@muniplay/renderer';
 import type { GameAssetPack } from '@muniplay/renderer';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
-  COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds,
+  COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds, prioritizeOverviewRibbonBakes,
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
 import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
@@ -1237,6 +1237,40 @@ it('narrows an asymmetric AIR chord about each note anchor', () => {
   expect(first.height).toBe(alone.height);
 });
 
+it('keeps the final AIR chord clear of a following TAP outside its fitted width', () => {
+  const model = new OverviewModel(parseC2s([
+    'TAP\t0\t48\t0\t1', 'TAP\t0\t48\t0\t2',
+    'AUR\t0\t48\t0\t1\tTAP\tDEF', 'AUL\t0\t48\t0\t2\tTAP\tDEF',
+    'TAP\t0\t54\t1\t1',
+  ].join('\n')), 1);
+  for (const skin of ['flat', 'official'] as const) {
+    model.setSkin(skin);
+    const right = model.marks.find(({ direction }) => direction === 'AUR')!;
+    const tap = model.marks.find(({ resTick }) => resTick === 54)!;
+    const overlaps = markCenter(right) + right.arrowWidth! / 2 > tap.lane &&
+      right.above! + right.height / 2 > 6 * TICK_HEIGHT - tap.height / 2;
+    expect(overlaps).toBe(false);
+    const grid = overviewGrid(model);
+    const at = playheadBounds(model.columns[0], 0, 54, grid);
+    expect(hitOverview(model, at.x + 1.5 * LANE_WIDTH, at.y, grid, 1)?.mark).toBe(tap);
+  }
+});
+
+it('separates AIR notes that share a centre, with both slots selectable', () => {
+  const model = new OverviewModel(parseC2s([
+    'TAP\t0\t48\t4\t4', 'TAP\t0\t48\t5\t2',
+    'AIR\t0\t48\t4\t4\tTAP\tDEF', 'AIR\t0\t48\t5\t2\tTAP\tDEF',
+  ].join('\n')), 1);
+  const [left, right] = model.marks.filter(({ style }) => style === 'arrow');
+  const grid = overviewGrid(model);
+  const at = playheadBounds(model.columns[0], 0, 48, grid);
+  expect(markCenter(left) + left.arrowWidth! / 2).toBeLessThan(markCenter(right) - right.arrowWidth! / 2);
+  expect((markCenter(left) + markCenter(right)) / 2).toBeCloseTo(6);
+  for (const mark of [left, right]) {
+    expect(hitOverview(model, at.x + markCenter(mark) * LANE_WIDTH, at.y - mark.above!, grid, 1)?.mark).toBe(mark);
+  }
+});
+
 it('keeps the arcade width in a short AIR and reduces only the shear at a field edge', () => {
   const model = new OverviewModel(parseC2s([
     'TAP\t0\t48\t15\t1', 'AUR\t0\t48\t15\t1\tTAP\tDEF',
@@ -1491,31 +1525,44 @@ it('reuses the muted slide and hold profiles and draws the centreline along a na
   expect(getContext).toHaveBeenCalledTimes(2);
 });
 
-it('stretches native ribbon UVs in opposite directions and warps a continuous Slide across its curve nodes', () => {
-  const model = new OverviewModel(parseC2s([
-    'HLD\t0\t0\t12\t4\t96', 'SLC\t0\t0\t0\t8\t48\t4\t4', 'SLD\t0\t48\t4\t4\t48\t8\t2',
-  ].join('\n')), 1);
-  const source = atlasCanvas();
+function recordRibbonPixels(texture: (width: number, height: number) => ImageData) {
   const pixels = new Map<HTMLCanvasElement, ImageData>();
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
     const { ctx, canvasContext } = recordCanvas();
     Object.assign(ctx, {
       createImageData: pixelData,
-      putImageData: (image: ImageData) => pixels.set(this, image),
-      getImageData: (_x: number, _y: number, w: number, h: number) => {
-        expect([w, h]).toEqual([4, 4]);
-        const data = pixelData(w, h);
-        for (let i = 0; i < w * h; i++) data.data.set([Math.floor(i / w) * 80, (i % w) * 80, 0, 255], i * 4);
-        return data;
+      putImageData: (image: ImageData, x: number, y: number, _dx = 0, _dy = 0, w = image.width, h = image.height) => {
+        let raster = pixels.get(this);
+        if (!raster) pixels.set(this, raster = pixelData(this.width, this.height));
+        for (let row = 0; row < h; row++) {
+          const offset = row * image.width * 4;
+          raster.data.set(image.data.subarray(offset, offset + w * 4), ((y + row) * raster.width + x) * 4);
+        }
       },
+      getImageData: (_x: number, _y: number, w: number, h: number) => texture(w, h),
     });
     return canvasContext;
+  });
+  return pixels;
+}
+
+it('stretches native ribbon UVs in opposite directions and warps a continuous Slide across its curve nodes', () => {
+  const model = new OverviewModel(parseC2s([
+    'HLD\t0\t0\t12\t4\t96', 'SLC\t0\t0\t0\t8\t48\t4\t4', 'SLD\t0\t48\t4\t4\t48\t8\t2',
+  ].join('\n')), 1);
+  const source = atlasCanvas();
+  const pixels = recordRibbonPixels((w, h) => {
+    const data = pixelData(w, h);
+    expect([w, h]).toEqual([4, 4]);
+    for (let i = 0; i < w * h; i++) data.data.set([Math.floor(i / w) * 80, (i % w) * 80, 0, 255], i * 4);
+    return data;
   });
   const sprites = new OverviewSprites();
   for (const [layerIndex, name] of ['hold_joint', 'slide_joint', 'slide_line'].entries()) {
     sprites.ribbonSkin.accept({ name, layerIndex, file: '', source: '', origWidth: 4, origHeight: 4, tiled: true }, source);
   }
   sprites.prepareRibbons(model.ribbons);
+  while (sprites.ribbonSkin.hasPending) sprites.ribbonSkin.bakePending();
   const [hold, slide] = model.ribbons;
   expect([...slide.textureV!]).toEqual([0, 0.5, 0.5, 1]);
   const holdStamp = sprites.ribbonSkin.get(hold)!.body!;
@@ -1527,9 +1574,9 @@ it('stretches native ribbon UVs in opposite directions and warps a continuous Sl
   const slideInk = pixels.get(slideStamp.surface as HTMLCanvasElement)!;
   expect(sample(holdInk, 1, 0)).toEqual([12, 62, 24, 255]);
   expect(sample(holdInk, 1, holdInk.height - 1)).toEqual([146, 62, 24, 255]);
-  expect(sample(slideInk, 121, 0)).toEqual([155, 111, 22, 255]);
-  expect(sample(slideInk, 54, slideInk.height - 1)).toEqual([11, 111, 22, 255]);
-  expect(sample(slideInk, 54, 0)[3]).toBe(0);
+  expect(sample(slideInk, slideStamp.sourceX! + 121, slideStamp.sourceY!)).toEqual([155, 111, 22, 255]);
+  expect(sample(slideInk, slideStamp.sourceX! + 54, slideStamp.sourceY! + slideStamp.sourceHeight! - 1)).toEqual([11, 111, 22, 255]);
+  expect(sample(slideInk, slideStamp.sourceX! + 54, slideStamp.sourceY!)[3]).toBe(0);
   const { ctx, canvasContext } = recordCanvas();
   const grid = overviewGrid(model);
   drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 }, sprites);
@@ -1543,25 +1590,17 @@ it('composites the official Hold over the deck and draws the toned Air roof only
     'HLD\t0\t48\t0\t4\t96', 'TAP\t0\t48\t4\t8', 'AHD\t0\t48\t4\t8\tTAP\t96\tDEF',
   ].join('\n')), 1);
   const source = atlasCanvas();
-  const pixels = new Map<HTMLCanvasElement, ImageData>();
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
-    const { ctx, canvasContext } = recordCanvas();
-    Object.assign(ctx, {
-      createImageData: pixelData,
-      putImageData: (image: ImageData) => pixels.set(this, image),
-      getImageData: (_x: number, _y: number, w: number, h: number) => {
-        const data = pixelData(w, h);
-        for (let i = 0; i < w * h; i++) data.data.set(i % w < w / 2 ? [238, 251, 0, 255] : [57, 255, 16, 255], i * 4);
-        return data;
-      },
-    });
-    return canvasContext;
+  const pixels = recordRibbonPixels((w, h) => {
+    const data = pixelData(w, h);
+    for (let i = 0; i < w * h; i++) data.data.set(i % w < w / 2 ? [238, 251, 0, 255] : [57, 255, 16, 255], i * 4);
+    return data;
   });
   const sprites = new OverviewSprites();
   for (const [layerIndex, name] of ['hold_joint', 'airhold_joint'].entries()) {
     sprites.ribbonSkin.accept({ name, layerIndex, file: '', source: '', origWidth: 4, origHeight: 4, tiled: true }, source);
   }
   sprites.prepareRibbons(model.ribbons);
+  while (sprites.ribbonSkin.hasPending) sprites.ribbonSkin.bakePending();
   const [hold, air] = model.ribbons.map(ribbon => sprites.ribbonSkin.get(ribbon)!.body!.surface);
   const roofPixels = pixels.get(air as HTMLCanvasElement)!.data;
   const colors = Array.from({ length: roofPixels.length / 4 }, (_, i) => [...roofPixels.slice(i * 4, i * 4 + 3)]);
@@ -1579,19 +1618,10 @@ it('keeps eight overlapping official Slides below the body colour cap and draws 
   const model = new OverviewModel(parseC2s(Array.from({ length: 8 }, (_, i) =>
     `SLD\t0\t${8 + i * 8}\t${i}\t8\t${240 - i * 8}\t${i}\t8`).join('\n')), 1);
   const source = atlasCanvas();
-  const pixels = new Map<HTMLCanvasElement, ImageData>();
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
-    const { ctx, canvasContext } = recordCanvas();
-    Object.assign(ctx, {
-      createImageData: pixelData,
-      putImageData: (image: ImageData) => pixels.set(this, image),
-      getImageData: (_x: number, _y: number, w: number, h: number) => {
-        const data = pixelData(w, h);
-        for (let i = 0; i < w * h; i++) data.data.set([14, 226, 255, 255], i * 4);
-        return data;
-      },
-    });
-    return canvasContext;
+  const pixels = recordRibbonPixels((w, h) => {
+    const data = pixelData(w, h);
+    for (let i = 0; i < w * h; i++) data.data.set([14, 226, 255, 255], i * 4);
+    return data;
   });
   const sprites = new OverviewSprites();
   for (const [layerIndex, name] of ['slide_joint', 'slide_line'].entries()) {
@@ -1599,8 +1629,12 @@ it('keeps eight overlapping official Slides below the body colour cap and draws 
   }
   sprites.prepareRibbons(model.ribbons);
   const art = model.ribbons.map(ribbon => sprites.ribbonSkin.get(ribbon)!);
-  const bodies = new Set(art.map(({ body }) => body!.surface));
-  const guides = new Set(art.map(({ guide }) => guide!.surface));
+  const stampKey = (image: HTMLCanvasElement, x: number, y: number) => [atlasPages.indexOf(image), x, y].join('/');
+  const atlasPages = [...new Set(art.map(({ body }) => body!.surface as HTMLCanvasElement))];
+  expect(sprites.ribbonSkin.hasPending).toBe(false);
+  expect(atlasPages).toHaveLength(1);
+  const bodies = new Set(art.map(({ body }) => stampKey(body!.surface as HTMLCanvasElement, body!.sourceX!, body!.sourceY!)));
+  const guides = new Set(art.map(({ guide }) => stampKey(guide!.surface as HTMLCanvasElement, guide!.sourceX!, guide!.sourceY!)));
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 96, grid);
   const pixelX = line.x + 7.5 * LANE_WIDTH;
@@ -1609,12 +1643,12 @@ it('keeps eight overlapping official Slides below the body colour cap and draws 
   let rgb = [27, 38, 55];
   const fills = trackFills(ctx);
   ctx.globalCompositeOperation = 'lighter';
-  ctx.drawImage.mockImplementation((image, x, y, width, height) => {
-    if (!bodies.has(image)) return;
+  ctx.drawImage.mockImplementation((image, sx, sy, sw, sh, x, y, width, height) => {
+    if (!bodies.has(stampKey(image, sx, sy))) return;
     expect(ctx.globalCompositeOperation).toBe('source-over');
     const src = pixels.get(image)!;
-    const col = Math.floor((pixelX - x) / width * src.width);
-    const row = Math.floor((line.y - y) / height * src.height);
+    const col = sx + Math.floor((pixelX - x) / width * sw);
+    const row = sy + Math.floor((line.y - y) / height * sh);
     const offset = (row * src.width + col) * 4;
     expect(src.data[offset + 3]).toBe(255);
     rgb = rgb.map((value, i) => Math.round(value + (src.data[offset + i] - value) * ctx.globalAlpha));
@@ -1626,13 +1660,62 @@ it('keeps eight overlapping official Slides below the body colour cap and draws 
   expect(blended[0]).toEqual([21, 128, 151]);
   expect(blended[7]).toEqual([19, 151, 175]);
   expect(ctx.drawImage).toHaveBeenCalledTimes(16);
-  expect(ctx.drawImage.mock.calls.slice(0, 8).every(([image]) => bodies.has(image))).toBe(true);
-  expect(ctx.drawImage.mock.calls.slice(8).every(([image]) => guides.has(image))).toBe(true);
+  expect(ctx.drawImage.mock.calls.slice(0, 8).every(([image, sx, sy]) => bodies.has(stampKey(image, sx, sy)))).toBe(true);
+  expect(ctx.drawImage.mock.calls.slice(8).every(([image, sx, sy]) => guides.has(stampKey(image, sx, sy)))).toBe(true);
   const firstRung = fills.findIndex(({ color }) => color === '#bdf5ff');
   expect(firstRung).toBeGreaterThanOrEqual(0);
   const lastGuide = ctx.drawImage.mock.invocationCallOrder.at(-1)!;
   expect(ctx.stroke.mock.invocationCallOrder[0]).toBeGreaterThan(lastGuide);
   expect(ctx.fillRect.mock.invocationCallOrder[firstRung]).toBeGreaterThan(lastGuide);
+});
+
+it('bakes visible strips first in bounded batches and reuses their atlas stamp across columns', () => {
+  const model = new OverviewModel(parseC2s([
+    'SLD\t0\t48\t0\t12\t192\t6\t6',
+    'SLD\t2\t48\t2\t6\t12\t4\t4',
+    'SLD\t3\t48\t2\t6\t12\t4\t4',
+  ].join('\n')), 1);
+  recordRibbonPixels(pixelData);
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => time++);
+  let time = 0;
+  const skin = new OverviewSprites().ribbonSkin;
+  skin.prepare(model.ribbons);
+  skin.accept({ name: 'slide_joint', layerIndex: 0, file: '', source: '', origWidth: 4, origHeight: 4, tiled: true }, atlasCanvas());
+  const [background, visible, repeated] = model.ribbons;
+  const grid = overviewGrid(model);
+  expect(skin.get(visible)?.body).toBeUndefined();
+  prioritizeOverviewRibbonBakes(skin, model.columns, grid, INSET + 2 * COLUMN_WIDTH, 0, INSET + 3 * COLUMN_WIDTH, grid.height);
+  skin.bakePending(5);
+  expect(skin.hasPending).toBe(true);
+  expect(skin.get(background)?.body).toBeUndefined();
+  const stamp = skin.get(visible)!.body!;
+  expect(stamp).toBeDefined();
+  expect(skin.get(repeated)?.body).toMatchObject({
+    surface: stamp.surface, sourceX: stamp.sourceX, sourceY: stamp.sourceY,
+  });
+  expect(clock).toHaveBeenCalledTimes(6);
+  skin.prepare([visible]);
+  expect(stamp.surface.width).toBe(1);
+  expect(skin.get(background)).toBeUndefined();
+  skin.clear();
+  expect(skin.hasPending).toBe(false);
+});
+
+it('draws a parallel-sided moving Slide with the shared affine texture', () => {
+  const model = new OverviewModel(parseC2s('SLD\t0\t48\t1\t4\t96\t5\t4'), 1);
+  recordRibbonPixels(pixelData);
+  const sprites = new OverviewSprites();
+  sprites.prepareRibbons(model.ribbons);
+  sprites.ribbonSkin.accept({ name: 'slide_joint', layerIndex: 0, file: '', source: '', origWidth: 4, origHeight: 4, tiled: true }, atlasCanvas());
+  expect(sprites.ribbonSkin.hasPending).toBe(false);
+  const stamp = sprites.ribbonSkin.get(model.ribbons[0])!.body!;
+  const grid = overviewGrid(model);
+  const tail = playheadBounds(model.columns[0], 0, 144, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  drawOverview(canvasContext, model, NO_LAYERS, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 }, sprites);
+  expect(ctx.transform).toHaveBeenCalledExactlyOnceWith(1, 0, -0.25, 1, tail.x + 45, tail.y);
+  expect(ctx.drawImage).toHaveBeenCalledExactlyOnceWith(stamp.surface, 0, 0, 4, 4, 0, 0, 36, 144);
 });
 
 it.each([
@@ -2248,8 +2331,9 @@ function atlasCanvas(): HTMLCanvasElement {
 
 function deferredImage() {
   let resolve!: (image: CanvasImageSource) => void;
-  const promise = new Promise<CanvasImageSource>((receive) => { resolve = receive; });
-  return { promise, resolve };
+  let reject!: (error: Error) => void;
+  const promise = new Promise<CanvasImageSource>((receive, fail) => { resolve = receive; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 function overviewButton(panel: ReturnType<typeof assetPanel>, text: string): HTMLButtonElement {
@@ -2676,6 +2760,75 @@ it('waits for official ribbon pixels before encoding the PNG', async () => {
   expect(surface.width).toBe(1);
   expect(encode).toHaveBeenCalledOnce();
   expect(panel.paint().some((image) => image.width === 4 && image.height === 4)).toBe(true);
+  panel.close();
+});
+
+it('publishes ready ribbon layers while another hangs and retries failures only after a chart reload', async () => {
+  const hanging = deferredImage();
+  const hold = deferredImage();
+  const load = vi.spyOn(renderer, 'loadCanvasImage').mockImplementation((url) =>
+    url.endsWith('/hold.png') ? hold.promise : url.endsWith('/line.png') ? hanging.promise : Promise.resolve(atlasCanvas()));
+  const pack = { ...testPack('/pack', atlasCanvas()), ribbons: { layers: [
+    { name: 'hold_joint', file: 'hold.png', layerIndex: 0 },
+    { name: 'slide_joint', file: 'slide.png', layerIndex: 1 },
+    { name: 'slide_line', file: 'line.png', layerIndex: 2 },
+  ].map(layer => ({ ...layer, tiled: true, origWidth: 4, origHeight: 4 })) } } as GameAssetPack;
+  const chart = 'HLD\t0\t48\t0\t4\t96\nSLD\t0\t96\t6\t4\t48\t8\t2';
+  const panel = assetPanel(chart, pack);
+  Object.assign(panel.baked.ctx, {
+    getImageData: (_x: number, _y: number, w: number, h: number) => pixelData(w, h), createImageData: pixelData, putImageData: vi.fn(),
+  });
+  panel.open();
+  panel.chooseSkin('official');
+  await vi.advanceTimersByTimeAsync(0);
+  panel.paint();
+  expect(panel.field.ctx.drawImage.mock.calls.some(call => call.length === 9)).toBe(true);
+  const [lineUrl, lineSignal] = load.mock.calls.find(([url]) => url.endsWith('/line.png'))!;
+  expect(lineSignal?.aborted).toBe(false);
+  hold.reject(new Error('HTTP 404'));
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(load.mock.calls.filter(([url]) => url.endsWith('/hold.png'))).toHaveLength(1);
+  panel.setChart(chart);
+  expect(lineSignal?.aborted).toBe(true);
+  expect(load.mock.calls.filter(([url]) => url === lineUrl)).toHaveLength(2);
+  expect(load.mock.calls.filter(([url]) => url.endsWith('/hold.png'))).toHaveLength(2);
+  expect(load.mock.calls.filter(([url]) => url.endsWith('/slide.png'))).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(0);
+  panel.close();
+});
+
+it('yields during the PNG ribbon bake and encodes only after its last batch', async () => {
+  const ribbon = deferredImage();
+  vi.spyOn(renderer, 'loadCanvasImage').mockReturnValue(ribbon.promise);
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
+  const pack = { ...testPack('/pack', atlasCanvas()), ribbons: { layers: [
+    { name: 'slide_joint', file: 'slide.png', layerIndex: 0, tiled: true, origWidth: 4, origHeight: 4 },
+  ] } } as GameAssetPack;
+  const panel = assetPanel('SLD\t0\t48\t0\t8\t96\t6\t4', pack);
+  let time = 0;
+  const batches = vi.fn(() => { time += 5; });
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  Object.assign(panel.baked.ctx, {
+    getImageData: (_x: number, _y: number, w: number, h: number) => pixelData(w, h), createImageData: pixelData, putImageData: batches,
+  });
+  panel.open();
+  panel.chooseSkin('official');
+  overviewButton(panel, '保存 PNG').click();
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  ribbon.resolve(atlasCanvas());
+  await vi.advanceTimersByTimeAsync(0);
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(batches).toHaveBeenCalledOnce();
+  expect(encode).not.toHaveBeenCalled();
+  for (let i = 0; i < 20 && !encode.mock.calls.length; i++) {
+    panel.paint();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  expect(encode).toHaveBeenCalledOnce();
+  expect(batches.mock.calls.length).toBeGreaterThan(5);
   panel.close();
 });
 

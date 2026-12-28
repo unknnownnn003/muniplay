@@ -10,7 +10,8 @@ import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
   GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
-  drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
+  drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, playheadBounds, prioritizeOverviewRibbonBakes,
+  type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
@@ -117,6 +118,7 @@ export class ChartOverview {
   private spritePack: GameAssetPack | null = null;
   private ribbonAbort: AbortController | null = null;
   private ribbonLoad: Promise<void> | null = null;
+  private readonly ribbonAttempts = new Set<string>();
   private atlasLoad: Promise<void> | null = null;
   private atlasAbort: AbortController | null = null;
   private readonly pointers = new Map<number, PointerEvent>();
@@ -473,6 +475,7 @@ export class ChartOverview {
 
   private refreshChart(): void {
     this.cancelExport();
+    this.cancelRibbonRequests();
     const chart = this.player.getChart();
     if (!this.columnsOverridden) {
       this.measuresPerColumn = this.viewport.clientHeight < 480 ? 1 : 2;
@@ -499,9 +502,14 @@ export class ChartOverview {
     this.atlasLoad = null;
   }
 
-  private cancelRibbonLoad(): void {
+  private cancelRibbonRequests(): void {
     this.ribbonAbort?.abort();
     this.ribbonAbort = this.ribbonLoad = null;
+    this.ribbonAttempts.clear();
+  }
+
+  private cancelRibbonLoad(): void {
+    this.cancelRibbonRequests();
     this.sprites.ribbonSkin.clear();
   }
 
@@ -509,9 +517,11 @@ export class ChartOverview {
     const model = this.model;
     if (!model || this.ribbonLoad) return;
     const skin = this.sprites.ribbonSkin;
-    const missing = skin.missing(pack, model.ribbons);
+    skin.prepare(model.ribbons);
+    const missing = skin.missing(pack, model.ribbons).filter(({ name }) => !this.ribbonAttempts.has(name));
     if (!missing.length) return;
     const waiting = missing.filter((layer) => {
+      this.ribbonAttempts.add(layer.name);
       const image = pack.ribbonImages?.[layer.layerIndex];
       const surface = image && copyCanvasImage(image);
       if (!surface) return !!layer.file;
@@ -520,16 +530,19 @@ export class ChartOverview {
       return false;
     });
     if (waiting.length !== missing.length) {
-      skin.prepare(model.ribbons);
       this.requestViewDraw();
     }
     if (!waiting.length) return;
     const abort = this.ribbonAbort = new AbortController();
     const reads = waiting.map((layer) =>
       loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, layer.file), abort.signal).catch(() => null).then((image) => {
-        const surface = image && ('getContext' in image ? image : copyCanvasImage(image));
+        const active = abort === this.ribbonAbort && pack === this.player.getAssetPack();
+        const surface = image && ('getContext' in image ? image : active ? copyCanvasImage(image) : null);
         if (image && 'close' in image) image.close();
-        if (abort === this.ribbonAbort && pack === this.player.getAssetPack()) skin.accept(layer, surface);
+        if (active && surface) {
+          skin.accept(layer, surface);
+          this.requestViewDraw();
+        }
         if (surface) surface.width = surface.height = 1;
       }));
     this.ribbonLoad = Promise.all(reads).then(() => {
@@ -537,11 +550,7 @@ export class ChartOverview {
       this.ribbonAbort = this.ribbonLoad = null;
       if (pack !== this.player.getAssetPack()) {
         this.syncSpritePack();
-        return;
       }
-      skin.prepare(this.model?.ribbons ?? []);
-      this.requestViewDraw();
-      this.syncRibbonTextures(pack);
     });
   }
 
@@ -714,6 +723,13 @@ export class ChartOverview {
 
   private readonly drawFrame = (): void => {
     this.frame = 0;
+    const skin = this.sprites.ribbonSkin;
+    if (skin.hasPending && this.model) {
+      prioritizeOverviewRibbonBakes(skin, this.model.columns, this.grid,
+        -this.x / this.scale, -this.y / this.scale, (this.width - this.x) / this.scale, (this.height - this.y) / this.scale);
+      skin.bakePending();
+      if (skin.hasPending) this.requestDraw();
+    }
     this.draw();
   };
 
@@ -1044,6 +1060,11 @@ export class ChartOverview {
         await waitForExportAtlas(load, deadline - performance.now(), signal);
         if (signal.aborted) return;
         this.syncSpritePack();
+      }
+      while (this.sprites.ribbonSkin.hasPending) {
+        this.requestDraw();
+        await waitForExportFrame(signal);
+        if (signal.aborted) return;
       }
       const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
       if (signal.aborted) return;

@@ -105,6 +105,23 @@ it('copies a cross-origin HUD image without reading its pixels', async () => {
   expect(getImageData).not.toHaveBeenCalled();
 });
 
+it('closes a bitmap decoded after abort without allocating a canvas', async () => {
+  const close = vi.fn();
+  const draw = vi.fn();
+  const canvas = vi.fn(function () { return { getContext: () => ({ drawImage: draw }) }; });
+  const abort = new AbortController();
+  vi.stubGlobal('fetch', async () => ({ ok: true, blob: async () => new Blob() }));
+  vi.stubGlobal('OffscreenCanvas', canvas);
+  vi.stubGlobal('createImageBitmap', async () => {
+    abort.abort();
+    return { width: 4096, height: 4096, close };
+  });
+  await expect(loadCanvasImage('/atlas.png', abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(close).toHaveBeenCalledOnce();
+  expect(canvas).not.toHaveBeenCalled();
+  expect(draw).not.toHaveBeenCalled();
+});
+
 it('renders stage, wall and paged notes from canvases while keeping the shared field sources', () => {
   const drawImage = vi.fn();
   const copyImage = vi.fn();

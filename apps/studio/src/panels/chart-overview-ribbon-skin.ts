@@ -8,30 +8,41 @@ const FIELD_RGB = Number.parseInt(FIELD_INK.slice(1), 16);
 const PIXEL_BUDGET = 8_000_000;
 const MAX_RASTER_HEIGHT = 1536;
 const GUIDE_WIDTH = 4.4;
+const PAGE_WIDTH = 768;
+const PAGE_HEIGHT = MAX_RASTER_HEIGHT + 2;
+const ROWS_PER_BATCH = 16;
+export const RIBBON_BAKE_MS = 5;
 
-interface RibbonStamp {
+export interface RibbonStamp {
   readonly surface: CanvasSurface;
   readonly left: number;
   readonly width: number;
   readonly height: number;
+  readonly sourceX?: number;
+  readonly sourceY?: number;
+  readonly sourceWidth?: number;
+  readonly sourceHeight?: number;
+  readonly shear?: number;
 }
 
 interface RibbonArt {
-  readonly body?: RibbonStamp;
-  readonly guide?: RibbonStamp;
-  readonly upright?: CanvasSurface;
-  readonly hideGuide: boolean;
+  body?: RibbonStamp;
+  guide?: RibbonStamp;
+  upright?: CanvasSurface;
+  hideGuide: boolean;
+  bodyJob?: BakeJob;
+  guideJob?: BakeJob;
 }
 
 interface StripPlan {
   readonly ribbon: OverviewRibbon;
-  readonly texture: ImageData;
   readonly guide: boolean;
   readonly left: number;
   readonly width: number;
   readonly height: number;
   readonly w: number;
   readonly h: number;
+  readonly staticAir: boolean;
 }
 
 function bodyName(ribbon: OverviewRibbon): string {
@@ -64,7 +75,64 @@ function matteGroundTexture(image: ImageData, strength: number): void {
   }
 }
 
-function planStrip(ribbon: OverviewRibbon, texture: ImageData, guide: boolean): StripPlan | undefined {
+interface BakePage {
+  width: number;
+  height: number;
+  readonly shelves: { y: number; height: number; used: number }[];
+  surface?: CanvasSurface;
+  ctx?: OverviewContext;
+}
+
+interface BakeJob {
+  readonly plan: StripPlan;
+  readonly targets: { art: RibbonArt; plan: StripPlan }[];
+  h: number;
+  x: number;
+  y: number;
+  page?: BakePage;
+  texture?: ImageData;
+  row: number;
+  segment: number;
+  priority: number;
+  done: boolean;
+}
+
+function canDrawAffine({ ribbon, guide }: StripPlan): boolean {
+  if (ribbon.points.length !== 2) return false;
+  if (guide) return true;
+  return ribbon.kind === 'SLIDE' && ribbon.points[0].width === ribbon.points[1].width;
+}
+
+function affineStamp(plan: StripPlan, surface: CanvasSurface): RibbonStamp {
+  const { ribbon, guide, height } = plan;
+  const [head, tail] = ribbon.points;
+  const center = tail.lane + tail.width / 2;
+  const width = guide ? GUIDE_WIDTH : tail.width * LANE_WIDTH;
+  const ground = ribbon.kind === 'SLIDE';
+  const edge = Math.floor(surface.height * 0.01);
+  return { surface, width, height, left: center * LANE_WIDTH - width / 2,
+    shear: (head.lane + head.width / 2 - center) * LANE_WIDTH,
+    sourceX: 0, sourceY: ground ? edge : surface.height >> 1, sourceWidth: surface.width,
+    sourceHeight: ground ? surface.height - 2 * edge : 1 };
+}
+
+function copyTexture(texture: ImageData, reverse = false): CanvasSurface | undefined {
+  const { width, height, data } = texture;
+  const surface = createSurface(width, height);
+  const ctx = surface?.getContext('2d') as OverviewContext | null;
+  if (!surface || !ctx) return undefined;
+  if (reverse) {
+    const flipped = ctx.createImageData(width, height);
+    const stride = width * 4;
+    for (let y = 0; y < height; y++) {
+      flipped.data.set(data.subarray(y * stride, (y + 1) * stride), (height - y - 1) * stride);
+    }
+    ctx.putImageData(flipped, 0, 0);
+  } else ctx.putImageData(texture, 0, 0);
+  return surface;
+}
+
+function planStrip(ribbon: OverviewRibbon, guide: boolean): StripPlan | undefined {
   const { points, kind } = ribbon;
   const head = points[0];
   const height = (points[points.length - 1].resTick - head.resTick) * TICK_HEIGHT;
@@ -80,28 +148,29 @@ function planStrip(ribbon: OverviewRibbon, texture: ImageData, guide: boolean): 
     right = Math.max(right, center + half);
   }
   const width = right - left;
-  const w = Math.max(1, Math.ceil(width * 1.5));
+  const w = Math.min(PAGE_WIDTH - 2, Math.max(1, Math.ceil(width * 1.5)));
   const air = kind === 'AIR_HOLD' || kind === 'AIR_SLIDE';
-  const h = air && straight ? 1 : Math.min(MAX_RASTER_HEIGHT, Math.ceil(height * 1.5));
-  return { ribbon, texture, guide, left, width, height, w, h };
+  const staticAir = air && straight;
+  const h = staticAir ? 1 : Math.min(MAX_RASTER_HEIGHT, Math.ceil(height * 1.5));
+  return { ribbon, guide, left, width, height, w, h, staticAir };
 }
 
-function bakeStrip(plan: StripPlan, h: number): RibbonStamp | undefined {
-  const { ribbon, texture, guide, left, width, height, w } = plan;
+function rasterRows(job: BakeJob, raster: ImageData, rows: number): void {
+  const { plan, h, texture } = job;
+  const { ribbon, guide, left, width, w } = plan;
+  if (!texture) return;
   const { points, kind, textureV } = ribbon;
   const first = points[0].resTick;
   const last = points[points.length - 1].resTick;
-  const surface = createSurface(w, h);
-  const ctx = surface?.getContext('2d') as OverviewContext | null;
-  if (!surface || !ctx) return undefined;
-  const raster = ctx.createImageData(w, h);
   const air = kind === 'AIR_SLIDE' || kind === 'AIR_HOLD';
   const greenRoof = air && !guide && ribbon.color !== 'PNK';
   const origin = points[0].lane + points[0].width / 2;
   const dx = width / w;
-  let i = points.length - 2;
-  for (let y = 0; y < h; y++) {
-    const t = (y + 0.5) / h;
+  let i = job.segment;
+  raster.data.fill(0, 0, rows * raster.width * 4);
+  for (let y = 0; y < rows; y++) {
+    const sourceY = Math.max(0, Math.min(h - 1, job.row + y - 1));
+    const t = (sourceY + 0.5) / h;
     const tick = last - t * (last - first);
     while (i > 0 && points[i].resTick > tick) i--;
     const a = points[i];
@@ -115,7 +184,7 @@ function bakeStrip(plan: StripPlan, h: number): RibbonStamp | undefined {
     if (!(span > 0)) continue;
     const start = center - span / 2;
     const end = center + span / 2;
-    const row = y * w;
+    const row = y * raster.width;
     const v = air ? 0.5 : textureV ? textureV[i * 2] + (textureV[i * 2 + 1] - textureV[i * 2]) * f : t;
     const texRow = Math.floor(Math.max(0.01, Math.min(0.99, v)) * texture.height) * texture.width;
     const x0 = Math.max(0, Math.floor((start - left) / dx));
@@ -130,7 +199,7 @@ function bakeStrip(plan: StripPlan, h: number): RibbonStamp | undefined {
         u -= Math.floor(u);
       }
       const src = (texRow + Math.floor(Math.min(0.999, Math.max(0, u)) * texture.width)) * 4;
-      const dst = (row + x) * 4;
+      const dst = (row + x + 1) * 4;
       // The roof's yellow stripe reads brown when flattened onto the overview deck.
       const red = texture.data[src];
       raster.data[dst] = greenRoof ? red * 0.35 : red;
@@ -138,9 +207,46 @@ function bakeStrip(plan: StripPlan, h: number): RibbonStamp | undefined {
       raster.data[dst + 2] = texture.data[src + 2];
       raster.data[dst + 3] = texture.data[src + 3] * coverage / dx;
     }
+    // Duplicate the outer texels so smoothing cannot sample a neighbouring stamp.
+    const startPixel = row * 4;
+    raster.data.copyWithin(startPixel, startPixel + 4, startPixel + 8);
+    raster.data.copyWithin(startPixel + (w + 1) * 4, startPixel + w * 4, startPixel + (w + 1) * 4);
   }
-  ctx.putImageData(raster, 0, 0);
-  return { surface, left, width, height };
+  job.segment = i;
+}
+
+function stripKey(plan: StripPlan, name: string): string {
+  const { ribbon, guide, w, h } = plan;
+  const { points, kind, textureV } = ribbon;
+  const head = points[0];
+  if (plan.staticAir) return guide ? name : `${name}/${kind}/${head.width}`;
+  const shape = points.map(({ resTick, lane, width }) =>
+    guide ? `${resTick - head.resTick},${lane + width / 2 - head.lane - head.width / 2}`
+      : `${resTick - head.resTick},${lane - head.lane},${width}`).join(';');
+  return `${name}/${kind}/${w}/${h}/${shape}/${textureV?.join(',') ?? ''}`;
+}
+
+function reserveStamp(job: BakeJob, pages: BakePage[]): void {
+  const width = job.plan.w + 2;
+  const height = job.h + 2;
+  for (const page of pages) {
+    for (const shelf of page.shelves) {
+      if (height > shelf.height || shelf.used + width > PAGE_WIDTH) continue;
+      job.page = page;
+      job.x = shelf.used;
+      job.y = shelf.y;
+      shelf.used += width;
+      page.width = Math.max(page.width, shelf.used);
+      return;
+    }
+  }
+  let page = pages.find((entry) => entry.height + height <= PAGE_HEIGHT);
+  if (!page) pages.push(page = { width: 0, height: 0, shelves: [] });
+  job.page = page;
+  job.y = page.height;
+  page.shelves.push({ y: page.height, height, used: width });
+  page.height += height;
+  page.width = Math.max(page.width, width);
 }
 
 function bakeUpright(texture: ImageData): CanvasSurface | undefined {
@@ -166,10 +272,22 @@ function bakeUpright(texture: ImageData): CanvasSurface | undefined {
 }
 
 export class OverviewRibbonSkin {
-  private readonly textures = new Map<string, ImageData | null>();
+  private readonly textures = new Map<string, ImageData>();
   private readonly art = new Map<OverviewRibbon, RibbonArt>();
-  private readonly uprights = new Map<ImageData, CanvasSurface | undefined>();
-  private hold: CanvasSurface | undefined;
+  private readonly upright = new Map<ImageData, CanvasSurface>();
+  private ribbons: readonly OverviewRibbon[] = [];
+  private readonly pages: BakePage[] = [];
+  private readonly byLayer = new Map<string, BakeJob[]>();
+  private readonly affine = new Map<string, { art: RibbonArt; plan: StripPlan }[]>();
+  private readonly affineSurfaces: CanvasSurface[] = [];
+  private readonly pending: BakeJob[] = [];
+  private visible: BakeJob[] = [];
+  private visibleCount = 0;
+  private priority = 0;
+  private next = 0;
+  private remaining = 0;
+  private scratch?: ImageData;
+  private hold?: CanvasSurface;
 
   missing(pack: GameAssetPack, ribbons: readonly OverviewRibbon[]): RibbonLayerEntry[] {
     if (!pack.ribbons?.layers) return [];
@@ -182,14 +300,18 @@ export class OverviewRibbonSkin {
   }
 
   accept(layer: RibbonLayerEntry, source: CanvasSurface | null): void {
-    const width = source && (layer.tiled ? Math.min(layer.origWidth, source.width) : source.width);
-    const height = source && (layer.tiled ? Math.min(layer.origHeight, source.height) : source.height);
-    const texture = source && width && height ? readTexture(source, width, height) : null;
-    if (texture && (layer.name === 'hold_joint' || layer.name === 'slide_joint')) {
+    if (!source || this.textures.has(layer.name)) return;
+    const width = layer.tiled ? Math.min(layer.origWidth, source.width) : source.width;
+    const height = layer.tiled ? Math.min(layer.origHeight, source.height) : source.height;
+    const texture = width && height ? readTexture(source, width, height) : null;
+    if (!texture) return;
+    if (layer.name === 'hold_joint' || layer.name === 'slide_joint') {
       // Bake the texture alpha into the deck colour so overlapping bodies stay within the same palette.
       matteGroundTexture(texture, layer.name === 'hold_joint' ? 0.56 : 0.60);
     }
     this.textures.set(layer.name, texture);
+    this.plan();
+    this.activate(layer.name, texture);
   }
 
   get hasGroundArt(): boolean {
@@ -197,58 +319,163 @@ export class OverviewRibbonSkin {
   }
 
   prepare(ribbons: readonly OverviewRibbon[]): void {
+    if (this.ribbons === ribbons) return;
     this.clearArt();
+    this.ribbons = ribbons;
     if (!this.textures.size) return;
-    const work: { ribbon: OverviewRibbon; body?: StripPlan; guide?: StripPlan; upright?: CanvasSurface }[] = [];
+    this.plan();
+    for (const [name, texture] of this.textures) this.activate(name, texture);
+  }
+
+  private plan(): void {
+    if (this.art.size || !this.ribbons.length) return;
+    const jobs = new Map<string, BakeJob>();
     let basePixels = 0;
     let extraPixels = 0;
-    const hold = this.textures.get('hold_joint');
-    if (hold) {
-      const surface = createSurface(hold.width, hold.height);
-      const ctx = surface?.getContext('2d') as OverviewContext | null;
-      if (surface && ctx) {
-        ctx.putImageData(hold, 0, 0);
-        this.hold = surface;
-      }
-    }
-    for (const ribbon of ribbons) {
-      const bodyTexture = this.textures.get(bodyName(ribbon));
-      const guideTexture = this.textures.get(guideName(ribbon));
-      if (!bodyTexture && !guideTexture) continue;
-      const body = bodyTexture && ribbon.kind !== 'HOLD' ? planStrip(ribbon, bodyTexture, false) : undefined;
-      const guide = guideTexture ? planStrip(ribbon, guideTexture, true) : undefined;
-      for (const plan of [body, guide]) {
+    for (const ribbon of this.ribbons) {
+      const art: RibbonArt = { hideGuide: false };
+      this.art.set(ribbon, art);
+      for (const guide of [false, true]) {
+        const name = guide ? guideName(ribbon) : bodyName(ribbon);
+        if (!name || name === 'hold_joint') continue;
+        const plan = planStrip(ribbon, guide);
         if (!plan) continue;
         basePixels += plan.w;
         extraPixels += plan.w * (plan.h - 1);
+        if (canDrawAffine(plan)) {
+          const target = { art, plan };
+          const layer = this.affine.get(name);
+          if (layer) layer.push(target);
+          else this.affine.set(name, [target]);
+          continue;
+        }
+        const key = stripKey(plan, name);
+        let job = jobs.get(key);
+        if (!job) {
+          job = { plan, targets: [], h: plan.h, x: 0, y: 0, row: 0, segment: ribbon.points.length - 2, priority: -1, done: false };
+          jobs.set(key, job);
+          const layer = this.byLayer.get(name);
+          if (layer) layer.push(job);
+          else this.byLayer.set(name, [job]);
+        }
+        job.targets.push({ art, plan });
+        if (guide) art.guideJob = job;
+        else art.bodyJob = job;
       }
-      let upright: CanvasSurface | undefined;
-      if (guideTexture && ribbon.arrow) {
-        if (!this.uprights.has(guideTexture)) this.uprights.set(guideTexture, bakeUpright(guideTexture));
-        upright = this.uprights.get(guideTexture);
+    }
+    const scale = extraPixels ? Math.max(0, Math.min(1, (PIXEL_BUDGET - basePixels) / extraPixels)) : 1;
+    const sorted = [...jobs.values()];
+    for (const job of sorted) job.h = 1 + Math.floor((job.h - 1) * scale);
+    sorted.sort((a, b) => b.h - a.h || b.plan.w - a.plan.w);
+    for (const job of sorted) reserveStamp(job, this.pages);
+    this.visible = new Array<BakeJob>(sorted.length);
+  }
+
+  private activate(name: string, texture: ImageData): void {
+    if (!this.ribbons.length) return;
+    const jobs = this.byLayer.get(name);
+    if (jobs) {
+      for (const job of jobs) {
+        job.texture = texture;
+        this.pending.push(job);
       }
-      work.push({ ribbon, body, guide, upright });
+      this.remaining += jobs.length;
     }
-    // Share the pixel budget across the chart so late ribbons keep their textures too.
-    let remaining = PIXEL_BUDGET;
-    if (this.hold) remaining -= this.hold.width * this.hold.height;
-    for (const surface of this.uprights.values()) if (surface) remaining -= surface.width * surface.height;
-    const scale = extraPixels ? Math.max(0, Math.min(1, (remaining - basePixels) / extraPixels)) : 1;
-    const bake = (plan: StripPlan | undefined) => {
-      if (!plan || plan.w > remaining) return undefined;
-      const height = 1 + Math.floor((plan.h - 1) * scale);
-      remaining -= plan.w * height;
-      return bakeStrip(plan, height);
-    };
-    for (const { ribbon, body, guide, upright } of work) {
-      const head = ribbon.points[0];
-      const tail = ribbon.points[ribbon.points.length - 1];
-      const hold = ribbon.kind === 'HOLD' && this.hold && tail.resTick > head.resTick ? {
-        surface: this.hold, left: head.lane * LANE_WIDTH, width: head.width * LANE_WIDTH,
-        height: (tail.resTick - head.resTick) * TICK_HEIGHT,
-      } : undefined;
-      this.art.set(ribbon, { body: hold ?? bake(body), guide: bake(guide), upright, hideGuide: !!ribbon.hideGuide });
+    if (name === 'hold_joint') this.hold = copyTexture(texture);
+    const affine = this.affine.get(name);
+    if (affine) {
+      // The tail is at the top of the overview. Ground Slide textures run head to tail.
+      const surface = copyTexture(texture, name === 'slide_joint' || name === 'slide_line');
+      if (surface) {
+        this.affineSurfaces.push(surface);
+        for (const { art, plan } of affine) {
+          const stamp = affineStamp(plan, surface);
+          if (plan.guide) art.guide = stamp;
+          else art.body = stamp;
+        }
+      }
     }
+    for (const ribbon of this.ribbons) {
+      const art = this.art.get(ribbon)!;
+      if (name === 'hold_joint' && ribbon.kind === 'HOLD' && this.hold) {
+        const head = ribbon.points[0];
+        const tail = ribbon.points[ribbon.points.length - 1];
+        if (tail.resTick > head.resTick) {
+          art.body = { surface: this.hold, left: head.lane * LANE_WIDTH, width: head.width * LANE_WIDTH,
+            height: (tail.resTick - head.resTick) * TICK_HEIGHT };
+        }
+      }
+      if (name === bodyName(ribbon) && ribbon.hideGuide) art.hideGuide = true;
+      if (ribbon.arrow && name === guideName(ribbon)) {
+        let surface = this.upright.get(texture);
+        if (!surface) {
+          surface = bakeUpright(texture);
+          if (surface) this.upright.set(texture, surface);
+        }
+        art.upright = surface;
+      }
+    }
+  }
+
+  get hasPending(): boolean {
+    return this.remaining !== 0;
+  }
+
+  beginFrame(): void {
+    this.priority++;
+    this.visibleCount = 0;
+  }
+
+  prioritize(ribbon: OverviewRibbon): void {
+    const art = this.art.get(ribbon);
+    this.prefer(art?.bodyJob);
+    this.prefer(art?.guideJob);
+  }
+
+  private prefer(job: BakeJob | undefined): void {
+    if (!job?.texture || job.done || job.priority === this.priority) return;
+    job.priority = this.priority;
+    this.visible[this.visibleCount++] = job;
+  }
+
+  bakePending(deadline = performance.now() + RIBBON_BAKE_MS): void {
+    let preferred = 0;
+    while (this.remaining && performance.now() < deadline) {
+      while (preferred < this.visibleCount && this.visible[preferred].done) preferred++;
+      while (this.next < this.pending.length && this.pending[this.next].done) this.next++;
+      const job = preferred < this.visibleCount ? this.visible[preferred] : this.pending[this.next];
+      if (this.bakeBatch(job)) {
+        job.done = true;
+        this.remaining--;
+      }
+    }
+  }
+
+  private bakeBatch(job: BakeJob): boolean {
+    const page = job.page!;
+    if (!page.surface) {
+      const surface = createSurface(page.width, page.height);
+      const ctx = surface?.getContext('2d') as OverviewContext | null;
+      if (!surface || !ctx) return true;
+      page.surface = surface;
+      page.ctx = ctx;
+    }
+    const ctx = page.ctx!;
+    const scratch = this.scratch ??= ctx.createImageData(PAGE_WIDTH, ROWS_PER_BATCH);
+    const rows = Math.min(ROWS_PER_BATCH, job.h + 2 - job.row);
+    rasterRows(job, scratch, rows);
+    ctx.putImageData(scratch, job.x, job.y + job.row, 0, 0, job.plan.w + 2, rows);
+    job.row += rows;
+    if (job.row < job.h + 2) return false;
+    for (const { art, plan } of job.targets) {
+      const stamp = {
+        surface: page.surface, left: plan.left, width: plan.width, height: plan.height,
+        sourceX: job.x + 1, sourceY: job.y + 1, sourceWidth: job.plan.w, sourceHeight: job.h,
+      };
+      if (plan.guide) art.guide = stamp;
+      else art.body = stamp;
+    }
+    return true;
   }
 
   get(ribbon: OverviewRibbon): RibbonArt | undefined {
@@ -258,17 +485,23 @@ export class OverviewRibbonSkin {
   clear(): void {
     this.clearArt();
     this.textures.clear();
+    this.ribbons = [];
   }
 
   private clearArt(): void {
-    for (const { body, guide } of this.art.values()) {
-      if (body && body.surface !== this.hold) body.surface.width = body.surface.height = 1;
-      if (guide) guide.surface.width = guide.surface.height = 1;
+    for (const { surface } of this.pages) {
+      if (surface) surface.width = surface.height = 1;
     }
-    for (const surface of this.uprights.values()) if (surface) surface.width = surface.height = 1;
-    this.art.clear();
-    this.uprights.clear();
+    for (const surface of this.upright.values()) surface.width = surface.height = 1;
+    for (const surface of this.affineSurfaces) surface.width = surface.height = 1;
     if (this.hold) this.hold.width = this.hold.height = 1;
     this.hold = undefined;
+    this.scratch = undefined;
+    this.art.clear();
+    this.upright.clear();
+    this.byLayer.clear();
+    this.affine.clear();
+    this.pages.length = this.pending.length = this.visible.length = this.affineSurfaces.length = 0;
+    this.next = this.remaining = this.visibleCount = 0;
   }
 }

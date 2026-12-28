@@ -185,6 +185,10 @@ async function loadCanvasSource(url: string, signal?: AbortSignal): Promise<Asse
 
 export async function loadCanvasImage(url: string, signal?: AbortSignal): Promise<CanvasImageSource> {
   const image = await loadCanvasSource(url, signal);
+  if (signal?.aborted) {
+    if ('close' in image) image.close();
+    throw new DOMException('Image loading aborted', 'AbortError');
+  }
   const surface = prepareCanvasImage(image);
   if (surface !== image && 'close' in image) image.close();
   return surface;

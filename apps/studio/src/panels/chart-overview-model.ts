@@ -48,6 +48,7 @@ export interface OverviewMark extends LanePoint {
   above?: number;
   arrowWidth?: number;
   arrowShear?: number;
+  arrowOffset?: number;
   darkEdge?: boolean;
   /** A Crush over a ground note. Both share one spot here, though not in the game, so the Crush only frames the note. */
   framesNote?: boolean;
@@ -102,7 +103,8 @@ export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], 
 }
 
 export const arrowSpan = (width: number) => Math.min(width * 0.92, 6);
-export const markCenter = (mark: OverviewMark) => mark.lane + (mark.width + (mark.arrowShear ?? 0)) / 2;
+export const markAnchor = (mark: OverviewMark) => mark.lane + mark.width / 2 + (mark.arrowOffset ?? 0);
+export const markCenter = (mark: OverviewMark) => markAnchor(mark) + (mark.arrowShear ?? 0) / 2;
 
 const ARROW_BASE_LANES = [1, 2, 3, 4, 6, 6, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16];
 const ARROW_HALF_X = [1.3, 2, 3.8, 5.5, 8.3, 8.3, 12, 12, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3];
@@ -203,6 +205,7 @@ function fitArrowSpans(marks: readonly OverviewMark[], skin: OverviewNoteSkin): 
     do {
       const mark = marks[i];
       if (mark.style === 'arrow') {
+        mark.arrowOffset = undefined;
         const center = mark.lane + mark.width / 2;
         const tilted = arrowTilted(mark);
         const span = tilted || skin === 'official' ? arcadeArrowBodySpan(mark.width) : arrowSpan(mark.width);
@@ -218,11 +221,34 @@ function fitArrowSpans(marks: readonly OverviewMark[], skin: OverviewNoteSkin): 
       i++;
     } while (i < marks.length && marks[i].resTick === tick);
     if (chord.length < 2) continue;
-    chord.sort((a, b) => a.lane + a.width / 2 - b.lane - b.width / 2);
+    chord.sort((a, b) => markAnchor(a) - markAnchor(b) || Number(arrowMirrored(b)) - Number(arrowMirrored(a)));
+    let left = 0;
+    for (let from = 0; from < chord.length;) {
+      const center = markAnchor(chord[from]);
+      let to = from + 1;
+      let widest = 0;
+      while (to < chord.length && markAnchor(chord[to]) === center) to++;
+      if (to > from + 1) {
+        for (let j = from; j < to; j++) widest = Math.max(widest, chord[j].arrowWidth! - Math.abs(chord[j].arrowShear!));
+        const right = to < chord.length ? (center + markAnchor(chord[to])) / 2 : 16;
+        const lo = Math.max(left, center - widest / 2);
+        const hi = Math.min(right, center + widest / 2);
+        const slot = Math.max(0, hi - lo) / (to - from);
+        for (let j = from; j < to; j++) {
+          const mark = chord[j];
+          const shear = Math.sign(mark.arrowShear!) * Math.min(Math.abs(mark.arrowShear!), slot * 0.27);
+          mark.arrowOffset = lo + (j - from + 0.5) * slot - center - shear / 2;
+          mark.arrowWidth = Math.min(slot * 0.94, mark.arrowWidth! - Math.abs(mark.arrowShear!) + Math.abs(shear));
+          mark.arrowShear = shear;
+        }
+      }
+      left = to < chord.length ? (center + markAnchor(chord[to])) / 2 : 16;
+      from = to;
+    }
     for (let j = 1; j < chord.length; j++) {
       const a = chord[j - 1];
       const b = chord[j];
-      const gap = b.lane + b.width / 2 - a.lane - a.width / 2;
+      const gap = markAnchor(b) - markAnchor(a);
       if (gap <= 0) continue;
       const aY = a.above ?? a.height / 2;
       const bY = b.above ?? b.height / 2;
@@ -396,8 +422,12 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
     const gap = Math.min(0.5, space / 8);
     arrow.height = Math.min(AIR_ARROW_HEIGHT, space - 2 * gap);
     arrow.above = start + gap + arrow.height / 2;
+    // Keep the chord's fitted footprint inside the bounds used to check later notes.
+    const shear = arrow.arrowShear ?? 0;
+    const finalShear = Math.min(Math.abs(shear), arrow.height * ARROW_TILT_X / (ARROW_TILT_Y * LANE_WIDTH));
+    arrow.arrowShear = Math.sign(shear) * finalShear;
+    arrow.arrowWidth = span - Math.abs(shear) + finalShear;
   }
-  fitArrowSpans(marks, skin);
   fitAirActions(marks);
 }
 

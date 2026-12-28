@@ -2,14 +2,14 @@ import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@munipla
 import {
   AIR_ACTION_BAR_HEIGHT, CRUSH_FRAME, LANE_WIDTH, MIN_TICK_LABEL_SCALE, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH,
   TICK_HEIGHT, TICK_ICON_GAP, TICK_ICON_SIZE, TICK_TOTAL_DIGIT_WIDTH, arrowSpan, atMeasureEnd, atTick, firstIndex,
-  isAirAction, isAirMark, nominalMarkHeight, ribbonWidth,
+  isAirAction, isAirMark, markAnchor, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon, type OverviewRung,
 } from './chart-overview-model.js';
 import {
   airLineColor, airRibbonColor, arrowContains, arrowPath, markColor, spriteContains, spriteSourceTop, type OverviewSprite, type OverviewSprites,
 } from './chart-overview-sprites.js';
 import { GRADES, GRADE_LABELS, isAirRange, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
-import { FIELD_INK, GROUND_RIBBON_OPACITY, type OverviewRibbonSkin } from './chart-overview-ribbon-skin.js';
+import { FIELD_INK, GROUND_RIBBON_OPACITY, type OverviewRibbonSkin, type RibbonStamp } from './chart-overview-ribbon-skin.js';
 
 export { GRADES, GRADE_LABELS, TICK_HEIGHT };
 
@@ -119,6 +119,31 @@ export function overviewGrid(model: { readonly columns: readonly OverviewColumnS
 
 const tickY = (base: number, tick: number) => base - tick * TICK_HEIGHT;
 
+export function prioritizeOverviewRibbonBakes(skin: OverviewRibbonSkin, columns: readonly OverviewColumn[], grid: OverviewGrid,
+  left: number, top: number, right: number, bottom: number): void {
+  skin.beginFrame();
+  const firstRow = Math.max(0, Math.floor(top / grid.rowHeight));
+  const lastRow = Math.min(grid.rows, Math.ceil(bottom / grid.rowHeight));
+  const first = Math.max(0, Math.floor((left - INSET) / COLUMN_WIDTH));
+  const end = Math.min(grid.columnsPerRow, Math.ceil((right - INSET) / COLUMN_WIDTH));
+  for (let row = firstRow; row < lastRow; row++) {
+    const rowStart = row * grid.columnsPerRow;
+    const rowEnd = Math.min(columns.length, rowStart + end);
+    const base = baseOf(row, grid);
+    for (let i = rowStart + first; i < rowEnd; i++) {
+      const { ribbons, startTick, contextStart, contextEnd } = columns[i];
+      const low = Math.max(contextStart, startTick + (base - bottom) / TICK_HEIGHT);
+      const high = Math.min(contextEnd, startTick + (base - top) / TICK_HEIGHT);
+      if (low >= high) continue;
+      for (let j = 0; j < ribbons.length; j++) {
+        const ribbon = ribbons[j];
+        const { points } = ribbon;
+        if (points[0].resTick < high && points[points.length - 1].resTick > low) skin.prioritize(ribbon);
+      }
+    }
+  }
+}
+
 const AIR_LAYER = 10;
 const MARK_LAYERS = 13;
 /** The game's own alpha over the notes. The rest goes under them, so the band stands out without recolouring notes. */
@@ -164,7 +189,7 @@ function layoutMarkPaint(mark: OverviewMark, field: number, y: number, sy: numbe
   const height = arrow || shifted ? intendedHeight : sprite ? pixels / sy
     : mark.framesNote ? mark.height : Math.min(mark.height, nominalMarkHeight(mark.kind, mark.style, 'flat'));
   const top = y - (mark.airActionOffset ?? mark.above ?? 0) - height / 2;
-  markPaint.left = field + (mark.lane + mark.width / 2) * LANE_WIDTH - width / 2;
+  markPaint.left = field + markAnchor(mark) * LANE_WIDTH - width / 2;
   markPaint.top = sprite && !shifted && !arrow ? snapPixel(top, sy, oy) : top;
   markPaint.width = width;
   markPaint.height = height;
@@ -540,6 +565,19 @@ function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x:
   ctx.restore();
 }
 
+function drawRibbonStamp(ctx: CanvasRenderingContext2D, stamp: RibbonStamp, x: number, y: number): void {
+  const { surface, left, width, height, sourceX, sourceY, sourceWidth, sourceHeight, shear } = stamp;
+  if (shear) {
+    ctx.save();
+    ctx.transform(1, 0, shear / height, 1, x + left, y);
+    ctx.drawImage(surface, sourceX!, sourceY!, sourceWidth!, sourceHeight!, 0, 0, width, height);
+    ctx.restore();
+    return;
+  }
+  if (sourceX === undefined) ctx.drawImage(surface, x + left, y, width, height);
+  else ctx.drawImage(surface, sourceX, sourceY!, sourceWidth!, sourceHeight!, x + left, y, width, height);
+}
+
 function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
   low: number, high: number, scale: number, sprites?: OverviewSprites, underNotes = false): void {
   const { points, kind } = ribbon;
@@ -554,9 +592,8 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   const tailY = tickY(base, points[points.length - 1].resTick);
   if (art?.body) {
     if (air && underNotes) return;
-    const { surface, left, width, height } = art.body;
     ctx.globalAlpha = air ? AIR_BAND_OVER : GROUND_RIBBON_OPACITY;
-    ctx.drawImage(surface, x + left, tailY, width, height);
+    drawRibbonStamp(ctx, art.body, x, tailY);
   } else {
     ctx.fillStyle = color;
     ctx.beginPath();
@@ -584,9 +621,8 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   }
   if (art?.guide) {
     if (air) {
-      const { surface, left, width, height } = art.guide;
       ctx.globalAlpha = 1;
-      ctx.drawImage(surface, x + left, tailY, width, height);
+      drawRibbonStamp(ctx, art.guide, x, tailY);
     }
     return;
   }
@@ -609,7 +645,7 @@ function drawGroundRibbonGuides(ctx: CanvasRenderingContext2D, skin: OverviewRib
     const { points } = ribbon;
     const tail = points[points.length - 1].resTick;
     if (tail <= low || points[0].resTick >= high) continue;
-    ctx.drawImage(guide.surface, x + guide.left, tickY(base, tail), guide.width, guide.height);
+    drawRibbonStamp(ctx, guide, x, tickY(base, tail));
   }
 }
 
