@@ -246,6 +246,8 @@ export class OverviewModel {
   columns: OverviewColumn[] = [];
   ranges: JudgeRangeTable | null = null;
   rangeTicks = new Float64Array(0);
+  /** Heaven scores the same as Critical, so it is drawn as Critical unless asked for. */
+  showHeaven = false;
   private skin: OverviewNoteSkin = 'flat';
 
   constructor(readonly chart: ChartData, measuresPerColumn: number) {
@@ -351,8 +353,9 @@ export class OverviewModel {
     this.indexRanges();
   }
 
-  setRanges(options: Pick<PlayOptions, 'judgePreset' | 'offsetB'>): void {
-    if (this.options?.judgePreset === options.judgePreset && this.options.offsetB === options.offsetB) return;
+  setRanges(options: Pick<PlayOptions, 'judgePreset' | 'offsetB'>, showHeaven = false): void {
+    if (this.showHeaven === showHeaven && this.options?.judgePreset === options.judgePreset && this.options.offsetB === options.offsetB) return;
+    this.showHeaven = showHeaven;
     this.options = { judgePreset: options.judgePreset, offsetB: options.offsetB };
     const table = buildJudgeRanges(this.chart, options);
     this.ranges = table;
