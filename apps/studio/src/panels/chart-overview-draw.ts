@@ -29,8 +29,6 @@ const RANGE_FILL: Record<keyof typeof JUDGE_GRADE_COLORS, string> = {
 const FOCUS_DIM = 0.72;
 const FIELD_INK = '#1b2637';
 const CONTEXT_SHADE = 'rgba(11, 15, 23, 0.42)';
-// Match the wash on ink while preserving translucent sprite pixels and hollow frames.
-const CONTEXT_FILTER = 'brightness(62%) contrast(94%)';
 const MEASURE_LINE = '#657b96';
 const BAR_NUMBER_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
 const LABEL_FONT = `500 10px ${OVERVIEW_FONT_FAMILY}`;
@@ -170,6 +168,10 @@ function crushFrameEdge(height: number, pixelScale: number): number {
   return Math.min(height / 3, Math.max(1 / pixelScale, CRUSH_FRAME * 0.8));
 }
 
+function arrowStroke(width: number, height: number, pixelScale: number): number {
+  return Math.min(width * 0.06, height * 0.16, Math.max(1.15, 0.65 / pixelScale));
+}
+
 function fillBar(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, radius: number): void {
   if (!radius) {
     ctx.fillRect(x, y, w, h);
@@ -186,7 +188,8 @@ function fillBar(ctx: CanvasRenderingContext2D, x: number, y: number, w: number,
 }
 
 function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: number, y: number,
-  pixelScale: number, pixelScaleX: number, pixelOffsetY: number, queueSpriteHeights: boolean, sprites?: OverviewSprites): void {
+  pixelScale: number, pixelScaleX: number, pixelOffsetY: number, clipTop: number, clipBottom: number,
+  queueSpriteHeights: boolean, sprites?: OverviewSprites): void {
   if (mark.height <= 0) return;
   const arrow = mark.style === 'arrow';
   const action = isAirAction(mark);
@@ -205,6 +208,9 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
   const sprite = pixels >= 2 && !mark.framesNote ? sprites?.get(mark) : undefined;
   const height = markHeight(mark, pixels, pixelScale, !!sprite);
   const top = markTop(center, height, pixelScale, pixelOffsetY, !!sprite);
+  const arrowSize = arrow ? Math.min(height * pixelScale, width * pixelScaleX) : 0;
+  const outline = arrowSize >= 2 ? arrowStroke(width, height, pixelScale) : 0;
+  if (top - outline / 2 >= clipBottom || top + height + outline / 2 <= clipTop) return;
   ctx.globalAlpha = mark.style === 'checkpoint' || mark.kind === 'AIR_CRUSH' ? 0.68 : 1;
   if (sprite && sprites && (!action || pixels >= 8)) {
     const sourceHeight = sprites.sourceHeight(sprite, pixels, queueSpriteHeights);
@@ -215,12 +221,11 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
       ctx.beginPath();
       arrowPath(ctx, mark, x, top, width, height);
       ctx.fill();
-      const size = Math.min(height * pixelScale, width * pixelScaleX);
-      if (size >= 2) {
-        ctx.globalAlpha = Math.min(0.9, 0.15 + size * 0.045);
+      if (outline) {
+        ctx.globalAlpha = Math.min(0.9, 0.15 + arrowSize * 0.045);
         ctx.strokeStyle = '#ffffff';
         ctx.lineJoin = 'round';
-        ctx.lineWidth = Math.min(width * 0.06, height * 0.16, Math.max(1.15, 0.65 / pixelScale));
+        ctx.lineWidth = outline;
         ctx.stroke();
       }
     } else if (mark.style === 'checkpoint') {
@@ -680,8 +685,7 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
 }
 
 function drawAirOverlay(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn,
-  x: number, base: number, low: number, high: number, view: DrawArea, windows: boolean, windowDim: number,
-  dimmed: boolean, sprites?: OverviewSprites): void {
+  x: number, base: number, low: number, high: number, view: DrawArea, windows: boolean, sprites?: OverviewSprites): void {
   if (low >= high) return;
   const top = tickY(base, high);
   const bottom = tickY(base, low);
@@ -689,14 +693,54 @@ function drawAirOverlay(ctx: CanvasRenderingContext2D, model: OverviewModel, col
   ctx.beginPath();
   ctx.rect(x, top, FIELD_WIDTH, bottom - top);
   ctx.clip();
-  ctx.filter = dimmed ? CONTEXT_FILTER : 'none';
   for (let i = 0; i < column.ribbons.length; i++) {
     const ribbon = column.ribbons[i];
     if (isAirMark(ribbon.kind)) drawRibbon(ctx, ribbon, x, base, low, high, view.scale, sprites);
   }
   // Air windows sit over ground notes and under their own arrows.
-  if (windows) drawRangeFrames(ctx, model, column, x, base, low, high, view, true, windowDim);
+  if (windows) drawRangeFrames(ctx, model, column, x, base, low, high, view, true,
+    view.focusedMark && model.rowsForMark(view.focusedMark) ? FOCUS_DIM : 1);
   ctx.restore();
+}
+
+function drawMarkLayer(ctx: CanvasRenderingContext2D, marks: readonly OverviewMark[], pass: number,
+  first: number, end: number, high: number, x: number, base: number,
+  pixelScale: number, pixelScaleX: number, pixelOffsetY: number, clipTop: number, clipBottom: number,
+  queueSpriteHeights: boolean, ticks: boolean, sprites?: OverviewSprites): void {
+  for (let i = first; i < end; i++) {
+    const mark = marks[i];
+    if (mark.resTick > high) break;
+    if ((!ticks || !mark.hasRung) && markLayer(mark) === pass) {
+      drawMark(ctx, mark, x, tickY(base, mark.resTick), pixelScale, pixelScaleX, pixelOffsetY, clipTop, clipBottom,
+        queueSpriteHeights, sprites);
+    }
+  }
+}
+
+function shadeMarkSpill(ctx: CanvasRenderingContext2D, marks: readonly OverviewMark[], first: number, end: number,
+  seam: number, earlier: boolean, x: number, base: number, pixelScale: number, pixelScaleX: number, pixelOffsetY: number,
+  clipTop: number, clipBottom: number, sprites?: OverviewSprites): boolean {
+  let added = false;
+  for (let i = first; i < end; i++) {
+    const mark = marks[i];
+    const y = tickY(base, mark.resTick);
+    if (!earlier && seam - y > OVERVIEW_MARK_REACH) break;
+    if (earlier && y - seam > OVERVIEW_MARK_REACH) continue;
+    if (mark.height <= 0) continue;
+    const width = markWidth(mark, pixelScaleX);
+    const pixels = Math.floor(mark.height * pixelScale + 1e-8);
+    const textured = pixels >= 2 && !mark.framesNote && !!sprites?.get(mark);
+    const height = markHeight(mark, pixels, pixelScale, textured);
+    const top = markTop(y - (mark.airActionOffset ?? mark.above ?? 0), height, pixelScale, pixelOffsetY, textured);
+    const stroke = mark.style === 'arrow' && Math.min(height * pixelScale, width * pixelScaleX) >= 2
+      ? arrowStroke(width, height, pixelScale) / 2 : 0;
+    const from = Math.max(clipTop, earlier ? top - stroke : seam);
+    const to = Math.min(clipBottom, earlier ? seam : top + height + stroke);
+    if (from >= to) continue;
+    ctx.rect(x + LANE_WIDTH * markCenter(mark) - width / 2 - stroke, from, width + 2 * stroke, to - from);
+    added = true;
+  }
+  return added;
 }
 
 export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers, grid: OverviewGrid, view: DrawArea, sprites?: OverviewSprites): void {
@@ -802,45 +846,75 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       }
       if (layers.ticks) drawLongTicks(ctx, column, x, tickBase, from, to, view.scale, pixelScale);
       ctx.restore();
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = CONTEXT_SHADE;
-      if (contextEnd > endTick) ctx.fillRect(x, inkTop, FIELD_WIDTH, top - inkTop);
-      if (contextStart < startTick) ctx.fillRect(x, base, FIELD_WIDTH, inkBottom - base);
 
       ctx.save();
       ctx.beginPath();
       ctx.rect(x, inkTop, FIELD_WIDTH, inkBottom - inkTop);
       ctx.clip();
-      const firstMark = firstIndex(column.marks, low, atTick);
+      const { marks } = column;
+      const clipTop = Math.max(inkTop, view.top);
+      const clipBottom = Math.min(inkBottom, view.bottom);
+      const firstMark = firstIndex(marks, (tickBase - clipBottom - OVERVIEW_MARK_REACH) / TICK_HEIGHT, atTick);
+      const markHigh = (tickBase - clipTop + OVERVIEW_MARK_REACH) / TICK_HEIGHT;
+      const firstBody = contextStart < startTick ? Math.max(firstMark, firstIndex(marks, startTick, atTick)) : firstMark;
+      const endBody = contextEnd > endTick ? firstIndex(marks, endTick, atTick) : marks.length;
+      const firstLater = Math.max(firstMark, endBody);
       const airRibbons = ribbons.length > 0 && isAirMark(ribbons[ribbons.length - 1].kind);
       const airWindows = layers.judge && model.showAir && !!model.ranges;
-      let dimmed = false;
+      // An extension may be offscreen while its notes still reach into the viewport.
+      const earlier = contextStart < startTick && view.top < inkBottom && view.bottom > base - OVERVIEW_MARK_REACH;
+      const later = contextEnd > endTick && view.bottom > inkTop && view.top < top + OVERVIEW_MARK_REACH;
+      if (earlier || later) {
+        for (let pass = 0; pass < MARK_LAYERS; pass++) {
+          if (pass === AIR_LAYER && (airRibbons || airWindows)) {
+            if (earlier && view.bottom > base) {
+              drawAirOverlay(ctx, model, column, x, tickBase, from, Math.min(to, startTick), view, airWindows, sprites);
+            }
+            if (later && view.top < top) {
+              drawAirOverlay(ctx, model, column, x, tickBase, Math.max(from, endTick), to, view, airWindows, sprites);
+            }
+          }
+          if (earlier) drawMarkLayer(ctx, marks, pass, firstMark, firstBody, markHigh, x, tickBase,
+            pixelScale, pixelScaleX, pixelOffsetY, clipTop, clipBottom, queueSpriteHeights, layers.ticks, sprites);
+          if (later) drawMarkLayer(ctx, marks, pass, firstLater, marks.length, markHigh, x, tickBase,
+            pixelScale, pixelScaleX, pixelOffsetY, clipTop, clipBottom, queueSpriteHeights, layers.ticks, sprites);
+        }
+        // One path shades overlapping spill rectangles only once.
+        ctx.beginPath();
+        let shade = false;
+        if (earlier) {
+          if (view.bottom > base) {
+            ctx.rect(x, base, FIELD_WIDTH, inkBottom - base);
+            shade = true;
+          }
+          if (view.top < base) {
+            shade = shadeMarkSpill(ctx, marks, firstMark, firstBody, base, true, x, tickBase, pixelScale, pixelScaleX, pixelOffsetY,
+              clipTop, clipBottom, sprites) || shade;
+          }
+        }
+        if (later) {
+          if (view.top < top) {
+            ctx.rect(x, inkTop, FIELD_WIDTH, top - inkTop);
+            shade = true;
+          }
+          if (view.bottom > top) {
+            shade = shadeMarkSpill(ctx, marks, firstLater, marks.length, top, false, x, tickBase, pixelScale, pixelScaleX, pixelOffsetY,
+              clipTop, clipBottom, sprites) || shade;
+          }
+        }
+        if (shade) {
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = CONTEXT_SHADE;
+          ctx.fill();
+        }
+      }
+
       for (let pass = 0; pass < MARK_LAYERS; pass++) {
         if (pass === AIR_LAYER && (airRibbons || airWindows)) {
-          const windowDim = view.focusedMark && model.rowsForMark(view.focusedMark) ? FOCUS_DIM : 1;
-          drawAirOverlay(ctx, model, column, x, tickBase, Math.max(from, startTick), Math.min(to, endTick), view,
-            airWindows, windowDim, false, sprites);
-          if (from < startTick) {
-            drawAirOverlay(ctx, model, column, x, tickBase, from, Math.min(to, startTick), view,
-              airWindows, windowDim, true, sprites);
-          }
-          if (to > endTick) {
-            drawAirOverlay(ctx, model, column, x, tickBase, Math.max(from, endTick), to, view,
-              airWindows, windowDim, true, sprites);
-          }
+          drawAirOverlay(ctx, model, column, x, tickBase, Math.max(from, startTick), Math.min(to, endTick), view, airWindows, sprites);
         }
-        for (let j = firstMark; j < column.marks.length; j++) {
-          const mark = column.marks[j];
-          if (mark.resTick > high) break;
-          if ((!layers.ticks || !mark.hasRung) && markLayer(mark) === pass) {
-            const inContext = mark.resTick < startTick || mark.resTick >= endTick;
-            if (inContext !== dimmed) {
-              ctx.filter = inContext ? CONTEXT_FILTER : 'none';
-              dimmed = inContext;
-            }
-            drawMark(ctx, mark, x, tickY(tickBase, mark.resTick), pixelScale, pixelScaleX, pixelOffsetY, queueSpriteHeights, sprites);
-          }
-        }
+        drawMarkLayer(ctx, marks, pass, firstBody, endBody, markHigh, x, tickBase,
+          pixelScale, pixelScaleX, pixelOffsetY, clipTop, clipBottom, queueSpriteHeights, layers.ticks, sprites);
       }
       ctx.restore();
       ctx.globalAlpha = 1;
@@ -923,7 +997,8 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
       ? arrowContains(mark, 0.5 + dx / width, dy, height)
       : cornerX * cornerX + cornerY * cornerY <= radius * radius;
     if (!ink && (arrow || !touch)) continue;
-    const rank = ink ? 2 + markLayer(mark) : 1;
+    const body = mark.resTick >= column.startTick && mark.resTick < column.endTick;
+    const rank = ink ? 2 + markLayer(mark) + (body ? MARK_LAYERS : 0) : 1;
     if (rank > priority || (rank === priority && delta <= distance)) {
       best = mark;
       distance = delta;

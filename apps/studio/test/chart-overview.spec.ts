@@ -156,7 +156,13 @@ it('draws crossing ribbons, timing windows and beats through the seam while keep
   const { ctx, canvasContext } = recordCanvas();
   const fills = trackFills(ctx);
   const bodies = vi.fn();
-  ctx.fill.mockImplementation(() => bodies(ctx.fillStyle));
+  const shadeRects: number[][] = [];
+  let pathStart = 0;
+  ctx.beginPath.mockImplementation(() => { pathStart = ctx.rect.mock.calls.length; });
+  ctx.fill.mockImplementation(() => {
+    bodies(ctx.fillStyle);
+    if (ctx.fillStyle === 'rgba(11, 15, 23, 0.42)') shadeRects.push(...ctx.rect.mock.calls.slice(pathStart));
+  });
   const focus = model.marks.find(mark => mark.kind === 'TAP' && mark.resTick === seam)!;
   const scale = 2;
   drawOverview(canvasContext, model, { ...NO_LAYERS, rhythm: true, measures: true, lanes: true, judge: true, density: true }, grid,
@@ -167,9 +173,9 @@ it('draws crossing ribbons, timing windows and beats through the seam while keep
   expect(upper.y - playheadBounds(first, 0, first.contextEnd, grid).y).toBeCloseTo(span);
   expect(playheadBounds(second, 1, second.contextStart, grid).y - lower.y).toBeCloseTo(span);
   for (const [line, top, bottom] of [[upper, upper.y - span, upper.y], [lower, lower.y, lower.y + span]] as const) {
-    const shade = fills.filter(fill => fill.x === line.x && fill.color === 'rgba(11, 15, 23, 0.42)').at(-1)!;
-    expect(shade.y).toBeCloseTo(top);
-    expect(shade.y + shade.h).toBeCloseTo(bottom);
+    const [, shadeY, , shadeH] = shadeRects.find(([x, y, w]) => x === line.x && w === FIELD_WIDTH && Math.abs(y - top) < 1e-6)!;
+    expect(shadeY).toBeCloseTo(top);
+    expect(shadeY + shadeH).toBeCloseTo(bottom);
     expect(fills.filter(fill => fill.x === line.x && fill.color === '#657b96' && Math.abs(fill.y + 0.65 - line.y) < 1e-6))
       .toHaveLength(1);
     const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA && fill.x === line.x + 12 * LANE_WIDTH);
@@ -210,27 +216,28 @@ it.each(['flat', 'official'] as const)('shades whole marks by column ownership w
   }
   expect(frame.framesNote).toBe(true);
 
-  const muted = 'brightness(62%) contrast(94%)';
   for (const i of [0, 1]) {
     const { x, y } = playheadBounds(model.columns[i], i, seam, grid);
     const { ctx, canvasContext } = recordCanvas();
-    const filters: string[] = [];
-    let filter = 'none';
-    Object.defineProperty(ctx, 'filter', { get: () => filter, set: (value: string) => { filter = value; } });
-    ctx.save.mockImplementation(() => filters.push(filter));
-    ctx.restore.mockImplementation(() => { filter = filters.pop()!; });
-    const paint: Array<[string, string]> = [];
+    const paint: string[] = [];
+    let pathStart = 0;
+    let shadeRects: number[][] = [];
     const airLine = '#6dff0b';
-    ctx.stroke.mockImplementation(() => { if (ctx.strokeStyle === airLine) paint.push(['air ribbon', filter]); });
+    ctx.beginPath.mockImplementation(() => { pathStart = ctx.rect.mock.calls.length; });
+    ctx.stroke.mockImplementation(() => { if (ctx.strokeStyle === airLine) paint.push('air ribbon'); });
     ctx.fillRect.mockImplementation(() => {
-      if (ctx.fillStyle === 'rgba(11, 15, 23, 0.42)') paint.push(['field wash', filter]);
-      if (ctx.fillStyle === NOTE_COLORS.AIR_CRUSH) paint.push(['frame edge', filter]);
+      if (ctx.fillStyle === NOTE_COLORS.AIR_CRUSH) paint.push('frame edge');
     });
     ctx.fill.mockImplementation(() => {
-      const px = ctx.moveTo.mock.lastCall![0];
-      if (ctx.fillStyle === NOTE_COLORS.TAP && px < x + 4 * LANE_WIDTH) paint.push(['tap', filter]);
-      if (ctx.fillStyle === NOTE_COLORS.AIR && px >= x + 12 * LANE_WIDTH) paint.push(['arrow', filter]);
-      if (ctx.fillStyle === NOTE_COLORS.AIR_HOLD) paint.push(['action', filter]);
+      if (ctx.fillStyle === 'rgba(11, 15, 23, 0.42)') {
+        expect(ctx.globalAlpha).toBe(1);
+        shadeRects = ctx.rect.mock.calls.slice(pathStart);
+        paint.push('field wash');
+      }
+      const px = ctx.moveTo.mock.lastCall?.[0];
+      if (ctx.fillStyle === NOTE_COLORS.TAP && px < x + 4 * LANE_WIDTH) paint.push('tap');
+      if (ctx.fillStyle === NOTE_COLORS.AIR && px >= x + 12 * LANE_WIDTH) paint.push('arrow');
+      if (ctx.fillStyle === NOTE_COLORS.AIR_HOLD) paint.push('action');
     });
     ctx.drawImage.mockImplementation((surface, _sx, _sy, _sw, _sh, xDest, yDest, _w, h) => {
       if (xDest >= x + 8 * LANE_WIDTH) return;
@@ -238,22 +245,32 @@ it.each(['flat', 'official'] as const)('shades whole marks by column ownership w
       expect(yDest + h).toBeGreaterThan(y);
       const mark = xDest < x + 4 * LANE_WIDTH ? tap : action;
       expect(surface).toBe(sprites.get(mark)?.surface);
-      paint.push([mark === tap ? 'tap' : 'action', filter]);
+      paint.push(mark === tap ? 'tap' : 'action');
     });
     drawOverview(canvasContext, model, NO_LAYERS, grid,
       { left: x, right: x + FIELD_WIDTH, top: y - 13, bottom: y + 13, scale: 2 }, sprites);
 
-    const atSeam = i === 0 ? muted : 'none';
-    expect(paint.filter(([part]) => part !== 'air ribbon' && part !== 'frame edge')).toEqual([
-      ['field wash', 'none'], ['tap', atSeam], ['arrow', i === 0 ? 'none' : muted], ['action', atSeam],
-    ]);
-    expect(paint.filter(([part]) => part === 'frame edge')).toEqual(Array(4).fill(['frame edge', atSeam]));
-    const tapAt = paint.findIndex(([part]) => part === 'tap');
-    const arrowAt = paint.findIndex(([part]) => part === 'arrow');
-    const between = paint.slice(tapAt + 1, arrowAt);
-    expect(between).toContainEqual(['air ribbon', 'none']);
-    expect(between).toContainEqual(['air ribbon', muted]);
-    expect(paint.findIndex(([part]) => part === 'frame edge')).toBeGreaterThan(arrowAt);
+    expect(paint.filter(part => part !== 'air ribbon' && part !== 'frame edge')).toEqual(i === 0
+      ? ['tap', 'action', 'field wash', 'arrow'] : ['arrow', 'field wash', 'tap', 'action']);
+    const washAt = paint.indexOf('field wash');
+    const tapAt = paint.indexOf('tap');
+    const actionAt = paint.indexOf('action');
+    const edges = paint.flatMap((part, order) => part === 'frame edge' ? [order] : []);
+    expect(edges).toHaveLength(4);
+    expect(edges.every(order => order > tapAt && (i === 0 ? order < washAt : order > washAt))).toBe(true);
+    expect(paint.slice(tapAt + 1, actionAt)).toContain('air ribbon');
+    expect(paint.slice(i === 0 ? washAt + 1 : 0, i === 0 ? paint.indexOf('arrow') : washAt)).toContain('air ribbon');
+    expect(shadeRects.filter(([, , w]) => w === FIELD_WIDTH)).toHaveLength(1);
+    const spill = shadeRects.filter(([, , w]) => w < FIELD_WIDTH);
+    if (i === 0) {
+      expect(spill.filter(([left, top, , h]) => left < x + 4 * LANE_WIDTH && top === y && h >= 3.5)).toHaveLength(2);
+      expect(spill.some(([left, top, , h]) => left >= x + 4 * LANE_WIDTH && top === y && h >= 3.5)).toBe(true);
+    } else {
+      expect(spill).toHaveLength(1);
+      expect(spill[0][0]).toBeGreaterThan(x + 11 * LANE_WIDTH);
+      expect(spill[0][1]).toBeLessThan(y);
+      expect(spill[0][1] + spill[0][3]).toBeCloseTo(y);
+    }
   }
 });
 
@@ -271,6 +288,8 @@ it.each(['flat', 'official'] as const)('paints and hits notes with the %s skin w
   for (const [i, mark] of [[0, after], [1, before]] as const) {
     const line = playheadBounds(model.columns[i], i, mark.resTick, grid);
     const { ctx, canvasContext } = recordCanvas();
+    const paint: string[] = [];
+    ctx.fill.mockImplementation(() => paint.push(ctx.fillStyle));
     const { x, y } = line;
     drawOverview(canvasContext, model, NO_LAYERS, grid, { left: x, right: x + FIELD_WIDTH, top: y - 4, bottom: y + 4, scale: 2 }, sprites);
     if (skin === 'official') {
@@ -278,13 +297,32 @@ it.each(['flat', 'official'] as const)('paints and hits notes with the %s skin w
       expect(ctx.drawImage).toHaveBeenCalledExactlyOnceWith(surface, 0, expect.any(Number), surface.width, expect.any(Number),
         x + mark.lane * LANE_WIDTH + 0.25, Math.round((y - 4.5) * 2) / 2, 4 * LANE_WIDTH - 0.5, 9);
     } else {
-      expect(ctx.fill).toHaveBeenCalledOnce();
+      expect(paint).toEqual([NOTE_COLORS.TAP, 'rgba(11, 15, 23, 0.42)']);
     }
     expect(hitOverview(model, x + (mark.lane + 2) * LANE_WIDTH, y, grid, 2, 2, 2, 0, sprites)?.mark).toBe(mark);
     expect(hitOverview(model, x + 2 * LANE_WIDTH, y, grid, 2)).toEqual({ resTick: mark.resTick });
     const outer = i === 0 ? model.columns[i].contextEnd + 1 : model.columns[i].contextStart - 1;
     expect(hitOverview(model, x + 2 * LANE_WIDTH, playheadBounds(model.columns[i], i, outer, grid).y, grid, 2)).toBeNull();
   }
+});
+
+it('paints contextual spill when panned just inside the seam and skips it deeper in the main column', () => {
+  const model = new OverviewModel(parseC2s('TAP\t0\t378\t4\t4\nAUR\t0\t378\t4\t4\tTAP\tDEF\nTAP\t1\t192\t0\t4'), 1);
+  const grid = overviewGrid(model);
+  const column = model.columns[1];
+  const seam = playheadBounds(column, 1, column.startTick, grid);
+  const middle = playheadBounds(column, 1, column.startTick + 192, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  const paint: string[] = [];
+  ctx.fill.mockImplementation(() => paint.push(ctx.fillStyle));
+  const area = { left: seam.x, right: seam.x + FIELD_WIDTH, scale: 2 };
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { ...area, top: seam.y - 8, bottom: seam.y - 1 });
+  expect(paint).toEqual([NOTE_COLORS.AIR, 'rgba(11, 15, 23, 0.42)']);
+  expect(ctx.rect.mock.lastCall?.[2]).toBeLessThan(FIELD_WIDTH);
+
+  paint.length = 0;
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { ...area, top: middle.y - 8, bottom: middle.y + 8 });
+  expect(paint).toEqual([NOTE_COLORS.TAP]);
 });
 
 it('exports a long chart as a readable PNG and budgets fewer pixels on a tablet', () => {
