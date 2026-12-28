@@ -34,7 +34,6 @@ function fixture() {
   const packs = vi.fn(async () => {});
   const loader = new LoaderPanel(store.getState(), {
     onLoadOfficialChart: async () => {},
-    onAttachOfficialBgm: async () => true,
     onLoadDemo: async () => {},
     onLoadLocalChart: load,
     onLoadLocalAudio: replace,
@@ -83,7 +82,7 @@ it('distinguishes loading and empty libraries, pages to either end and keeps a j
   const message = loader.element.querySelector('.library-status')!;
   expect(message.textContent).toBe('Loading the song library…');
   loader.setOfficialCatalog([]);
-  expect(message.textContent).toContain('Import a ZIP song pack');
+  expect(message.textContent).toContain('Import a song pack');
   const songs = Array.from({ length: 97 }, (_, index) => song(String(1000 + index), `Song ${index}`, 14));
   songs[0].jacket = 'covers/missing.png';
   loader.setOfficialCatalog(songs);
@@ -100,17 +99,21 @@ it('distinguishes loading and empty libraries, pages to either end and keeps a j
   expect(find('load-official-1000-3')).toBe(document.activeElement);
 });
 
-it('shows replacement on a song card only when audio is missing or that song is playing', () => {
+it('shows replacement on a song card only for the playing song', () => {
   const { loader, find, store } = fixture();
   loader.setOfficialCatalog([song('1000', 'With audio', 14, 'song.ogg'), song('1001', 'Silent', 14)]);
   expect(find('attach-bgm-1000').hidden).toBe(true);
-  expect(find('attach-bgm-1001').hidden).toBe(false);
+  expect(find('attach-bgm-1001').hidden).toBe(true);
   store.setActiveChart({ ...store.getState().activeChart, id: '1000_3', musicId: '1000' });
   loader.setPlaybackActive(true);
   expect(find('attach-bgm-1000').hidden).toBe(false);
   loader.setPlaybackActive(false);
   loader.setAudioSource('guide', '1000');
-  expect(find('attach-bgm-1000').hidden).toBe(false);
+  expect(find('attach-bgm-1000').hidden).toBe(true);
+  expect(loader.element.querySelector('[data-music-id="1001"] .library-audio-note')?.textContent).toBe('No audio');
+  loader.setPlaybackActive(true);
+  expect(find('attach-bgm-1000').textContent).toBe('Add audio');
+  expect(find('attach-bgm-1001').hidden).toBe(true);
 });
 
 it('keeps path-specific difficulties, reports bad files separately, and pairs audio with the selected chart', async () => {

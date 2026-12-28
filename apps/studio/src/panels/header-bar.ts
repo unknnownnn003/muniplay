@@ -113,7 +113,7 @@ export class HeaderBar {
     songBadge.type = 'button';
     songBadge.className = 'song-badge';
     songBadge.dataset.testid = 'song-picker-title';
-    songBadge.addEventListener('click', () => this.togglePopover(songBadge));
+    songBadge.addEventListener('click', () => this.toggleSongPicker(songBadge));
 
     this.diffPillEl = document.createElement('span');
     this.diffPillEl.className = 'diff-pill tabular';
@@ -198,11 +198,11 @@ export class HeaderBar {
 
     this.officialQuickBtn = createButton({
       label: t(this.locale, 'officialQuickBtn'),
-      variant: 'primary',
+      variant: 'ghost',
       className: 'btn-official-quick',
       title: t(this.locale, 'officialQuickTitle'),
       testId: 'official-charts-quick',
-      onClick: () => this.togglePopover(this.officialQuickBtn),
+      onClick: () => this.toggleSongPicker(this.officialQuickBtn),
     });
 
     this.officialPopoverEl = document.createElement('div');
@@ -217,9 +217,7 @@ export class HeaderBar {
     this.officialPopoverHeadEl.id = 'studio-song-picker-title';
     this.officialPopoverEl.setAttribute('aria-labelledby', this.officialPopoverHeadEl.id);
     for (const trigger of [songBadge, this.officialQuickBtn]) {
-      trigger.setAttribute('aria-haspopup', 'dialog');
-      trigger.setAttribute('aria-controls', this.officialPopoverEl.id);
-      trigger.setAttribute('aria-expanded', 'false');
+      this.connectSongPicker(trigger);
     }
 
     this.jackets = new LibraryJackets(songPacks.library);
@@ -400,6 +398,12 @@ export class HeaderBar {
     }
   }
 
+  connectSongPicker(button: HTMLButtonElement): void {
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.setAttribute('aria-controls', this.officialPopoverEl.id);
+    button.setAttribute('aria-expanded', 'false');
+  }
+
   focusSongPicker(): void {
     this.officialQuickBtn.focus();
   }
@@ -408,7 +412,7 @@ export class HeaderBar {
     this.theaterBtn.focus();
   }
 
-  private togglePopover(origin: HTMLButtonElement): void {
+  toggleSongPicker(origin: HTMLButtonElement): void {
     if (this.popoverOrigin) {
       this.closePopover();
       return;
@@ -417,7 +421,7 @@ export class HeaderBar {
     this.renderOfficialPopover();
     this.officialPopoverEl.hidden = false;
     this.officialPopoverEl.dataset.open = 'true';
-    for (const trigger of [this.songBadge, this.officialQuickBtn]) trigger.setAttribute('aria-expanded', 'true');
+    for (const trigger of [this.songBadge, this.officialQuickBtn, origin]) trigger.setAttribute('aria-expanded', 'true');
     this.officialSearchEl.focus();
   }
 
@@ -427,7 +431,7 @@ export class HeaderBar {
     this.popoverOrigin = null;
     this.officialPopoverEl.hidden = true;
     this.officialPopoverEl.dataset.open = 'false';
-    for (const trigger of [this.songBadge, this.officialQuickBtn]) trigger.setAttribute('aria-expanded', 'false');
+    for (const trigger of [this.songBadge, this.officialQuickBtn, origin]) trigger.setAttribute('aria-expanded', 'false');
     if (restoreFocus) origin.focus();
     return true;
   }

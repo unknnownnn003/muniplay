@@ -262,7 +262,8 @@ export class OptionsNavigation {
         if (visible && setting.searchGroup) this.searchGroups.set(setting.searchGroup, true);
       }
       const button = this.categories.element.querySelector<HTMLElement>(`[data-value="${category}"]`)!;
-      button.dataset.modified = String(modified);
+      button.setAttribute('aria-checked', String(!searching && this.selected === category));
+      button.dataset.modified = String(modified && !searching);
       if (modified) button.setAttribute('aria-label', t(state.locale, 'optCategoryModified', { name: t(state.locale, TITLES[category]) }));
       else button.removeAttribute('aria-label');
       const section = this.sections.get(category)!;

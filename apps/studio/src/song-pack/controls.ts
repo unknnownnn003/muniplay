@@ -1,6 +1,6 @@
 import type { StudioLocale } from '../i18n/index.js';
 import { t } from '../i18n/index.js';
-import { createButton, setButtonLabel } from '../ui/primitives.js';
+import { createButton } from '../ui/primitives.js';
 import { type PackSong } from './indexer.js';
 import { SongPackLibrary } from './library.js';
 import { ZipDeflateUnavailable } from './zip.js';
@@ -17,26 +17,14 @@ export function isSongPackFile(file: File): boolean {
 
 export class SongPackControls {
   readonly library = new SongPackLibrary();
-  private readonly input = document.createElement('input');
   private readonly views: SongPackView[] = [];
   private readonly listeners: Array<() => void> = [];
   private status: Status | null = null;
   private busy = false;
   private queue: Promise<void> = Promise.resolve();
-  private loading = true;
 
   constructor() {
-    this.input.type = 'file';
-    this.input.accept = '.zip,application/zip,application/x-zip-compressed';
-    this.input.hidden = true;
-    document.body.appendChild(this.input);
-    this.input.addEventListener('change', () => {
-      const file = this.input.files?.[0];
-      this.input.value = '';
-      if (file) void this.importFiles([file]);
-    });
     void this.library.ready.then(() => {
-      this.loading = false;
       this.catalogChanged();
     });
   }
@@ -45,16 +33,12 @@ export class SongPackControls {
     return this.library.list().flatMap((pack) => pack.songs);
   }
 
-  get isLoading(): boolean {
-    return this.loading;
-  }
-
   onCatalogChange(listener: () => void): void {
     this.listeners.push(listener);
   }
 
-  createView(locale: StudioLocale, manage = false): SongPackView {
-    const view = new SongPackView(locale, manage, () => this.input.click(), (id, name, language) => {
+  createView(locale: StudioLocale): SongPackView {
+    const view = new SongPackView(locale, (id, name, language) => {
       if (window.confirm(t(language, 'packsConfirmDelete', { name }))) {
         void this.schedule(() => this.remove(id, name));
       }
@@ -137,51 +121,32 @@ export class SongPackControls {
   }
 
   private render(manage = true): void {
-    for (const view of this.views) view.update(this.library, this.status, this.busy, this.loading, manage);
+    for (const view of this.views) view.update(this.library, this.status, this.busy, manage);
   }
 }
 
 class SongPackView {
-  readonly element = document.createElement('div');
-  private readonly button: HTMLButtonElement;
+  readonly feedback = document.createElement('div');
+  readonly management = document.createElement('details');
   private readonly progress = document.createElement('progress');
   private readonly status = document.createElement('div');
-  private readonly storageNote = document.createElement('div');
-  private details?: HTMLDetailsElement;
-  private summary?: HTMLElement;
-  private rows?: HTMLDivElement;
+  private readonly summary = document.createElement('summary');
+  private readonly rows = document.createElement('div');
   private refreshLocale?: () => void;
 
   constructor(
     private locale: StudioLocale,
-    manage: boolean,
-    pick: () => void,
     private readonly remove: (id: string, name: string, locale: StudioLocale) => void,
   ) {
-    this.button = createButton({
-      label: t(locale, 'packsImport'), variant: 'primary',
-      testId: manage ? 'song-pack-import-drawer' : 'song-pack-import-quick', onClick: pick,
-    });
-    this.button.style.minHeight = '40px';
-    this.button.style.width = '100%';
-    this.element.style.marginBottom = '8px';
+    this.feedback.className = 'pack-feedback';
     this.progress.style.width = '100%';
     this.status.className = 'ctrl-desc';
     this.status.setAttribute('role', 'status');
     this.status.dataset.testid = 'song-pack-status';
-    this.storageNote.className = 'ctrl-desc';
-    this.element.append(this.button, this.progress, this.status, this.storageNote);
-
-    if (manage) {
-      this.details = document.createElement('details');
-      this.summary = document.createElement('summary');
-      this.summary.className = 'ctrl-label';
-      this.summary.style.minHeight = '40px';
-      this.summary.style.lineHeight = '40px';
-      this.rows = document.createElement('div');
-      this.details.append(this.summary, this.rows);
-      this.element.appendChild(this.details);
-    }
+    this.feedback.append(this.progress, this.status);
+    this.management.className = 'pack-management';
+    this.summary.className = 'ctrl-label';
+    this.management.append(this.summary, this.rows);
   }
 
   setLocale(locale: StudioLocale): void {
@@ -193,15 +158,12 @@ class SongPackView {
     return this.locale;
   }
 
-  update(library: SongPackLibrary, status: Status | null, busy: boolean, loading: boolean, manage: boolean): void {
-    this.refreshLocale = () => this.update(library, status, busy, loading, true);
+  update(library: SongPackLibrary, status: Status | null, busy: boolean, manage: boolean): void {
+    this.refreshLocale = () => this.update(library, status, busy, true);
     const loc = this.locale;
-    setButtonLabel(this.button, t(loc, 'packsImport'));
-    this.button.disabled = busy;
     this.progress.hidden = status?.type !== 'reading' && status?.type !== 'checking' && status?.type !== 'saving';
-    this.progress.setAttribute('aria-label', t(loc, 'packsImport'));
+    this.progress.setAttribute('aria-label', t(loc, 'packsReadingProgress'));
     this.progress.removeAttribute('value');
-    this.storageNote.textContent = !loading && !library.canSave ? t(loc, 'packsStorageUnavailable') : '';
 
     let message = '';
     switch (status?.type) {
@@ -220,7 +182,7 @@ class SongPackView {
             count: status.count, skipped: status.skipped,
           });
         }
-        if (status.temporary && library.canSave) message += ' ' + t(loc, 'packsNotSaved');
+        if (status.temporary) message += ' ' + t(loc, 'packsNotSaved');
         for (const issue of status.issues) {
           const key = issue.type === 'invalid' ? 'packsInvalid' :
             issue.type === 'cancelled' ? 'packsReplaceCancelled' : 'packsDeflateUnavailable';
@@ -230,9 +192,10 @@ class SongPackView {
     }
     if (this.status.textContent !== message) this.status.textContent = message;
 
-    if (!manage || !this.rows || !this.summary || !this.details) return;
+    this.feedback.hidden = !message && this.progress.hidden;
+    if (!manage) return;
     const packs = library.list();
-    this.details.hidden = packs.length === 0;
+    this.management.hidden = packs.length === 0;
     this.summary.textContent = t(loc, 'packsManage', { count: packs.length });
     this.rows.replaceChildren();
     for (const pack of packs) {

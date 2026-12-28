@@ -16,13 +16,17 @@ afterEach(() => {
 it('fits legacy touch layouts and suspends Studio UI work during phone and tablet theater playback', async () => {
   let compact = true;
   let coarse = true;
+  let portrait = false;
+  let onPortraitChange!: () => void;
   vi.stubGlobal('matchMedia', vi.fn((query: string) => ({
     get matches() {
-      if (query.includes('orientation')) return false;
+      if (query.includes('orientation')) return portrait;
       if (query.includes('max-height')) return compact && coarse;
       return query === '(pointer: coarse)' && coarse;
     },
-    addEventListener() {},
+    addEventListener(_type: string, listener: () => void) {
+      if (query.includes('orientation')) onPortraitChange = listener;
+    },
   })));
   vi.stubGlobal('CSS', { supports: () => false });
   vi.spyOn(navigator, 'language', 'get').mockReturnValue('zh-CN');
@@ -216,6 +220,17 @@ it('fits legacy touch layouts and suspends Studio UI work during phone and table
   expect(studio.player.getState()).toBe('ended');
   await Promise.resolve();
   expect(studio.store.getState().theaterMode).toBe(false);
+
+  portrait = true;
+  onPortraitChange();
+  const portraitCard = find('portrait-song');
+  expect(portraitCard.querySelector('h2')!.textContent).toBe('Prism Calibration');
+  expect(portraitCard.querySelector('img')!.hasAttribute('src')).toBe(false);
+  click('portrait-song-picker');
+  expect(document.activeElement).toMatchObject({ type: 'search' });
+  window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', cancelable: true }));
+  expect(document.activeElement).toBe(find('portrait-song-picker'));
+
 });
 
 it('keeps loading visible and waits for a chart selected during startup', async () => {
@@ -273,4 +288,60 @@ it('keeps loading visible and waits for a chart selected during startup', async 
   expect(studio.store.getState().activeChart.format).toBe('sus');
   studio.store.setLocale('zh-CN');
   expect(new StudioStore(true, 'en-GB').getState().locale).toBe('zh-CN');
+});
+
+it('displays hit timing from the live manual playback loop and from stepped TAP hits', async () => {
+  vi.resetModules();
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 404 }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 0;
+  vi.stubGlobal('requestAnimationFrame', (draw: FrameRequestCallback) => {
+    frames.set(++nextFrame, draw);
+    return nextFrame;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+  const frame = () => {
+    for (const [id, draw] of [...frames]) {
+      if (frames.delete(id)) draw(performance.now());
+    }
+  };
+  document.body.innerHTML = '<div id="app" class="studio-shell"></div>';
+  await import('../src/main.js');
+  const studio = window.__MUNIPLAY__!;
+  await studio.readyPromise;
+  studio.store.setLocale('en');
+  studio.setMode('play');
+  const chart = await studio.player.load({
+    text: 'BPM\t0\t0\t120\nTAP\t1\t0\t0\t2\nTAP\t2\t0\t0\t2',
+    format: 'c2s',
+  }, null);
+  expect(chart.judgeTicks[0].category).toBe('TAP');
+  const analysis = document.querySelector('[data-panel="analytics"]')!;
+  const histogram = analysis.querySelector<HTMLElement>('.timing-histogram')!;
+  expect(histogram.hidden).toBe(true);
+  const hitMs = chart.judgeTicks[0].msec;
+  const clock = vi.spyOn(studio.player.getAudioEngine(), 'update').mockReturnValue(hitMs - 30);
+  const hub = studio.player.getInputHub();
+  hub.setPerfTimeToFrame((ms) => ms / (1000 / 60));
+  await studio.player.play();
+  frame();
+  hub.setSlotState('test-slider', 1, 0, undefined, hitMs + 8);
+  clock.mockReturnValue(hitMs + 8);
+  frame();
+  studio.player.pause();
+  expect(studio.getJudgeHistory()).toEqual([expect.objectContaining({ noteKind: 'TAP', deltaMs: expect.any(Number) })]);
+  studio.store.setDrawerTab('analytics');
+  await vi.waitFor(() => expect(analysis.querySelector('[data-testid="analytics-mean-ms"]')!.textContent)
+    .toBe('Average: 8.0 ms late'));
+  expect(histogram.hidden).toBe(false);
+
+  studio.player.stop();
+  studio.stepFrame(hitMs / (1000 / 60), {
+    frame: hitMs / (1000 / 60), touch: { lanesMask: 1, pressMask: 1 }, air: {},
+  }, false);
+  await vi.waitFor(() => expect(analysis.querySelector('[data-testid="analytics-mean-ms"]')!.textContent)
+    .toContain('close to 0 ms'));
+  expect(histogram.hidden).toBe(false);
+  studio.store.setDrawerTab(null);
 });

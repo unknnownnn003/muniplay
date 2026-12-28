@@ -228,13 +228,14 @@ export class AnalyticsPanel {
     this.undo.hidden = this.undo.disabled = !this.undoOffset;
 
     let status = '';
-    if (count >= MIN_CALIBRATION_TAPS) this.notice = null;
+    const tapCount = mode === 'play' ? this.samples.tapCount : 0;
+    if (tapCount >= MIN_CALIBRATION_TAPS) this.notice = null;
     if (this.notice) {
       status = t(loc, this.notice === 'applied' ? 'anaOffsetApplied' : 'anaOffsetUndone', { offset: offsetMs(current) });
-    } else if (count && count < MIN_CALIBRATION_TAPS) {
-      status = t(loc, 'anaTimingMoreTaps', { count: MIN_CALIBRATION_TAPS - count });
+    } else if (count && tapCount < MIN_CALIBRATION_TAPS) {
+      status = t(loc, 'anaTimingMoreTaps', { count: MIN_CALIBRATION_TAPS - tapCount });
     } else if (count && current === next) {
-      status = t(loc, Math.abs(current) === 2 && Math.abs(this.samples.mean) >= MS_PER_FRAME / 20
+      status = t(loc, Math.abs(current) === 2 && Math.abs(this.samples.tapMean) >= MS_PER_FRAME / 20
         ? 'anaOffsetAtLimit' : 'anaOffsetNoChange', { offset: offsetMs(current) });
     }
     if (this.status.textContent !== status) this.status.textContent = status;

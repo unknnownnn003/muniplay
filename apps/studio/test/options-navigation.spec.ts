@@ -55,7 +55,12 @@ it('filters live controls across categories and returns to the last category whe
   ]) {
     search(phrase);
     expect(visible(id), phrase).toBe(true);
+    expect(find('opt-categories').querySelector('[aria-checked="true"]')).toBeNull();
   }
+  category('display').click();
+  expect(find<HTMLInputElement>('opt-search').value).toBe('');
+  expect(category('display').getAttribute('aria-checked')).toBe('true');
+  expect(visible('opt-quality')).toBe(true);
   store.setLocale('en');
   search('镜像');
   expect(find('opt-mirror')).toBe(mirror);

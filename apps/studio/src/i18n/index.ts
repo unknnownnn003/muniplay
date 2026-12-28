@@ -13,6 +13,7 @@ export interface I18nDictionary {
   readonly resultRetry: string;
   readonly resultBack: string;
   readonly resultActions: string;
+  readonly resultAnnouncement: string;
   // Document & Shell
   readonly pageTitle: string;
   readonly drawerAriaLabel: string;
@@ -29,6 +30,7 @@ export interface I18nDictionary {
   readonly optTouchAirRange: string;
   readonly optTouchAirReset: string;
   readonly rotatePrompt: string;
+  readonly portraitOverview: string;
   readonly shellLoading: string;
   readonly shellLoadingSong: string;
   readonly shellLoadError: string;
@@ -38,7 +40,6 @@ export interface I18nDictionary {
   readonly shellManualDeck: string;
   readonly shellPlayfield: string;
   readonly dropOverlayTitle: string;
-  readonly dropOverlaySub: string;
 
   // Header Bar
   readonly headerGaugeLabel: string;
@@ -60,10 +61,9 @@ export interface I18nDictionary {
   readonly officialQuickBtn: string;
   readonly officialQuickTitle: string;
   readonly officialQuickHeader: string;
-  readonly packsImport: string;
+  readonly packsReadingProgress: string;
   readonly packsEmpty: string;
   readonly packsSource: string;
-  readonly packsStorageUnavailable: string;
   readonly packsReading: string;
   readonly packsChecking: string;
   readonly packsSaving: string;
@@ -323,8 +323,9 @@ export interface I18nDictionary {
   readonly chartsLibraryLoadFailed: string;
   readonly chartsLoadSuperseded: string;
   readonly chartsOfficialAttachBgm: string;
-  readonly chartsAudioForTitle: string;
-  readonly chartsAudioForSong: string;
+  readonly chartsAddAudio: string;
+  readonly chartsNoAudio: string;
+  readonly chartsGuideAudio: string;
   readonly chartsAudioTarget: string;
   readonly chartsAudioNeedsChart: string;
   readonly chartsAudioTargetChanged: string;
@@ -341,7 +342,6 @@ export interface I18nDictionary {
   readonly demoParallaxSubtitle: string;
   readonly demoHyperionSubtitle: string;
   readonly chartsLoadDemoBtn: string;
-  readonly chartsSecLocalTitle: string;
   readonly chartsDropzoneDesc: string;
   readonly chartsSelectFilesBtn: string;
   readonly chartsSelectFolderBtn: string;
@@ -458,6 +458,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   resultRetry: '再来一次',
   resultBack: '返回选曲',
   resultActions: '结算操作',
+  resultAnnouncement: '{result}。分数 {score}，最大连击 {combo}。',
   // Document & Shell
   pageTitle: 'MuniPlay Studio',
   drawerAriaLabel: '工作台侧栏',
@@ -474,7 +475,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   optTouchAirRange: 'AIR 判定范围',
   optTouchAirReset: '恢复 AIR 默认值',
   rotatePrompt: '横屏后可游玩',
-  shellLoading: '正在加载，请稍候…',
+  portraitOverview: '看谱面总览',
+  shellLoading: '正在加载…',
   shellLoadingSong: '正在加载《{title}》…',
   shellLoadError: '加载失败。请重新选曲。',
   shellManualKeys: '1–8 击键，空格触发 AIR。',
@@ -482,8 +484,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   shellManualTouch: '点按轨道击键，向上滑触发 AIR。',
   shellManualDeck: '点按滑条击键，在两侧滑动触发 AIR。',
   shellPlayfield: '游玩区',
-  dropOverlayTitle: '拖入 ZIP 曲包、CHUNITHM 谱面或音频文件',
-  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a / .opus / .aac',
+  dropOverlayTitle: '松开以导入文件',
 
   // Header Bar
   headerGaugeLabel: '血条',
@@ -505,10 +506,9 @@ export const ZH_CN_DICT: I18nDictionary = {
   officialQuickBtn: '选曲',
   officialQuickTitle: '选曲',
   officialQuickHeader: '选曲',
-  packsImport: '导入曲包',
-  packsEmpty: '曲库为空。导入 ZIP 曲包即可选曲。',
+  packsReadingProgress: '曲包导入进度',
+  packsEmpty: '曲库为空。导入曲包或试试示例谱面。',
   packsSource: '曲包 · {name}',
-  packsStorageUnavailable: '此处无法使用持久存储，导入的曲包仅在本次会话可用。',
   packsReading: '正在读取 {name}…',
   packsChecking: '正在校验 {name}（{done}/{total} 首）…',
   packsSaving: '正在保存 {name}…',
@@ -516,7 +516,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   packsDeflateUnavailable: '当前浏览器无法解压 {name}。请更新浏览器，或用「仅存储（不压缩）」方式重新打包 ZIP。',
   packsDeleteFailed: '无法删除「{name}」。请重试。',
   packsDone: '已导入 {count} 首。',
-  packsDoneSkipped: '已导入 {count} 首。有 {skipped} 首无有效谱面，已跳过。',
+  packsDoneSkipped: '已导入 {count} 首，跳过 {skipped} 首。请检查曲包内容。',
   packsNotSaved: '存储空间不足或无法保存，曲包仅在本次会话可用。',
   packsManage: '管理曲包（{count}）',
   packsSummary: '{name} · {count} 首',
@@ -544,9 +544,9 @@ export const ZH_CN_DICT: I18nDictionary = {
   shortcutPauseInPlay: '暂停游玩',
 
   // Bottom Dock & Transport
-  leftIrWingTitle: '左侧 6 光束红外 AIR 感应区（上下拖动抬手）',
-  rightIrWingTitle: '右侧 6 光束红外 AIR 感应区（上下拖动抬手）',
-  sliderGridAria: '16×2 电容滑条触控区',
+  leftIrWingTitle: '左侧 AIR（上下拖动）',
+  rightIrWingTitle: '右侧 AIR（上下拖动）',
+  sliderGridAria: '屏幕滑条',
   restartTitle: '重新开始',
   restartAria: '重新开始当前谱面',
   prevBarTitle: '上一小节',
@@ -573,8 +573,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   toastLoopABActive: 'A-B 循环已启用（{a}s – {b}s）',
   toastLoopBError: '终点至少比起点晚 0.25 秒。',
   toastLoopCleared: '已清除 A-B 循环区间',
-  toastPitchOn: '变速保调：开启',
-  toastPitchOff: '变速模式：跟随变调 (Varispeed)',
+  toastPitchOn: '已开启变速保调。',
+  toastPitchOff: '音高将随播放倍速变化。',
   toastLoadedDemo: '已选中 {title}。',
   toastLoadedLibrary: '已选中 {title}（{diff} {lv}）。',
 
@@ -718,10 +718,10 @@ export const ZH_CN_DICT: I18nDictionary = {
   optJudgeDetailLabel: '判定文字与 FAST / LATE',
   judgeTierAll: '两者',
   judgeTierJudge: '判定',
-  judgeTierFastLate: '快慢',
+  judgeTierFastLate: 'FAST/LATE',
   judgeTierOff: '关闭',
   optShowJhvLabel: '区分 JHV / JC',
-  optShowJhvDesc: 'JHV 与 JC 分色，FAST / LATE 仅随 JC 显示。',
+  optShowJhvDesc: '开启后，JHV 与 JC 分色，只有 JC 显示 FAST / LATE。',
   optFieldInfoLabel: '轨道中央信息',
   optFieldInfoDesc: 'BEST 使用本机保存的常速手动成绩。',
   fieldInfoOff: '关闭',
@@ -768,8 +768,9 @@ export const ZH_CN_DICT: I18nDictionary = {
   chartsLibraryLoadFailed: '无法加载《{title}》。请重试或选择另一张谱。',
   chartsLoadSuperseded: '已选了其他谱面。可重新选择《{title}》。',
   chartsOfficialAttachBgm: '更换音频',
-  chartsAudioForTitle: '为《{title}》更换音频',
-  chartsAudioForSong: '已为《{title}》选用 {name}。选曲后可试听。',
+  chartsAddAudio: '添加音频',
+  chartsNoAudio: '无音频',
+  chartsGuideAudio: '节拍引导音',
   chartsAudioTarget: '音频当前作用于《{title}》 {diff}',
   chartsAudioNeedsChart: '请先选谱，再添加音频。',
   chartsAudioTargetChanged: '《{title}》已切走。请选回原谱再添加音频。',
@@ -786,10 +787,9 @@ export const ZH_CN_DICT: I18nDictionary = {
   demoParallaxSubtitle: '变速与倒流',
   demoHyperionSubtitle: '高密度谱面',
   chartsLoadDemoBtn: '选用',
-  chartsSecLocalTitle: '导入本地谱面',
-  chartsDropzoneDesc: '可拖入谱面文件夹，也可先选谱面，再单独添加音频。',
-  chartsSelectFilesBtn: '选择文件',
-  chartsSelectFolderBtn: '选择文件夹',
+  chartsDropzoneDesc: '可拖入 ZIP 曲包、谱面、曲目信息或音频。',
+  chartsSelectFilesBtn: '导入文件',
+  chartsSelectFolderBtn: '导入文件夹',
   chartsSecFumenTitle: '已导入的谱面',
   chartsFumenMissing: '缺少 {name}。请选择对应谱面。',
   chartsFileUnsupported: '不支持 {name} 的文件格式。请选择谱面、音频或 ZIP 曲包。',
@@ -798,7 +798,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   chartsMetadataInvalid: '无法读取 {name} 的曲目信息。请检查对应谱面是否已填写。',
   chartsImportFailed: '导入中断。请重新选择文件。',
   chartsFilesReading: '正在读取本地文件…',
-  chartsStatusBgm: '已为《{title}》换用 {name}。点播放可试听。',
+  chartsStatusBgm: '《{title}》已使用 {name}。点播放可试听。',
   chartsStatusLoaded: '已加载《{name}》。点播放开始。',
   chartsSecStatsTitle: '谱面概况',
   statJudges: '总物量',
@@ -810,11 +810,11 @@ export const ZH_CN_DICT: I18nDictionary = {
   anaSecBreakdownTitle: '判定统计',
   anaBreakdownEmpty: '开始游玩后可查看判定次数。',
   anaSecTimingTitle: '击键早晚',
-  anaTimingEmpty: '手动游玩并击中 TAP 后可查看早晚分布。',
+  anaTimingEmpty: '手动打中 TAP、ExTAP 或长条起点后，可查看击键早晚。',
   anaTimingOnTime: '平均击键时机接近 0 ms。',
   anaTimingFast: '平均早 {ms} ms',
   anaTimingLate: '平均晚 {ms} ms',
-  anaTimingSamples: '{count} 个手动 TAP 样本',
+  anaTimingSamples: '手动击键 {count} 次',
   anaTimingMoreTaps: '再击中 {count} 个 TAP，即可查看偏移建议。',
   anaHistogramCount: '峰值 {count} 次',
   anaApplyOffsetBBtn: '应用偏移 B：{old} → {next} ms',
@@ -903,6 +903,7 @@ export const EN_DICT: I18nDictionary = {
   resultRetry: 'Play again',
   resultBack: 'Back to songs',
   resultActions: 'Result actions',
+  resultAnnouncement: '{result}. Score {score}, max combo {combo}.',
   // Document & Shell
   pageTitle: 'MuniPlay Studio',
   drawerAriaLabel: 'Studio sidebar',
@@ -919,7 +920,8 @@ export const EN_DICT: I18nDictionary = {
   optTouchAirRange: 'AIR range',
   optTouchAirReset: 'Reset AIR settings',
   rotatePrompt: 'Rotate to landscape to play',
-  shellLoading: 'Loading. Please wait…',
+  portraitOverview: 'View chart overview',
+  shellLoading: 'Loading…',
   shellLoadingSong: 'Loading {title}…',
   shellLoadError: 'Loading failed. Choose a song to try again.',
   shellManualKeys: 'Hit with 1–8. Press Space for AIR.',
@@ -927,8 +929,7 @@ export const EN_DICT: I18nDictionary = {
   shellManualTouch: 'Tap the lanes. Slide up for AIR.',
   shellManualDeck: 'Tap the slider. Slide on either side for AIR.',
   shellPlayfield: 'Playfield',
-  dropOverlayTitle: 'Drop a ZIP Song Pack, CHUNITHM Chart, or Audio',
-  dropOverlaySub: '.zip · .c2s · .sus · .ugc · Music.xml · .mp3 / .ogg / .wav / .flac / .m4a / .opus / .aac',
+  dropOverlayTitle: 'Drop to import files',
 
   // Header Bar
   headerGaugeLabel: 'GAUGE',
@@ -950,10 +951,9 @@ export const EN_DICT: I18nDictionary = {
   officialQuickBtn: 'Songs',
   officialQuickTitle: 'Choose a song',
   officialQuickHeader: 'Choose a song',
-  packsImport: 'Import song pack',
-  packsEmpty: 'Your library is empty. Import a ZIP song pack to choose a song.',
+  packsReadingProgress: 'Song pack import progress',
+  packsEmpty: 'Your library is empty. Import a song pack or try a demo.',
   packsSource: 'Pack · {name}',
-  packsStorageUnavailable: 'Persistent storage is unavailable. Imported packs are available for this session.',
   packsReading: 'Reading {name}…',
   packsChecking: 'Checking {name} ({done}/{total} songs)…',
   packsSaving: 'Saving {name}…',
@@ -961,7 +961,7 @@ export const EN_DICT: I18nDictionary = {
   packsDeflateUnavailable: 'This browser cannot decompress {name}. Update your browser or recreate the ZIP with Store (no compression).',
   packsDeleteFailed: 'Could not remove “{name}”. Try again.',
   packsDone: 'Songs added: {count}.',
-  packsDoneSkipped: 'Added {count} songs. Skipped {skipped} without valid charts.',
+  packsDoneSkipped: 'Added {count} songs and skipped {skipped}. Check the song pack.',
   packsNotSaved: 'Storage is full or unavailable. This pack is available for this session.',
   packsManage: 'Manage song packs ({count})',
   packsSummary: '{name} · {count} songs',
@@ -989,9 +989,9 @@ export const EN_DICT: I18nDictionary = {
   shortcutPauseInPlay: 'Pause gameplay',
 
   // Bottom Dock & Transport
-  leftIrWingTitle: 'Left 6-Beam IR Air Sensor (drag vertically)',
-  rightIrWingTitle: 'Right 6-Beam IR Air Sensor (drag vertically)',
-  sliderGridAria: '16x2 Capacitive Touch Slider',
+  leftIrWingTitle: 'Left AIR (drag up or down)',
+  rightIrWingTitle: 'Right AIR (drag up or down)',
+  sliderGridAria: 'On-screen slider',
   restartTitle: 'Restart',
   restartAria: 'Restart chart',
   prevBarTitle: 'Previous measure',
@@ -1018,8 +1018,8 @@ export const EN_DICT: I18nDictionary = {
   toastLoopABActive: 'Loop A–B active ({a}s – {b}s)',
   toastLoopBError: 'Set the end at least 0.25 seconds after the start.',
   toastLoopCleared: 'A–B Loop cleared',
-  toastPitchOn: 'Pitch Preservation ON',
-  toastPitchOff: 'Varispeed Mode',
+  toastPitchOn: 'Pitch stays the same when speed changes.',
+  toastPitchOff: 'Pitch changes with playback speed.',
   toastLoadedDemo: 'Selected {title}.',
   toastLoadedLibrary: 'Selected {title} ({diff} {lv}).',
 
@@ -1163,10 +1163,10 @@ export const EN_DICT: I18nDictionary = {
   optJudgeDetailLabel: 'Judgement & FAST/LATE',
   judgeTierAll: 'Both',
   judgeTierJudge: 'Judge',
-  judgeTierFastLate: 'F/L',
+  judgeTierFastLate: 'FAST/LATE',
   judgeTierOff: 'OFF',
   optShowJhvLabel: 'Distinguish JHV / JC',
-  optShowJhvDesc: 'Use separate colors for JHV and JC. Between these grades, FAST/LATE applies to JC.',
+  optShowJhvDesc: 'Show JHV and JC separately. Only JC can show FAST / LATE.',
   optFieldInfoLabel: 'On-lane display',
   optFieldInfoDesc: 'BEST uses full-speed manual scores saved on this device.',
   fieldInfoOff: 'Off',
@@ -1213,8 +1213,9 @@ export const EN_DICT: I18nDictionary = {
   chartsLibraryLoadFailed: 'Could not load {title}. Try again or choose another chart.',
   chartsLoadSuperseded: 'Another chart was selected. Choose {title} again to load it.',
   chartsOfficialAttachBgm: 'Replace audio',
-  chartsAudioForTitle: 'Replace audio for {title}',
-  chartsAudioForSong: 'Selected {name} for {title}. Load the song to listen.',
+  chartsAddAudio: 'Add audio',
+  chartsNoAudio: 'No audio',
+  chartsGuideAudio: 'Guide track',
   chartsAudioTarget: 'Audio target: {title} {diff}',
   chartsAudioNeedsChart: 'Choose a chart before adding audio.',
   chartsAudioTargetChanged: 'Audio was not changed for {title}. Reselect that chart and try again.',
@@ -1231,10 +1232,9 @@ export const EN_DICT: I18nDictionary = {
   demoParallaxSubtitle: 'Speed changes and reverse scroll',
   demoHyperionSubtitle: 'High-density chart',
   chartsLoadDemoBtn: 'Select',
-  chartsSecLocalTitle: 'Import local chart',
-  chartsDropzoneDesc: 'Drop a chart folder here, or choose a chart first and add audio separately.',
-  chartsSelectFilesBtn: 'Choose files',
-  chartsSelectFolderBtn: 'Choose folder',
+  chartsDropzoneDesc: 'Drop ZIP packs, charts, song details or audio here.',
+  chartsSelectFilesBtn: 'Import files',
+  chartsSelectFolderBtn: 'Import folder',
   chartsSecFumenTitle: 'Imported charts',
   chartsFumenMissing: 'Missing {name}. Choose the matching chart.',
   chartsFileUnsupported: 'Unsupported file: {name}. Choose a chart, audio file or ZIP song pack.',
@@ -1243,7 +1243,7 @@ export const EN_DICT: I18nDictionary = {
   chartsMetadataInvalid: 'Could not read song details from {name}. Check that it lists the matching charts.',
   chartsImportFailed: 'Import interrupted. Choose the files again.',
   chartsFilesReading: 'Reading local files…',
-  chartsStatusBgm: 'Replaced audio for {title} with {name}. Press Play to listen.',
+  chartsStatusBgm: '{title} now uses {name}. Press Play to listen.',
   chartsStatusLoaded: 'Loaded {name}. Press Play to start.',
   chartsSecStatsTitle: 'Chart summary',
   statJudges: 'Total',
@@ -1255,11 +1255,11 @@ export const EN_DICT: I18nDictionary = {
   anaSecBreakdownTitle: 'Judgements',
   anaBreakdownEmpty: 'Start playing to see judgement counts.',
   anaSecTimingTitle: 'Hit timing',
-  anaTimingEmpty: 'Hit TAP notes in manual play to see your timing.',
+  anaTimingEmpty: 'Hit TAP, ExTAP or long-note starts in manual play to see your timing.',
   anaTimingOnTime: 'Your average hit timing is close to 0 ms.',
   anaTimingFast: 'Average: {ms} ms early',
   anaTimingLate: 'Average: {ms} ms late',
-  anaTimingSamples: 'Manual TAP hits: {count}',
+  anaTimingSamples: 'Manual hits: {count}',
   anaTimingMoreTaps: 'Hit {count} more TAP notes for an offset suggestion.',
   anaHistogramCount: 'Peak: {count} hits',
   anaApplyOffsetBBtn: 'Apply offset B · {old} → {next} ms',
@@ -1456,17 +1456,16 @@ export const SETTINGS_SE_ZH: Readonly<Record<string, string>> = {
 export const OFFICIAL_STAGE_OPTIONS: ReadonlyArray<{
   readonly id: string;
   readonly name: string;
-  readonly lineColor: string;
 }> = Object.freeze([
-  { id: '000012', name: 'CHUNITHM Mate', lineColor: 'orange' },
-  { id: '000011', name: 'CHUNITHM VERSE', lineColor: 'skyblue' },
-  { id: '000057', name: 'Metaverse 【2】', lineColor: 'white' },
-  { id: '000055', name: 'アニマリア 【1】', lineColor: 'orange' },
-  { id: '000510', name: 'Linked VERSE 裏ボス', lineColor: 'white' },
-  { id: '000052', name: 'Metaverse 【1】', lineColor: 'blue' },
-  { id: '000050', name: 'SeelischTact 【1】', lineColor: 'white' },
-  { id: '000059', name: 'Genesis Of Destiny 【2】', lineColor: 'orange' },
-  { id: '000009', name: 'CHUNITHM SUN', lineColor: 'skyblue' },
+  { id: '000012', name: 'CHUNITHM Mate' },
+  { id: '000011', name: 'CHUNITHM VERSE' },
+  { id: '000057', name: 'Metaverse 【2】' },
+  { id: '000055', name: 'アニマリア 【1】' },
+  { id: '000510', name: 'Linked VERSE 裏ボス' },
+  { id: '000052', name: 'Metaverse 【1】' },
+  { id: '000050', name: 'SeelischTact 【1】' },
+  { id: '000059', name: 'Genesis Of Destiny 【2】' },
+  { id: '000009', name: 'CHUNITHM SUN' },
 ]);
 
 const OVERVIEW_TEXT_EN = {
@@ -1558,7 +1557,7 @@ const OVERVIEW_TEXT: Record<StudioLocale | 'ja', OverviewText> = {
     slideTurns: '左右折返 {count} 次，跨度 {width} 键', slideMany: '分 {count} 段滑，跨度 {width} 键',
     slideManyMoves: '中途松手 {count} 次',
     slideKeyHeld: '按住', slideKeyOpen: '有效', slideKeyWait: '先空着',
-    slideRule: '蓝条到之前，这个键要先空着。一直按着不算。',
+    slideRule: '键要在蓝条到之前空着，提前压住不算。',
     detailAirHeight: '高度 {height}', detailAirTime: '抬手保持 {time}',
     detailActionOnce: '挥手 1 次', detailActionCount: '挥手 {count} 次', detailNoActions: '无需额外挥手',
     detailCrushPoint: '挥手 {point}/{count}', detailCrushGap: '每隔 {gap} 挥手一次', detailCrushGapRange: '挥手间隔 {min}–{max}',

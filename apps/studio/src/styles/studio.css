@@ -721,11 +721,6 @@ select {
   color: var(--ink-primary);
 }
 
-.stage-drop-sub {
-  font-size: 12px;
-  color: var(--ink-secondary);
-}
-
 .stage-status-toast {
   position: absolute;
   right: 12px;
@@ -849,6 +844,14 @@ select {
 
 .drawer-tab-btn:active {
   transform: scale(0.97);
+}
+
+.drawer-body[data-tab='options'] {
+  padding-top: 0;
+}
+
+.studio-drawer[data-focus-input='pointer'] .drawer-tab-btn:focus {
+  outline: none;
 }
 
 .drawer-body {
@@ -1154,6 +1157,12 @@ select {
 .btn:hover:not(:disabled) {
   background: var(--deck-elevated);
   border-color: rgba(255, 255, 255, 0.2);
+}
+
+.btn-official-quick[aria-expanded='true']:not(:disabled) {
+  border-color: var(--studio-accent-border);
+  background: var(--studio-accent-dim);
+  color: var(--studio-accent);
 }
 
 .btn:active:not(:disabled) {
@@ -1555,10 +1564,11 @@ select {
   z-index: 2;
   display: grid;
   gap: 6px;
-  margin: -12px -12px 0;
+  margin: 0 calc(-1 * var(--space-3));
   padding: 10px 12px 8px;
   background: var(--stage-abyss);
   border-bottom: 1px solid var(--hairline);
+  box-shadow: 0 8px 0 var(--stage-abyss);
 }
 
 .options-toolbar .segmented {
@@ -2148,29 +2158,36 @@ select {
   }
 }
 
-.dropzone {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  padding: 14px 12px;
-  background: var(--inset-well);
-  border: 1px dashed var(--hairline-strong);
-  border-radius: var(--radius-sm);
-  text-align: left;
-  transition: border-color var(--dur-ui) var(--ease-out), background-color var(--dur-ui) var(--ease-out);
-}
-
-.dropzone[data-dragover='true'] {
-  border-color: var(--studio-accent);
-  background: var(--studio-accent-dim);
-}
-
-.dropzone-actions {
+.library-import-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-start;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.library-import-actions > button {
+  height: auto;
+  min-height: 28px;
+  padding: 4px 7px;
+  font-size: 11px;
+  white-space: normal;
+}
+
+.pack-management > summary {
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+.pack-management[hidden],
+.pack-feedback[hidden],
+.local-audio-controls[hidden] {
+  display: none;
+}
+
+@media (pointer: coarse), (any-pointer: coarse) {
+  .pack-management > summary {
+    min-height: 40px;
+  }
 }
 
 .fumen-list {
@@ -2625,13 +2642,22 @@ select {
   cursor: pointer;
 }
 
+.result-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .stage-result-actions button:focus-visible {
   outline: 3px solid #83eae9;
   outline-offset: 2px;
 }
 
 .stage-touch-pause,
-.stage-rotate-prompt {
+.portrait-song {
   display: none;
 }
 
@@ -2975,13 +3001,6 @@ select {
 .judge-range-controls {
   --judge-range-well: #172130;
   padding-top: 0.5rem;
-}
-
-.judge-range-controls .switch-btn {
-  display: flex;
-  align-items: center;
-  min-height: 44px;
-  min-width: 44px;
 }
 
 .judge-range-filters {
@@ -3350,12 +3369,80 @@ select {
     background: var(--cabinet-void);
   }
 
-  .stage-rotate-prompt {
-    display: block;
-    margin: 0;
-    padding: 12px;
-    color: var(--ink-secondary);
+  .stage-viewport {
+    touch-action: pan-y;
+  }
+
+  .stage-viewport .stage-loading {
+    display: none;
+  }
+
+  .portrait-song {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    overflow: auto;
+    gap: 12px;
+    padding: 20px max(16px, var(--safe-right)) 24px max(16px, var(--safe-left));
     text-align: center;
+  }
+
+  .portrait-song::before,
+  .portrait-song::after {
+    flex: 1 0 0;
+    content: '';
+  }
+
+  .portrait-song-details {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+  }
+
+  .portrait-song-details[hidden],
+  .portrait-song [hidden],
+  .portrait-song p:empty {
+    display: none;
+  }
+
+  .portrait-cover {
+    width: min(42vw, 176px);
+    height: min(42vw, 176px);
+    margin-bottom: 6px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-md);
+  }
+
+  .portrait-song-title {
+    margin: 0;
+    font-size: 19px;
+    overflow-wrap: anywhere;
+  }
+
+  .portrait-song-artist,
+  .portrait-song-status,
+  .portrait-song-hint {
+    margin: 0;
+    color: var(--ink-secondary);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+
+  .portrait-song-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    max-width: 100%;
+  }
+
+  .portrait-song-actions button {
+    min-height: 44px;
+    padding-inline: 12px;
   }
 }
 

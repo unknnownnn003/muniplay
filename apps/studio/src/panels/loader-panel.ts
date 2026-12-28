@@ -25,7 +25,6 @@ interface LocalChartRead {
 export interface LoaderPanelCallbacks {
   onReadLocalCharts?: () => LocalChartRead;
   onLoadOfficialChart: (song: OfficialChartMeta, difficultyIndex: number) => Promise<unknown>;
-  onAttachOfficialBgm: (song: OfficialChartMeta, file: File, target: ActiveChartMetadata | null) => Promise<boolean>;
   onLoadDemo: (demo: DemoEntry, format: ChartFormat) => Promise<unknown>;
   onLoadLocalChart: (entry: LocalChartFile, metadata: Partial<ActiveChartMetadata>, file: File | null) =>
     Promise<{ audioRejected: boolean } | null>;
@@ -34,7 +33,6 @@ export interface LoaderPanelCallbacks {
 }
 
 type AudioSource = 'song' | 'guide' | 'silent' | 'demo' | File;
-type PickAudio = { chart: ActiveChartMetadata | null; song?: OfficialChartMeta };
 
 const PAGE_SIZE = 48;
 const FUMEN_ORDER = [3, 2, 4, 1, 0, 5];
@@ -88,17 +86,19 @@ export class LoaderPanel {
   private readonly demoSubtitles: HTMLDivElement[] = [];
   private readonly prismButtons = new Map<ChartFormat, HTMLButtonElement>();
 
-  private readonly localSection = createSection('');
+  private readonly audioControls = document.createElement('div');
   private readonly localDesc = document.createElement('div');
   private readonly audioTarget = document.createElement('span');
   private readonly sourceLabel = document.createElement('div');
   private readonly localStatus = document.createElement('div');
+  private readonly cardAudioStatus = document.createElement('div');
   private readonly audioChoices = document.createElement('div');
   private readonly pickFilesButton: HTMLButtonElement;
   private readonly folderButton: HTMLButtonElement;
   private readonly audioButton: HTMLButtonElement;
   private readonly audioInput: HTMLInputElement;
-  private pickAudio: PickAudio | null = null;
+  private pickAudio: { chart: ActiveChartMetadata; fromCard: boolean } | null = null;
+  private cardAudioFeedback: { chart: ActiveChartMetadata; messages: ImportMessage[] } | null = null;
   private readonly fumenSection = createSection('');
   private readonly fumenList = document.createElement('div');
   private readonly statsSection = detailsControl('panel-section panel-details');
@@ -131,16 +131,14 @@ export class LoaderPanel {
     this.search.dataset.testid = 'official-search';
     this.search.addEventListener('input', () => this.setLibrarySearch(this.search.value));
     this.pager.className = 'library-pager';
-    this.packView = songPacks.createView(this.locale, true);
+    this.packView = songPacks.createView(this.locale);
     this.jackets = new LibraryJackets(songPacks.library);
-    this.officialSection.section.append(this.packView.element, this.search, this.libraryStatus, this.officialList, this.pager);
-
-    const dropzone = document.createElement('div');
-    dropzone.className = 'dropzone';
-    dropzone.dataset.testid = 'chart-dropzone';
+    this.officialSection.section.dataset.testid = 'chart-dropzone';
     this.localDesc.className = this.localStatus.className = this.sourceLabel.className = 'ctrl-desc';
     this.localStatus.dataset.testid = 'local-import-status';
     this.localStatus.setAttribute('role', 'status');
+    this.cardAudioStatus.className = 'ctrl-desc';
+    this.cardAudioStatus.setAttribute('role', 'status');
     this.audioTarget.className = 'ctrl-desc';
     this.audioTarget.id = 'local-audio-target';
     this.audioChoices.className = 'local-audio-choices';
@@ -154,51 +152,36 @@ export class LoaderPanel {
       const pick = this.pickAudio;
       if (!pick) return;
       this.pickAudio = null;
-      if (pick.song) void this.attachLibraryAudio(pick.song, file, pick.chart);
-      else if (pick.chart) {
-        const { chart } = pick;
-        void this.enqueueLocal(() => this.attachLocalAudio(file, chart));
-      }
+      void this.enqueueLocal(() => this.attachLocalAudio(file, pick.chart, [], pick.fromCard));
     });
 
     this.pickFilesButton = createButton({
-      label: '', variant: 'primary', testId: 'pick-files-btn', onClick: () => files.click(),
+      label: '', variant: 'ghost', testId: 'pick-files-btn', onClick: () => files.click(),
     });
     this.folderButton = createButton({
       label: '', variant: 'ghost', testId: 'pick-folder-btn', onClick: () => folder.click(),
     });
     const actions = document.createElement('div');
-    actions.className = 'dropzone-actions';
+    actions.className = 'library-import-actions';
     actions.append(this.pickFilesButton, this.folderButton);
     this.audioButton = createButton({
       label: '', variant: 'ghost', testId: 'replace-current-audio', onClick: () => this.openAudioPicker(),
     });
     this.audioButton.setAttribute('aria-describedby', this.audioTarget.id);
-    const audio = document.createElement('div');
-    audio.className = 'local-audio-controls';
-    audio.append(this.audioTarget, this.audioButton, this.sourceLabel);
-    dropzone.append(this.localDesc, actions, this.localStatus, this.audioChoices, files, folder, this.audioInput);
-    dropzone.addEventListener('dragover', (ev) => {
-      ev.preventDefault();
-      dropzone.dataset.dragover = 'true';
-    });
-    dropzone.addEventListener('dragleave', () => { dropzone.dataset.dragover = 'false'; });
-    dropzone.addEventListener('drop', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      dropzone.dataset.dragover = 'false';
-      const target = this.activeChartMeta;
-      void extractDroppedFiles(ev.dataTransfer).then((selected) => this.handleFiles(selected, target));
-    });
-    this.localSection.section.append(dropzone, audio);
+    this.audioControls.className = 'local-audio-controls';
+    this.audioControls.append(this.audioTarget, this.audioButton, this.sourceLabel);
     this.fumenSection.section.hidden = true;
     this.fumenList.className = 'fumen-list';
     this.fumenSection.section.appendChild(this.fumenList);
+    this.officialSection.titleEl.parentElement!.append(actions);
+    this.officialSection.section.append(files, folder, this.audioInput, this.localDesc, this.search,
+      this.packView.feedback, this.localStatus, this.audioChoices, this.audioControls, this.fumenSection.section,
+      this.libraryStatus, this.officialList, this.pager, this.packView.management);
     this.statsGrid.className = 'stat-grid-3';
     this.statsSection.details.hidden = true;
     this.statsSection.details.appendChild(this.statsGrid);
     this.buildDemos();
-    this.element.append(this.localSection.section, this.fumenSection.section, this.officialSection.section,
+    this.element.append(this.officialSection.section,
       this.statsSection.details, this.demoSection.details);
     this.applyLocale();
     this.syncState(initial);
@@ -237,31 +220,16 @@ export class LoaderPanel {
     this.syncLibraryAudioButtons();
   }
 
-  private openAudioPicker(song?: OfficialChartMeta): void {
-    const chart = song && song.musicId !== this.activeChartMeta.musicId ? null : this.activeChartMeta;
-    this.pickAudio = { song, chart };
+  private openAudioPicker(fromCard = false): void {
+    this.pickAudio = { chart: this.activeChartMeta, fromCard };
     this.audioInput.click();
-  }
-
-  private async attachLibraryAudio(song: OfficialChartMeta, file: File, target: ActiveChartMetadata | null): Promise<void> {
-    try {
-      if (!await this.callbacks.onAttachOfficialBgm(song, file, target)) {
-        this.libraryMessage = ['chartsAudioTargetChanged', { title: song.title }];
-      } else {
-        this.attachedOfficialBgm.set(song.musicId, file);
-        this.guideSongs.delete(song.musicId);
-        this.libraryMessage = [target ? 'chartsStatusBgm' : 'chartsAudioForSong', { name: file.name, title: song.title }];
-      }
-    } catch {
-      this.libraryMessage = ['chartsAudioInvalid', { name: file.name }];
-    }
-    this.renderLibraryMessage();
-    this.syncLibraryAudioButtons();
   }
 
   private renderAudioTarget(): void {
     const chart = this.activeChartMeta;
-    this.audioButton.disabled = !this.chart;
+    this.audioControls.hidden = !this.chart || Boolean(chart.musicId) ||
+      (this.currentLocal?.target !== chart && !(this.audioSource instanceof File));
+    setButtonLabel(this.audioButton, t(this.locale, this.audioSource === 'silent' ? 'chartsAddAudio' : 'chartsOfficialAttachBgm'));
     this.audioTarget.textContent = this.chart
       ? t(this.locale, 'chartsAudioTarget', { title: chart.title, diff: getDifficultyCode(chart.difficulty) })
       : t(this.locale, 'chartsAudioNeedsChart');
@@ -275,9 +243,29 @@ export class LoaderPanel {
     for (const button of this.officialList.querySelectorAll<HTMLButtonElement>('.btn-attach-bgm')) {
       const id = button.dataset.musicId!;
       const active = this.activeChartMeta.musicId === id;
-      const missing = this.guideSongs.has(id) || (!this.attachedOfficialBgm.has(id) && button.dataset.available !== 'true');
-      button.hidden = !(missing || (active && this.playing));
+      const usesGuide = this.guideSongs.has(id);
+      const missing = usesGuide || (!this.attachedOfficialBgm.has(id) && button.dataset.available !== 'true');
+      button.hidden = !(active && this.playing);
+      if (!button.hidden) {
+        setButtonLabel(button, t(this.locale, missing ? 'chartsAddAudio' : 'chartsOfficialAttachBgm'));
+      }
+      const note = button.parentElement!.querySelector<HTMLElement>('.library-audio-note')!;
+      note.textContent = missing ? t(this.locale, active && usesGuide ? 'chartsGuideAudio' : 'chartsNoAudio') : '';
     }
+    this.renderCardAudioFeedback();
+  }
+
+  private renderCardAudioFeedback(): void {
+    const feedback = this.cardAudioFeedback;
+    if (!feedback || feedback.chart !== this.activeChartMeta) {
+      this.cardAudioStatus.remove();
+      return;
+    }
+    const card = this.officialList.querySelector<HTMLElement>('.official-card[data-active="true"]');
+    if (card && card !== this.cardAudioStatus.parentElement) card.appendChild(this.cardAudioStatus);
+    if (!card && !this.cardAudioStatus.isConnected) this.libraryStatus.after(this.cardAudioStatus);
+    const copy = feedback.messages.map(message => t(this.locale, ...message)).join('\n');
+    if (this.cardAudioStatus.textContent !== copy) this.cardAudioStatus.textContent = copy;
   }
 
   private syncLibrarySelection(): void {
@@ -305,6 +293,7 @@ export class LoaderPanel {
     this.search.disabled = !this.officialCatalog.length;
     if (!this.officialCatalog.length) {
       this.libraryStatus.textContent = t(loc, this.officialCatalogLoaded ? 'packsEmpty' : 'songPickerLoading');
+      this.renderCardAudioFeedback();
       return;
     }
 
@@ -316,6 +305,7 @@ export class LoaderPanel {
 
     if (!filtered.length) {
       this.libraryStatus.textContent = t(loc, 'loadNoResults');
+      this.renderCardAudioFeedback();
       this.pager.appendChild(createButton({
         label: t(loc, 'libraryClearSearch'), variant: 'ghost',
         onClick: () => { this.setLibrarySearch(''); this.search.focus(); },
@@ -381,11 +371,13 @@ export class LoaderPanel {
       });
       const audio = createButton({
         label: t(loc, 'chartsOfficialAttachBgm'), variant: 'ghost', className: 'btn-attach-bgm',
-        testId: `attach-bgm-${song.musicId}`, onClick: () => this.openAudioPicker(song),
+        testId: `attach-bgm-${song.musicId}`, onClick: () => this.openAudioPicker(true),
       });
       audio.dataset.musicId = song.musicId;
       audio.dataset.available = String(Boolean(song.bgmFile || pack?.audioEntry));
-      audio.setAttribute('aria-label', t(loc, 'chartsAudioForTitle', { title: song.title }));
+      const audioNote = document.createElement('span');
+      audioNote.className = 'ctrl-desc library-audio-note';
+      info.appendChild(audioNote);
       card.append(header, pills, audio);
       this.officialList.appendChild(card);
     }
@@ -490,11 +482,9 @@ export class LoaderPanel {
     this.formatSection.summary.textContent = t(loc, 'chartsDemoFormats');
     this.demoSubtitles.forEach((el, index) => { el.textContent = demoSubtitle(DEMO_CATALOG[index], loc); });
     for (const button of this.demoButtons) setButtonLabel(button, t(loc, 'chartsLoadDemoBtn'));
-    this.localSection.titleEl.textContent = t(loc, 'chartsSecLocalTitle');
     this.localDesc.textContent = t(loc, 'chartsDropzoneDesc');
     setButtonLabel(this.pickFilesButton, t(loc, 'chartsSelectFilesBtn'));
     setButtonLabel(this.folderButton, t(loc, 'chartsSelectFolderBtn'));
-    setButtonLabel(this.audioButton, t(loc, 'chartsOfficialAttachBgm'));
     this.fumenSection.titleEl.textContent = t(loc, 'chartsSecFumenTitle');
     this.statsSection.summary.textContent = t(loc, 'chartsSecStatsTitle');
     this.renderAudioTarget();
@@ -672,6 +662,7 @@ export class LoaderPanel {
         messages.push(['chartsLoadSuperseded', { title }]);
       } else {
         this.currentLocal = { entry, target: this.activeChartMeta, choice };
+        this.renderAudioTarget();
         messages.push(['chartsStatusLoaded', { name: title }]);
         if (result.audioRejected && file) {
           this.localAudio.delete(audioKey);
@@ -692,7 +683,8 @@ export class LoaderPanel {
     this.renderLocalChoices();
   }
 
-  private async attachLocalAudio(file: File, target: ActiveChartMetadata, messages: ImportMessage[] = []): Promise<void> {
+  private async attachLocalAudio(file: File, target: ActiveChartMetadata, messages: ImportMessage[] = [],
+    fromCard = false): Promise<void> {
     this.chooseAudio = null;
     try {
       if (!await this.callbacks.onLoadLocalAudio(file, target)) {
@@ -710,8 +702,13 @@ export class LoaderPanel {
     } catch {
       messages.push(['chartsAudioInvalid', { name: file.name }]);
     }
-    this.messages = messages;
-    this.renderImportMessages();
+    if (fromCard && target === this.activeChartMeta) {
+      this.cardAudioFeedback = { chart: target, messages };
+      this.renderCardAudioFeedback();
+    } else {
+      this.messages = messages;
+      this.renderImportMessages();
+    }
   }
 
   private renderImportMessages(): void {
@@ -746,6 +743,7 @@ export class LoaderPanel {
     this.airMode = state.playOptions.susAirDownDirMode;
     if (localeChanged) this.applyLocale();
     else if (chartChanged) {
+      this.cardAudioFeedback = null;
       if (this.chooseAudio && this.chooseAudio.target !== state.activeChart) {
         this.chooseAudio = null;
         this.messages = [];

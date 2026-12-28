@@ -70,6 +70,7 @@ import { AnalyticsPanel } from './panels/analytics-panel.js';
 import { BottomDock } from './panels/bottom-dock.js';
 import { ControllerPanel } from './panels/controller-panel.js';
 import { HeaderBar } from './panels/header-bar.js';
+import { PortraitSong } from './panels/portrait-song.js';
 import { LoaderPanel, extractDroppedFiles } from './panels/loader-panel.js';
 import { SongPackControls } from './song-pack/controls.js';
 import { isPackSong, libraryChartId } from './song-pack/indexer.js';
@@ -311,10 +312,7 @@ function bootstrapStudio(): void {
   dropOverlay.className = 'stage-drop-overlay';
   const dropTitleEl = document.createElement('div');
   dropTitleEl.className = 'stage-drop-title';
-  const dropSubEl = document.createElement('div');
-  dropSubEl.className = 'stage-drop-sub';
   dropOverlay.appendChild(dropTitleEl);
-  dropOverlay.appendChild(dropSubEl);
 
   const openingOverlay = document.createElement('div');
   openingOverlay.className = 'opening-overlay';
@@ -376,8 +374,7 @@ function bootstrapStudio(): void {
   });
   stageViewport.append(touchPause);
 
-  const rotatePrompt = document.createElement('p');
-  rotatePrompt.className = 'stage-rotate-prompt';
+  const portraitSong = new PortraitSong(openOverview, (origin) => headerBar.toggleSongPicker(origin));
   const loadingStatus = document.createElement('div');
   loadingStatus.className = 'stage-loading';
   loadingStatus.dataset.testid = 'studio-loading';
@@ -385,7 +382,7 @@ function bootstrapStudio(): void {
   const manualHint = document.createElement('p');
   manualHint.className = 'stage-manual-hint';
   manualHint.hidden = true;
-  stageViewport.append(rotatePrompt, loadingStatus, manualHint);
+  stageViewport.append(portraitSong.element, loadingStatus, manualHint);
 
   // --- Right Slide-Over Drawer (380px, 4 Tabs) ---
   const drawerEl = document.createElement('aside');
@@ -496,6 +493,9 @@ function bootstrapStudio(): void {
     loadingStatus.hidden = available;
     loadingStatus.textContent = available ? '' : t(state.locale, loading
       ? loadingTitle ? 'shellLoadingSong' : 'shellLoading' : 'shellLoadError', { title: loadingTitle });
+    if (portraitTouch?.matches) {
+      portraitSong.update(available ? state.activeChart : null, state.locale, loadingStatus.textContent);
+    }
     manualHint.hidden = !available || state.theaterMode || state.mode !== 'play' ||
       player.getState() !== 'ready' || manualHintsSeen >= 3;
     if (!manualHint.hidden) {
@@ -640,14 +640,15 @@ function bootstrapStudio(): void {
   store.subscribe((next, prev) => {
     if (next.activeChart !== prev.activeChart) metadataPending = false;
   });
+  function openOverview(origin: HTMLElement): void {
+    if (!chartOverview) {
+      chartOverview = new ChartOverview(player, store, () => !metadataPending && !songBusy);
+      root!.append(chartOverview.element);
+    }
+    chartOverview.open(origin);
+  }
   const headerBar = new HeaderBar(initialState, {
-    onOpenOverview: (origin) => {
-      if (!chartOverview) {
-        chartOverview = new ChartOverview(player, store, () => !metadataPending && !songBusy);
-        root.append(chartOverview.element);
-      }
-      chartOverview.open(origin);
-    },
+    onOpenOverview: openOverview,
     onModeChange: (mode) => {
       if (mode === 'replay') {
         if (importedReplay && !songBusy) activateReplay(importedReplay);
@@ -675,6 +676,7 @@ function bootstrapStudio(): void {
       void loadOfficialSong(song, diffIdx, undefined, true).catch(() => undefined);
     },
   }, songPacks);
+  headerBar.connectSongPicker(portraitSong.picker);
 
   function setLoopA(): void {
     const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
@@ -882,14 +884,6 @@ function bootstrapStudio(): void {
       return { done, isCurrent: () => token === songLoadToken, finish: read.finish };
     },
     onLoadOfficialChart: (song, diffIdx) => loadOfficialSong(song, diffIdx, null, true),
-    onAttachOfficialBgm: async (_song, audioFile, target) => {
-      if (target) return replaceCurrentAudio(audioFile, target);
-      const audio = player.getAudioEngine();
-      const ctx = audio.getAudioContext() ?? await audio.unlock();
-      if (!ctx) throw new Error('Audio unavailable');
-      await ctx.decodeAudioData(await audioFile.arrayBuffer());
-      return true;
-    },
     onLoadDemo: async (demo, format) => {
       await queueSongLoad(() => loadDemoByEntry(demo, format), true, demo.title);
     },
@@ -1041,7 +1035,10 @@ function bootstrapStudio(): void {
     button.type = 'button';
     resultActions.append(button);
   }
-  stageFrame.append(resultActions);
+  const resultAnnouncement = document.createElement('p');
+  resultAnnouncement.className = 'result-announcement';
+  resultAnnouncement.setAttribute('role', 'status');
+  stageFrame.append(resultActions, resultAnnouncement);
 
   let showResultDetails = false;
   let previousResultFocus: HTMLElement | null = null;
@@ -1051,6 +1048,12 @@ function bootstrapStudio(): void {
     resultDetails.setAttribute('aria-pressed', String(showResultDetails));
     resultRetry.textContent = t(locale, 'resultRetry');
     resultBack.textContent = t(locale, 'resultBack');
+    const snapshot = resultActions.hidden ? null : player.getSnapshot();
+    resultAnnouncement.textContent = snapshot ? t(locale, 'resultAnnouncement', {
+      score: snapshot.score.toLocaleString(locale),
+      combo: snapshot.maxCombo,
+      result: t(locale, snapshot.cleared ? 'resultClear' : 'resultFailed'),
+    }) : '';
   };
   const toggleResultDetails = () => {
     showResultDetails = !showResultDetails;
@@ -1242,9 +1245,7 @@ function bootstrapStudio(): void {
     theaterExitBtn.textContent = t(locale, 'exitTheater');
     stageViewport.setAttribute('aria-label', t(locale, 'shellPlayfield'));
     touchPause.setAttribute('aria-label', t(locale, 'touchPause'));
-    rotatePrompt.textContent = t(locale, 'rotatePrompt');
     dropTitleEl.textContent = t(locale, 'dropOverlayTitle');
-    dropSubEl.textContent = t(locale, 'dropOverlaySub');
 
     const tabKeys: Record<DrawerTab, 'tabOptions' | 'tabCharts' | 'tabAnalytics' | 'tabInput'> = {
       options: 'tabOptions',
@@ -1357,6 +1358,7 @@ function bootstrapStudio(): void {
     const isOpen = tab !== null;
     root.dataset.drawerOpen = String(isOpen);
     drawerEl.dataset.open = String(isOpen);
+    drawerBody.dataset.tab = tab ?? '';
     drawerEl.toggleAttribute('inert', !isOpen);
     drawerEl.setAttribute('aria-hidden', String(!isOpen));
     for (const [id, btn] of drawerTabBtns) {
@@ -1382,6 +1384,8 @@ function bootstrapStudio(): void {
   syncDrawerDom(initialState.activeDrawerTab);
   syncKeyboardEnabled();
   document.addEventListener('focusin', syncKeyboardEnabled);
+  document.addEventListener('pointerdown', () => { drawerEl.dataset.focusInput = 'pointer'; }, true);
+  document.addEventListener('keydown', () => { drawerEl.dataset.focusInput = 'keyboard'; }, true);
   headerBar.setReplayAvailable(false);
   syncStageActions();
 
@@ -1401,6 +1405,7 @@ function bootstrapStudio(): void {
     if (next.activeDrawerTab !== prev.activeDrawerTab) {
       syncDrawerDom(next.activeDrawerTab);
       if (next.activeDrawerTab) {
+        if (next.activeDrawerTab === 'charts') drawerBody.scrollTop = 0;
         drawerTabBtns.get(next.activeDrawerTab)?.focus();
       } else {
         if (!next.theaterMode) {
@@ -1675,6 +1680,7 @@ function bootstrapStudio(): void {
   player.on('play', () => {
     loaderPanel.setPlaybackActive(true);
     if (player.getMode() === 'play' && !player.getJudgeHistory().length) {
+      analyticsPanel.resetTiming();
       analyticsPanel.replay.clearRecording();
     }
     if (portraitTouch?.matches) {
@@ -1808,6 +1814,7 @@ function bootstrapStudio(): void {
     void extractDroppedFiles(ev.dataTransfer).then((files) => {
       if (files.length > 0) {
         store.setDrawerTab('charts');
+        drawerBody.scrollTop = 0;
         void loaderPanel.handleFiles(files, target);
       }
     });

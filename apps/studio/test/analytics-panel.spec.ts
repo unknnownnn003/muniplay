@@ -59,7 +59,7 @@ it('uses new manual TAP hits for the early/late suggestion and supports a single
   const suggestion = find('apply-suggested-offset-b');
   const undo = find('undo-suggested-offset-b');
   const mean = find('analytics-mean-ms');
-  expect(mean.textContent).toContain('Hit TAP notes in manual play');
+  expect(mean.textContent).toContain('in manual play to see your timing');
   panel.setVisible(true);
   history.push(...hits(20, -15));
   panel.update({ ...snapshot(), mode: 'autoplay' });
@@ -80,6 +80,16 @@ it('uses new manual TAP hits for the early/late suggestion and supports a single
   expect(apply.mock.calls).toEqual([[0.9], [0.3]]);
   expect(undo.disabled).toBe(true);
   expect(suggestion.disabled).toBe(true);
+  panel.setVisible(false);
+});
+
+it('shows the timing of long-note heads without using them to calibrate TAP timing', async () => {
+  const { panel, history, snapshot, find } = fixture();
+  panel.setVisible(true);
+  history.push(...hits(20, -15).map(entry => ({ ...entry, noteKind: 'SLIDE_HEAD' as const })));
+  panel.update(snapshot());
+  await vi.waitFor(() => expect(find('analytics-mean-ms').textContent).toBe('Average: 15.0 ms early'));
+  expect(find('apply-suggested-offset-b').hidden).toBe(true);
   panel.setVisible(false);
 });
 

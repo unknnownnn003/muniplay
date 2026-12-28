@@ -218,6 +218,13 @@ test.describe('portrait workbench', () => {
     await page.goto('/');
     await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
     await expect(page.getByText('Rotate to landscape to play')).toBeVisible();
+    await expect(page.getByTestId('portrait-song').getByRole('heading')).toHaveText('Prism Calibration');
+    await expect(page.getByTestId('portrait-song-picker')).toBeVisible();
+    await expect(page.getByTestId('portrait-overview')).toBeEnabled();
+    await page.getByTestId('portrait-song-picker').tap();
+    await expect(page.getByRole('dialog', { name: 'Choose a song' }).getByRole('searchbox')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('portrait-song-picker')).toBeFocused();
     await expect(page.getByTestId('transport-play')).toBeHidden();
     const overview = page.getByTestId('chart-overview-open');
     await expect(overview).toHaveText('Chart overview');
@@ -225,6 +232,7 @@ test.describe('portrait workbench', () => {
     await settings.tap();
     const drawer = page.getByTestId('studio-drawer');
     await expect(page.getByTestId('drawer-tab-options')).toBeFocused();
+    await expect(page.getByTestId('drawer-tab-options')).toHaveCSS('outline-style', 'none');
     await expect.poll(async () => (await drawer.boundingBox())?.width).toBe(390);
 
     const title = page.getByTestId('song-picker-title');
@@ -241,6 +249,8 @@ test.describe('portrait workbench', () => {
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await page.getByTestId('official-charts-quick').tap();
     await page.getByTestId('drawer-trigger-charts').tap();
+    await expect(page.getByTestId('pick-files-btn')).toHaveText('导入文件');
+    await expect(page.getByTestId('pick-folder-btn')).toHaveText('导入文件夹');
     await page.getByTestId('show-demo-charts').tap();
     await page.getByTestId('show-demo-formats').tap();
     await page.getByTestId('load-demo-prism-sus').tap();
@@ -249,7 +259,7 @@ test.describe('portrait workbench', () => {
     await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
     expect(await page.evaluate(() => window.__MUNIPLAY__!.getActiveChartMeta().format)).toBe('sus');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
-    await overview.tap();
+    await page.getByTestId('portrait-overview').tap();
     await expect(page.locator('.chart-overview[open]')).toBeVisible();
   });
 });
