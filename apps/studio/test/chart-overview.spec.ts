@@ -218,7 +218,7 @@ it.each([1, 9, 50, 100, 400])('exports %s bars in one row with columns tall enou
 const gradeRgb = (grade: keyof typeof JUDGE_GRADE_COLORS) =>
   `rgb(${JUDGE_GRADE_COLORS[grade].map(channel => Math.round(channel * 255)).join(',')})`;
 const HEAVEN_INK = '#c3889b';
-const CRITICAL_FILL = '#97711f';
+const CRITICAL_FILL = '#776839';
 const FOCUS_ALPHA = 0.46;
 
 function trackFills(ctx: ReturnType<typeof recordCanvas>['ctx']) {

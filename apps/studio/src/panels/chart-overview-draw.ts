@@ -21,9 +21,9 @@ export type Layers = Readonly<Record<Layer, boolean>>;
 
 const RANGE_INK = Object.fromEntries(Object.entries(JUDGE_GRADE_COLORS).map(([grade, channels]) =>
   [grade, grade === 'heaven' ? '#c3889b' : `rgb(${channels.map((value) => Math.round(value * 255)).join(',')})`]));
-// Use muted colours at high opacity to retain their hue on the blue field.
+// Muted enough to stay behind the notes, at high opacity to keep their hue on the blue field.
 const RANGE_FILL: Record<keyof typeof JUDGE_GRADE_COLORS, string> = {
-  miss: '#4c5668', attack: '#2c6345', justice: '#985020', critical: '#97711f', heaven: '#77505f', mine: '#803f48',
+  miss: '#3e485a', attack: '#2d5048', justice: '#6e4636', critical: '#776839', heaven: '#5e4a5a', mine: '#63414d',
 };
 const FOCUS_DIM = 0.72;
 const FIELD_INK = '#1b2637';
