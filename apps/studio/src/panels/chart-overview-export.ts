@@ -1,7 +1,7 @@
-import { layoutChartColumns } from '@muniplay/core';
+import type { ChartColumn, ChartLayout } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
-import { GRADE_LABELS, GRADES, drawOverview, gradeInk, overviewGrid, type Layers } from './chart-overview-draw.js';
+import { GRADE_LABELS, GRADES, drawOverview, gradeInk, overviewGrid, type Layers, type OverviewGrid } from './chart-overview-draw.js';
 import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
 
@@ -16,23 +16,40 @@ export function fitOverviewBitmap(width: number, height: number, preferred: numb
   return { scale, width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
 }
 
+/** Packs whole measures by length, so one long time signature does not make its column tower over the rest. */
+function packColumns(measures: ChartLayout['measures'], maxTicks: number): ChartColumn[] {
+  const columns: ChartColumn[] = [];
+  for (let first = 0; first < measures.length;) {
+    const { startTick } = measures[first];
+    let end = first + 1;
+    while (end < measures.length && measures[end].endTick - startTick <= maxTicks) end++;
+    columns.push({ startTick, endTick: measures[end - 1].endTick, firstMeasure: first, endMeasure: end });
+    first = end;
+  }
+  return columns;
+}
+
 export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean) {
   // One row reads left to right without folding back, so the column height sets the shape of the image.
-  let measuresPerColumn = 1;
-  let grid = overviewGrid({ columns: layoutChartColumns(model.layout, 1) });
-  const distance = ({ width, height }: typeof grid) => Math.abs(Math.log(width / (height + headerHeight(width)) / ASPECT));
-  for (let count = 2; count <= model.layout.measures.length; count++) {
-    const next = overviewGrid({ columns: layoutChartColumns(model.layout, count) });
+  const { measures } = model.layout;
+  const lengths = measures.map(({ startTick, endTick }) => endTick - startTick).sort((a, b) => a - b);
+  const unit = lengths[lengths.length >> 1];
+  const distance = ({ width, height }: OverviewGrid) => Math.abs(Math.log(width / (height + headerHeight(width)) / ASPECT));
+  let columns = packColumns(measures, unit);
+  let grid = overviewGrid({ columns });
+  for (let count = 2; count <= measures.length; count++) {
+    const nextColumns = packColumns(measures, unit * count);
+    const next = overviewGrid({ columns: nextColumns });
     if (distance(next) < distance(grid)) {
       grid = next;
-      measuresPerColumn = count;
+      columns = nextColumns;
     }
   }
   const header = headerHeight(grid.width);
   // PNG encoding can hold another full-size copy of the pixels.
   const maxPixels = !coarsePointer && memoryGb !== undefined && memoryGb >= 8 ? 32_000_000 : 12_000_000;
   const bitmap = fitOverviewBitmap(grid.width, grid.height + header, 2, 8192, maxPixels);
-  return { grid, bitmap, header, measuresPerColumn };
+  return { grid, bitmap, header, columns };
 }
 
 function drawFittedText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, width: number): void {
@@ -121,7 +138,7 @@ export function exportChartOverview(
   copy: ReturnType<typeof chartOverviewText>,
   sprites: OverviewSprites,
 ): Promise<Blob> {
-  const { grid, bitmap, header, measuresPerColumn } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+  const { grid, bitmap, header, columns } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
     window.matchMedia('(pointer: coarse)').matches);
   const output = document.createElement('canvas');
   output.width = bitmap.width;
@@ -134,7 +151,7 @@ export function exportChartOverview(
   const { scale } = bitmap;
   const chartTop = Math.min(bitmap.height, Math.ceil(header * scale));
   const viewColumns = model.measuresPerColumn;
-  model.setColumns(measuresPerColumn);
+  model.useColumns(columns);
   try {
     for (let y = chartTop; y < bitmap.height; y += TILE) {
       for (let x = 0; x < bitmap.width; x += TILE) {

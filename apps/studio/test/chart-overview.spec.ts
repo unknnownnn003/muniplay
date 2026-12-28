@@ -164,6 +164,24 @@ it('exports a long chart as a readable PNG and budgets fewer pixels on a tablet'
   expect(square.width).toBe(square.height);
 });
 
+it('packs export columns by length when a few measures are much longer', () => {
+  const chart = parseC2s([
+    'MET\t0\t0\t4\t4', 'MET\t60\t0\t4\t12', 'MET\t63\t0\t4\t4',
+    ...Array.from({ length: 80 }, (_, bar) => `TAP\t${bar}\t0\t4\t4`),
+  ].join('\n'));
+  const model = new OverviewModel(chart, 2);
+  const { measures } = model.layout;
+  const length = (from: number, to: number) => measures[to - 1].endTick - measures[from].startTick;
+  expect(length(60, 61)).toBe(3 * length(0, 1));
+  const { columns, grid } = planOverviewPng(model, 8, false);
+  expect(columns[0].firstMeasure).toBe(0);
+  expect(columns.at(-1)!.endMeasure).toBe(measures.length);
+  columns.slice(1).forEach((column, i) => expect(column.firstMeasure).toBe(columns[i].endMeasure));
+  const heights = columns.map(({ firstMeasure, endMeasure }) => length(firstMeasure, endMeasure));
+  expect(Math.max(...heights)).toBeLessThanOrEqual(Math.max(heights[0], length(60, 61)));
+  expect(grid.rows).toBe(1);
+});
+
 it('scales the windows of a chart that only has mines', () => {
   const model = new OverviewModel(parseC2s('MNE\t0\t48\t0\t4'), 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);
@@ -176,9 +194,9 @@ it('scales the windows of a chart that only has mines', () => {
 it.each([1, 9, 50, 100, 400])('exports %s bars in one row with columns tall enough to balance the picture', (bars) => {
   const chart = parseC2s(Array.from({ length: bars }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
   const model = new OverviewModel(chart, 2);
-  const { grid, bitmap, header, measuresPerColumn } = planOverviewPng(model, 8, false);
+  const { grid, bitmap, header, columns } = planOverviewPng(model, 8, false);
   expect(grid.rows).toBe(1);
-  expect(grid.columnsPerRow).toBe(Math.ceil(bars / measuresPerColumn));
+  expect(grid.columnsPerRow).toBe(Math.ceil(bars / columns[0].endMeasure));
   expect(header / grid.width).toBeGreaterThan(0.08);
   expect(bitmap.width * bitmap.height).toBeLessThanOrEqual(32_000_000);
   if (bars >= 50) {

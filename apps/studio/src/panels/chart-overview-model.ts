@@ -399,7 +399,11 @@ export class OverviewModel {
 
   setColumns(measuresPerColumn: number): void {
     this.measuresPerColumn = measuresPerColumn;
-    this.columns = layoutChartColumns(this.layout, measuresPerColumn).map((column) => ({
+    this.useColumns(layoutChartColumns(this.layout, measuresPerColumn));
+  }
+
+  useColumns(columns: readonly ChartColumn[]): void {
+    this.columns = columns.map((column) => ({
       ...column, marks: [], ribbons: [], soflan: [], ranges: [], tempoLabels: [],
     }));
     for (const mark of this.marks) this.columns[findChartColumn(this.columns, mark.resTick)].marks.push(mark);
