@@ -28,6 +28,8 @@ const RANGE_FILL: Record<keyof typeof JUDGE_GRADE_COLORS, string> = {
 const FOCUS_DIM = 0.72;
 const FIELD_INK = '#1b2637';
 const CONTEXT_SHADE = 'rgba(11, 15, 23, 0.42)';
+// Match the wash on ink while preserving translucent sprite pixels and hollow frames.
+const CONTEXT_FILTER = 'brightness(62%) contrast(94%)';
 const MEASURE_LINE = '#657b96';
 const BAR_NUMBER_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
 const LABEL_FONT = `500 10px ${OVERVIEW_FONT_FAMILY}`;
@@ -588,6 +590,26 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
   }
 }
 
+function drawAirOverlay(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn,
+  x: number, base: number, low: number, high: number, view: DrawArea, windows: boolean, windowDim: number,
+  dimmed: boolean, sprites?: OverviewSprites): void {
+  if (low >= high) return;
+  const top = tickY(base, high);
+  const bottom = tickY(base, low);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, top, FIELD_WIDTH, bottom - top);
+  ctx.clip();
+  ctx.filter = dimmed ? CONTEXT_FILTER : 'none';
+  for (let i = 0; i < column.ribbons.length; i++) {
+    const ribbon = column.ribbons[i];
+    if (isAirMark(ribbon.kind)) drawRibbon(ctx, ribbon, x, base, low, high, view.scale, sprites);
+  }
+  // Air windows sit over ground notes and under their own arrows.
+  if (windows) drawRangeFrames(ctx, model, column, x, base, low, high, view, true, windowDim);
+  ctx.restore();
+}
+
 export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers, grid: OverviewGrid, view: DrawArea, sprites?: OverviewSprites): void {
   const { axis, source, layout, columns, chart } = model;
   const first = Math.max(0, Math.floor((view.left - INSET) / COLUMN_WIDTH));
@@ -690,6 +712,11 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         if (isAirMark(ribbons[j].kind)) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites, true);
       }
       ctx.restore();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = CONTEXT_SHADE;
+      if (contextEnd > endTick) ctx.fillRect(x, inkTop, FIELD_WIDTH, top - inkTop);
+      if (contextStart < startTick) ctx.fillRect(x, base, FIELD_WIDTH, inkBottom - base);
+
       ctx.save();
       ctx.beginPath();
       ctx.rect(x, inkTop, FIELD_WIDTH, inkBottom - inkTop);
@@ -697,37 +724,36 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       const firstMark = firstIndex(column.marks, low, atTick);
       const airRibbons = ribbons.length > 0 && isAirMark(ribbons[ribbons.length - 1].kind);
       const airWindows = layers.judge && model.showAir && !!model.ranges;
+      let dimmed = false;
       for (let pass = 0; pass < MARK_LAYERS; pass++) {
         if (pass === AIR_LAYER && (airRibbons || airWindows)) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(x, fieldTop, FIELD_WIDTH, height);
-          ctx.clip();
-          for (let j = 0; j < ribbons.length; j++) {
-            if (isAirMark(ribbons[j].kind)) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
+          const windowDim = view.focusedMark && model.rowsForMark(view.focusedMark) ? FOCUS_DIM : 1;
+          drawAirOverlay(ctx, model, column, x, tickBase, Math.max(from, startTick), Math.min(to, endTick), view,
+            airWindows, windowDim, false, sprites);
+          if (from < startTick) {
+            drawAirOverlay(ctx, model, column, x, tickBase, from, Math.min(to, startTick), view,
+              airWindows, windowDim, true, sprites);
           }
-          if (airWindows) {
-            // Air windows are narrow side strips, so they go over the ground notes but under their own arrows.
-            drawRangeFrames(ctx, model, column, x, tickBase, from, to, view, true,
-              view.focusedMark && model.rowsForMark(view.focusedMark) ? FOCUS_DIM : 1);
+          if (to > endTick) {
+            drawAirOverlay(ctx, model, column, x, tickBase, Math.max(from, endTick), to, view,
+              airWindows, windowDim, true, sprites);
           }
-          ctx.restore();
         }
         for (let j = firstMark; j < column.marks.length; j++) {
           const mark = column.marks[j];
           if (mark.resTick > high) break;
           if (markLayer(mark) === pass) {
+            const inContext = mark.resTick < startTick || mark.resTick >= endTick;
+            if (inContext !== dimmed) {
+              ctx.filter = inContext ? CONTEXT_FILTER : 'none';
+              dimmed = inContext;
+            }
             drawMark(ctx, mark, x, tickY(tickBase, mark.resTick), pixelScale, pixelScaleX, pixelOffsetY, queueSpriteHeights, sprites);
           }
         }
       }
       ctx.restore();
       ctx.globalAlpha = 1;
-
-      // Shade the composite once so a note crossing the seam keeps its shape and stacking order.
-      ctx.fillStyle = CONTEXT_SHADE;
-      if (contextEnd > endTick) ctx.fillRect(x, inkTop, FIELD_WIDTH, top - inkTop);
-      if (contextStart < startTick) ctx.fillRect(x, base, FIELD_WIDTH, inkBottom - base);
 
       if (layers.tempo && FIELD_LEFT * view.scale >= 3) {
         ctx.fillStyle = '#6d7c94';

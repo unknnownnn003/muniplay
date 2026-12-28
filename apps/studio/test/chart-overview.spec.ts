@@ -189,6 +189,74 @@ it('draws crossing ribbons, timing windows and beats through the seam while keep
   expect(ctx.fillText.mock.calls.some(([, x, y]) => x >= upper.x * scale && x < lower.x * scale && y < upper.y * scale)).toBe(false);
 });
 
+it.each(['flat', 'official'] as const)('shades whole marks by column ownership with the %s skin', (skin) => {
+  const model = new OverviewModel(parseC2s([
+    'HLD\t0\t312\t0\t4\t144', 'TAP\t1\t0\t0\t4', 'ALD\t1\t0\t0\t4\t48\t5\t96\t0\t4\t5\tCYN',
+    'TAP\t0\t336\t4\t4', 'AHD\t0\t336\t4\t4\tTAP\t48\tDEF',
+    'TAP\t0\t360\t8\t4', 'AHD\t0\t360\t8\t4\tTAP\t96\tDEF',
+    'TAP\t0\t378\t12\t4', 'AUR\t0\t378\t12\t4\tTAP\tDEF',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const seam = model.columns[1].startTick;
+  const [tap, frame, action] = ['TAP', 'AIR_CRUSH', 'AIR_HOLD'].map(kind =>
+    model.marks.find(mark => mark.resTick === seam && mark.kind === kind)!);
+  const sprites = new OverviewSprites();
+  if (skin === 'official') {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(recordCanvas().canvasContext);
+    const pack = testPack('/pack');
+    pack.notesAtlas.rects.ntt_ahact_04 = pack.notesAtlas.rects.ntt_tap_04;
+    sprites.prepare(model.marks, pack, atlasCanvas());
+    model.setSkin(skin);
+  }
+  expect(frame.framesNote).toBe(true);
+
+  const muted = 'brightness(62%) contrast(94%)';
+  for (const i of [0, 1]) {
+    const { x, y } = playheadBounds(model.columns[i], i, seam, grid);
+    const { ctx, canvasContext } = recordCanvas();
+    const filters: string[] = [];
+    let filter = 'none';
+    Object.defineProperty(ctx, 'filter', { get: () => filter, set: (value: string) => { filter = value; } });
+    ctx.save.mockImplementation(() => filters.push(filter));
+    ctx.restore.mockImplementation(() => { filter = filters.pop()!; });
+    const paint: Array<[string, string]> = [];
+    const airLine = '#6dff0b';
+    ctx.stroke.mockImplementation(() => { if (ctx.strokeStyle === airLine) paint.push(['air ribbon', filter]); });
+    ctx.fillRect.mockImplementation(() => {
+      if (ctx.fillStyle === 'rgba(11, 15, 23, 0.42)') paint.push(['field wash', filter]);
+      if (ctx.fillStyle === NOTE_COLORS.AIR_CRUSH) paint.push(['frame edge', filter]);
+    });
+    ctx.fill.mockImplementation(() => {
+      const px = ctx.moveTo.mock.lastCall![0];
+      if (ctx.fillStyle === NOTE_COLORS.TAP && px < x + 4 * LANE_WIDTH) paint.push(['tap', filter]);
+      if (ctx.fillStyle === NOTE_COLORS.AIR && px >= x + 12 * LANE_WIDTH) paint.push(['arrow', filter]);
+      if (ctx.fillStyle === NOTE_COLORS.AIR_HOLD) paint.push(['action', filter]);
+    });
+    ctx.drawImage.mockImplementation((surface, _sx, _sy, _sw, _sh, xDest, yDest, _w, h) => {
+      if (xDest >= x + 8 * LANE_WIDTH) return;
+      expect(yDest).toBeLessThan(y);
+      expect(yDest + h).toBeGreaterThan(y);
+      const mark = xDest < x + 4 * LANE_WIDTH ? tap : action;
+      expect(surface).toBe(sprites.get(mark)?.surface);
+      paint.push([mark === tap ? 'tap' : 'action', filter]);
+    });
+    drawOverview(canvasContext, model, NO_LAYERS, grid,
+      { left: x, right: x + FIELD_WIDTH, top: y - 13, bottom: y + 13, scale: 2 }, sprites);
+
+    const atSeam = i === 0 ? muted : 'none';
+    expect(paint.filter(([part]) => part !== 'air ribbon' && part !== 'frame edge')).toEqual([
+      ['field wash', 'none'], ['tap', atSeam], ['arrow', i === 0 ? 'none' : muted], ['action', atSeam],
+    ]);
+    expect(paint.filter(([part]) => part === 'frame edge')).toEqual(Array(4).fill(['frame edge', atSeam]));
+    const tapAt = paint.findIndex(([part]) => part === 'tap');
+    const arrowAt = paint.findIndex(([part]) => part === 'arrow');
+    const between = paint.slice(tapAt + 1, arrowAt);
+    expect(between).toContainEqual(['air ribbon', 'none']);
+    expect(between).toContainEqual(['air ribbon', muted]);
+    expect(paint.findIndex(([part]) => part === 'frame edge')).toBeGreaterThan(arrowAt);
+  }
+});
+
 it.each(['flat', 'official'] as const)('paints and hits notes with the %s skin when only the extension is onscreen', (skin) => {
   const model = new OverviewModel(parseC2s('TAP\t0\t360\t4\t4\nTAP\t1\t24\t8\t4\nTAP\t2\t48\t4\t4'), 1);
   const grid = overviewGrid(model, 0.15);
