@@ -2098,6 +2098,17 @@ it('fades the unjudged end of a Hold or Slide with an AIR tail only while the lo
   }
 });
 
+it('draws a Flick without a direction sign at any zoom', () => {
+  const model = new OverviewModel(parseC2s('FLK\t0\t48\t2\t4\tL'), 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const inks: string[] = [];
+  ctx.fill.mockImplementation(() => inks.push(ctx.fillStyle));
+  drawOverview(canvasContext, model, NO_LAYERS, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 4, pixelScale: 12 });
+  expect(inks).toEqual([NOTE_COLORS.FLICK]);
+});
+
 it('puts the jacket beside the song details in the PNG and keeps the old layout without one', async () => {
   const model = new OverviewModel(parseC2s('TAP\t0\t0\t0\t4\nTAP\t9\t0\t0\t4'), 1);
   vi.stubGlobal('matchMedia', () => ({ matches: false }));
@@ -2590,7 +2601,7 @@ it('defaults the long-note layer off and refreshes the hovered total and spacing
   expect(legend.querySelector('[title]')?.getAttribute('title')).toContain('计分头尾');
   expect(detail.textContent).toContain('计分判定 5 次 · 间隔 250 ms');
   panel.setLocale('en');
-  expect(legend.textContent).toBe('One judgement12Long-note total');
+  expect(legend.textContent).toBe('One judgement12Long-note totalNot judged');
   expect(detail.textContent).toContain('Scored judgements 5 · Spacing 250 ms');
   toggle.click();
   panel.paint();

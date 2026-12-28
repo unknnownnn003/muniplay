@@ -299,17 +299,6 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
       }
     }
   }
-  if (mark.kind === 'FLICK' && mark.direction && height * pixelScale > 14) {
-    const cx = x + width / 2;
-    const dx = Math.min(height * 0.18, width * 0.16) * (mark.direction === 'L' ? -1 : 1);
-    ctx.fillStyle = '#163755';
-    ctx.beginPath();
-    ctx.moveTo(cx - dx, top + height * 0.32);
-    ctx.lineTo(cx + dx, top + height / 2);
-    ctx.lineTo(cx - dx, top + height * 0.68);
-    ctx.closePath();
-    ctx.fill();
-  }
 }
 
 const ramp = (value: number) => {

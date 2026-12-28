@@ -35,7 +35,7 @@ interface LanePoint {
 export interface OverviewMark extends LanePoint {
   readonly kind: MarkKind;
   readonly tickIndex: number;
-  readonly direction?: AirDirection | 'L' | 'R';
+  readonly direction?: AirDirection;
   readonly style: 'head' | 'arrow' | 'checkpoint' | 'tail';
   readonly color?: string;
   readonly firstCrush?: boolean;
@@ -714,7 +714,7 @@ export class OverviewModel {
         case 'AIR_HOLD_TICK': kind = 'AIR_HOLD'; style = 'checkpoint'; break;
         case 'AIR_SLIDE_TICK': kind = 'AIR_SLIDE'; style = 'checkpoint'; break;
         case 'AIR_CRUSH_TICK': kind = 'AIR_CRUSH'; break;
-        case 'FLICK': kind = 'FLICK'; direction = note.flickDirection; break;
+        case 'FLICK': kind = 'FLICK'; break;
         default: kind = tick.category;
       }
       const crush = kind === 'AIR_CRUSH';
