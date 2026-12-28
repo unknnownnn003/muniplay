@@ -80,7 +80,25 @@ export function ribbonWidth(kind: OverviewRibbon['kind'], width: number): number
   return width;
 }
 
-export interface OverviewColumn extends ChartColumn {
+export interface OverviewColumnSpan extends ChartColumn {
+  readonly contextStart: number;
+  readonly contextEnd: number;
+}
+
+export function layoutOverviewColumns(columns: readonly ChartColumn[], measures: ChartLayout['measures']): OverviewColumnSpan[] {
+  let longest = 0;
+  for (const column of columns) longest = Math.max(longest, column.endTick - column.startTick);
+  const context = Math.min(48, longest * 0.08);
+  return columns.map((column) => ({
+    ...column,
+    contextStart: Math.max(column.startTick - context, measures[column.firstMeasure - 1]?.startTick ?? column.startTick),
+    contextEnd: Math.min(column.endTick + context, measures[column.endMeasure]?.endTick ?? column.endTick),
+  }));
+}
+
+export interface OverviewColumn extends OverviewColumnSpan {
+  readonly markStart: number;
+  readonly markEnd: number;
   readonly marks: OverviewMark[];
   readonly ribbons: OverviewRibbon[];
   readonly soflan: number[];
@@ -115,6 +133,7 @@ export function firstIndex<T>(items: ArrayLike<T>, value: number, key: (item: T)
 
 export const atTick = (item: { resTick: number }) => item.resTick;
 export const atMeasureEnd = (item: { endTick: number }) => item.endTick;
+const atContextEnd = (column: OverviewColumnSpan) => column.contextEnd;
 
 function fitArrowSpans(marks: readonly OverviewMark[]): void {
   const chord: OverviewMark[] = [];
@@ -394,9 +413,10 @@ export class OverviewModel {
     this.setColumns(measuresPerColumn);
     for (const column of this.columns) {
       for (const mark of column.marks) {
-        if (mark.kind !== 'TAP') continue;
+        if (mark.kind !== 'TAP' || mark.resTick < column.startTick || mark.resTick >= column.endTick) continue;
         mark.darkEdge = column.ribbons.some(({ kind, points }) => {
           if (kind !== 'HOLD' && kind !== 'SLIDE') return false;
+          if (points[points.length - 1].resTick <= column.startTick) return false;
           if (mark.resTick < points[0].resTick || mark.resTick > points[points.length - 1].resTick) return false;
           const i = firstIndex(points, mark.resTick, atTick);
           const b = points[i];
@@ -418,21 +438,32 @@ export class OverviewModel {
 
   setColumns(measuresPerColumn: number): void {
     this.measuresPerColumn = measuresPerColumn;
-    this.useColumns(layoutChartColumns(this.layout, measuresPerColumn));
+    this.useColumns(layoutOverviewColumns(layoutChartColumns(this.layout, measuresPerColumn), this.layout.measures));
   }
 
-  useColumns(columns: readonly ChartColumn[]): void {
-    this.columns = columns.map((column) => ({
-      ...column, marks: [], ribbons: [], soflan: [], ranges: [], tempoLabels: [],
-    }));
-    for (const mark of this.marks) this.columns[findChartColumn(this.columns, mark.resTick)].marks.push(mark);
+  useColumns(columns: readonly OverviewColumnSpan[]): void {
+    const reach = OVERVIEW_MARK_REACH / TICK_HEIGHT;
+    this.columns = columns.map((column) => {
+      const markStart = Math.min(column.contextStart, column.startTick - reach);
+      const markEnd = Math.max(column.contextEnd, column.endTick + reach);
+      const marks: OverviewMark[] = [];
+      const last = markEnd + reach;
+      for (let i = firstIndex(this.marks, markStart - reach, atTick); i < this.marks.length; i++) {
+        const mark = this.marks[i];
+        if (mark.resTick > last) break;
+        marks.push(mark);
+      }
+      return { ...column, markStart, markEnd, marks, ribbons: [], soflan: [], ranges: [], tempoLabels: [] };
+    });
     for (const ribbon of this.ribbons) {
       const { points } = ribbon;
       if (points.length < 2) continue;
       this.indexSpan(points[0].resTick, points[points.length - 1].resTick, (column) => column.ribbons.push(ribbon));
     }
-    this.layout.soflan.forEach((interval, i) =>
-      this.indexSpan(interval.startTick, interval.endTick, (column) => column.soflan.push(i)));
+    this.layout.soflan.forEach((interval, i) => {
+      for (let j = findChartColumn(this.columns, interval.startTick);
+        j < this.columns.length && this.columns[j].startTick < interval.endTick; j++) this.columns[j].soflan.push(i);
+    });
     for (const column of this.columns) setTempoLabels(column, this.layout);
     this.indexRanges();
   }
@@ -537,8 +568,10 @@ export class OverviewModel {
   }
 
   private indexSpan(start: number, end: number, add: (column: OverviewColumn) => void): void {
-    for (let i = findChartColumn(this.columns, start); i < this.columns.length && this.columns[i].startTick < end; i++) {
-      add(this.columns[i]);
+    for (let i = firstIndex(this.columns, start, atContextEnd); i < this.columns.length; i++) {
+      const column = this.columns[i];
+      if (column.contextStart >= end) break;
+      if (column.contextEnd > start) add(column);
     }
   }
 }

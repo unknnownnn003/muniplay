@@ -1,8 +1,8 @@
 import type { ChartColumn, ChartLayout } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
-import { GRADE_LABELS, GRADES, drawOverview, gradeFill, overviewGrid, type Layers, type OverviewGrid } from './chart-overview-draw.js';
-import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './chart-overview-model.js';
+import { GRADE_LABELS, GRADES, INSET, TICK_HEIGHT, drawOverview, gradeFill, overviewGrid, type Layers, type OverviewGrid } from './chart-overview-draw.js';
+import { OVERVIEW_FONT_FAMILY, layoutOverviewColumns, type OverviewColumnSpan, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
 
 const TILE = 1024;
@@ -32,17 +32,17 @@ function packColumns(measures: ChartLayout['measures'], maxTicks: number): Chart
 export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean) {
   // One row reads left to right without folding back, so the column height sets the shape of the image.
   const { measures } = model.layout;
-  const total = model.layout.endTick - measures[0].startTick;
-  let columns: ChartColumn[] = [];
+  let columns: OverviewColumnSpan[] = [];
   let grid!: OverviewGrid;
   let best = Infinity;
   // Bars change length with the tempo and meter, so weigh the space left above short columns along with the shape.
   for (let budget = Math.min(...measures.map(({ startTick, endTick }) => endTick - startTick)); ; budget *= 1.01) {
-    const next = packColumns(measures, budget);
+    const next = layoutOverviewColumns(packColumns(measures, budget), measures);
     const nextGrid = overviewGrid({ columns: next });
     const { width, height } = nextGrid;
-    const tallest = Math.max(...next.map(({ startTick, endTick }) => endTick - startTick));
-    const empty = 1 - total / (next.length * tallest);
+    let filled = 0;
+    for (const column of next) filled += (column.contextEnd - column.contextStart) * TICK_HEIGHT;
+    const empty = 1 - filled / (next.length * (height - 2 * INSET));
     const cost = Math.abs(Math.log(width / (height + headerHeight(width)) / ASPECT)) + empty;
     if (cost < best - 1e-9) {
       best = cost;

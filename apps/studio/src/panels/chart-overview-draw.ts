@@ -1,7 +1,7 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
   CRUSH_FRAME, LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
-  type OverviewColumn, type OverviewMark, type OverviewModel, type OverviewRibbon,
+  type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon,
 } from './chart-overview-model.js';
 import {
   airLineColor, airRibbonColor, arrowContains, arrowPath, markColor, spriteSourceTop, type OverviewSprites,
@@ -27,6 +27,7 @@ const RANGE_FILL: Record<keyof typeof JUDGE_GRADE_COLORS, string> = {
 };
 const FOCUS_DIM = 0.72;
 const FIELD_INK = '#1b2637';
+const CONTEXT_SHADE = 'rgba(11, 15, 23, 0.42)';
 const MEASURE_LINE = '#657b96';
 const BAR_NUMBER_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
 const LABEL_FONT = `500 10px ${OVERVIEW_FONT_FAMILY}`;
@@ -46,12 +47,22 @@ export interface OverviewGrid {
   readonly columnsPerRow: number;
   readonly rows: number;
   readonly rowHeight: number;
+  readonly bottomInset: number;
+  readonly rowPadding: number;
   readonly width: number;
   readonly height: number;
 }
 
 const leftOf = (column: number, grid: OverviewGrid) => INSET + (column % grid.columnsPerRow) * COLUMN_WIDTH + FIELD_LEFT;
-const baseOf = (row: number, grid: OverviewGrid) => (row + 1) * grid.rowHeight - INSET;
+const baseOf = (row: number, grid: OverviewGrid) => (row + 1) * grid.rowHeight - grid.bottomInset;
+const columnAboveBase = (column: OverviewColumnSpan, markInset: number) => Math.max(
+  (column.contextEnd - column.startTick) * TICK_HEIGHT + INSET,
+  (column.endTick - column.startTick) * TICK_HEIGHT + markInset,
+);
+
+export function overviewColumnHeight(column: OverviewColumnSpan, grid: OverviewGrid): number {
+  return columnAboveBase(column, Math.min(OVERVIEW_MARK_REACH, grid.bottomInset)) + grid.bottomInset;
+}
 
 export interface DrawArea {
   left: number;
@@ -68,12 +79,22 @@ export interface DrawArea {
 }
 
 /** Lays the columns out in one row, or in as many rows as best fill the given aspect ratio. */
-export function overviewGrid(model: { readonly columns: readonly ChartColumnTicks[] }, aspect?: number): OverviewGrid {
-  let longest = 0;
-  for (const column of model.columns) longest = Math.max(longest, column.endTick - column.startTick);
-  const rowHeight = longest * TICK_HEIGHT + INSET * 2;
+export function overviewGrid(model: { readonly columns: readonly OverviewColumnSpan[] }, aspect?: number): OverviewGrid {
   const count = model.columns.length;
-  let best: OverviewGrid = { columnsPerRow: count, rows: 1, rowHeight, width: count * COLUMN_WIDTH + INSET * 2, height: rowHeight };
+  const markInset = count > 1 ? OVERVIEW_MARK_REACH : INSET;
+  let longest = 0;
+  let aboveBase = 0;
+  let bottomInset = markInset;
+  for (const column of model.columns) {
+    longest = Math.max(longest, column.endTick - column.startTick);
+    aboveBase = Math.max(aboveBase, columnAboveBase(column, markInset));
+    bottomInset = Math.max(bottomInset, (column.startTick - column.contextStart) * TICK_HEIGHT + INSET);
+  }
+  const rowHeight = aboveBase + bottomInset;
+  const rowPadding = rowHeight - longest * TICK_HEIGHT;
+  let best: OverviewGrid = {
+    columnsPerRow: count, rows: 1, rowHeight, bottomInset, rowPadding, width: count * COLUMN_WIDTH + INSET * 2, height: rowHeight,
+  };
   if (aspect === undefined) return best;
   const distance = (width: number, height: number, slots: number) => {
     const empty = Math.ceil(count / slots) - count / slots;
@@ -89,7 +110,7 @@ export function overviewGrid(model: { readonly columns: readonly ChartColumnTick
     const score = distance(width, height, columnsPerRow);
     if (score >= error) continue;
     error = score;
-    best = { columnsPerRow, rows, rowHeight, width, height };
+    best = { columnsPerRow, rows, rowHeight, bottomInset, rowPadding, width, height };
   }
   return best;
 }
@@ -436,17 +457,14 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   ctx.stroke();
 }
 
-/**
- * Traces the middle of the long notes over the judgement fills. Only a thin line, so the windows keep their full
- * width and colours, and dashed, so it does not read as the edge of another note.
- */
-function drawSpines(ctx: CanvasRenderingContext2D, ribbons: readonly OverviewRibbon[], kind: OverviewRibbon['kind'],
+/** Traces Slides over judgement fills with a thin dash distinct from the ribbon edges. */
+function drawSpines(ctx: CanvasRenderingContext2D, ribbons: readonly OverviewRibbon[],
   x: number, base: number, low: number, high: number, scale: number): void {
   let any = false;
   for (let j = 0; j < ribbons.length; j++) {
     const ribbon = ribbons[j];
     const { points } = ribbon;
-    if (ribbon.kind !== kind || ribbon.zigzag || points[0].resTick > high || points[points.length - 1].resTick < low) continue;
+    if (ribbon.kind !== 'SLIDE' || ribbon.zigzag || points[0].resTick > high || points[points.length - 1].resTick < low) continue;
     const to = Math.min(points.length - 1, firstIndex(points, high, atTick));
     if (to === 0) continue;
     if (!any) ctx.beginPath();
@@ -456,7 +474,7 @@ function drawSpines(ctx: CanvasRenderingContext2D, ribbons: readonly OverviewRib
   }
   if (!any) return;
   ctx.globalAlpha = 0.9;
-  ctx.strokeStyle = kind === 'SLIDE' ? '#7fe3f5' : '#ffbe78';
+  ctx.strokeStyle = '#7fe3f5';
   ctx.lineWidth = (0.8 + 1.2 * ramp((scale - 0.2) / 1.3)) / scale;
   ctx.lineJoin = 'round';
   ctx.setLineDash(SPINE_DASH);
@@ -590,47 +608,56 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
     const base = baseOf(row, grid);
     for (let i = rowStart + first; i < rowEnd; i++) {
       const column = columns[i];
-      const { startTick, endTick } = column;
-      const height = (endTick - startTick) * TICK_HEIGHT;
-      const top = base - height;
-      const margin = Math.max(OVERVIEW_MARK_REACH, textHeight);
-      if (top - margin > view.bottom || base + margin < view.top) continue;
-      const x = leftOf(i, grid);
+      const { startTick, endTick, contextStart, contextEnd } = column;
       const tickBase = base + startTick * TICK_HEIGHT;
+      const top = tickY(tickBase, endTick);
+      const fieldTop = tickY(tickBase, contextEnd);
+      const fieldBottom = tickY(tickBase, contextStart);
+      const height = fieldBottom - fieldTop;
+      const inkTop = tickY(tickBase, column.markEnd);
+      const inkBottom = tickY(tickBase, column.markStart);
+      const margin = Math.max(OVERVIEW_MARK_REACH, textHeight);
+      if (Math.min(inkTop, top - textHeight) > view.bottom || Math.max(inkBottom, base + textHeight) < view.top) continue;
+      const x = leftOf(i, grid);
       const low = startTick + (base - view.bottom - margin) / TICK_HEIGHT;
       const high = startTick + (base - view.top + margin) / TICK_HEIGHT;
+      const from = Math.max(contextStart, low);
+      const to = Math.min(contextEnd, high);
 
       ctx.fillStyle = FIELD_INK;
-      ctx.fillRect(x, top, FIELD_WIDTH, height);
+      ctx.fillRect(x, fieldTop, FIELD_WIDTH, height);
       if (layers.lanes) {
         for (let lane = 1; lane < 16; lane++) {
           ctx.fillStyle = lane % 4 === 0 ? '#34465e' : '#29394e';
-          ctx.fillRect(x + lane * LANE_WIDTH - 0.325, top, 0.65, height);
+          ctx.fillRect(x + lane * LANE_WIDTH - 0.325, fieldTop, 0.65, height);
         }
       }
       ctx.fillStyle = '#526680';
-      ctx.fillRect(x, top, 1, height);
-      ctx.fillRect(x + FIELD_WIDTH - 1, top, 1, height);
+      ctx.fillRect(x, fieldTop, 1, height);
+      ctx.fillRect(x + FIELD_WIDTH - 1, fieldTop, 1, height);
 
-      const startBar = Math.max(column.firstMeasure, firstIndex(layout.measures, low, atMeasureEnd));
-      for (let j = startBar; j < column.endMeasure; j++) {
+      const gridBar = firstIndex(layout.measures, from, atMeasureEnd);
+      for (let j = gridBar; j < layout.measures.length; j++) {
         const bar = layout.measures[j];
-        if (bar.startTick > high) break;
+        if (bar.startTick > to) break;
+        const main = j >= column.firstMeasure && j < column.endMeasure;
         const bottom = tickY(tickBase, bar.startTick);
-        ctx.fillStyle = MEASURE_LINE;
-        ctx.fillRect(x, bottom - 0.65, FIELD_WIDTH, 1.3);
+        if (main) {
+          ctx.fillStyle = MEASURE_LINE;
+          ctx.fillRect(x, bottom - 0.65, FIELD_WIDTH, 1.3);
+        }
         if (layers.lanes) {
-          const { startTick: from, endTick: to } = source.measures[j];
+          const { startTick: sourceStart, endTick: sourceEnd } = source.measures[j];
           const beat = chart.header.resolution / bar.denominator;
-          if ((bar.endTick - bar.startTick) * beat / (to - from) * TICK_HEIGHT * view.scale >= 5) {
+          if ((bar.endTick - bar.startTick) * beat / (sourceEnd - sourceStart) * TICK_HEIGHT * view.scale >= 5) {
             ctx.fillStyle = '#42556d';
-            for (let tick = from + beat; tick < to; tick += beat) {
+            for (let tick = sourceStart + beat; tick < sourceEnd; tick += beat) {
               const at = axis.toPosition(tick);
-              if (at >= low && at <= high) ctx.fillRect(x, tickY(tickBase, at) - 0.4, FIELD_WIDTH, 0.8);
+              if (at >= from && at <= to) ctx.fillRect(x, tickY(tickBase, at) - 0.4, FIELD_WIDTH, 0.8);
             }
           }
         }
-        if (layers.density && FIELD_LEFT * view.scale >= 3) {
+        if (main && layers.density && FIELD_LEFT * view.scale >= 3) {
           const length = Math.min(1, bar.count / 64) * (bottom - tickY(tickBase, bar.endTick));
           ctx.fillStyle = bar.count >= 48 ? '#fc9f76' : '#66bacb';
           ctx.fillRect(x - 1.25 * inverseScale, bottom - length, inverseScale, length);
@@ -641,10 +668,8 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
 
       ctx.save();
       ctx.beginPath();
-      ctx.rect(x, top, FIELD_WIDTH, height);
+      ctx.rect(x, fieldTop, FIELD_WIDTH, height);
       ctx.clip();
-      const from = Math.max(startTick, low);
-      const to = Math.min(endTick, high);
       const { ribbons } = column;
       for (const kind of GROUND_RIBBONS) {
         for (let j = 0; j < ribbons.length; j++) {
@@ -657,7 +682,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       }
       if (layers.judge) {
         drawRanges(ctx, model, column, x, tickBase, from, to, view);
-        for (const kind of GROUND_RIBBONS) drawSpines(ctx, ribbons, kind, x, tickBase, from, to, view.scale);
+        drawSpines(ctx, ribbons, x, tickBase, from, to, view.scale);
         // The fills would hide where the long notes run. Ribbons are sorted, so Slide edges stay over Hold edges.
         for (let j = 0; j < ribbons.length; j++) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, view.scale);
       }
@@ -667,7 +692,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.restore();
       ctx.save();
       ctx.beginPath();
-      ctx.rect(x, top - OVERVIEW_MARK_REACH, FIELD_WIDTH, height + 2 * OVERVIEW_MARK_REACH);
+      ctx.rect(x, inkTop, FIELD_WIDTH, inkBottom - inkTop);
       ctx.clip();
       const firstMark = firstIndex(column.marks, low, atTick);
       const airRibbons = ribbons.length > 0 && isAirMark(ribbons[ribbons.length - 1].kind);
@@ -676,7 +701,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         if (pass === AIR_LAYER && (airRibbons || airWindows)) {
           ctx.save();
           ctx.beginPath();
-          ctx.rect(x, top, FIELD_WIDTH, height);
+          ctx.rect(x, fieldTop, FIELD_WIDTH, height);
           ctx.clip();
           for (let j = 0; j < ribbons.length; j++) {
             if (isAirMark(ribbons[j].kind)) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
@@ -699,6 +724,11 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.restore();
       ctx.globalAlpha = 1;
 
+      // Shade the composite once so a note crossing the seam keeps its shape and stacking order.
+      ctx.fillStyle = CONTEXT_SHADE;
+      if (contextEnd > endTick) ctx.fillRect(x, inkTop, FIELD_WIDTH, top - inkTop);
+      if (contextStart < startTick) ctx.fillRect(x, base, FIELD_WIDTH, inkBottom - base);
+
       if (layers.tempo && FIELD_LEFT * view.scale >= 3) {
         ctx.fillStyle = '#6d7c94';
         for (let j = 0; j < column.soflan.length; j++) {
@@ -714,7 +744,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         ctx.scale(inverseScale, inverseScale);
         if (layers.rhythm) drawRhythm(ctx, model, column, x + FIELD_WIDTH, tickBase, low, high, view.scale);
         if (layers.measures || layers.tempo || layers.density) {
-          drawLeftLabels(ctx, model, column, layers, x, tickBase, startBar, low, high, view.scale);
+          drawLeftLabels(ctx, model, column, layers, x, tickBase, Math.max(column.firstMeasure, gridBar), low, high, view.scale);
         }
         ctx.restore();
       }
@@ -734,10 +764,13 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   const column = model.columns[index];
   if (!column) return null;
   const lane = (x - leftOf(index, grid)) / LANE_WIDTH;
-  const resTick = column.startTick + (baseOf(row, grid) - y) / TICK_HEIGHT;
-  if (lane < 0 || lane >= 16) return null;
-  const slop = touch ? Math.min(8, 3 / scale) : 0;
   const base = baseOf(row, grid) + column.startTick * TICK_HEIGHT;
+  const resTick = (base - y) / TICK_HEIGHT;
+  if (lane < 0 || lane >= 16) return null;
+  const inkTop = tickY(base, column.markEnd);
+  const inkBottom = tickY(base, column.markStart);
+  if (y < inkTop || y > inkBottom) return null;
+  const slop = touch ? Math.min(8, 3 / scale) : 0;
   let best: OverviewMark | undefined;
   let distance = Infinity;
   let priority = 0;
@@ -752,6 +785,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     const sprite = pixels >= 2 && !mark.framesNote ? sprites?.get(mark) : undefined;
     const height = markHeight(mark, pixels, pixelScale, !!sprite);
     const top = markTop(tickY(base, mark.resTick) - (mark.above ?? 0), height, pixelScale, pixelOffsetY, !!sprite);
+    if (top >= inkBottom || top + height <= inkTop) continue;
     const dy = y - top - height / 2;
     const delta = Math.abs(dy);
     const width = markWidth(mark, pixelScaleX);
@@ -775,7 +809,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     }
   }
   if (best) return { resTick: best.resTick, mark: best };
-  if (resTick < column.startTick || resTick > column.endTick) return null;
+  if (y < tickY(base, column.contextEnd) || y > tickY(base, column.contextStart)) return null;
   for (let i = column.ribbons.length - 1; i >= 0; i--) {
     const ribbon = column.ribbons[i];
     const j = firstIndex(ribbon.points, resTick, atTick);
@@ -804,8 +838,4 @@ export function playheadBounds(column: ChartColumnAtTick, index: number, tick: n
 
 interface ChartColumnAtTick {
   readonly startTick: number;
-}
-
-interface ChartColumnTicks extends ChartColumnAtTick {
-  readonly endTick: number;
 }

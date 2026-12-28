@@ -71,7 +71,7 @@ it('draws aligned ticks for every visible moment and emphasizes changes in note 
     }
   }
   expect(fills).toContain(NOTE_COLORS.TAP);
-  expect(fills).not.toContain(NOTE_COLORS.FLICK);
+  expect(fills).toContain(NOTE_COLORS.FLICK);
   expect(ctx.measureText).not.toHaveBeenCalled();
   expect(TICK_HEIGHT * chart.header.resolution / FIELD_WIDTH).toBe(4);
 });
@@ -139,6 +139,86 @@ it('hits the curved width-changing portion of a SUS slide across a column break'
   expect(hitOverview(model, x, line.y, grid, 4)?.mark).toMatchObject({ kind: 'SLIDE' });
 });
 
+it('draws crossing ribbons, timing windows and beats through the seam while keeping labels in the main columns', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'BPM\t1\t0\t180', 'MET\t1\t0\t16\t16',
+    'HLD\t0\t312\t0\t2\t144', 'SLD\t0\t312\t3\t2\t144\t5\t2',
+    'TAP\t0\t360\t8\t4', 'AHD\t0\t360\t8\t4\tTAP\t96\tDEF',
+    'TAP\t1\t0\t12\t4', 'TAP\t1\t24\t12\t4', 'TAP\t2\t48\t12\t4',
+  ].join('\n')), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const [first, second, last] = model.columns;
+  const grid = overviewGrid(model);
+  const seam = first.endTick;
+  const upper = playheadBounds(first, 0, seam, grid);
+  const lower = playheadBounds(second, 1, seam, grid);
+  const span = 384 * 0.08 * TICK_HEIGHT;
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const bodies = vi.fn();
+  ctx.fill.mockImplementation(() => bodies(ctx.fillStyle));
+  const focus = model.marks.find(mark => mark.kind === 'TAP' && mark.resTick === seam)!;
+  const scale = 2;
+  drawOverview(canvasContext, model, { ...NO_LAYERS, rhythm: true, measures: true, lanes: true, judge: true, density: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale, focusedMark: focus });
+
+  expect(first.contextStart).toBe(first.startTick);
+  expect(last.contextEnd).toBe(last.endTick);
+  expect(upper.y - playheadBounds(first, 0, first.contextEnd, grid).y).toBeCloseTo(span);
+  expect(playheadBounds(second, 1, second.contextStart, grid).y - lower.y).toBeCloseTo(span);
+  for (const [line, top, bottom] of [[upper, upper.y - span, upper.y], [lower, lower.y, lower.y + span]] as const) {
+    const shade = fills.filter(fill => fill.x === line.x && fill.color === 'rgba(11, 15, 23, 0.42)').at(-1)!;
+    expect(shade.y).toBeCloseTo(top);
+    expect(shade.y + shade.h).toBeCloseTo(bottom);
+    expect(fills.filter(fill => fill.x === line.x && fill.color === '#657b96' && Math.abs(fill.y + 0.65 - line.y) < 1e-6))
+      .toHaveLength(1);
+    const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA && fill.x === line.x + 12 * LANE_WIDTH);
+    expect(Math.min(...highlight.map(fill => fill.y))).toBeLessThan(line.y);
+    expect(Math.max(...highlight.map(fill => fill.y + fill.h))).toBeGreaterThan(line.y);
+    expect(ctx.rect.mock.calls.some(([x, y, w, h]) => x === line.x && w === FIELD_WIDTH && y < line.y && y + h > line.y))
+      .toBe(true);
+  }
+  expect(bodies).toHaveBeenCalledWith('#ca834b');
+  expect(bodies).toHaveBeenCalledWith('#409dae');
+  expect(bodies).toHaveBeenCalledWith('#8fe01c');
+  const beats = fills.filter(fill => fill.color === '#42556d' && fill.x === upper.x && fill.y < upper.y);
+  expect(beats).toHaveLength(1);
+  expect(beats[0].y + 0.4).toBeCloseTo(upper.y - 16 * TICK_HEIGHT);
+  const measures = ctx.fillText.mock.calls.filter(([, x]) => (x + 3.5 - upper.x * scale) % (COLUMN_WIDTH * scale) === 0);
+  expect(measures.map(([text]) => text)).toEqual(['0', '1', '2']);
+  expect(ctx.fillText.mock.calls.some(([, x, y]) => x >= upper.x * scale && x < lower.x * scale && y < upper.y * scale)).toBe(false);
+});
+
+it.each(['flat', 'official'] as const)('paints and hits notes with the %s skin when only the extension is onscreen', (skin) => {
+  const model = new OverviewModel(parseC2s('TAP\t0\t360\t4\t4\nTAP\t1\t24\t8\t4\nTAP\t2\t48\t4\t4'), 1);
+  const grid = overviewGrid(model, 0.15);
+  expect(grid.columnsPerRow).toBe(1);
+  const [before, after] = model.marks;
+  const sprites = new OverviewSprites();
+  if (skin === 'official') {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(recordCanvas().canvasContext);
+    sprites.prepare(model.marks, testPack('/pack'), atlasCanvas());
+    model.setSkin(skin);
+  }
+  for (const [i, mark] of [[0, after], [1, before]] as const) {
+    const line = playheadBounds(model.columns[i], i, mark.resTick, grid);
+    const { ctx, canvasContext } = recordCanvas();
+    const { x, y } = line;
+    drawOverview(canvasContext, model, NO_LAYERS, grid, { left: x, right: x + FIELD_WIDTH, top: y - 4, bottom: y + 4, scale: 2 }, sprites);
+    if (skin === 'official') {
+      const surface = sprites.get(mark)!.surface;
+      expect(ctx.drawImage).toHaveBeenCalledExactlyOnceWith(surface, 0, expect.any(Number), surface.width, expect.any(Number),
+        x + mark.lane * LANE_WIDTH + 0.25, Math.round((y - 4.5) * 2) / 2, 4 * LANE_WIDTH - 0.5, 9);
+    } else {
+      expect(ctx.fill).toHaveBeenCalledOnce();
+    }
+    expect(hitOverview(model, x + (mark.lane + 2) * LANE_WIDTH, y, grid, 2, 2, 2, 0, sprites)?.mark).toBe(mark);
+    expect(hitOverview(model, x + 2 * LANE_WIDTH, y, grid, 2)).toEqual({ resTick: mark.resTick });
+    const outer = i === 0 ? model.columns[i].contextEnd + 1 : model.columns[i].contextStart - 1;
+    expect(hitOverview(model, x + 2 * LANE_WIDTH, playheadBounds(model.columns[i], i, outer, grid).y, grid, 2)).toBeNull();
+  }
+});
+
 it('exports a long chart as a readable PNG and budgets fewer pixels on a tablet', () => {
   const chart = parseC2s(Array.from({ length: 156 }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
   const model = new OverviewModel(chart, 2);
@@ -150,6 +230,13 @@ it('exports a long chart as a readable PNG and budgets fewer pixels on a tablet'
   expect(tablet.bitmap.width * tablet.bitmap.height).toBeLessThanOrEqual(12_000_000);
   expect(tablet.bitmap.scale * 24 * TICK_HEIGHT).toBeGreaterThan(12);
   expect(planOverviewPng(model, undefined, false)).toEqual(tablet);
+  const [first, second] = desktop.columns;
+  expect(first.contextEnd - first.endTick).toBe(48);
+  expect(second.startTick - second.contextStart).toBe(48);
+  const top = playheadBounds(first, 0, first.contextEnd, desktop.grid).y;
+  const bottom = playheadBounds(second, 1, second.contextStart, desktop.grid).y;
+  expect(top).toBe(INSET);
+  expect(bottom).toBe(desktop.grid.height - INSET);
 
   const grid = overviewGrid(model, 1138 / 552);
   const nextRowIndex = grid.columnsPerRow;
@@ -1048,6 +1135,7 @@ it.each([
   drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid,
     { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
   expect(edges).toHaveLength(1);
+  expect(ctx.setLineDash.mock.calls).toEqual(note.startsWith('SLD') ? [[[6, 5]], [[]]] : []);
   const [{ order, left, right, inset }] = edges;
   expect(left - inset).toBeCloseTo(line.x + 4 * LANE_WIDTH);
   expect(right + inset).toBeCloseTo(line.x + 8 * LANE_WIDTH);
@@ -1290,9 +1378,10 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
   let pack = initialPack;
   let refreshChart: () => void;
   let snapshot: (value: { curMs: number }) => void;
+  const seek = vi.fn();
   const player = {
-    getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getPlayOptions: () => DEFAULT_PLAY_OPTIONS,
-    getAudioEngine: () => ({ getMediaMs: () => 0 }),
+    seek, getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getPlayOptions: () => DEFAULT_PLAY_OPTIONS,
+    getAudioEngine: () => ({ getMediaMs: () => 0, getDurationMs: () => chart.finalMsec }),
     on: (key: string, listener: (...args: never[]) => void) => {
       if (key === 'load') refreshChart = listener;
       if (key === 'snapshot') snapshot = listener as typeof snapshot;
@@ -1312,7 +1401,7 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
   });
   const origin = document.createElement('button');
   return {
-    field, baked, skin, canvas, element: panel.element,
+    field, baked, skin, canvas, seek, element: panel.element,
     hasFrame: () => frames.size > 0,
     snapshot: (curMs: number) => snapshot({ curMs }),
     chooseSkin: (value: 'official' | 'flat') => {
@@ -1644,7 +1733,8 @@ it('retargets a stationary hover after wheel panning and restores the pinned not
   expect(detail.dataset.pinned).toBe('false');
   const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA);
   expect(highlight.length).toBeGreaterThan(0);
-  expect(highlight[0].x).toBeGreaterThan(COLUMN_WIDTH);
+  expect(new Set(highlight.map(fill => fill.x))).toEqual(new Set([INSET + FIELD_LEFT + 4 * LANE_WIDTH,
+    INSET + FIELD_LEFT + 4 * LANE_WIDTH + COLUMN_WIDTH]));
   expect(panel.hasFrame()).toBe(false);
 
   const sameDetail = detail.firstElementChild;
@@ -1872,6 +1962,25 @@ it('seeks from a blank chart position and detaches playback listeners and restor
   expect(panel.element.open).toBe(false);
   expect(listeners.size).toBe(0);
   expect(document.activeElement).toBe(trigger);
+});
+
+it('previews and seeks to the adjacent measure at its actual tempo from an extension', () => {
+  const chartText = 'BPM\t0\t0\t120\nBPM\t2\t0\t240\nTAP\t1\t360\t4\t4\nTAP\t2\t24\t8\t4\nTAP\t2\t96\t8\t4';
+  const panel = assetPanel(chartText, null);
+  const { axis } = new OverviewModel(parseC2s(chartText), 2);
+  panel.open();
+  panel.paint();
+  const note = noteScreenPosition(panel, chartText, axis.toPosition(768 + 24), 10);
+  mouseAt(panel.canvas, 'pointermove', note.x, note.y);
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  expect(detail.querySelector('strong')?.textContent).toBe('TAP');
+
+  const blank = noteScreenPosition(panel, chartText, axis.toPosition(768 + 36), 2);
+  mouseAt(panel.canvas, 'pointerdown', blank.x, blank.y);
+  mouseAt(panel.canvas, 'pointerup', blank.x, blank.y);
+  expect(panel.seek).toHaveBeenCalledOnce();
+  expect(panel.seek.mock.calls[0][0]).toBeCloseTo(4093.75);
+  panel.close();
 });
 
 it('keeps a slide straight across a tempo change because the axis follows time', () => {

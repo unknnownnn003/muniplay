@@ -9,15 +9,15 @@ import type { StudioStore } from '../store.js';
 import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
-  GRADE_LABELS, GRADES, INSET, LAYERS, TICK_HEIGHT,
-  drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
+  GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT,
+  drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
 import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, judge: false, density: false };
-const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, width: 1, height: 1 };
+const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
 const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
 const signedMs = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}${compact(Math.abs(value), 1)}`;
@@ -552,7 +552,7 @@ export class ChartOverview {
   private fitScale(): number {
     const heightScale = this.height / this.grid.height;
     const resolution = this.model?.chart.header.resolution;
-    const readingHeight = resolution ? this.measuresPerColumn * resolution * TICK_HEIGHT + 2 * INSET : this.grid.height;
+    const readingHeight = resolution ? this.measuresPerColumn * resolution * TICK_HEIGHT + this.grid.rowPadding : this.grid.height;
     return this.layoutMode === 'height'
       ? this.height / Math.min(readingHeight, this.grid.height)
       : Math.min(this.width / this.grid.width, heightScale);
@@ -568,7 +568,7 @@ export class ChartOverview {
       this.centerAt(tick);
       const columns = this.model?.columns;
       const column = columns?.[findChartColumn(columns, tick)];
-      if (column && ((column.endTick - column.startTick) * TICK_HEIGHT + 2 * INSET) * this.scale <= this.height + 1) {
+      if (column && overviewColumnHeight(column, this.grid) * this.scale <= this.height + 1) {
         this.y = this.height - this.grid.height * this.scale;
       }
     }
