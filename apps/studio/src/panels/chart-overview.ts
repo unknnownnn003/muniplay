@@ -99,6 +99,8 @@ export class ChartOverview {
   };
   private readonly playheadArea = { x: 0, y: 0, width: 0 };
   private spritePack: GameAssetPack | null = null;
+  private ribbonAbort: AbortController | null = null;
+  private ribbonLoad: Promise<void> | null = null;
   private atlasLoad: Promise<void> | null = null;
   private atlasAbort: AbortController | null = null;
   private readonly pointers = new Map<number, PointerEvent>();
@@ -366,6 +368,7 @@ export class ChartOverview {
     this.model = null;
     this.cancelExport();
     this.cancelAtlasLoad();
+    this.cancelRibbonLoad();
     this.spritePack = null;
     this.sprites.clear();
     this.detail.replaceChildren();
@@ -461,6 +464,52 @@ export class ChartOverview {
     this.atlasLoad = null;
   }
 
+  private cancelRibbonLoad(): void {
+    this.ribbonAbort?.abort();
+    this.ribbonAbort = this.ribbonLoad = null;
+    this.sprites.ribbonSkin.clear();
+  }
+
+  private syncRibbonTextures(pack: GameAssetPack): void {
+    const model = this.model;
+    if (!model || this.ribbonLoad) return;
+    const skin = this.sprites.ribbonSkin;
+    const missing = skin.missing(pack, model.ribbons);
+    if (!missing.length) return;
+    const waiting = missing.filter((layer) => {
+      const image = pack.ribbonImages?.[layer.layerIndex];
+      const surface = image && copyCanvasImage(image);
+      if (!surface) return !!layer.file;
+      skin.accept(layer, surface);
+      surface.width = surface.height = 1;
+      return false;
+    });
+    if (waiting.length !== missing.length) {
+      skin.prepare(model.ribbons);
+      this.requestViewDraw();
+    }
+    if (!waiting.length) return;
+    const abort = this.ribbonAbort = new AbortController();
+    const reads = waiting.map((layer) =>
+      loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, layer.file), abort.signal).catch(() => null).then((image) => {
+        const surface = image && ('getContext' in image ? image : copyCanvasImage(image));
+        if (image && 'close' in image) image.close();
+        if (abort === this.ribbonAbort && pack === this.player.getAssetPack()) skin.accept(layer, surface);
+        if (surface) surface.width = surface.height = 1;
+      }));
+    this.ribbonLoad = Promise.all(reads).then(() => {
+      if (abort !== this.ribbonAbort) return;
+      this.ribbonAbort = this.ribbonLoad = null;
+      if (pack !== this.player.getAssetPack()) {
+        this.syncSpritePack();
+        return;
+      }
+      skin.prepare(this.model?.ribbons ?? []);
+      this.requestViewDraw();
+      this.syncRibbonTextures(pack);
+    });
+  }
+
   private prepareSprites(pack: GameAssetPack, atlas: CanvasSurface | null): boolean {
     try {
       if (!this.model) return true;
@@ -476,18 +525,24 @@ export class ChartOverview {
   private syncSpritePack(refresh = false): void {
     const pack = this.player.getAssetPack();
     if (!refresh && pack === this.spritePack) return;
-    if (pack !== this.spritePack) this.cancelAtlasLoad();
+    if (pack !== this.spritePack) {
+      this.cancelAtlasLoad();
+      this.cancelRibbonLoad();
+      this.sprites.usePack(pack);
+    }
     this.spritePack = pack;
     const skin = pack ? this.store.getState().overviewNoteSkin : 'flat';
     this.skinSelect.disabled = !pack;
     this.skinSelect.value = skin;
     if (!pack || !this.model || skin === 'flat') {
       this.cancelAtlasLoad();
+      this.cancelRibbonLoad();
       this.sprites.clearNotes();
       this.model?.setSkin('flat');
       this.requestViewDraw();
       return;
     }
+    this.syncRibbonTextures(pack);
     if (this.prepareSprites(pack, null)) {
       this.cancelAtlasLoad();
       return;
@@ -506,7 +561,7 @@ export class ChartOverview {
     this.atlasAbort = abort;
     this.atlasLoad = loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, path), abort.signal)
       .catch(() => null).then((image) => {
-        const surface = image && 'getContext' in image ? image : null;
+        const surface = image && ('getContext' in image ? image : copyCanvasImage(image));
         if (image && 'close' in image) image.close();
         if (abort !== this.atlasAbort || pack !== this.player.getAssetPack()) {
           if (surface) surface.width = surface.height = 1;
@@ -949,8 +1004,9 @@ export class ChartOverview {
       this.syncSpritePack();
       // A stalled download must not block the export. The drawn notes are ready by then.
       const deadline = performance.now() + ATLAS_EXPORT_WAIT_MS;
-      while (this.atlasLoad && performance.now() < deadline) {
-        await waitForExportAtlas(this.atlasLoad, deadline - performance.now(), signal);
+      let load: Promise<void> | null;
+      while ((load = this.atlasLoad ?? this.ribbonLoad) && performance.now() < deadline) {
+        await waitForExportAtlas(load, deadline - performance.now(), signal);
         if (signal.aborted) return;
         this.syncSpritePack();
       }

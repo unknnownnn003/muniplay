@@ -1,5 +1,5 @@
 import {
-  JUDGE_RANGE_BOUNDS, JudgeRangeKind, buildChartLayout, buildJudgeRanges, findChartColumn, formatNoteFraction, layoutChartColumns,
+  JUDGE_RANGE_BOUNDS, SPACE, JudgeRangeKind, buildChartLayout, buildJudgeRanges, findChartColumn, formatNoteFraction, layoutChartColumns,
   type AirDirection, type ChartColumn, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
   type PlayOptions,
 } from '@muniplay/core';
@@ -11,6 +11,8 @@ export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'A
 export const TICK_HEIGHT = 1.5;
 export const LANE_WIDTH = 9;
 export const AIR_ARROW_HEIGHT = 16;
+export const AIR_CHEVRON_RISE = 0.44;
+export const AIR_CHEVRON_THICKNESS = 1 - AIR_CHEVRON_RISE;
 export const OVERVIEW_MARK_REACH = 27;
 export const AIR_ACTION_BAR_HEIGHT = 4.5;
 const TICK_LABEL_HEIGHT = 13;
@@ -40,8 +42,8 @@ export interface OverviewMark extends LanePoint {
   readonly longHead?: boolean;
   height: number;
   above?: number;
-  arrowLane?: number;
   arrowWidth?: number;
+  arrowShear?: number;
   darkEdge?: boolean;
   /** A Crush over a ground note. Both share one spot here, though not in the game, so the Crush only frames the note. */
   framesNote?: boolean;
@@ -70,6 +72,9 @@ export interface OverviewRibbon {
   readonly judgements: LongJudgements;
   readonly rungs: readonly OverviewRung[];
   readonly color?: string;
+  readonly textureV?: Float64Array;
+  readonly hideGuide?: boolean;
+  readonly arrow?: OverviewMark;
   /** Sweeps back and forth so tightly that full-strength edges would merge into a bright block. */
   readonly zigzag?: boolean;
 }
@@ -93,7 +98,22 @@ export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], 
 }
 
 export const arrowSpan = (width: number) => Math.min(width * 0.92, 6);
-export const markCenter = (mark: OverviewMark) => mark.arrowLane ?? mark.lane + mark.width / 2;
+export const markCenter = (mark: OverviewMark) => mark.lane + (mark.width + (mark.arrowShear ?? 0)) / 2;
+
+const ARROW_BASE_LANES = [1, 2, 3, 4, 6, 6, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16];
+const ARROW_HALF_X = [1.3, 2, 3.8, 5.5, 8.3, 8.3, 12, 12, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3];
+export const ARROW_TILT_X = 10.4;
+export const ARROW_TILT_Y = 15.495;
+
+export const arrowDown = ({ direction }: OverviewMark) => direction === 'ADW' || direction === 'ADL' || direction === 'ADR';
+export const arrowMirrored = ({ direction }: OverviewMark) => direction === 'AUL' || direction === 'ADR';
+export const arrowTilted = ({ direction }: OverviewMark) =>
+  direction === 'AUL' || direction === 'AUR' || direction === 'ADL' || direction === 'ADR';
+
+export function arcadeArrowBodySpan(width: number): number {
+  const i = Math.max(0, Math.min(15, Math.round(width) - 1));
+  return 2 * ARROW_HALF_X[i] / SPACE.LANE_WIDTH * width / ARROW_BASE_LANES[i];
+}
 
 /** Back to front, as in the game's layer table (docs/SPECIFICATION.md). */
 const RIBBON_ORDER: readonly OverviewRibbon['kind'][] = ['HOLD', 'SLIDE', 'AIR_SLIDE', 'AIR_HOLD'];
@@ -166,34 +186,60 @@ export const atTick = (item: { resTick: number }) => item.resTick;
 export const atMeasureEnd = (item: { endTick: number }) => item.endTick;
 const atContextEnd = (column: OverviewColumnSpan) => column.contextEnd;
 
-function fitArrowSpans(marks: readonly OverviewMark[]): void {
+function arrowShiftAt(mark: OverviewMark, y: number): number {
+  const bottom = (mark.above ?? mark.height / 2) - mark.height / 2;
+  return mark.arrowShear! * (y - bottom) / mark.height;
+}
+
+function fitArrowSpans(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void {
   const chord: OverviewMark[] = [];
   for (let i = 0; i < marks.length;) {
     const tick = marks[i].resTick;
     chord.length = 0;
     do {
-      if (marks[i].style === 'arrow') chord.push(marks[i]);
+      const mark = marks[i];
+      if (mark.style === 'arrow') {
+        const center = mark.lane + mark.width / 2;
+        const tilted = arrowTilted(mark);
+        const span = tilted || skin === 'official' ? arcadeArrowBodySpan(mark.width) : arrowSpan(mark.width);
+        let shift = tilted ? mark.height * ARROW_TILT_X / (ARROW_TILT_Y * LANE_WIDTH) : 0;
+        const mirror = arrowMirrored(mark);
+        if (center > 0 && center < 16) {
+          shift = Math.min(shift, Math.max(0, (mirror ? center : 16 - center) - span / 2));
+        }
+        mark.arrowShear = mirror ? -shift : shift;
+        mark.arrowWidth = span + shift;
+        if (mark.height > 0) chord.push(mark);
+      }
       i++;
     } while (i < marks.length && marks[i].resTick === tick);
     if (chord.length < 2) continue;
-    chord.sort((a, b) => markCenter(a) - markCenter(b));
-    let left = -Infinity;
-    for (let from = 0; from < chord.length;) {
-      const center = markCenter(chord[from]);
-      let width = arrowSpan(chord[from].width);
-      let to = from + 1;
-      while (to < chord.length && markCenter(chord[to]) === center) width = Math.min(width, arrowSpan(chord[to++].width));
-      const right = to < chord.length ? (center + markCenter(chord[to])) / 2 : Infinity;
-      const lo = Math.max(center - width / 2, left);
-      const hi = Math.min(center + width / 2, right);
-      const slot = Math.max(0, hi - lo) / (to - from);
-      const inset = slot < width - 1e-7 ? 0.94 : 1;
-      for (let j = from; j < to; j++) {
-        chord[j].arrowLane = lo + (j - from + 0.5) * slot;
-        chord[j].arrowWidth = slot * inset;
-      }
-      left = right;
-      from = to;
+    chord.sort((a, b) => a.lane + a.width / 2 - b.lane - b.width / 2);
+    for (let j = 1; j < chord.length; j++) {
+      const a = chord[j - 1];
+      const b = chord[j];
+      const gap = b.lane + b.width / 2 - a.lane - a.width / 2;
+      if (gap <= 0) continue;
+      const aY = a.above ?? a.height / 2;
+      const bY = b.above ?? b.height / 2;
+      const low = Math.max(aY - a.height / 2, bY - b.height / 2);
+      const high = Math.min(aY + a.height / 2, bY + b.height / 2);
+      if (high <= low) continue;
+      const aBody = a.arrowWidth! - Math.abs(a.arrowShear!);
+      const bBody = b.arrowWidth! - Math.abs(b.arrowShear!);
+      const closing = Math.max(arrowShiftAt(a, low) - arrowShiftAt(b, low), arrowShiftAt(a, high) - arrowShiftAt(b, high));
+      const half = (aBody + bBody) / 2;
+      if (half + closing <= gap) continue;
+      // Inward shears alone can cross in tight chords. Keep enough room for both arrowheads.
+      const sweep = gap - Math.min(gap * 0.5, half * 0.3);
+      const shearFit = closing > sweep ? sweep / closing : 1;
+      const available = 1.92 * (gap - closing * shearFit);
+      const aWidth = Math.min(aBody, Math.max(available / 2, available - bBody));
+      const bWidth = Math.min(bBody, available - aWidth);
+      a.arrowShear! *= shearFit;
+      b.arrowShear! *= shearFit;
+      a.arrowWidth = aWidth + Math.abs(a.arrowShear!);
+      b.arrowWidth = bWidth + Math.abs(b.arrowShear!);
     }
   }
 }
@@ -282,11 +328,13 @@ function fitAirActions(marks: readonly OverviewMark[]): void {
 function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void {
   for (const mark of marks) {
     mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
+    if (mark.style === 'arrow') mark.above = undefined;
     if (mark.airActionOffset !== undefined) {
       mark.airActionOffset = undefined;
       mark.airActionBehind = undefined;
     }
   }
+  fitArrowSpans(marks, skin);
   for (let i = 0; i < marks.length; i++) {
     const a = marks[i];
     if (a.style === 'checkpoint' || a.style === 'arrow') continue;
@@ -345,6 +393,7 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
     arrow.height = Math.min(AIR_ARROW_HEIGHT, space - 2 * gap);
     arrow.above = start + gap + arrow.height / 2;
   }
+  fitArrowSpans(marks, skin);
   fitAirActions(marks);
 }
 
@@ -623,6 +672,7 @@ export class OverviewModel {
       groundMarks.set(id, [mark]);
     }
     const startedCrushes = new Set<number>();
+    const arrows = new Map<number, OverviewMark>();
     for (let i = 0; i < judgeTicks.length; i++) {
       const tick = judgeTicks[i];
       const note = this.notesById.get(tick.noteId);
@@ -663,6 +713,7 @@ export class OverviewModel {
         height: 0,
       };
       this.marks.push(mark);
+      if (style === 'arrow') arrows.set(note.id, mark);
       const group = kind === 'AIR_HOLD' || kind === 'AIR_SLIDE' ? airMarks
         : mark.longHead || kind === 'HOLD' || kind === 'SLIDE' ? groundMarks : undefined;
       if (group) {
@@ -673,7 +724,6 @@ export class OverviewModel {
     }
     // Narrower notes lie on top at the same moment.
     this.marks.sort((a, b) => a.resTick - b.resTick || b.width - a.width);
-    fitArrowSpans(this.marks);
     fitMarks(this.marks, this.skin);
 
     // Lanes move linearly in time, so a segment stays straight on this axis across tempo changes.
@@ -684,14 +734,32 @@ export class OverviewModel {
       // SUS curve controls are already sampled into canonical slide nodes.
       if (note.slideNodes) {
         const points = note.slideNodes.map(place);
-        this.ribbons.push(buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart));
+        // Each relay closes one UV span. Silent curve samples keep the surrounding span's phase.
+        const textureV = new Float64Array((points.length - 1) * 2);
+        for (let start = 0; start < points.length - 1;) {
+          let end = start + 1;
+          while (end < points.length - 1 && !note.slideNodes[end].isRelay) end++;
+          const first = points[start].resTick;
+          const duration = points[end].resTick - first;
+          if (duration > 0) {
+            for (let i = start; i < end; i++) {
+              textureV[i * 2] = (points[i].resTick - first) / duration;
+              textureV[i * 2 + 1] = (points[i + 1].resTick - first) / duration;
+            }
+          }
+          start = end;
+        }
+        this.ribbons.push({ ...buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart),
+          textureV, hideGuide: note.slideMode === 1 });
       }
       if (note.airSlideNodes) {
-        this.ribbons.push(buildRibbon('AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, note.airColor));
+        this.ribbons.push({ ...buildRibbon('AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, note.airColor),
+          arrow: arrows.get(note.id) });
       }
       if (note.airType === 5 && note.airEndResTick !== undefined) {
         const end = { ...tail, resTick: this.axis.toPosition(note.airEndResTick) };
-        this.ribbons.push(buildRibbon('AIR_HOLD', [tail, end], airMarks.get(note.id) ?? [], chart, note.airColor));
+        this.ribbons.push({ ...buildRibbon('AIR_HOLD', [tail, end], airMarks.get(note.id) ?? [], chart, note.airColor),
+          arrow: arrows.get(note.id) });
       }
     }
     this.ribbons.sort((a, b) => RIBBON_ORDER.indexOf(a.kind) - RIBBON_ORDER.indexOf(b.kind));

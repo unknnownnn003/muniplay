@@ -29,15 +29,19 @@ const NO_LAYERS = { rhythm: false, measures: false, tempo: false, lanes: false, 
 function recordCanvas() {
   const gradient = { addColorStop: vi.fn() };
   const ctx = {
-    globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 0, font: '', textAlign: 'start',
+    globalAlpha: 1, globalCompositeOperation: 'source-over', fillStyle: '', strokeStyle: '', lineWidth: 0, font: '', textAlign: 'start',
     drawImage: vi.fn(), fillRect: vi.fn(), fillText: vi.fn(), strokeText: vi.fn(), strokeRect: vi.fn(),
     measureText: vi.fn((text: string) => ({ width: text.length * Number(ctx.font.match(/([\d.]+)px/)?.[1]) * 0.6 })),
     save: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), restore: vi.fn(),
     moveTo: vi.fn(), lineTo: vi.fn(), arcTo: vi.fn(), closePath: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
     translate: vi.fn(), scale: vi.fn(), createLinearGradient: vi.fn(() => gradient),
-    resetTransform: vi.fn(), setTransform: vi.fn(), setLineDash: vi.fn(),
+    resetTransform: vi.fn(), setTransform: vi.fn(), transform: vi.fn(), setLineDash: vi.fn(),
   };
   return { ctx, gradient, canvasContext: ctx as unknown as CanvasRenderingContext2D };
+}
+
+function pixelData(width: number, height: number): ImageData {
+  return { width, height, data: new Uint8ClampedArray(width * height * 4), colorSpace: 'srgb' };
 }
 
 it('draws aligned ticks for every visible moment and emphasizes changes in note values', () => {
@@ -897,7 +901,8 @@ it('selects the atlas families for parsed ground and air notes', () => {
     ['SLIDE_HEAD', 'ntt_slide'], ['SLIDE_TICK', 'ntt_slideend'],
     ['AIR_ACTION', 'ntt_ahact'],
   ]) expect(selected.map(([category, family]) => [category, family])).toContainEqual(pair);
-  expect(selected.filter(([category]) => category === 'AIR').map(([, family]) => family)).toEqual(Array(5).fill(null));
+  expect(selected.filter(([category]) => category === 'AIR').map(([, family]) => family))
+    .toEqual(['ntt_airup_pnk', 'ntt_airuptilt_pnk', 'ntt_airdwtilt_grn', 'ntt_airdw', 'ntt_airup']);
   const actions = model.marks.filter(mark => chart.judgeTicks[mark.tickIndex].category === 'AIR_ACTION');
   expect(actions.map(mark => [mark.style, overviewSpriteFamily(mark)]))
     .toEqual([['head', 'ntt_ahact'], ['tail', 'ntt_ahact']]);
@@ -1033,7 +1038,7 @@ it('keeps official TAP, FLICK and ExTAP visible and separated across 1/32 and 1/
     return canvasContext;
   });
   const rect = { x: 0, y: 0, w: 64, h: 64 };
-  const pack = { notesAtlas: { rects: {
+  const pack = { notesAtlas: { meshes: { ntt_airlad: { '04': [{ role: 'waku', rect: [0, 0, 0.5, 1] }] } }, rects: {
     ntt_tap_04: rect, ntt_flick_04: rect, ntt_extap_04: rect, ntt_airlad_bar_04: rect,
   } } } as unknown as GameAssetPack;
   sprites.prepare(model.marks, pack, atlas);
@@ -1050,6 +1055,7 @@ it('keeps official TAP, FLICK and ExTAP visible and separated across 1/32 and 1/
   expect(sprites.hasPendingHeights).toBe(false);
   const [tap, flick, ex] = model.marks.filter((mark) => mark.kind === 'TAP' || mark.kind === 'FLICK' || mark.kind === 'EXTAP');
   const crush = model.marks.find((mark) => mark.kind === 'AIR_CRUSH' && mark.resTick === tap.resTick)!;
+  expect(sprites.get(crush)?.frame).toBe(true);
   const indices = [tap, flick, ex, crush].map(mark => {
     const sprite = sprites.get(mark)!;
     expect(official).toContain(sprite.surface);
@@ -1069,13 +1075,14 @@ it('keeps official TAP, FLICK and ExTAP visible and separated across 1/32 and 1/
     expect(y + height).toBeLessThan(ctx.drawImage.mock.calls[indices[i - 1]][6]);
   }
   const [, , , , , tapX, tapY, , tapH] = ctx.drawImage.mock.calls[indices[0]];
+  expect(hitOverview(model, tapX + 5, tapY + tapH / 2, grid, scale, scale, scale, pixelOffsetY, sprites)?.mark).toBe(tap);
   expect(hitOverview(model, tapX + 5, tapY + tapH - 0.01, grid, scale, scale, scale, pixelOffsetY, sprites)?.mark).toBe(tap);
   expect(hitOverview(model, tapX + 5, tapY + tapH + 0.01, grid, scale, scale, scale, pixelOffsetY, sprites)?.mark).not.toBe(tap);
 });
 
 it.each(['flat', 'official'] as const)('draws tilted AIR chevrons for the %s skin and hits the same polygon', (skin) => {
   const model = new OverviewModel(parseC2s([
-    'TAP\t0\t48\t0\t1', 'AUL\t0\t48\t0\t1\tTAP\tDEF',
+    'TAP\t0\t48\t1\t1', 'AUL\t0\t48\t1\t1\tTAP\tDEF',
     'TAP\t0\t144\t2\t8', 'ADR\t0\t144\t2\t8\tTAP\tDEF',
     'TAP\t0\t240\t4\t8', 'AUR\t0\t240\t4\t8\tTAP\tPNK',
     'TAP\t0\t300\t4\t8', 'ADL\t0\t300\t4\t8\tTAP\tGRN',
@@ -1092,18 +1099,89 @@ it.each(['flat', 'official'] as const)('draws tilted AIR chevrons for the %s ski
   expect(ctx.stroke).toHaveBeenCalledTimes(4);
   for (const [i, mark] of arrows.entries()) {
     const line = playheadBounds(model.columns[0], 0, mark.resTick, grid);
-    const [notch, , , tip] = ctx.lineTo.mock.calls.slice(i * 5, i * 5 + 5);
+    const [notch, right, , tip] = ctx.lineTo.mock.calls.slice(i * 5, i * 5 + 5);
+    const [left] = ctx.moveTo.mock.calls.at(i - arrows.length)!;
     const center = line.x + (mark.lane + mark.width / 2) * LANE_WIDTH;
     const sign = mark.direction?.endsWith('L') ? -1 : 1;
-    expect(Math.sign(tip[0] - center)).toBe(sign);
     expect(Math.sign(tip[0] - notch[0])).toBe(sign);
-    expect(Math.abs(tip[0] - center)).toBeCloseTo(Math.min(mark.width * 0.92, 6) * LANE_WIDTH * 0.12);
+    expect(tip[0] - center).toBeCloseTo([-10.575, 0, 10.739, 0][i], 2);
+    expect((left + right[0]) / 2 - center).toBeCloseTo([0, -10.739, 0, 10.739][i], 2);
+    expect(right[0] - left).toBeCloseTo(i === 0 ? 5.85 : 54);
     const y = (notch[1] + tip[1]) / 2;
     expect(hitOverview(model, (notch[0] + tip[0]) / 2, y, grid, 1)?.mark).toBe(mark);
-    expect(hitOverview(model, center - sign * Math.min(mark.width * 0.92, 6) * LANE_WIDTH / 2, y, grid, 1)?.mark)
+    expect(hitOverview(model, markCenter(mark) * LANE_WIDTH + line.x - sign * mark.arrowWidth! * LANE_WIDTH / 2, y, grid, 1)?.mark)
       .toBeUndefined();
     expect(hitOverview(model, center, line.y, grid, 1)?.mark?.kind).toBe('TAP');
   }
+});
+
+it('projects the AIR mesh and UVs, caches mirrored variants, and hits only the baked ink', () => {
+  const model = new OverviewModel(parseC2s([
+    'TAP\t0\t48\t4\t4', 'AUL\t0\t48\t4\t4\tTAP\tPNK',
+    'TAP\t0\t96\t4\t4', 'AUR\t0\t96\t4\t4\tTAP\tPNK',
+    'TAP\t0\t144\t4\t4', 'AUR\t0\t144\t4\t4\tTAP\tPNK',
+  ].join('\n')), 1);
+  const mesh = {
+    role: 'base', blend: 'alpha', rect: [0, 0, 0.5, 1],
+    verts: [-5.5, 0, -5, 0, 1, 1, 5.5, 0, -5, 1, 1, 1, 4.9, 15.495, -9.152, 0, 0, 1, 15.9, 15.495, -9.152, 1, 0, 1],
+    indices: [0, 1, 2, 2, 1, 3],
+  };
+  const pack = { notesAtlas: { rects: {}, meshes: { ntt_airuptilt_pnk: { '04': [
+    mesh, { ...mesh, role: 'add', blend: 'additive', rect: [0.5, 0, 1, 1] },
+  ] } } } } as unknown as GameAssetPack;
+  const atlas = atlasCanvas();
+  const baked = new Map<HTMLCanvasElement, ImageData>();
+  const contexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    if (contexts.has(this)) return contexts.get(this)!;
+    const { ctx, canvasContext } = recordCanvas();
+    Object.assign(ctx, {
+      createImageData: pixelData,
+      putImageData: (pixels: ImageData) => baked.set(this, pixels),
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        const pixels = pixelData(w, h);
+        const additive = ctx.drawImage.mock.calls[0][1] === 64;
+        for (let i = 0; i < w * h; i++) {
+          if (i % w < w / 2) continue;
+          const tail = i >= w * h / 2;
+          pixels.data.set(additive ? (tail ? [0, 0, 0, 0] : [64, 32, 0, 128])
+            : tail ? [240, 240, 240, 255] : [32, 96, 0, 255], i * 4);
+        }
+        return pixels;
+      },
+    });
+    contexts.set(this, canvasContext);
+    return canvasContext;
+  });
+  const sprites = new OverviewSprites();
+  expect(sprites.prepare(model.marks, pack, null)).toBe(false);
+  expect(sprites.prepare(model.marks, pack, atlas)).toBe(true);
+  model.setSkin('official');
+  const [left, right, repeated] = model.marks.filter((mark) => mark.style === 'arrow');
+  const leftSprite = sprites.get(left)!;
+  const rightSprite = sprites.get(right)!;
+  expect(rightSprite).toBe(sprites.get(repeated));
+  expect(leftSprite).not.toBe(rightSprite);
+  const art = baked.get(rightSprite.surface as HTMLCanvasElement)!;
+  const leftArt = baked.get(leftSprite.surface as HTMLCanvasElement)!;
+  expect(art.height).toBe(17);
+  const row = Math.floor(art.height / 2) * art.width;
+  const solid = Math.floor(art.width * 0.64);
+  const transparent = Math.floor(art.width * 0.36);
+  const at = (image: ImageData, x: number) => [...image.data.slice((row + x) * 4, (row + x) * 4 + 4)];
+  expect(at(art, solid)).toEqual([64, 112, 0, 255]);
+  expect(at(art, transparent)).toEqual([0, 0, 0, 0]);
+  expect(at(leftArt, art.width - 1 - solid)).toEqual(at(art, solid));
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 }, sprites);
+  const [, , , , , x, y, width, height] = ctx.drawImage.mock.calls.find(([source]) => source === rightSprite.surface)!;
+  const shear = right.arrowShear! * LANE_WIDTH;
+  expect(ctx.transform).toHaveBeenCalledWith(1, 0, -shear / height, 1, shear * (1 + y / height), 0);
+  const hit = (u: number) =>
+    hitOverview(model, x + width * u + shear * 0.485, y + height * 0.515, grid, 1, 1, 1, 0, sprites)?.mark;
+  expect(hit((solid + 0.5) / art.width)).toBe(right);
+  expect(hit((transparent + 0.5) / art.width)).toBeUndefined();
 });
 
 it.each([12, 6])('fits chevrons between same-lane notes %i ticks apart', (gap) => {
@@ -1145,6 +1223,44 @@ it('keeps simultaneous overlapping arrows distinct and horizontally hittable', (
   for (const arrow of [left, right]) {
     expect(hitOverview(model, line.x + markCenter(arrow) * LANE_WIDTH, line.y - arrow.above!, grid, 1)?.mark).toBe(arrow);
   }
+});
+
+it('narrows an asymmetric AIR chord about each note anchor', () => {
+  const chart = 'TAP\t0\t48\t2\t8\nAUR\t0\t48\t2\t8\tTAP\tDEF';
+  const alone = new OverviewModel(parseC2s(chart), 1).marks.find((mark) => mark.style === 'arrow')!;
+  const chord = new OverviewModel(parseC2s(`${chart}\nTAP\t0\t48\t6\t2\nAUL\t0\t48\t6\t2\tTAP\tDEF`), 1);
+  const [first, second] = chord.marks.filter((mark) => mark.style === 'arrow');
+  expect(first.arrowWidth!).toBeLessThan(alone.arrowWidth!);
+  expect(markCenter(first) + first.arrowWidth! / 2).toBeLessThan(markCenter(second) - second.arrowWidth! / 2);
+  expect(markCenter(first) - first.arrowShear! / 2).toBeCloseTo(6);
+  expect(markCenter(second) - second.arrowShear! / 2).toBeCloseTo(7);
+  expect(first.height).toBe(alone.height);
+});
+
+it('keeps the arcade width in a short AIR and reduces only the shear at a field edge', () => {
+  const model = new OverviewModel(parseC2s([
+    'TAP\t0\t48\t15\t1', 'AUR\t0\t48\t15\t1\tTAP\tDEF',
+    'TAP\t0\t96\t6\t2', 'AUR\t0\t96\t6\t2\tTAP\tDEF', 'TAP\t0\t104\t6\t2',
+    'TAP\t0\t144\t0\t8', 'AIR\t0\t144\t0\t8\tTAP\tDEF',
+    'TAP\t0\t192\t0\t16', 'ADW\t0\t192\t0\t16\tTAP\tDEF',
+  ].join('\n')), 1);
+  const [edge, short, up, down] = model.marks.filter(mark => mark.style === 'arrow');
+  const flatWidths = [up.arrowWidth!, down.arrowWidth!];
+  const verify = () => {
+    expect(edge.height).toBe(16);
+    expect(markCenter(edge) + edge.arrowWidth! / 2).toBeCloseTo(16);
+    expect(edge.arrowShear! * LANE_WIDTH).toBeCloseTo(1.575);
+    expect((edge.arrowWidth! - edge.arrowShear!) * LANE_WIDTH).toBeCloseTo(5.85);
+    expect(short.height).toBeLessThan(8);
+    expect((short.arrowWidth! - short.arrowShear!) * LANE_WIDTH).toBeCloseTo(9);
+    expect(short.arrowShear! * LANE_WIDTH / short.height).toBeCloseTo(0.671);
+  };
+  verify();
+  expect(flatWidths).toEqual([6, 6]);
+  model.setSkin('official');
+  verify();
+  expect(up.arrowWidth! / up.width).toBeCloseTo(0.75);
+  expect(down.arrowWidth! / down.width).toBeCloseTo(0.853125);
 });
 
 it.each([
@@ -1204,9 +1320,16 @@ it.each(['flat', 'official'] as const)('keeps a Crush, two ground notes and an A
   for (const scale of [0.36, 2]) {
     const { ctx, canvasContext } = recordCanvas();
     const fills = trackFills(ctx);
+    const texturedBar = skin === 'official' && scale === 2;
+    const bakedBar = { alpha: 0, x: 0, y: 0, w: 0, h: 0 };
+    ctx.drawImage.mockImplementation((source, _sx, _sy, _sw, _sh, x, y, w, h) => {
+      if (source === sprites.get(action)?.surface) Object.assign(bakedBar, { alpha: ctx.globalAlpha, x, y, w, h });
+    });
     drawOverview(canvasContext, model, NO_LAYERS, grid,
       { left: 0, right: grid.width, top: 0, bottom: grid.height, scale }, sprites);
-    const [bar] = fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD && fill.x < line.x + 8 * LANE_WIDTH);
+    const bars = fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD && fill.x < line.x + 8 * LANE_WIDTH);
+    expect(bars).toHaveLength(texturedBar ? 0 : 1);
+    const bar = texturedBar ? bakedBar : bars[0];
     const frame = fills.filter(fill => fill.color === NOTE_COLORS.AIR_CRUSH);
     expect(frame).toHaveLength(4);
     expect(bar.alpha).toBe(1);
@@ -1226,7 +1349,8 @@ it.each(['flat', 'official'] as const)('keeps a Crush, two ground notes and an A
       expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(tap)?.surface)).toBe(true);
       expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(ex)?.surface)).toBe(true);
       expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(untouched)?.surface)).toBe(true);
-      expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(action)?.surface)).toBe(false);
+      expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(action)?.surface)).toBe(true);
+      expect(bar.h).toBe(4.5);
     }
   }
 });
@@ -1328,7 +1452,7 @@ it('clips note and arrow ink to the same half-open track boundary used for hit t
   expect(ctx.clip.mock.invocationCallOrder.at(-1)).toBeLessThan(ctx.fill.mock.invocationCallOrder[0]);
   expect(ctx.restore.mock.invocationCallOrder.at(-1)).toBeGreaterThan(ctx.fill.mock.invocationCallOrder.at(-1)!);
   const edge = line.x + FIELD_WIDTH;
-  const arrowY = line.y - arrow.above!;
+  const arrowY = line.y - arrow.above! + arrow.height * 0.23;
   expect(hitOverview(model, edge - 1, line.y, grid, 1)?.mark).toBe(tap);
   expect(hitOverview(model, edge - 1, arrowY, grid, 1)?.mark).toBe(arrow);
   expect(hitOverview(model, edge, line.y, grid, 1)).toBeNull();
@@ -1365,6 +1489,150 @@ it('reuses the muted slide and hold profiles and draws the centreline along a na
   expect(ctx.lineTo).toHaveBeenCalledWith(line.x + 10 * LANE_WIDTH, line.y - 96 * TICK_HEIGHT);
   expect(ctx.clip).toHaveBeenCalledTimes(8);
   expect(getContext).toHaveBeenCalledTimes(2);
+});
+
+it('stretches native ribbon UVs in opposite directions and warps a continuous Slide across its curve nodes', () => {
+  const model = new OverviewModel(parseC2s([
+    'HLD\t0\t0\t12\t4\t96', 'SLC\t0\t0\t0\t8\t48\t4\t4', 'SLD\t0\t48\t4\t4\t48\t8\t2',
+  ].join('\n')), 1);
+  const source = atlasCanvas();
+  const pixels = new Map<HTMLCanvasElement, ImageData>();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    const { ctx, canvasContext } = recordCanvas();
+    Object.assign(ctx, {
+      createImageData: pixelData,
+      putImageData: (image: ImageData) => pixels.set(this, image),
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        expect([w, h]).toEqual([4, 4]);
+        const data = pixelData(w, h);
+        for (let i = 0; i < w * h; i++) data.data.set([Math.floor(i / w) * 80, (i % w) * 80, 0, 255], i * 4);
+        return data;
+      },
+    });
+    return canvasContext;
+  });
+  const sprites = new OverviewSprites();
+  for (const [layerIndex, name] of ['hold_joint', 'slide_joint', 'slide_line'].entries()) {
+    sprites.ribbonSkin.accept({ name, layerIndex, file: '', source: '', origWidth: 4, origHeight: 4, tiled: true }, source);
+  }
+  sprites.prepareRibbons(model.ribbons);
+  const [hold, slide] = model.ribbons;
+  expect([...slide.textureV!]).toEqual([0, 0.5, 0.5, 1]);
+  const holdStamp = sprites.ribbonSkin.get(hold)!.body!;
+  const slideArt = sprites.ribbonSkin.get(slide)!;
+  const slideStamp = slideArt.body!;
+  const sample = (pixel: ImageData, x: number, y: number) =>
+    [...pixel.data.slice((y * pixel.width + x) * 4, (y * pixel.width + x) * 4 + 4)];
+  const holdInk = pixels.get(holdStamp.surface as HTMLCanvasElement)!;
+  const slideInk = pixels.get(slideStamp.surface as HTMLCanvasElement)!;
+  expect(sample(holdInk, 1, 0)).toEqual([12, 62, 24, 255]);
+  expect(sample(holdInk, 1, holdInk.height - 1)).toEqual([146, 62, 24, 255]);
+  expect(sample(slideInk, 121, 0)).toEqual([155, 111, 22, 255]);
+  expect(sample(slideInk, 54, slideInk.height - 1)).toEqual([11, 111, 22, 255]);
+  expect(sample(slideInk, 54, 0)[3]).toBe(0);
+  const { ctx, canvasContext } = recordCanvas();
+  const grid = overviewGrid(model);
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 }, sprites);
+  expect(ctx.drawImage.mock.calls.map(([image]) => image)).toEqual([holdStamp.surface, slideStamp.surface, slideArt.guide!.surface]);
+  sprites.clear();
+  expect([holdStamp.surface.height, slideStamp.surface.height, slideArt.guide!.surface.height]).toEqual([1, 1, 1]);
+});
+
+it('composites the official Hold over the deck and draws the toned Air roof only once', () => {
+  const model = new OverviewModel(parseC2s([
+    'HLD\t0\t48\t0\t4\t96', 'TAP\t0\t48\t4\t8', 'AHD\t0\t48\t4\t8\tTAP\t96\tDEF',
+  ].join('\n')), 1);
+  const source = atlasCanvas();
+  const pixels = new Map<HTMLCanvasElement, ImageData>();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    const { ctx, canvasContext } = recordCanvas();
+    Object.assign(ctx, {
+      createImageData: pixelData,
+      putImageData: (image: ImageData) => pixels.set(this, image),
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        const data = pixelData(w, h);
+        for (let i = 0; i < w * h; i++) data.data.set(i % w < w / 2 ? [238, 251, 0, 255] : [57, 255, 16, 255], i * 4);
+        return data;
+      },
+    });
+    return canvasContext;
+  });
+  const sprites = new OverviewSprites();
+  for (const [layerIndex, name] of ['hold_joint', 'airhold_joint'].entries()) {
+    sprites.ribbonSkin.accept({ name, layerIndex, file: '', source: '', origWidth: 4, origHeight: 4, tiled: true }, source);
+  }
+  sprites.prepareRibbons(model.ribbons);
+  const [hold, air] = model.ribbons.map(ribbon => sprites.ribbonSkin.get(ribbon)!.body!.surface);
+  const roofPixels = pixels.get(air as HTMLCanvasElement)!.data;
+  const colors = Array.from({ length: roofPixels.length / 4 }, (_, i) => [...roofPixels.slice(i * 4, i * 4 + 3)]);
+  expect(colors).toContainEqual([83, 213, 0]);
+  expect(colors).toContainEqual([20, 246, 16]);
+  const { ctx, canvasContext } = recordCanvas();
+  const calls: unknown[][] = [];
+  ctx.drawImage.mockImplementation(image => calls.push([image, ctx.globalAlpha, ctx.globalCompositeOperation]));
+  const grid = overviewGrid(model);
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 }, sprites);
+  expect(calls).toEqual([[hold, 0.8, 'source-over'], [air, 27 / 255, 'source-over']]);
+});
+
+it('keeps eight overlapping official Slides below the body colour cap and draws guides and rungs above them', () => {
+  const model = new OverviewModel(parseC2s(Array.from({ length: 8 }, (_, i) =>
+    `SLD\t0\t${8 + i * 8}\t${i}\t8\t${240 - i * 8}\t${i}\t8`).join('\n')), 1);
+  const source = atlasCanvas();
+  const pixels = new Map<HTMLCanvasElement, ImageData>();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    const { ctx, canvasContext } = recordCanvas();
+    Object.assign(ctx, {
+      createImageData: pixelData,
+      putImageData: (image: ImageData) => pixels.set(this, image),
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        const data = pixelData(w, h);
+        for (let i = 0; i < w * h; i++) data.data.set([14, 226, 255, 255], i * 4);
+        return data;
+      },
+    });
+    return canvasContext;
+  });
+  const sprites = new OverviewSprites();
+  for (const [layerIndex, name] of ['slide_joint', 'slide_line'].entries()) {
+    sprites.ribbonSkin.accept({ name, layerIndex, file: '', source: '', origWidth: 4, origHeight: 4, tiled: true }, source);
+  }
+  sprites.prepareRibbons(model.ribbons);
+  const art = model.ribbons.map(ribbon => sprites.ribbonSkin.get(ribbon)!);
+  const bodies = new Set(art.map(({ body }) => body!.surface));
+  const guides = new Set(art.map(({ guide }) => guide!.surface));
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 96, grid);
+  const pixelX = line.x + 7.5 * LANE_WIDTH;
+  const { ctx, canvasContext } = recordCanvas();
+  const blended: number[][] = [];
+  let rgb = [27, 38, 55];
+  const fills = trackFills(ctx);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.drawImage.mockImplementation((image, x, y, width, height) => {
+    if (!bodies.has(image)) return;
+    expect(ctx.globalCompositeOperation).toBe('source-over');
+    const src = pixels.get(image)!;
+    const col = Math.floor((pixelX - x) / width * src.width);
+    const row = Math.floor((line.y - y) / height * src.height);
+    const offset = (row * src.width + col) * 4;
+    expect(src.data[offset + 3]).toBe(255);
+    rgb = rgb.map((value, i) => Math.round(value + (src.data[offset + i] - value) * ctx.globalAlpha));
+    blended.push(rgb);
+  });
+  drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 }, sprites);
+  expect(blended).toHaveLength(8);
+  expect(blended[0]).toEqual([21, 128, 151]);
+  expect(blended[7]).toEqual([19, 151, 175]);
+  expect(ctx.drawImage).toHaveBeenCalledTimes(16);
+  expect(ctx.drawImage.mock.calls.slice(0, 8).every(([image]) => bodies.has(image))).toBe(true);
+  expect(ctx.drawImage.mock.calls.slice(8).every(([image]) => guides.has(image))).toBe(true);
+  const firstRung = fills.findIndex(({ color }) => color === '#bdf5ff');
+  expect(firstRung).toBeGreaterThanOrEqual(0);
+  const lastGuide = ctx.drawImage.mock.invocationCallOrder.at(-1)!;
+  expect(ctx.stroke.mock.invocationCallOrder[0]).toBeGreaterThan(lastGuide);
+  expect(ctx.fillRect.mock.invocationCallOrder[firstRung]).toBeGreaterThan(lastGuide);
 });
 
 it.each([
@@ -2331,6 +2599,32 @@ it('retargets a stationary hover when the arriving official sprite changes the h
   panel.chooseSkin('flat');
   panel.paint();
   expect(detail.hidden).toBe(true);
+  panel.close();
+});
+
+it('waits for official ribbon pixels before encoding the PNG', async () => {
+  const ribbon = deferredImage();
+  const load = vi.spyOn(renderer, 'loadCanvasImage').mockReturnValue(ribbon.promise);
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
+  const pack = { ...testPack('/pack', atlasCanvas()), ribbons: { layers: [
+    { name: 'hold_joint', file: 'hold.png', layerIndex: 0, tiled: true, origWidth: 4, origHeight: 4 },
+  ] } } as GameAssetPack;
+  const panel = assetPanel('HLD\t0\t48\t0\t4\t96', pack);
+  Object.assign(panel.baked.ctx, { getImageData: (_x: number, _y: number, w: number, h: number) => pixelData(w, h), putImageData: vi.fn() });
+  panel.open();
+  panel.chooseSkin('official');
+  expect(load).toHaveBeenCalledExactlyOnceWith('/pack/hold.png', expect.any(AbortSignal));
+  overviewButton(panel, '保存 PNG').click();
+  panel.paint();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(encode).not.toHaveBeenCalled();
+  const surface = atlasCanvas();
+  ribbon.resolve(surface);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(surface.width).toBe(1);
+  expect(encode).toHaveBeenCalledOnce();
+  expect(panel.paint().some((image) => image.width === 4 && image.height === 4)).toBe(true);
   panel.close();
 });
 
