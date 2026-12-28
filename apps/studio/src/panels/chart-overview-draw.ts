@@ -102,7 +102,8 @@ const MARK_LAYERS = 13;
 /** The game's own alpha over the notes. The rest goes under them, so the band stands out without recolouring notes. */
 const AIR_BAND_OVER = 27 / 255;
 const AIR_BAND_UNDER = 0.17;
-const BODY_RIM = 9;
+const SPINE_DASH = [6, 5];
+const NO_DASH: number[] = [];
 const GROUND_RIBBONS = ['HOLD', 'SLIDE'] as const;
 
 /** Back to front, as in the game's layer table (docs/SPECIFICATION.md). Air ribbons go right before AIR_LAYER. */
@@ -430,35 +431,31 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
 }
 
 /**
- * Brings the sides of the long notes back over the judgement fills, and leaves the middle to the grade colours.
- * One path per kind, so stacked notes are not painted twice.
+ * Traces the middle of the long notes over the judgement fills. Only a thin line, so the windows keep their full
+ * width and colours, and dashed, so it does not read as the edge of another note.
  */
-function drawBodyRims(ctx: CanvasRenderingContext2D, ribbons: readonly OverviewRibbon[], kind: OverviewRibbon['kind'],
-  x: number, base: number, low: number, high: number): void {
+function drawSpines(ctx: CanvasRenderingContext2D, ribbons: readonly OverviewRibbon[], kind: OverviewRibbon['kind'],
+  x: number, base: number, low: number, high: number, scale: number): void {
   let any = false;
   for (let j = 0; j < ribbons.length; j++) {
     const ribbon = ribbons[j];
     const { points } = ribbon;
     if (ribbon.kind !== kind || ribbon.zigzag || points[0].resTick > high || points[points.length - 1].resTick < low) continue;
-    const from = Math.max(0, firstIndex(points, low, atTick) - 1);
     const to = Math.min(points.length - 1, firstIndex(points, high, atTick));
-    if (to <= from) continue;
-    let widest = 0;
-    for (let i = from; i <= to; i++) widest = Math.max(widest, points[i].width);
-    const rim = Math.min(0.2, BODY_RIM / (widest * LANE_WIDTH));
+    if (to === 0) continue;
     if (!any) ctx.beginPath();
     any = true;
-    ribbonSide(ctx, ribbon, from, to, -0.5, x, base, true);
-    ribbonSide(ctx, ribbon, to, from, rim - 0.5, x, base, false);
-    ctx.closePath();
-    ribbonSide(ctx, ribbon, from, to, 0.5 - rim, x, base, true);
-    ribbonSide(ctx, ribbon, to, from, 0.5, x, base, false);
-    ctx.closePath();
+    // From the start of the note, so the dashes stay put while the view moves.
+    ribbonSide(ctx, ribbon, 0, to, 0, x, base, true);
   }
   if (!any) return;
-  ctx.globalAlpha = 0.8;
-  ctx.fillStyle = kind === 'SLIDE' ? '#409dae' : '#ca834b';
-  ctx.fill();
+  ctx.globalAlpha = 0.9;
+  ctx.strokeStyle = kind === 'SLIDE' ? '#7fe3f5' : '#ffbe78';
+  ctx.lineWidth = (0.8 + 1.2 * ramp((scale - 0.2) / 1.3)) / scale;
+  ctx.lineJoin = 'round';
+  ctx.setLineDash(SPINE_DASH);
+  ctx.stroke();
+  ctx.setLineDash(NO_DASH);
 }
 
 /** Outlines a ground long note. Drawn after the judgement fills, which would otherwise hide where it runs. */
@@ -654,7 +651,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       }
       if (layers.judge) {
         drawRanges(ctx, model, column, x, tickBase, from, to, view);
-        for (const kind of GROUND_RIBBONS) drawBodyRims(ctx, ribbons, kind, x, tickBase, from, to);
+        for (const kind of GROUND_RIBBONS) drawSpines(ctx, ribbons, kind, x, tickBase, from, to, view.scale);
         // The fills would hide where the long notes run. Ribbons are sorted, so Slide edges stay over Hold edges.
         for (let j = 0; j < ribbons.length; j++) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, view.scale);
       }

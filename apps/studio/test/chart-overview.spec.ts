@@ -35,7 +35,7 @@ function recordCanvas() {
     save: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), restore: vi.fn(),
     moveTo: vi.fn(), lineTo: vi.fn(), arcTo: vi.fn(), closePath: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
     translate: vi.fn(), scale: vi.fn(), createLinearGradient: vi.fn(() => gradient),
-    resetTransform: vi.fn(), setTransform: vi.fn(),
+    resetTransform: vi.fn(), setTransform: vi.fn(), setLineDash: vi.fn(),
   };
   return { ctx, gradient, canvasContext: ctx as unknown as CanvasRenderingContext2D };
 }
@@ -1040,7 +1040,8 @@ it.each([
   const fills = trackFills(ctx);
   const edges: { order: number; left: number; right: number; inset: number }[] = [];
   ctx.stroke.mockImplementation(() => {
-    if (ctx.strokeStyle !== ink) return;
+    // The dashed line down the middle has the same colour.
+    if (ctx.strokeStyle !== ink || ctx.setLineDash.mock.calls.at(-1)?.[0].length) return;
     const [left, right] = ctx.moveTo.mock.calls.slice(-2).map(([x]) => x);
     edges.push({ order: ctx.stroke.mock.invocationCallOrder.at(-1)!, left, right, inset: ctx.lineWidth / 2 });
   });
@@ -1120,30 +1121,34 @@ it.each(['flat', 'official'] as const)('frames a ground note with the Crush on t
   for (const { y, h } of frame.slice(0, 2)) expect(Math.abs(y + h / 2 - line.y)).toBeGreaterThan(note.height / 2 - 0.5);
 });
 
-it('brings the sides of a long note back over the judgement fills and leaves the middle alone', () => {
+it('traces a long note over the judgement fills with thin lines only, so no window looks narrower', () => {
   const model = new OverviewModel(parseC2s('SLD\t0\t48\t4\t8\t96\t4\t8\nTAP\t0\t96\t4\t8'), 1);
   model.setRanges(DEFAULT_PLAY_OPTIONS);
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 0, grid);
   const { ctx, canvasContext } = recordCanvas();
   const fills = trackFills(ctx);
-  const rims: { order: number; xs: number[] }[] = [];
-  let xs: number[] = [];
-  ctx.beginPath.mockImplementation(() => { xs = []; });
-  ctx.moveTo.mockImplementation((x) => xs.push(x));
-  ctx.lineTo.mockImplementation((x) => xs.push(x));
-  ctx.fill.mockImplementation(() => {
-    if (ctx.fillStyle !== '#409dae' || ctx.globalAlpha !== 0.8) return;
-    rims.push({ order: ctx.fill.mock.invocationCallOrder.at(-1)!, xs });
+  const order = (mock: { mock: { invocationCallOrder: number[] } }) => mock.mock.invocationCallOrder.at(-1)!;
+  const bodies: number[] = [];
+  const strokes: { order: number; width: number; dash: number[]; x: number }[] = [];
+  ctx.fill.mockImplementation(() => { if (ctx.fillStyle === '#409dae') bodies.push(order(ctx.fill)); });
+  ctx.stroke.mockImplementation(() => {
+    if (ctx.strokeStyle !== '#7fe3f5') return;
+    strokes.push({ order: order(ctx.stroke), width: ctx.lineWidth, dash: ctx.setLineDash.mock.calls.at(-1)?.[0] ?? [], x: ctx.lineTo.mock.calls.at(-1)![0] });
   });
   drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid,
     { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
-  expect(rims).toHaveLength(1);
-  const lastFill = fills.map(({ color }) => color).lastIndexOf(CRITICAL_FILL);
-  expect(rims[0].order).toBeGreaterThan(ctx.fillRect.mock.invocationCallOrder[lastFill]);
-  const middle = line.x + 8 * LANE_WIDTH;
-  expect(rims[0].xs).toHaveLength(8);
-  for (const x of rims[0].xs) expect(Math.abs(x - middle)).toBeGreaterThanOrEqual(4 * LANE_WIDTH * 0.6 - 1e-6);
+  const windows = fills.flatMap(({ color, w }, i) => color === CRITICAL_FILL ? [{ w, order: ctx.fillRect.mock.invocationCallOrder[i] }] : []);
+  expect(windows.length).toBeGreaterThan(0);
+  for (const { w } of windows) expect(w).toBe(8 * LANE_WIDTH);
+  expect(Math.max(...bodies)).toBeLessThan(windows[0].order);
+  const [spine, edges] = strokes;
+  expect(strokes).toHaveLength(2);
+  expect(spine.order).toBeGreaterThan(windows.at(-1)!.order);
+  expect(spine.x).toBeCloseTo(line.x + 8 * LANE_WIDTH);
+  expect(spine.dash.length).toBeGreaterThan(0);
+  expect(edges.dash).toEqual([]);
+  for (const { width } of strokes) expect(width * 2).toBeLessThanOrEqual(2);
 });
 
 it('marks only tightly sweeping slides as zigzags', () => {
