@@ -680,8 +680,8 @@ it('selects the atlas families for parsed ground and air notes', () => {
   expect(actions.map(mark => [mark.style, overviewSpriteFamily(mark)]))
     .toEqual([['head', 'ntt_ahact'], ['tail', 'ntt_ahact']]);
   const crushes = selected.filter(([category]) => category === 'AIR_CRUSH_TICK');
-  expect(crushes[0]).toEqual(['AIR_CRUSH_TICK', 'ntt_airladtop_bar', 'CYN']);
-  expect(crushes[1]).toEqual(['AIR_CRUSH_TICK', 'ntt_airlad_bar', 'CYN']);
+  expect(crushes[0]).toEqual(['AIR_CRUSH_TICK', 'ntt_airladtop_bar', undefined]);
+  expect(crushes[1]).toEqual(['AIR_CRUSH_TICK', 'ntt_airlad_bar', undefined]);
 });
 
 it('samples each atlas rectangle once and scales only requested heights from the small cached sprite', () => {
@@ -1077,9 +1077,10 @@ it('stacks notes in the layer order of the game', () => {
 
 it('draws a Crush as a hollow frame and a Flick as a solid bar', () => {
   const model = new OverviewModel(parseC2s([
-    'TAP\t0\t0\t12\t2', 'ALD\t0\t48\t0\t4\t48\t5.0\t96\t0\t4\t5.0\tDEF', 'FLK\t0\t48\t8\t4\tL',
+    'TAP\t0\t0\t12\t2', 'ALD\t0\t48\t0\t4\t48\t5.0\t96\t0\t4\t5.0\tCYN', 'FLK\t0\t48\t8\t4\tL',
   ].join('\n')), 1);
   const crush = model.marks.find(({ kind }) => kind === 'AIR_CRUSH')!;
+  expect(markColor(crush)).toBe(NOTE_COLORS.AIR_CRUSH);
   const grid = overviewGrid(model);
   const { ctx, canvasContext } = recordCanvas();
   const fills = trackFills(ctx);

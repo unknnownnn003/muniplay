@@ -336,7 +336,8 @@ export class OverviewModel {
       if (firstCrush) startedCrushes.add(note.id);
       this.marks.push({
         resTick: this.axis.toPosition(tick.resTick), lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction,
-        color: crush ? note.airCrushColor : isAirMark(kind) ? note.airColor : undefined,
+        // A Crush's own colour code only colours its line, which the overview leaves out. Its bars are always purple.
+        color: !crush && isAirMark(kind) ? note.airColor : undefined,
         firstCrush,
         longHead: tick.category === 'HOLD_HEAD' || tick.category === 'SLIDE_HEAD',
         height: 0,

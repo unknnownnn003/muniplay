@@ -181,7 +181,7 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
     } else if (mark.style === 'checkpoint') {
       ctx.fillRect(x, top, width, height);
     } else if (mark.kind === 'AIR_CRUSH' && height * pixelScale >= 3) {
-      // Crushes come in most of the ground notes' colours, so a hollow frame tells them apart.
+      // Hollow, to tell it from a Mine and to show the notes under it.
       const edge = Math.max(1 / pixelScale, height * 0.2);
       const side = Math.min(edge * pixelScale / pixelScaleX, width / 4);
       ctx.globalAlpha = 0.22;

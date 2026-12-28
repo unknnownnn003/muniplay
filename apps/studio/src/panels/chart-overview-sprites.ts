@@ -1,4 +1,3 @@
-import { AIR_COLOR_PALETTE } from '@muniplay/core';
 import { copyCanvasImage, createSurface, getNoteAtlasRect, isSwappedAirColor, type CanvasSurface, type GameAssetPack, type NoteAtlasRect } from '@muniplay/renderer';
 import {
   LANE_WIDTH, nominalMarkHeight, type MarkKind, type OverviewMark, type OverviewRibbon,
@@ -10,21 +9,13 @@ export const MAX_OVERVIEW_SPRITES = 384;
 
 export const NOTE_COLORS: Record<MarkKind, string> = {
   TAP: '#ff5a5f', EXTAP: '#ffd21f', FLICK: '#8ecbff', HOLD: '#ff9f1c', SLIDE: '#3b7bff',
-  AIR: '#3fe03a', AIR_HOLD: '#ff01b4', AIR_SLIDE: '#ff01b4', AIR_CRUSH: '#6fcae6', MINE: '#bf9aee',
+  AIR: '#3fe03a', AIR_HOLD: '#ff01b4', AIR_SLIDE: '#ff01b4', AIR_CRUSH: '#a066ff', MINE: '#bf9aee',
 };
 
 const AIR_TAIL_COLOR = '#25c26b';
 
 export const airRibbonColor = (color: string | undefined) => color === 'PNK' ? '#e14ebd' : '#8fe01c';
 export const airLineColor = (color: string | undefined) => color === 'PNK' ? '#dd4eba' : '#6dff0b';
-
-const CRUSH_COLORS = Object.fromEntries(Object.entries(AIR_COLOR_PALETTE).map(([token, hex]) =>
-  [token, `#${hex.toString(16).padStart(6, '0')}`]));
-CRUSH_COLORS.NON = CRUSH_COLORS.DEF;
-
-export function crushColor(token: string | undefined): string {
-  return CRUSH_COLORS[token ?? 'DEF'] ?? CRUSH_COLORS.DEF;
-}
 
 function arrowDown(mark: OverviewMark): boolean {
   const dir = mark.direction;
@@ -53,7 +44,6 @@ export function arrowContains(mark: OverviewMark, across: number, deltaY: number
 
 export function markColor(mark: OverviewMark): string {
   if (mark.airTail) return AIR_TAIL_COLOR;
-  if (mark.kind === 'AIR_CRUSH') return crushColor(mark.color);
   if (mark.style === 'arrow') {
     const down = arrowDown(mark);
     return down !== isSwappedAirColor(mark.color, down) ? '#ff74dc' : NOTE_COLORS.AIR;
@@ -152,16 +142,6 @@ export function spriteSourceTop(sprite: OverviewSprite, height: number): number 
   return height === sprite.height ? 0 : sprite.height + (height - 1) * height / 2;
 }
 
-function paintSprite(ctx: Context, mark: OverviewMark, source: CanvasSurface, rect: SpriteRect, w: number, h: number): void {
-  drawSlicedNote(ctx, source, rect, w, h);
-  if (mark.kind === 'AIR_CRUSH') {
-    ctx.globalCompositeOperation = 'source-atop';
-    ctx.globalAlpha = 0.45;
-    ctx.fillStyle = markColor(mark);
-    ctx.fillRect(0, 0, w, h);
-  }
-}
-
 function bakeSprite(mark: OverviewMark, width: number, source: CanvasSurface, rect: SpriteRect): OverviewSprite | null {
   const w = Math.round(width * SPRITE_PIXEL_RATIO);
   const height = Math.round(nominalMarkHeight(mark.kind, mark.style, 'official') * SPRITE_PIXEL_RATIO);
@@ -171,7 +151,7 @@ function bakeSprite(mark: OverviewMark, width: number, source: CanvasSurface, re
   if (!surface || !ctx) return null;
   ctx.imageSmoothingQuality = 'high';
   ctx.save();
-  paintSprite(ctx, mark, source, rect, w, height);
+  drawSlicedNote(ctx, source, rect, w, height);
   ctx.restore();
   return { surface, ctx, height, readyHeights: 0, pendingHeights: 0 };
 }
@@ -224,8 +204,7 @@ export class OverviewSprites {
       const family = overviewSpriteFamily(mark);
       if (!family) continue;
       const lanes = Math.max(1, Math.min(16, Math.round(mark.width)));
-      const variant = mark.kind === 'AIR_CRUSH' ? markColor(mark) : '';
-      const key = `${family}/${lanes}/${variant}`;
+      const key = `${family}/${lanes}`;
       let sprite = used.get(key);
       if (sprite === undefined && used.size < this.limit) {
         sprite = official.get(key) ?? null;
