@@ -500,7 +500,7 @@ it('merges adjacent simultaneous air windows with matching timing and keeps the 
   const edge = fills[fills.indexOf(cap) - 2];
   expect(edge.x).toBe(mergedX);
   expect(edge.w * 2).toBeCloseTo(8);
-  expect(cap.alpha).toBeCloseTo(edge.alpha * 0.36);
+  expect(cap.alpha).toBeCloseTo(edge.alpha * 0.7);
   expect(fills.some(fill => fill.x === mergedX && fill.w === mergedWidth && fill.h > 1)).toBe(false);
   const ground = fills.find(fill => fill.x === line.x && fill.w === 2 * LANE_WIDTH && fill.h === 1 && fill.color === gradeRgb('attack'))!;
   const capOrder = ctx.fillRect.mock.invocationCallOrder[fills.indexOf(cap)];
@@ -511,6 +511,43 @@ it('merges adjacent simultaneous air windows with matching timing and keeps the 
   const highlight = fills.filter(fill => fill.alpha === FOCUS_ALPHA);
   expect(highlight.length).toBeGreaterThan(1);
   expect(highlight.map(({ x, w }) => [x, w])).toEqual(highlight.map(() => [line.x + 2 * LANE_WIDTH, 2 * LANE_WIDTH]));
+});
+
+it('steps overlapping Air windows inward so each keeps an uncovered strip', () => {
+  const ticks = [0, 24, 48, 72, 300];
+  const model = new OverviewModel(parseC2s(ticks.flatMap(tick => [
+    `TAP\t0\t${tick}\t4\t4`, `AIR\t0\t${tick}\t4\t4\tTAP\tDEF`,
+  ]).join('\n')), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const table = model.ranges!;
+  const air = model.columns[0].ranges.filter(({ row }) => table.kind[row] === JudgeRangeKind.AIR);
+  const span = (row: number) => [model.rangeTicks[row * JUDGE_RANGE_BOUNDS], model.rangeTicks[(row + 1) * JUDGE_RANGE_BOUNDS - 1]];
+  const overlaps = (a: number, b: number) => span(a)[0] < span(b)[1] && span(b)[0] < span(a)[1];
+  expect(air).toHaveLength(5);
+  expect(overlaps(air[0].row, air[1].row)).toBe(true);
+  for (const a of air) for (const b of air) {
+    if (a !== b && overlaps(a.row, b.row)) expect(a.track).not.toBe(b.track);
+  }
+  expect(air[4]).toMatchObject({ track: 0, tracks: 1 });
+
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  for (const scale of [0.8, 3]) {
+    fills.length = 0;
+    drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true }, grid,
+      { left: 0, right: grid.width, top: 0, bottom: grid.height, scale });
+    const colors = new Set((['critical', 'justice', 'attack', 'miss'] as const).map(gradeRgb));
+    const alpha = Math.max(...fills.filter(fill => colors.has(fill.color)).map(fill => fill.alpha));
+    const strips = fills.filter(fill => colors.has(fill.color) && fill.alpha === alpha && fill.w < LANE_WIDTH);
+    expect(strips.length).toBeGreaterThan(10);
+    for (const a of strips) for (const b of strips) {
+      if (a === b) continue;
+      const shared = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 1e-7 &&
+        Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 1e-7;
+      expect(shared).toBe(false);
+    }
+  }
 });
 
 it('fades out crowded Air windows at fit scale and draws solid side bands when zoomed', () => {

@@ -205,7 +205,8 @@ function fillStrength(range: OverviewRange, view: DrawArea): number {
 }
 
 function drawRange(ctx: CanvasRenderingContext2D, ticks: Float64Array, start: number, kind: number, showHeaven: boolean,
-  x: number, width: number, base: number, low: number, high: number, view: DrawArea, opacity: number, focused: boolean): void {
+  x: number, width: number, base: number, low: number, high: number, view: DrawArea, opacity: number, focused: boolean,
+  track = 0, tracks = 1): void {
   const bands = rangeBands(kind, showHeaven);
   const early = ticks[start];
   const late = ticks[start + bands[bands.length - 1].to];
@@ -223,6 +224,13 @@ function drawRange(ctx: CanvasRenderingContext2D, ticks: Float64Array, start: nu
     const airBand = Math.max(3, Math.min(8, width * view.scale * 0.1)) / view.scale;
     const zoom = ramp((view.scale - 0.75) / 0.6);
     side = Math.min(width * 0.35, border * 0.5 + (airBand - border * 0.5) * zoom);
+    if (tracks > 1) {
+      // Step overlapping windows inward, so each keeps its own strip and end lines.
+      const step = Math.min(side + pixelX, width * 0.44 / tracks);
+      side = Math.max(step * 0.6, step - pixelX);
+      x += track * step;
+      width -= 2 * track * step;
+    }
   }
   const top = tickY(base, late);
   const bottom = tickY(base, early);
@@ -249,7 +257,7 @@ function drawRange(ctx: CanvasRenderingContext2D, ticks: Float64Array, start: nu
     }
     from = to;
   }
-  ctx.globalAlpha = opacity * (air ? 0.36 : focused ? 0.84 : 0.6);
+  ctx.globalAlpha = opacity * (air ? 0.7 : focused ? 0.84 : 0.6);
   ctx.fillStyle = lateInk;
   ctx.fillRect(x, top, width, cap);
   ctx.fillStyle = earlyInk;
@@ -293,7 +301,7 @@ function drawRangeFrames(ctx: CanvasRenderingContext2D, model: OverviewModel, co
   const ranges = model.ranges!;
   const selectedTick = view.focusedMark?.tickIndex;
   for (let i = 0; i < column.ranges.length; i++) {
-    const { row, lane, width, gap, span } = column.ranges[i];
+    const { row, lane, width, gap, span, track, tracks } = column.ranges[i];
     const kind = ranges.kind[row];
     if (isAirRange(kind) !== air) continue;
     if (ranges.tickIndex[row] === selectedTick && width === ranges.width[row]) continue;
@@ -301,7 +309,7 @@ function drawRangeFrames(ctx: CanvasRenderingContext2D, model: OverviewModel, co
       : ramp((span * TICK_HEIGHT * view.scale - 10) / 24) * (0.12 + 0.23 * ramp((gap * view.scale - 10) / 18));
     if (opacity <= 0) continue;
     drawRange(ctx, model.rangeTicks, row * JUDGE_RANGE_BOUNDS, kind, model.showHeaven,
-      x + lane * LANE_WIDTH, width * LANE_WIDTH, base, low, high, view, opacity * dim, false);
+      x + lane * LANE_WIDTH, width * LANE_WIDTH, base, low, high, view, opacity * dim, false, track, tracks);
   }
 }
 

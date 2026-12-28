@@ -35,9 +35,42 @@ export interface OverviewRange {
   /** Height in ticks of an uncut ground window here, so neighbouring frames brighten together. */
   readonly span: number;
   fills: RangeRect[];
+  /** Overlapping Air windows sit side by side: this one's place from the edge, and how many share the space. */
+  track: number;
+  tracks: number;
 }
 
 export const isAirRange = (kind: number) => kind === JudgeRangeKind.AIR || kind === JudgeRangeKind.AIR_CRUSH;
+
+export function layoutAirTracks(ranges: readonly OverviewRange[], table: JudgeRangeTable, ticks: Float64Array): void {
+  const early = (range: OverviewRange) => ticks[range.row * JUDGE_RANGE_BOUNDS];
+  const late = (range: OverviewRange) => ticks[(range.row + 1) * JUDGE_RANGE_BOUNDS - 1];
+  const air = ranges.filter(({ row }) => isAirRange(table.kind[row])).sort((a, b) => early(a) - early(b) || a.row - b.row);
+  const groups: OverviewRange[][] = [];
+  let active: { range: OverviewRange; group: OverviewRange[] }[] = [];
+  for (const range of air) {
+    active = active.filter((other) => late(other.range) > early(range));
+    const touching = active.filter(({ range: other }) => other.lane < range.lane + range.width && range.lane < other.lane + other.width);
+    range.track = 0;
+    while (touching.some((other) => other.range.track === range.track)) range.track++;
+    // Everything linked by overlaps uses one strip width, or neighbouring tracks would not line up.
+    const group = touching[0]?.group ?? [];
+    if (!touching.length) groups.push(group);
+    for (const other of touching) {
+      const joined = other.group;
+      if (joined === group) continue;
+      group.push(...joined);
+      joined.length = 0;
+      for (const entry of active) if (entry.group === joined) entry.group = group;
+    }
+    group.push(range);
+    active.push({ range, group });
+  }
+  for (const group of groups) {
+    const tracks = Math.max(0, ...group.map(({ track }) => track)) + 1;
+    for (const range of group) range.tracks = tracks;
+  }
+}
 
 function subtract(rects: RangeRect[], left: number, right: number, early: number, late: number): RangeRect[] {
   const result: RangeRect[] = [];

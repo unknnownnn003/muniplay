@@ -4,7 +4,7 @@ import {
   type PlayOptions,
 } from '@muniplay/core';
 import type { OverviewNoteSkin } from '../store.js';
-import { isAirRange, layoutGroundFills, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
+import { isAirRange, layoutAirTracks, layoutGroundFills, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
 export const TICK_HEIGHT = 1.5;
@@ -450,7 +450,7 @@ export class OverviewModel {
       const span = chartTickAtMs(this.chart, target + latest) - chartTickAtMs(this.chart, target + earliest);
       const range: OverviewRange = {
         row, lane: table.lane[row], width: table.width[row], gap, span,
-        fills: [],
+        fills: [], track: 0, tracks: 1,
       };
       if (!air) {
         this.drawableRanges.push(range);
@@ -479,6 +479,7 @@ export class OverviewModel {
       this.drawableRanges.push(merged);
     }
     this.drawableRanges.sort((a, b) => a.row - b.row);
+    layoutAirTracks(this.drawableRanges, table, this.rangeTicks);
     layoutGroundFills(this.chart, table, this.rangeTicks, this.drawableRanges, this.showHeaven);
   }
 
