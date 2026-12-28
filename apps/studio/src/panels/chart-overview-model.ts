@@ -120,11 +120,6 @@ export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], 
   return skin === 'official' ? OFFICIAL_HEIGHT : 7;
 }
 
-/** The notes to press. In the game these have a white line inside, unlike the ends and joints of long notes. */
-export function isPressed({ kind, style }: OverviewMark): boolean {
-  return style === 'head' && (kind === 'TAP' || kind === 'EXTAP' || kind === 'FLICK' || kind === 'HOLD' || kind === 'SLIDE');
-}
-
 export const arrowSpan = (width: number) => Math.min(width * 0.92, 6);
 export const markAnchor = (mark: OverviewMark) => mark.lane + mark.width / 2 + (mark.arrowOffset ?? 0);
 export const markCenter = (mark: OverviewMark) => markAnchor(mark) + (mark.arrowShear ?? 0) / 2;
