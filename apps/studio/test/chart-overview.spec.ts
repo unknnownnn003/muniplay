@@ -165,6 +165,15 @@ it('folds a long chart into a readable PNG and budgets fewer pixels on a tablet'
   expect(square.width).toBe(square.height);
 });
 
+it('scales the windows of a chart that only has mines', () => {
+  const model = new OverviewModel(parseC2s('MNE\t0\t48\t0\t4'), 1);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const [range] = model.columns[0].ranges;
+  const [early, late] = model.rangeTicks;
+  expect(late).toBeGreaterThan(early);
+  expect(range.span).toBeCloseTo(late - early);
+});
+
 it('balances the PNG rows when a wider layout would strand the final columns', () => {
   const chart = parseC2s(Array.from({ length: 100 }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
   const model = new OverviewModel(chart, 2);

@@ -447,8 +447,10 @@ export class OverviewModel {
     const groups = new Map<string, OverviewRange[]>();
     let earliest = 0;
     let latest = 0;
+    // Mines have their own window length, so they only set the scale when nothing else does.
+    const onlyMines = table.kind.every((kind) => isAirRange(kind) || kind === JudgeRangeKind.MINE);
     for (let row = 0; row < table.count; row++) {
-      if (isAirRange(table.kind[row]) || table.kind[row] === JudgeRangeKind.MINE) continue;
+      if (isAirRange(table.kind[row]) || (table.kind[row] === JudgeRangeKind.MINE && !onlyMines)) continue;
       earliest = Math.min(earliest, table.bounds[row * JUDGE_RANGE_BOUNDS]);
       latest = Math.max(latest, table.bounds[(row + 1) * JUDGE_RANGE_BOUNDS - 1]);
     }
