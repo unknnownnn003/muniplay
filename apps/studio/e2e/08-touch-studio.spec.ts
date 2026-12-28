@@ -96,23 +96,25 @@ test.describe('landscape controls', () => {
     await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points });
     await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
     expect(await read()).toEqual({ current: 0, peak: 10, interruptions: 1, lanes: 0 });
-    await expect(toast).not.toHaveText(/系统手势打断/);
+    await expect(toast).not.toHaveText(/多指触控中断/);
     await page.getByTestId('touch-pause').tap();
-    await expect(toast).toHaveText(/系统手势打断/);
+    await expect(toast).toHaveText(/多指触控中断/);
     await expect(toast).toHaveAttribute('data-visible', 'true');
 
     await page.getByTestId('drawer-trigger-options').tap();
     await page.getByTestId('drawer-tab-input').tap();
-    const pad = (await page.getByTestId('touch-test-surface').boundingBox())!;
+    const touchTest = page.getByTestId('touch-test-surface');
+    await touchTest.scrollIntoViewIfNeeded();
+    const pad = (await touchTest.boundingBox())!;
     const testPoints = points.map(({ id }) => ({
       x: pad.x + pad.width * (0.1 + 0.2 * (id % 5)),
       y: pad.y + pad.height * (id < 5 ? 0.3 : 0.7), id,
     }));
     await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: testPoints });
-    await expect(page.getByTestId('touch-test-stats')).toHaveText('当前 10 · 本次最多 10 · 被系统打断 1 次');
+    await expect(page.getByTestId('touch-test-stats')).toHaveText('当前 10 · 最多 10 · 中断 1 次');
     expect((await read()).lanes).toBe(0);
     await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
-    await expect(page.getByTestId('touch-test-stats')).toHaveText('当前 0 · 本次最多 10 · 被系统打断 2 次');
+    await expect(page.getByTestId('touch-test-stats')).toHaveText('当前 0 · 最多 10 · 中断 2 次');
 
     await page.evaluate(async () => {
       const { player } = window.__MUNIPLAY__!;
@@ -129,6 +131,7 @@ test.describe('landscape controls', () => {
     const settings = () => page.evaluate(() => window.__MUNIPLAY__!.player.getTouchAirOptions());
     const defaults = await settings();
     await page.getByTestId('drawer-trigger-options').tap();
+    await page.getByTestId('drawer-tab-input').tap();
     const slider = page.getByTestId('opt-touch-air-range');
     await slider.scrollIntoViewIfNeeded();
     const box = (await slider.boundingBox())!;
@@ -151,6 +154,7 @@ test.describe('landscape controls', () => {
     await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
     expect(await settings()).toEqual(saved);
     await page.getByTestId('drawer-trigger-options').tap();
+    await page.getByTestId('drawer-tab-input').tap();
     await page.getByTestId('opt-touch-air-reset').tap();
     expect(await settings()).toEqual(defaults);
   });
@@ -162,9 +166,16 @@ test.describe('landscape controls', () => {
     const shell = page.locator('#app');
     await shell.evaluate(el => el.style.setProperty('--safe-right', '48px'));
     await page.getByTestId('drawer-trigger-options').tap();
+    const categories = page.getByTestId('opt-categories');
+    await categories.locator('[data-value="display"]').tap();
     const drawerBody = page.locator('.drawer-body');
     await drawerBody.evaluate(el => { el.scrollTop = el.scrollHeight; });
     expect(await drawerBody.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    const search = page.getByTestId('opt-search');
+    const drawerBox = (await drawerBody.boundingBox())!;
+    const searchBox = (await search.boundingBox())!;
+    expect(searchBox.y).toBeGreaterThanOrEqual(drawerBox.y);
+    expect(searchBox.y + searchBox.height).toBeLessThan(drawerBox.y + drawerBox.height);
     await page.getByTestId('drawer-tab-charts').tap();
     await page.getByTestId('load-demo-prism-c2s').tap();
     await expect(shell).toHaveAttribute('data-theater', 'true');
@@ -194,6 +205,48 @@ test.describe('landscape controls', () => {
     await expect(actions.getByRole('button').first()).toHaveAttribute('aria-pressed', 'true');
     await actions.getByRole('button').last().tap();
     await expect(page.getByTestId('studio-drawer')).toHaveAttribute('data-open', 'true');
+  });
+});
+
+test.describe('portrait workbench', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, locale: 'en-US' });
+
+  test('keeps song selection, settings, overview and language available in portrait', async ({ page }) => {
+    await page.route('**/game-assets/manifest.json', route => route.fulfill({ status: 404 }));
+    await page.goto('/');
+    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    await expect(page.getByText('Rotate to landscape to play')).toBeVisible();
+    await expect(page.getByTestId('transport-play')).toBeHidden();
+    const overview = page.getByTestId('chart-overview-open');
+    await expect(overview).toHaveText('Chart overview');
+    const settings = page.getByTestId('drawer-trigger-options');
+    await settings.tap();
+    const drawer = page.getByTestId('studio-drawer');
+    await expect(page.getByTestId('drawer-tab-options')).toBeFocused();
+    await expect.poll(async () => (await drawer.boundingBox())?.width).toBe(390);
+
+    const title = page.getByTestId('song-picker-title');
+    await title.tap();
+    await expect(page.getByRole('dialog', { name: 'Choose a song' }).getByRole('searchbox')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(title).toBeFocused();
+    await expect(drawer).toHaveAttribute('data-open', 'true');
+    await page.keyboard.press('Escape');
+    await expect(settings).toBeFocused();
+    await expect(drawer).toHaveAttribute('inert', '');
+
+    await page.getByTestId('locale-switch').tap();
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+    await page.getByTestId('official-charts-quick').tap();
+    await page.getByTestId('drawer-trigger-charts').tap();
+    await page.getByTestId('load-demo-prism-sus').tap();
+    await expect.poll(() => page.evaluate(() => window.__MUNIPLAY__!.getActiveChartMeta().format)).toBe('sus');
+    await page.reload();
+    await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.getActiveChartMeta().format)).toBe('sus');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+    await overview.tap();
+    await expect(page.locator('.chart-overview[open]')).toBeVisible();
   });
 });
 

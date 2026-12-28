@@ -1,10 +1,11 @@
-import { CHART_RESOLUTION, type ChartData } from '@muniplay/core';
+import { getBpmAtMsec, type ChartData } from '@muniplay/core';
 import {
   type InputHub,
   VirtualTouchDeckAdapter,
 } from '@muniplay/player';
 import { type StudioLocale, t } from '../i18n/index.js';
 import type { StudioState } from '../store.js';
+import { playbackMeasureAt, playbackMeasureStarts, stepPlaybackMeasure } from '../ui/playback-measures.js';
 import { MinimapScrubber } from '../ui/minimap-scrubber.js';
 import { createButton, formatTimeMs, setButtonLabel } from '../ui/primitives.js';
 
@@ -34,41 +35,7 @@ const NEXT_ICON =
 
 const PLAYBACK_RATES = [0.25, 0.5, 0.75, 0.85, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0];
 
-function sampleChartTelemetry(
-  chart: ChartData | null,
-  curMs: number,
-): { bar: number; tick: number; bpm: number; sfl: number } {
-  if (!chart || chart.bpmTable.length === 0) {
-    return { bar: 0, tick: 0, bpm: 120, sfl: 1.0 };
-  }
-
-  const bpms = chart.bpmTable;
-  let lo = 0;
-  let hi = bpms.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >>> 1;
-    if (bpms[mid].msec <= curMs) lo = mid;
-    else hi = mid - 1;
-  }
-  const seg = bpms[lo];
-  const bpm = seg.bpm;
-  const elapsedMs = Math.max(0, curMs - seg.msec);
-  const ticksPerMs = (bpm / 60000) * (CHART_RESOLUTION / 4);
-  const resTick = Math.max(0, Math.floor(seg.resTick + elapsedMs * ticksPerMs));
-  const bar = Math.floor(resTick / CHART_RESOLUTION);
-  const tick = resTick % CHART_RESOLUTION;
-
-  let sfl = 1.0;
-  const intervals = chart.soflanIntervals;
-  for (let i = 0; i < intervals.length; i++) {
-    const iv = intervals[i];
-    if (iv.timelineId === 0 && curMs >= iv.startMs && curMs < iv.endMs) {
-      sfl += iv.speedRate - 1.0;
-    }
-  }
-
-  return { bar, tick, bpm, sfl };
-}
+const TWO_DIGITS = Array.from({ length: 100 }, (_, i) => String(i).padStart(2, '0'));
 
 export class BottomDock {
   readonly element: HTMLElement;
@@ -89,9 +56,14 @@ export class BottomDock {
   private readonly restartBtn: HTMLButtonElement;
   private readonly prevBarBtn: HTMLButtonElement;
   private readonly nextBarBtn: HTMLButtonElement;
-  private readonly timeEl: HTMLDivElement;
-  private readonly barTickEl: HTMLElement;
-  private readonly bpmSflEl: HTMLElement;
+  private readonly minutesEl = document.createTextNode('00');
+  private readonly secondsEl = document.createTextNode('00');
+  private readonly hundredthsEl = document.createTextNode('00');
+  private readonly durationEl = document.createTextNode('');
+  private readonly measureEl: HTMLElement;
+  private readonly bpmEl: HTMLElement;
+  private readonly loopToggle: HTMLButtonElement;
+  private readonly loopPanel: HTMLDivElement;
   private readonly loopABtn: HTMLButtonElement;
   private readonly loopBBtn: HTMLButtonElement;
   private readonly loopClearBtn: HTMLButtonElement;
@@ -102,9 +74,13 @@ export class BottomDock {
   private touchDeckLeftAdapter: VirtualTouchDeckAdapter | null = null;
   private touchDeckRightAirAdapter: VirtualTouchDeckAdapter | null = null;
   private chart: ChartData | null = null;
-  private durationMs = 1000;
+  private measureStarts: readonly number[] = [];
+  private measureLabels: readonly string[] = [];
+  private minuteLabels: readonly string[] = TWO_DIGITS;
+  private readonly bpmLabels = new Map<number, string>();
+  private lastMeasure = -1;
+  private lastBpm = NaN;
   private timelineVisible = true;
-  private readoutVisible = true;
 
   constructor(initialState: StudioState, callbacks: BottomDockCallbacks) {
     this.locale = initialState.locale;
@@ -175,14 +151,13 @@ export class BottomDock {
     controls.className = 'transport-controls';
 
     this.playBtn = createButton({
+      label: t(this.locale, 'transportPlay'),
       iconSvg: PLAY_ICON,
       variant: 'primary',
       className: 'btn-play',
-      title: t(this.locale, 'playPauseTitle'),
       testId: 'transport-play',
       onClick: callbacks.onTogglePlay,
     });
-    this.playBtn.setAttribute('aria-label', t(this.locale, 'playPauseAria'));
 
     this.restartBtn = createButton({
       iconSvg: RESTART_ICON,
@@ -219,24 +194,21 @@ export class BottomDock {
     controls.appendChild(this.prevBarBtn);
     controls.appendChild(this.nextBarBtn);
 
-    // Time + Bar:Tick + BPM/SFL Readout
+    // Playback readout
     const readout = document.createElement('div');
     readout.className = 'transport-readout';
-    this.timeEl = document.createElement('div');
-    this.timeEl.className = 'transport-time';
-    this.timeEl.dataset.testid = 'transport-time';
-    this.timeEl.textContent = '00:00.00 / 00:00.00';
+    const timeEl = document.createElement('div');
+    timeEl.className = 'transport-time';
+    timeEl.dataset.testid = 'transport-time';
+    timeEl.append(this.minutesEl, ':', this.secondsEl, '.', this.hundredthsEl, this.durationEl);
 
     const sub = document.createElement('div');
     sub.className = 'transport-sub';
-    this.barTickEl = document.createElement('strong');
-    this.barTickEl.textContent = '000:000';
-    this.bpmSflEl = document.createElement('span');
-    this.bpmSflEl.textContent = '120 BPM · 1.00x';
-    sub.appendChild(this.barTickEl);
-    sub.appendChild(this.bpmSflEl);
+    this.measureEl = document.createElement('strong');
+    this.bpmEl = document.createElement('span');
+    sub.append(this.measureEl, this.bpmEl);
 
-    readout.appendChild(this.timeEl);
+    readout.appendChild(timeEl);
     readout.appendChild(sub);
 
     // Minimap Scrubber
@@ -244,14 +216,37 @@ export class BottomDock {
       onSeek: callbacks.onSeek,
       onLoopChange: callbacks.onLoopRangeDrag,
     });
-    this.scrubber.setAriaLabel(t(this.locale, 'scrubberAria'));
+    this.scrubber.setLocale(this.locale);
 
     // A-B Loop Controls
     const loopGroup = document.createElement('div');
     loopGroup.className = 'loop-controls';
+    this.loopToggle = createButton({
+      label: t(this.locale, 'loopSection'),
+      variant: 'ghost',
+      testId: 'loop-open',
+      onClick: () => {
+        if (this.closeLoop()) return;
+        this.loopPanel.hidden = false;
+        this.element.dataset.loopOpen = 'true';
+        this.loopToggle.setAttribute('aria-expanded', 'true');
+        this.loopABtn.focus();
+      },
+    });
+    this.loopPanel = document.createElement('div');
+    this.loopPanel.className = 'loop-panel';
+    this.loopPanel.id = 'studio-loop-panel';
+    this.loopPanel.hidden = true;
+    this.loopPanel.setAttribute('role', 'group');
+    this.loopPanel.setAttribute('aria-label', t(this.locale, 'loopSection'));
+    this.loopToggle.setAttribute('aria-controls', this.loopPanel.id);
+    this.loopToggle.setAttribute('aria-expanded', 'false');
+    window.addEventListener('pointerdown', (event) => {
+      const target = event.target as Node;
+      if (!loopGroup.contains(target) && !this.scrubber.element.contains(target)) this.closeLoop();
+    });
     this.loopABtn = createButton({
       label: 'A',
-      shortcut: '[',
       variant: 'ghost',
       title: t(this.locale, 'loopATitle'),
       testId: 'loop-set-a',
@@ -259,7 +254,6 @@ export class BottomDock {
     });
     this.loopBBtn = createButton({
       label: 'B',
-      shortcut: ']',
       variant: 'ghost',
       title: t(this.locale, 'loopBTitle'),
       testId: 'loop-set-b',
@@ -267,15 +261,13 @@ export class BottomDock {
     });
     this.loopClearBtn = createButton({
       label: t(this.locale, 'loopClearBtn'),
-      shortcut: '\\',
       variant: 'ghost',
       title: t(this.locale, 'loopClearTitle'),
       testId: 'loop-clear',
       onClick: callbacks.onClearLoop,
     });
-    loopGroup.appendChild(this.loopABtn);
-    loopGroup.appendChild(this.loopBBtn);
-    loopGroup.appendChild(this.loopClearBtn);
+    this.loopPanel.append(this.loopABtn, this.loopBBtn, this.loopClearBtn);
+    loopGroup.append(this.loopToggle, this.loopPanel);
 
     // Rate + Pitch Preserve
     const rateGroup = document.createElement('div');
@@ -317,8 +309,8 @@ export class BottomDock {
     rateGroup.appendChild(this.pitchBtn);
 
     transport.appendChild(controls);
-    transport.appendChild(readout);
     transport.appendChild(this.scrubber.element);
+    transport.appendChild(readout);
     transport.appendChild(loopGroup);
     transport.appendChild(rateGroup);
 
@@ -326,6 +318,7 @@ export class BottomDock {
     this.element.appendChild(transport);
 
     this.syncState(initialState);
+    this.setReady(false);
   }
 
   private applyLocale(): void {
@@ -333,15 +326,17 @@ export class BottomDock {
     this.leftAirWingEl.title = t(loc, 'leftIrWingTitle');
     this.rightAirWingEl.title = t(loc, 'rightIrWingTitle');
     this.sliderGridEl.setAttribute('aria-label', t(loc, 'sliderGridAria'));
-    this.playBtn.title = t(loc, 'playPauseTitle');
-    this.playBtn.setAttribute('aria-label', t(loc, 'playPauseAria'));
+    this.setPlaying(this.playBtn.dataset.playing === 'true');
     this.restartBtn.title = t(loc, 'restartTitle');
     this.restartBtn.setAttribute('aria-label', t(loc, 'restartAria'));
     this.prevBarBtn.title = t(loc, 'prevBarTitle');
     this.prevBarBtn.setAttribute('aria-label', t(loc, 'prevBarAria'));
     this.nextBarBtn.title = t(loc, 'nextBarTitle');
     this.nextBarBtn.setAttribute('aria-label', t(loc, 'nextBarAria'));
-    this.scrubber.setAriaLabel(t(loc, 'scrubberAria'));
+    this.scrubber.setLocale(loc);
+    setButtonLabel(this.loopToggle, t(loc, 'loopSection'));
+    this.loopPanel.setAttribute('aria-label', t(loc, 'loopSection'));
+    this.cacheMeasureLabels();
     this.loopABtn.title = t(loc, 'loopATitle');
     this.loopBBtn.title = t(loc, 'loopBTitle');
     setButtonLabel(this.loopClearBtn, t(loc, 'loopClearBtn'), t(loc, 'loopClearTitle'));
@@ -384,14 +379,20 @@ export class BottomDock {
 
   setChart(chart: ChartData | null, audioDurationMs = 0): void {
     this.chart = chart;
+    this.measureStarts = chart ? playbackMeasureStarts(chart) : [];
+    this.cacheMeasureLabels();
+    this.bpmLabels.clear();
+    for (const { bpm } of chart?.bpmTable ?? []) this.bpmLabels.set(bpm, `${Math.round(bpm)} BPM`);
     this.scrubber.setChart(chart, audioDurationMs);
-    this.durationMs = this.scrubber.getDurationMs();
+    this.setDuration();
+    this.setReady(!!chart);
     this.lastPlaybackMs = -1;
     this.updatePlaybackTime(0);
   }
 
   setPlaying(playing: boolean): void {
     this.playBtn.dataset.playing = String(playing);
+    setButtonLabel(this.playBtn, t(this.locale, playing ? 'transportPause' : 'transportPlay'));
     const iconSpan = this.playBtn.firstElementChild;
     if (iconSpan) {
       iconSpan.innerHTML = playing ? PAUSE_ICON : PLAY_ICON;
@@ -400,24 +401,32 @@ export class BottomDock {
 
   syncState(state: StudioState): void {
     if (state.locale !== this.locale) {
+      const position = this.lastPlaybackMs;
       this.locale = state.locale;
       this.applyLocale();
+      this.updatePlaybackTime(position);
     }
     this.touchBandEl.dataset.hidden = String(!state.touchDeckVisible);
     this.scrubber.setLoopRange(state.loopStartMs, state.loopEndMs);
     this.loopABtn.dataset.active = String(state.loopStartMs !== null);
     this.loopBBtn.dataset.active = String(state.loopEndMs !== null);
     this.loopClearBtn.disabled = state.loopStartMs === null && state.loopEndMs === null;
+    this.loopToggle.dataset.active = String(state.loopStartMs !== null);
+    setButtonLabel(this.loopABtn, state.loopStartMs === null ? 'A' : `A ${formatTimeMs(state.loopStartMs)}`);
+    setButtonLabel(this.loopBBtn, state.loopEndMs === null ? 'B' : `B ${formatTimeMs(state.loopEndMs)}`);
+    this.loopABtn.setAttribute('aria-label', `${this.loopABtn.title} · ${this.loopABtn.textContent}`);
+    this.loopBBtn.setAttribute('aria-label', `${this.loopBBtn.title} · ${this.loopBBtn.textContent}`);
     this.rateSelect.value = String(state.playbackRate);
+    this.pitchBtn.hidden = state.playbackRate === 1;
     this.pitchBtn.dataset.active = String(state.pitchMode === 'preserve-pitch');
+    this.pitchBtn.setAttribute('aria-pressed', this.pitchBtn.dataset.active);
   }
 
   private lastPlaybackMs = -1;
 
-  setTimelineVisibility(visible: boolean, readout: boolean): void {
-    if (visible !== this.timelineVisible || readout !== this.readoutVisible) this.lastPlaybackMs = -1;
+  setTimelineVisibility(visible: boolean): void {
+    if (visible !== this.timelineVisible) this.lastPlaybackMs = -1;
     this.timelineVisible = visible;
-    this.readoutVisible = readout;
     this.scrubber.setVisible(visible);
   }
 
@@ -429,14 +438,66 @@ export class BottomDock {
     }
     this.lastPlaybackMs = clamped;
     this.scrubber.setProgress(clamped);
-    if (!this.readoutVisible) return;
-    const time = `${formatTimeMs(clamped)} / ${formatTimeMs(this.durationMs)}`;
-    if (this.timeEl.textContent !== time) this.timeEl.textContent = time;
-    const tel = sampleChartTelemetry(this.chart, clamped);
-    const barTick = `${String(tel.bar).padStart(3, '0')}:${String(tel.tick).padStart(3, '0')}`;
-    if (this.barTickEl.textContent !== barTick) this.barTickEl.textContent = barTick;
-    const bpmSfl = `${Math.round(tel.bpm)} BPM · ${tel.sfl.toFixed(2)}x`;
-    if (this.bpmSflEl.textContent !== bpmSfl) this.bpmSflEl.textContent = bpmSfl;
+    const centi = Math.floor(Math.min(this.scrubber.getDurationMs(), clamped) / 10);
+    const sec = Math.floor(centi / 100);
+    this.minutesEl.data = this.minuteLabels[Math.floor(sec / 60)];
+    this.secondsEl.data = TWO_DIGITS[sec % 60];
+    this.hundredthsEl.data = TWO_DIGITS[centi % 100];
+    const measure = playbackMeasureAt(this.measureStarts, clamped);
+    if (measure !== this.lastMeasure) {
+      this.lastMeasure = measure;
+      this.measureEl.textContent = this.measureLabels[measure] ?? '';
+    }
+    const bpm = this.chart ? getBpmAtMsec(this.chart.bpmTable, clamped) : 0;
+    if (bpm !== this.lastBpm) {
+      this.lastBpm = bpm;
+      this.bpmEl.textContent = this.bpmLabels.get(bpm) ?? '';
+    }
+  }
+
+  private setDuration(): void {
+    const durationMs = this.scrubber.getDurationMs();
+    this.durationEl.data = this.chart ? ' / ' + formatTimeMs(durationMs) : '';
+    this.minuteLabels = Array.from(
+      { length: Math.floor(durationMs / 60_000) + 1 },
+      (_, minute) => String(minute).padStart(2, '0'),
+    );
+  }
+
+  updateAudioDuration(durationMs: number, positionMs: number): void {
+    this.scrubber.setChart(this.chart, durationMs);
+    this.setDuration();
+    this.lastPlaybackMs = -1;
+    this.updatePlaybackTime(positionMs);
+  }
+
+  setReady(ready: boolean): void {
+    this.playBtn.disabled = !ready;
+    this.restartBtn.disabled = !ready;
+    this.prevBarBtn.disabled = !ready;
+    this.nextBarBtn.disabled = !ready;
+    this.loopToggle.disabled = !ready;
+    this.scrubber.setEnabled(ready);
+  }
+
+  stepMeasure(ms: number, direction: number): number {
+    return stepPlaybackMeasure(this.measureStarts, ms, direction);
+  }
+
+  closeLoop(restoreFocus = true): boolean {
+    if (this.loopPanel.hidden) return false;
+    this.loopPanel.hidden = true;
+    this.element.dataset.loopOpen = 'false';
+    this.loopToggle.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) this.loopToggle.focus();
+    return true;
+  }
+
+  private cacheMeasureLabels(): void {
+    this.measureLabels = this.measureStarts.map((_, index) => t(this.locale, 'transportMeasure', { bar: index }));
+    this.lastMeasure = -1;
+    this.lastBpm = NaN;
+    this.lastPlaybackMs = -1;
   }
 
   private lastManualGround = 0;

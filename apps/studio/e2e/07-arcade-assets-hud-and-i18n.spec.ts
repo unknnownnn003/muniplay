@@ -28,6 +28,7 @@ async function loadOfficialViaUi(
   const drawer = page.locator('[data-testid="studio-drawer"]');
   const isOpen = (await drawer.getAttribute('data-open')) === 'true';
   if (!isOpen) {
+    await page.getByTestId('official-charts-quick').click();
     await page.locator('[data-testid="drawer-trigger-charts"]').click();
     await expect(drawer).toHaveAttribute('data-open', 'true');
   } else {
@@ -129,12 +130,15 @@ test.describe('07 — Arcade Assets, 2D Surfboard HUD, Bilingual i18n & Official
 
     mkdirSync(SHOWCASE_DIR, { recursive: true });
     await page.setViewportSize({ width: 1920, height: 1080 });
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'language', { get: () => 'zh-CN' });
+    });
     await page.goto('/');
     await page.waitForFunction(() => Boolean(window.__MUNIPLAY__));
     await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
 
     // -------------------------------------------------------------------------
-    // (a) Default Chinese ('zh-CN') UI + live bilingual toggle ('zh-CN' <-> 'en')
+    // (a) Browser-selected Chinese ('zh-CN') UI + live bilingual toggle ('zh-CN' <-> 'en')
     // -------------------------------------------------------------------------
     const initialLang = await page.evaluate(() => ({
       htmlLang: document.documentElement.lang,
@@ -150,23 +154,23 @@ test.describe('07 — Arcade Assets, 2D Surfboard HUD, Bilingual i18n & Official
     expect(initialLang.officialCount).toBeGreaterThanOrEqual(8);
 
     // Verify Chinese labels in header before toggling
-    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('选项');
-    await expect(page.locator('[data-testid="drawer-trigger-charts"]')).toContainText('谱面');
-    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('影院');
+    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('设置');
+    await expect(page.locator('[data-testid="official-charts-quick"]')).toContainText('选曲');
+    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('隐藏操作栏');
 
     // Toggle to English ('en')
     await page.locator('[data-testid="locale-switch"]').click();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('Options');
-    await expect(page.locator('[data-testid="drawer-trigger-charts"]')).toContainText('Charts');
-    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('Theater');
+    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('Settings');
+    await expect(page.locator('[data-testid="official-charts-quick"]')).toContainText('Songs');
+    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('Hide controls');
     expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getLocale())).toBe('en');
 
     // Toggle back to Chinese ('zh-CN')
     await page.locator('[data-testid="locale-switch"]').click();
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
-    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('选项');
-    await expect(page.locator('[data-testid="drawer-trigger-charts"]')).toContainText('谱面');
+    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('设置');
+    await expect(page.locator('[data-testid="official-charts-quick"]')).toContainText('选曲');
     expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getLocale())).toBe('zh-CN');
 
     // -------------------------------------------------------------------------

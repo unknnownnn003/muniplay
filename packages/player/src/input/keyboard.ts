@@ -84,12 +84,12 @@ export const DEFAULT_KEYBOARD_BINDINGS: Readonly<KeyboardBindingConfig> = Object
   }),
 });
 
-function isEditableElement(target: EventTarget | null): boolean {
+function isControlTarget(target: EventTarget | null, code: string): boolean {
   if (!target || typeof HTMLElement === 'undefined') return false;
   if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-  return target.isContentEditable;
+  if (target.isContentEditable || target.closest('input, textarea, select, [role="slider"]')) return true;
+  return (code === 'Space' || code === 'Enter' || code === 'NumpadEnter') &&
+    target.closest('button, a[href], summary, [role="button"]') !== null;
 }
 
 /**
@@ -199,10 +199,10 @@ export class KeyboardAdapter {
   }
 
   private readonly onKeyDown = (ev: KeyboardEvent): void => {
-    if (!this.enabled) return;
+    if (!this.enabled || ev.defaultPrevented || ev.isComposing) return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (this.ignoreEditableTargets && isEditableElement(ev.target)) return;
     const code = ev.code;
+    if (this.ignoreEditableTargets && isControlTarget(ev.target, code)) return;
     const laneBinding = this.bindings.lanes[code];
     const airAction = this.bindings.air[code];
 

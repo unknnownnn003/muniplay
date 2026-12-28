@@ -564,11 +564,13 @@ export class AudioEngine {
   /**
    * Loads a BGM source (`AudioBuffer`, `ArrayBuffer`, `Blob`, URL string, or `null` for silent chart-only mode).
    */
-  async loadBgm(source: AudioSourceInput | null): Promise<void> {
+  async loadBgm(source: AudioSourceInput | null, keepCurrentUntilReady = false): Promise<void> {
     if (this.disposed) return;
     const id = ++this.bgmLoadId;
-    this.stop();
-    this.clearBgm();
+    if (!source || !keepCurrentUntilReady) {
+      this.stop();
+      this.clearBgm();
+    }
     if (!source) return;
 
     let url = typeof source === 'string' ? source : null;
@@ -597,6 +599,10 @@ export class AudioEngine {
     }
     // Commit all fields together. No owned URL exists while a request can fail or be superseded.
     if (this.disposed || id !== this.bgmLoadId) return;
+    if (keepCurrentUntilReady) {
+      this.stop();
+      this.clearBgm();
+    }
     if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       url = URL.createObjectURL(blob);
       this.bgmObjectUrlOwned = true;

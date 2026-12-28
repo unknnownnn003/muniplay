@@ -33,6 +33,7 @@ test.describe('03 — Manual PLAY Mode Input, Timing Grades, Combo & Score Conse
 
     // Open Options drawer and ensure Judge Detail = ALL (fastLateMode = ALL)
     await page.locator('[data-testid="drawer-trigger-options"]').click();
+    await page.getByTestId('opt-categories').locator('[data-value="timing"]').click();
     await page.locator('[data-testid="opt-judge-detail-jcr"] button[data-value="ALL"]').click();
 
     const modeAndOpts = await page.evaluate(() => ({

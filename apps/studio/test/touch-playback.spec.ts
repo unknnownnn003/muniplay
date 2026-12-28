@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
+import { PARALLAX_PARADOX_DEMO } from '../src/demos/index.js';
+import { StudioStore } from '../src/store.js';
 import { BottomDock } from '../src/panels/bottom-dock.js';
 import { version } from '../package.json';
 
 afterEach(() => {
   document.body.replaceChildren();
+  localStorage.clear();
   delete window.__MUNIPLAY__;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -22,6 +25,7 @@ it('fits legacy touch layouts and suspends Studio UI work during phone and table
     addEventListener() {},
   })));
   vi.stubGlobal('CSS', { supports: () => false });
+  vi.spyOn(navigator, 'language', 'get').mockReturnValue('zh-CN');
   let stageWidth = 844;
   let stageHeight = 306;
   const measure = HTMLElement.prototype.getBoundingClientRect;
@@ -93,12 +97,32 @@ it('fits legacy touch layouts and suspends Studio UI work during phone and table
   expect(studio.player.getState()).toBe('paused');
   expect(studio.store.getState().theaterMode).toBe(false);
 
+  click('official-charts-quick');
   click('drawer-trigger-charts');
   click('load-demo-prism-sus');
   await vi.waitFor(() => expect(studio.store.getState().theaterMode).toBe(true));
   expect(studio.store.getState().activeChart.format).toBe('sus');
   expect(studio.store.getState().activeDrawerTab).toBeNull();
   click('touch-pause');
+
+  click('drawer-trigger-options');
+  click('song-picker-title');
+  expect(document.activeElement).toMatchObject({ type: 'search' });
+  window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', cancelable: true }));
+  expect(document.activeElement).toBe(find('song-picker-title'));
+  expect(studio.store.getState().activeDrawerTab).toBe('options');
+  window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', cancelable: true }));
+  expect(document.activeElement).toBe(find('drawer-trigger-options'));
+  expect(find('studio-drawer').hasAttribute('inert')).toBe(true);
+
+  studio.store.setMode('play');
+  click('official-charts-quick');
+  click('drawer-trigger-charts');
+  click('load-demo-prism-c2s');
+  await vi.waitFor(() => expect(studio.store.getState().activeChart.format).toBe('c2s'));
+  expect(studio.player.getState()).toBe('ready');
+  expect(studio.store.getState().theaterMode).toBe(false);
+  studio.store.setMode('autoplay');
 
   compact = false;
   const score = find('header-score');
@@ -139,6 +163,7 @@ it('fits legacy touch layouts and suspends Studio UI work during phone and table
   expect(time.textContent).toMatch(/^00:03\./);
 
   click('drawer-trigger-options');
+  find('opt-categories').querySelector<HTMLButtonElement>('[data-value="display"]')!.click();
   const report = find<HTMLTextAreaElement>('performance-report');
   const details = report.closest('details')!;
   details.open = true;
@@ -189,4 +214,61 @@ it('fits legacy touch layouts and suspends Studio UI work during phone and table
   expect(studio.player.getState()).toBe('ended');
   await Promise.resolve();
   expect(studio.store.getState().theaterMode).toBe(false);
+});
+
+it('keeps loading visible and waits for a chart selected during startup', async () => {
+  vi.resetModules();
+  vi.spyOn(navigator, 'language', 'get').mockReturnValue('en-GB');
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  let resolveManifest!: (response: Response) => void;
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveManifest = resolve; })));
+  let readChart!: (source: string) => void;
+  const chartFile = new File([], 'practice.c2s');
+  Object.defineProperty(chartFile, 'text', {
+    value: () => new Promise<string>((resolve) => { readChart = resolve; }),
+  });
+  document.body.innerHTML = '<div id="app" class="studio-shell"></div>';
+  await import('../src/main.js');
+  const studio = window.__MUNIPLAY__!;
+  const loading = document.querySelector<HTMLElement>('[data-testid="studio-loading"]')!;
+  expect(loading.hidden).toBe(false);
+  expect(document.documentElement.lang).toBe('en');
+  expect(document.querySelector('[data-testid="header-song-title"]')!.textContent).toBe('MuniPlay');
+  const fileInput = document.querySelector('[data-testid="chart-dropzone"] input[type=file]')!;
+  Object.defineProperty(fileInput, 'files', { value: [chartFile], configurable: true });
+  fileInput.dispatchEvent(new Event('change'));
+  resolveManifest(new Response(null, { status: 404 }));
+  await vi.waitFor(() => expect(studio.getAssetPack()).toBeNull());
+  expect(studio.getChart()).toBeNull();
+
+  readChart(PARALLAX_PARADOX_DEMO.sources.c2s);
+  await studio.readyPromise;
+  expect(studio.store.getState().activeChart.id).toBe('practice.c2s');
+  expect(studio.player.getState()).toBe('ready');
+  expect(loading.hidden).toBe(true);
+  expect(localStorage.getItem('muniplay.studio.last-chart.v1')).toBeNull();
+  await studio.loadDemo('prism-calibration', 'sus');
+  expect(localStorage.getItem('muniplay.studio.last-chart.v1')).toBe('prism-calibration.sus');
+
+  const audio = studio.player.getAudioEngine();
+  const replaceBgm = vi.spyOn(audio, 'loadBgm').mockImplementation(async () => {
+    expect(studio.player.getState()).toBe('paused');
+    audio.stop();
+  });
+  studio.player.seek(3000);
+  await studio.player.play();
+  const mark = audio.getMediaMs();
+  Object.defineProperty(fileInput, 'files', {
+    value: [new File([], 'replacement.wav')],
+    configurable: true,
+  });
+  fileInput.dispatchEvent(new Event('change'));
+  await vi.waitFor(() => expect(document.querySelector('.stage-status-toast')!.textContent)
+    .toBe('Audio replaced. Press Play to continue.'));
+  expect(replaceBgm).toHaveBeenCalledTimes(1);
+  expect(studio.player.getState()).toBe('paused');
+  expect(audio.getMediaMs()).toBeGreaterThanOrEqual(mark);
+  expect(studio.store.getState().activeChart.format).toBe('sus');
+  studio.store.setLocale('zh-CN');
+  expect(new StudioStore(true, 'en-GB').getState().locale).toBe('zh-CN');
 });

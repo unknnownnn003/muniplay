@@ -28,6 +28,7 @@ export interface LoadedLocalBundle {
 }
 
 export interface LoaderPanelCallbacks {
+  onReadLocalCharts?: () => { isCurrent(): boolean; finish(): void };
   onLoadOfficialChart: (
     song: OfficialChartMeta,
     difficultyIndex: number,
@@ -215,9 +216,7 @@ export class LoaderPanel {
     this.officialSearchEl.setAttribute('aria-label', this.officialSearchEl.placeholder);
     this.officialSearchEl.style.marginBottom = '8px';
     this.officialSearchEl.addEventListener('input', () => {
-      this.officialQuery = this.officialSearchEl.value.trim().toLowerCase();
-      this.officialPage = 0;
-      this.renderOfficialGallery();
+      this.setLibraryQuery(this.officialSearchEl.value);
     });
 
     this.officialPagerEl = document.createElement('div');
@@ -241,9 +240,10 @@ export class LoaderPanel {
       this.officialBgmInput.value = '';
       this.pendingBgmSong = null;
       if (f && song) {
-        this.attachedOfficialBgm.set(song.musicId, f);
-        this.renderOfficialGallery();
-        void this.callbacks.onAttachOfficialBgm(song, f);
+        void this.callbacks.onAttachOfficialBgm(song, f).then(() => {
+          this.attachedOfficialBgm.set(song.musicId, f);
+          this.renderOfficialGallery();
+        }).catch(() => undefined);
       }
     });
 
@@ -475,6 +475,13 @@ export class LoaderPanel {
 
   getAttachedOfficialBgm(musicId: string): File | null {
     return this.attachedOfficialBgm.get(musicId) ?? null;
+  }
+
+  setLibraryQuery(query: string): void {
+    this.officialSearchEl.value = query;
+    this.officialQuery = query.trim().toLowerCase();
+    this.officialPage = 0;
+    this.renderOfficialGallery();
   }
 
   setOfficialCatalog(catalog: OfficialChartMeta[]): void {
@@ -721,6 +728,15 @@ export class LoaderPanel {
 
   async handleFiles(files: File[]): Promise<void> {
     if (files.length === 0) return;
+    const request = files.some((file) => CHART_EXT_RE.test(file.name)) ? this.callbacks.onReadLocalCharts?.() : undefined;
+    try {
+      await this.handleFilesNow(files, request?.isCurrent);
+    } finally {
+      request?.finish();
+    }
+  }
+
+  private async handleFilesNow(files: File[], isCurrent?: () => boolean): Promise<void> {
     const packs = files.filter(isSongPackFile);
     if (packs.length) {
       await this.callbacks.onImportSongPacks(packs);
@@ -751,13 +767,20 @@ export class LoaderPanel {
       }
     }
 
-    // Audio-only drop attaches audio to current chart and preserves it on activeBundle
+    if (isCurrent && !isCurrent()) return;
+
     if (chartFiles.size === 0 && !xmlMeta && audioFile) {
-      if (this.activeBundle) {
-        this.activeBundle.audioFile = audioFile;
+      const chart = this.activeChartMeta;
+      try {
+        await this.callbacks.onLoadLocalAudio(audioFile);
+      } catch {
+        this.statusEl.textContent = t(this.locale, 'shellAudioError');
+        return;
       }
-      this.lastLoadedAudioFile = audioFile;
-      await this.callbacks.onLoadLocalAudio(audioFile);
+      if (this.activeChartMeta === chart && !chart.isDemo && !chart.musicId && this.activeBundle) {
+        this.activeBundle.audioFile = audioFile;
+        this.lastLoadedAudioFile = audioFile;
+      }
       this.statusEl.textContent = t(this.locale, 'chartsStatusBgm', { name: audioFile.name });
       return;
     }

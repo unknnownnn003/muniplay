@@ -19,7 +19,7 @@ export interface AnalyticsPanelCallbacks {
   getOffsetB: () => number;
   onApplyOffsetB: (nextOffsetBFrames: number) => void;
   onExportReplay: () => ReplayData | null;
-  onImportReplay: (replay: ReplayData) => void;
+  onImportReplay: (replay: ReplayData) => ReplayVerificationResult | void;
   onVerifyReplay?: (replay: ReplayData) => ReplayVerificationResult | null;
 }
 
@@ -239,9 +239,9 @@ export class AnalyticsPanel {
       void f.text().then((txt) => {
         try {
           const replay = deserializeReplay(txt);
+          const verified = this.callbacks.onImportReplay(replay);
           this.importedReplay = replay;
-          this.callbacks.onImportReplay(replay);
-          this.runVerify(replay);
+          this.runVerify(replay, verified);
         } catch (err) {
           this.verifyIdle = false;
           this.verifyBadgeEl.dataset.status = 'fail';
@@ -417,14 +417,14 @@ export class AnalyticsPanel {
     });
   }
 
-  private runVerify(replay: ReplayData): void {
+  private runVerify(replay: ReplayData, verified?: ReplayVerificationResult | void): void {
     this.verifyIdle = false;
-    const res = this.callbacks.onVerifyReplay
+    const res = verified ?? (this.callbacks.onVerifyReplay
       ? this.callbacks.onVerifyReplay(replay)
       : (() => {
           const chart = this.callbacks.getChart();
           return chart ? verifyReplay(chart, replay) : null;
-        })();
+        })());
     if (!res) {
       this.verifyBadgeEl.dataset.status = 'fail';
       this.verifyBadgeEl.textContent = t(this.locale, 'anaVerifyNoChart');

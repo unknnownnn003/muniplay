@@ -22,6 +22,7 @@ function setupPanel() {
   document.body.appendChild(panel.element);
   store.subscribe(next => panel.syncState(next));
   const query = <T extends HTMLElement>(id: string) => panel.element.querySelector<T>(`[data-testid="${id}"]`)!;
+  query('opt-categories').querySelector<HTMLButtonElement>('[data-value="timing"]')!.click();
   return { store, panel, query };
 }
 
@@ -50,7 +51,7 @@ it('toggles and filters the overlay from the options drawer and restores the sav
   toggle.click();
   expect(flick.closest('[hidden]')).toBeNull();
   expect(flick.parentElement!.children).toHaveLength(2);
-  expect(panel.element.querySelector('.judge-range-hint')!.textContent).toBe('轨道上看得见、还没判定的音符都会显示判定区间，颜色对应判定等级。');
+  expect(panel.element.querySelector('.judge-range-hint')!.textContent).toBe('颜色对应判定等级。');
   expect(Array.from(panel.element.querySelectorAll<HTMLElement>('.judge-range-scale'), scale => scale.dataset.kind))
     .toEqual(['ground', 'flick', 'air', 'mine']);
   flick.click();
@@ -61,7 +62,7 @@ it('toggles and filters the overlay from the options drawer and restores the sav
   expect(new StudioStore().getState().judgeRanges).toMatchObject({ enabled: true, flick: false, opacity: 0.35 });
   expect(row(panel.element, 'air')).toBe(air);
   store.setLocale('en');
-  expect(toggle.getAttribute('aria-label')).toBe('Judgement ranges');
+  expect(toggle.getAttribute('aria-label')).toBe('Show judgement windows in play');
   expect(opacity.getAttribute('aria-label')).toBe('Opacity');
   expect(panel.element.querySelector('.judge-range-hint')!.textContent).toBe(JUDGE_RANGE_COPY.en.hint);
   store.resetPlayOptions();

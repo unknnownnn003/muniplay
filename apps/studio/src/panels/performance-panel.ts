@@ -3,6 +3,7 @@ import { version } from '../../package.json';
 import { type I18nKey, type StudioLocale, t } from '../i18n/index.js';
 import type { StudioQuality } from '../store.js';
 import { createButton, createSwitch, setButtonLabel } from '../ui/primitives.js';
+import { addSettingReset } from './options-navigation.js';
 
 export type StudioTelemetry = PlayerTelemetry & {
   qualityPending?: boolean;
@@ -81,6 +82,10 @@ export class PerformancePanel {
   private readonly timing;
   private readonly debugSwitch;
   private readonly copyButton;
+  private readonly timingReset;
+  private readonly debugReset;
+  private timingEnabled = false;
+  private debugEnabled: boolean;
   private readonly browser = browserInfo(navigator.userAgent);
   private visible = false;
   private sample: {
@@ -93,8 +98,9 @@ export class PerformancePanel {
     dpr: number;
   } | null = null;
 
-  constructor(private locale: StudioLocale, options: PerformancePanelOptions) {
-    this.element.className = 'performance-panel';
+  constructor(private locale: StudioLocale, private readonly options: PerformancePanelOptions) {
+    this.element.className = 'performance-panel setting-details';
+    this.debugEnabled = options.debugOverlay;
     this.summary.className = 'ctrl-label';
     this.report.readOnly = true;
     this.report.rows = 12;
@@ -104,7 +110,11 @@ export class PerformancePanel {
     this.status.setAttribute('role', 'status');
     this.timing = createSwitch({
       label: t(locale, 'performanceGpuTiming'), description: t(locale, 'performanceGpuTimingDesc'),
-      checked: false, testId: 'performance-gpu-timing', onChange: options.onGpuTiming,
+      checked: false, testId: 'performance-gpu-timing', onChange: enabled => {
+        this.timingEnabled = enabled;
+        this.timingReset.sync(this.locale, enabled);
+        options.onGpuTiming(enabled);
+      },
     });
     this.debugSwitch = createSwitch({
       label: t(locale, 'performanceDebugOverlay'), description: t(locale, 'performanceDebugOverlayDesc'),
@@ -114,7 +124,15 @@ export class PerformancePanel {
       label: t(locale, 'performanceCopy'), variant: 'ghost', testId: 'performance-copy',
       onClick: () => { void this.copy(); },
     });
-    this.element.append(this.summary, this.debugSwitch.element, this.timing.element, this.report, this.copyButton, this.status);
+    const debug = document.createElement('div');
+    debug.className = 'setting-item';
+    debug.append(this.debugSwitch.element);
+    this.debugReset = addSettingReset(debug, this.debugSwitch.element, () => options.onDebugOverlay(false));
+    const timing = document.createElement('div');
+    timing.className = 'setting-item';
+    timing.append(this.timing.element);
+    this.timingReset = addSettingReset(timing, this.timing.element, () => this.resetGpuTiming());
+    this.element.append(this.summary, debug, timing, this.report, this.copyButton, this.status);
     this.overlay.className = 'stage-debug-overlay';
     this.overlay.dataset.testid = 'stage-debug-overlay';
     this.overlay.setAttribute('aria-hidden', 'true');
@@ -135,6 +153,8 @@ export class PerformancePanel {
     this.debugSwitch.setCopy(t(locale, 'performanceDebugOverlay'), t(locale, 'performanceDebugOverlayDesc'));
     setButtonLabel(this.copyButton, t(locale, 'performanceCopy'));
     this.status.textContent = '';
+    this.debugReset.sync(locale, this.debugEnabled);
+    this.timingReset.sync(locale, this.timingEnabled);
     this.render();
   }
 
@@ -148,8 +168,22 @@ export class PerformancePanel {
     this.renderOverlay(telemetry);
   }
 
+  get gpuTimingEnabled(): boolean {
+    return this.timingEnabled;
+  }
+
+  resetGpuTiming(): void {
+    if (!this.timingEnabled) return;
+    this.timingEnabled = false;
+    this.timing.setChecked(false);
+    this.timingReset.sync(this.locale, false);
+    this.options.onGpuTiming(false);
+  }
+
   setDebugOverlay(enabled: boolean): void {
+    this.debugEnabled = enabled;
     this.debugSwitch.setChecked(enabled);
+    this.debugReset.sync(this.locale, enabled);
   }
 
   setOverlayVisible(visible: boolean): void {

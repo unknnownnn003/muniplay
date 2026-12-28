@@ -20,6 +20,7 @@ export interface UsbDeviceLike {
 
 export interface WebUsbControllerOptions {
   slotId?: string;
+  onDisconnect?: () => void;
   vendorId?: number;
   productId?: number;
   configurationValue?: number;
@@ -105,11 +106,13 @@ export class WebUsbControllerAdapter {
   private readonly reverseTasollerOrder: boolean;
 
   private device: UsbDeviceLike | null = null;
-  private polling = false;
+  private disconnectSource: EventTarget | null = null;
+  private readonly onDisconnect?: () => void;
   private readonly pressureScratch = new Float32Array(32);
 
   constructor(hub: InputHub, options?: WebUsbControllerOptions) {
     this.hub = hub;
+    this.onDisconnect = options?.onDisconnect;
     this.slotId = options?.slotId ?? 'webusb';
     this.vendorId = options?.vendorId ?? 0x1ccf;
     this.productId = options?.productId ?? 0x2333;
@@ -153,14 +156,19 @@ export class WebUsbControllerAdapter {
 
   async attachDevice(device: UsbDeviceLike): Promise<void> {
     await this.disconnect();
-    this.device = device;
-    if (!device.opened) {
-      await device.open();
+    try {
+      if (!device.opened) await device.open();
+      await device.selectConfiguration(this.configurationValue);
+      await device.claimInterface(this.interfaceNumber);
+    } catch (error) {
+      if (device.opened) await device.close().catch(() => {});
+      throw error;
     }
-    await device.selectConfiguration(this.configurationValue);
-    await device.claimInterface(this.interfaceNumber);
-    this.polling = true;
-    void this.pollLoop();
+    this.device = device;
+    this.disconnectSource = typeof navigator === 'undefined' ? null
+      : (navigator as Navigator & { usb?: EventTarget }).usb ?? null;
+    this.disconnectSource?.addEventListener?.('disconnect', this.onDeviceRemoved);
+    void this.pollLoop(device);
   }
 
   async sendLedPacket(payload: Uint8Array): Promise<void> {
@@ -169,36 +177,33 @@ export class WebUsbControllerAdapter {
   }
 
   async disconnect(): Promise<void> {
-    this.polling = false;
-    if (this.device) {
-      const dev = this.device;
-      this.device = null;
-      try {
-        await dev.releaseInterface?.(this.interfaceNumber);
-      } catch {
-        // ignore
-      }
-      if (dev.opened) {
-        try {
-          await dev.close();
-        } catch {
-          // ignore
-        }
-      }
-    }
+    const device = this.device;
+    this.device = null;
+    this.disconnectSource?.removeEventListener?.('disconnect', this.onDeviceRemoved);
+    this.disconnectSource = null;
     this.hub.clearSlot(this.slotId);
+    if (device) {
+      await device.releaseInterface?.(this.interfaceNumber).catch(() => {});
+      if (device.opened) await device.close().catch(() => {});
+    }
   }
+
+  private readonly onDeviceRemoved = (event: Event): void => {
+    if ((event as Event & { device: UsbDeviceLike }).device === this.device && this.device) {
+      void this.disconnect().then(() => this.onDisconnect?.());
+    }
+  };
 
   dispose(): void {
     void this.disconnect();
     this.hub.unregisterAdapter(this.slotId);
   }
 
-  private async pollLoop(): Promise<void> {
-    while (this.polling && this.device && this.device.opened) {
+  private async pollLoop(device: UsbDeviceLike): Promise<void> {
+    while (this.device === device && device.opened) {
       try {
-        const res = await this.device.transferIn(this.endpointIn, this.packetLength);
-        if (!this.polling) break;
+        const res = await device.transferIn(this.endpointIn, this.packetLength);
+        if (this.device !== device) return;
         if (res.status === 'ok' && res.data) {
           const parsed = parseTasollerUsbPacket(
             res.data,
@@ -220,11 +225,12 @@ export class WebUsbControllerAdapter {
           );
         }
       } catch {
-        if (!this.polling) break;
-        this.polling = false;
-        this.hub.clearSlot(this.slotId);
         break;
       }
+    }
+    if (this.device === device) {
+      await this.disconnect();
+      this.onDisconnect?.();
     }
   }
 }

@@ -10,6 +10,9 @@ import {
   OpenithmFrameDecoder,
   SegaSliderFrameDecoder,
   VirtualTouchDeckAdapter,
+  WebSerialControllerAdapter,
+  WebUsbControllerAdapter,
+  type UsbTransferInResultLike,
   encodeBrokenithmLedPacket,
   groundMaskToLanesMask,
   mapTasollerPressureIndex,
@@ -202,6 +205,34 @@ describe('VirtualTouchDeckAdapter', () => {
 });
 
 describe('KeyboardAdapter', () => {
+  it('leaves Space and Enter on focused buttons and preserves AIR on the field', () => {
+    const hub = new InputHub();
+    const kb = new KeyboardAdapter(hub, { target: window, bindings: { air: { Enter: 'hold-raise' } } });
+    kb.attach();
+    const button = document.createElement('button');
+    const label = document.createElement('span');
+    button.append(label);
+    document.body.append(button);
+    button.focus();
+    const press = (code: string, target: EventTarget) => {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, code });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    try {
+      expect(press('Space', label)).toBe(false);
+      expect(press('Enter', button)).toBe(false);
+      expect(hub.getAirMask()).toBe(0);
+      expect(press('KeyA', button)).toBe(true);
+      expect(hub.getLanesMask()).toBe(1);
+      expect(press('Space', document.body)).toBe(true);
+      expect(hub.getAirMask()).toBeGreaterThan(0);
+    } finally {
+      kb.dispose();
+      button.remove();
+    }
+  });
+
   it('maps 16-lane QWERTY keys, triggers genuine AirUp/AirDown gestures, and auto-releases on blur', () => {
     const hub = new InputHub();
     const kb = new KeyboardAdapter(hub, { target: window });
@@ -386,6 +417,44 @@ describe('Hardware Controller Protocol Parsers', () => {
     expect(parsed.pressure[31]).toBeCloseTo(200 / 255, 5);
   });
 
+  it('releases a failed USB claim, retries and clears held input on read failure', async () => {
+    const hub = new InputHub();
+    const onDisconnect = vi.fn();
+    const adapter = new WebUsbControllerAdapter(hub, { onDisconnect });
+    const raw = new Uint8Array(36);
+    raw[3] = 0b000011;
+    raw[34] = 255;
+    let rejectRead: (error: Error) => void = () => {};
+    const device = {
+      vendorId: 0x1ccf,
+      productId: 0x2333,
+      opened: false,
+      open: vi.fn(async () => { device.opened = true; }),
+      close: vi.fn(async () => { device.opened = false; }),
+      selectConfiguration: vi.fn(async () => {}),
+      claimInterface: vi.fn(async () => {}).mockRejectedValueOnce(new Error('Device busy')),
+      releaseInterface: vi.fn(async () => {}),
+      transferIn: vi.fn<() => Promise<UsbTransferInResultLike>>()
+        .mockResolvedValueOnce({ status: 'ok', data: new DataView(raw.buffer) })
+        .mockImplementation(() => new Promise((_, reject) => { rejectRead = reject; })),
+      transferOut: vi.fn(async () => {}),
+    };
+
+    await expect(adapter.attachDevice(device)).rejects.toThrow('Device busy');
+    expect(adapter.getDevice()).toBeNull();
+    expect(device.opened).toBe(false);
+    await adapter.attachDevice(device);
+    await vi.waitFor(() => expect(hub.getGroundMask()).toBe(1));
+    expect(hub.getAirMask()).toBe(0b000011);
+    rejectRead(new Error('Unplugged'));
+    await vi.waitFor(() => expect(onDisconnect).toHaveBeenCalledOnce());
+    expect(adapter.getDevice()).toBeNull();
+    expect(device.opened).toBe(false);
+    expect(hub.getGroundMask()).toBe(0);
+    expect(hub.getAirMask()).toBe(0);
+    adapter.dispose();
+  });
+
   it('parses Brokenithm binary packets and encodes LED frames', () => {
     const pkt = new Uint8Array(34);
     pkt[0] = 0x49; // 'I'
@@ -456,6 +525,40 @@ describe('Hardware Controller Protocol Parsers', () => {
     expect(oframes.length).toBe(1);
     expect(oframes[0].airMask).toBe(0b010101);
     expect(oframes[0].groundMask).toBe(1 << 7);
+  });
+
+  it('closes a serial port on end-of-stream and accepts another connection', async () => {
+    const hub = new InputHub();
+    const onDisconnect = vi.fn();
+    const adapter = new WebSerialControllerAdapter(hub, { protocol: 'openithm', onDisconnect });
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const port = {
+      readable: new ReadableStream<Uint8Array>({ start: controller => { stream = controller; } }),
+      writable: null,
+      open: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    };
+    await adapter.attachPort(port);
+    const packet = new Uint8Array(34);
+    packet[0] = 0xaa;
+    packet[1] = 1;
+    packet[2] = 255;
+    stream.enqueue(packet);
+    await vi.waitFor(() => expect(hub.getGroundMask()).toBe(1));
+    stream.close();
+    await vi.waitFor(() => expect(onDisconnect).toHaveBeenCalledOnce());
+    expect(port.readable.locked).toBe(false);
+    expect(port.close).toHaveBeenCalledOnce();
+    expect(adapter.getPort()).toBeNull();
+    expect(hub.getGroundMask()).toBe(0);
+
+    const replacement = { ...port, readable: new ReadableStream<Uint8Array>() };
+    await adapter.attachPort(replacement);
+    expect(adapter.getPort()).toBe(replacement);
+    await adapter.disconnect();
+    expect(replacement.readable.locked).toBe(false);
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    adapter.dispose();
   });
 });
 

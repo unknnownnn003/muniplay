@@ -94,6 +94,7 @@ test.describe('06 — UX Polish, Hotkey Safety, Docked Drawer & Visual Audit Cap
     });
 
     // 5. Open Charts drawer -> capture after-04
+    await page.getByTestId('official-charts-quick').click();
     await page.locator('[data-testid="drawer-trigger-charts"]').click();
     await page.waitForTimeout(120);
     await page.evaluate(() => {

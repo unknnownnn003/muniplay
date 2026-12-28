@@ -45,7 +45,7 @@ import {
   type DemoEntry,
   getDemoById,
 } from './demos/index.js';
-import { type StudioLocale, t } from './i18n/index.js';
+import { type I18nKey, type StudioLocale, t } from './i18n/index.js';
 import {
   DEFAULT_GAME_ASSETS_BASE_URL,
   encodePcmToWavBlob,
@@ -88,9 +88,11 @@ import {
   type ActiveChartMetadata,
   type DrawerTab,
   StudioStore,
+  lastStudioChart,
   noteThicknessStepToMultiplier,
 } from './store.js';
 import { mountJudgeRangeLegend } from './ui/judge-range-legend.js';
+import { ShortcutHelp } from './ui/shortcut-help.js';
 import { getDifficultyCode, getDifficultyLabel } from './ui/primitives.js';
 
 export interface StepToEndReport {
@@ -162,32 +164,13 @@ function pcmToAudioSource(pcm: DemoAudioPcm): AudioSourceInput {
   return encodePcmToWavBlob(pcm);
 }
 
-function computeMeasureMs(chart: ChartData | null, curMs: number, deltaBars: number): number {
-  if (!chart || chart.bpmTable.length === 0) {
-    return Math.max(0, curMs + deltaBars * 2000);
-  }
-  const bpms = chart.bpmTable;
-  let lo = 0;
-  let hi = bpms.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >>> 1;
-    if (bpms[mid].msec <= curMs) lo = mid;
-    else hi = mid - 1;
-  }
-  const seg = bpms[lo];
-  const bpm = Math.max(10, seg.bpm);
-  const msPerBar = (60000 / bpm) * 4;
-  const elapsedBars = Math.round((curMs - seg.msec) / msPerBar);
-  const targetMs = seg.msec + (elapsedBars + deltaBars) * msPerBar;
-  return Math.max(0, Math.min(chart.finalMsec + 1500, targetMs));
-}
-
 function computeAutoplayVisualMasks(
   chart: ChartData | null,
   curMs: number,
   activeHits: ReadonlyArray<{ lane: number; width: number; isAir: boolean; expirePerfMs: number }>,
   nowPerfMs: number,
-): { groundMask: number; airMask: number } {
+  masks: { groundMask: number; airMask: number },
+): void {
   let groundMask = 0;
   let airMask = 0;
 
@@ -228,7 +211,8 @@ function computeAutoplayVisualMasks(
     }
   }
 
-  return { groundMask: groundMask >>> 0, airMask: airMask & 0x3f };
+  masks.groundMask = groundMask >>> 0;
+  masks.airMask = airMask & 0x3f;
 }
 
 function bootstrapStudio(): void {
@@ -240,9 +224,22 @@ function bootstrapStudio(): void {
   const touch = window.matchMedia?.('(pointer: coarse)');
   const compactTouch = window.matchMedia?.('(pointer: coarse) and (max-height: 600px)');
   const portraitTouch = window.matchMedia?.('(pointer: coarse) and (orientation: portrait) and (max-width: 600px)');
-  const narrow = window.matchMedia?.('(max-width: 1120px)');
-  const store = new StudioStore(!touch?.matches);
+  const store = new StudioStore(!touch?.matches, navigator.language);
   const initialState = store.getState();
+  const restoredChart = lastStudioChart();
+  const shortcutHelp = new ShortcutHelp();
+  let assetsReady: Promise<void>;
+  let catalogReady = false;
+  let booting = true;
+  let songBusy = false;
+  let loadingTitle = '';
+  let manualHintsSeen = 0;
+  const hintKey = 'muniplay.studio.manual-hint.v1';
+  try {
+    manualHintsSeen = Number(localStorage.getItem(hintKey)) || 0;
+  } catch {
+    // Storage can be disabled.
+  }
 
   let assetPack: GameAssetPack | null = null;
   let officialCatalog: OfficialChartMeta[] = [];
@@ -267,7 +264,8 @@ function bootstrapStudio(): void {
   // --- Toast Helper ---
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   const toastEl = document.createElement('div');
-  toastEl.className = 'stage-status-toast mono';
+  toastEl.className = 'stage-status-toast';
+  toastEl.setAttribute('role', 'status');
   const hideToast = () => {
     if (toastTimer) {
       clearTimeout(toastTimer);
@@ -292,6 +290,8 @@ function bootstrapStudio(): void {
   const stageViewport = document.createElement('div');
   stageViewport.className = 'stage-viewport';
   stageViewport.dataset.testid = 'stage-viewport';
+  stageViewport.setAttribute('role', 'region');
+  stageViewport.tabIndex = 0;
 
   const stageFrame = document.createElement('div');
   stageFrame.className = 'stage-frame';
@@ -378,12 +378,22 @@ function bootstrapStudio(): void {
 
   const rotatePrompt = document.createElement('p');
   rotatePrompt.className = 'stage-rotate-prompt';
+  const loadingStatus = document.createElement('div');
+  loadingStatus.className = 'stage-loading';
+  loadingStatus.dataset.testid = 'studio-loading';
+  loadingStatus.setAttribute('role', 'status');
+  const manualHint = document.createElement('p');
+  manualHint.className = 'stage-manual-hint';
+  manualHint.hidden = true;
+  stageViewport.append(rotatePrompt, loadingStatus, manualHint);
 
   // --- Right Slide-Over Drawer (380px, 4 Tabs) ---
   const drawerEl = document.createElement('aside');
   drawerEl.className = 'studio-drawer';
   drawerEl.dataset.open = 'false';
   drawerEl.dataset.testid = 'studio-drawer';
+  drawerEl.id = 'studio-sidebar';
+  let drawerOrigin: HTMLElement | null = null;
 
   const drawerHeader = document.createElement('div');
   drawerHeader.className = 'drawer-header';
@@ -402,6 +412,21 @@ function bootstrapStudio(): void {
     btn.setAttribute('role', 'tab');
     btn.setAttribute('aria-selected', 'false');
     btn.dataset.testid = `drawer-tab-${id}`;
+    btn.id = `studio-tab-${id}`;
+    btn.setAttribute('aria-controls', `studio-panel-${id}`);
+    btn.addEventListener('keydown', (event) => {
+      let index = drawerTabIds.indexOf(id);
+      switch (event.key) {
+        case 'ArrowRight': index++; break;
+        case 'ArrowLeft': index--; break;
+        case 'Home': index = 0; break;
+        case 'End': index = drawerTabIds.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      if (event.repeat) return;
+      store.setDrawerTab(drawerTabIds[(index + drawerTabIds.length) % drawerTabIds.length]);
+    });
     btn.addEventListener('click', () => store.setDrawerTab(id));
     drawerTabBtns.set(id, btn);
     drawerTabList.appendChild(btn);
@@ -448,6 +473,7 @@ function bootstrapStudio(): void {
   // One song at a time: music decodes slowly enough for two loads to mix chart and sound.
   let songLoad: Promise<unknown> = Promise.resolve();
   let songLoadToken = 0;
+  let localRead: { done: Promise<void>; finish: () => void } | undefined;
 
   /** Resolves to null when another song was chosen before this one began to load. */
   function loadOfficialSong(
@@ -456,23 +482,86 @@ function bootstrapStudio(): void {
     attachedBgm?: File | null,
     fromPicker = false,
   ): Promise<ChartData | null> {
-    return queueSongLoad(() => loadOfficialSongNow(song, difficultyIndex, attachedBgm), fromPicker);
+    return queueSongLoad(() => loadOfficialSongNow(song, difficultyIndex, attachedBgm), fromPicker, song.title);
   }
 
-  function queueSongLoad(loadChart: () => Promise<ChartData>, fromPicker: boolean): Promise<ChartData | null> {
-    const autoStart = fromPicker && compactTouch?.matches;
+  function syncStageActions(): void {
+    const state = store.getState();
+    const available = !!player.getChart() && !songBusy && !booting;
+    const loading = booting || songBusy;
+    headerBar.setChartAvailable(available);
+    bottomDock.setReady(available && !portraitTouch?.matches);
+    stageViewport.dataset.loading = String(loading);
+    loadingStatus.hidden = available;
+    loadingStatus.textContent = available ? '' : t(state.locale, loading
+      ? loadingTitle ? 'shellLoadingSong' : 'shellLoading' : 'shellLoadError', { title: loadingTitle });
+    manualHint.hidden = !available || state.theaterMode || state.mode !== 'play' ||
+      player.getState() !== 'ready' || manualHintsSeen >= 3;
+    if (!manualHint.hidden) {
+      const { lanes, air } = state.keyboardBindings;
+      const defaultKeys = air.Space === 'hold-raise' && Array.from({ length: 8 }, (_, i) => {
+        const pair = lanes[`Digit${i + 1}`]?.lanes;
+        return pair?.length === 2 && pair[0] === 2 * i && pair[1] === 2 * i + 1;
+      }).every(Boolean);
+      manualHint.textContent = t(state.locale, touch?.matches
+        ? state.touchDeckVisible ? 'shellManualDeck' : 'shellManualTouch'
+        : defaultKeys ? 'shellManualKeys' : 'shellManualInput');
+    }
+  }
+
+  function queueSongLoad(loadChart: () => Promise<ChartData>, fromPicker: boolean, title = ''): Promise<ChartData | null> {
+    const autoStart = fromPicker && compactTouch?.matches && !portraitTouch?.matches &&
+      store.getState().mode === 'autoplay';
     if (autoStart) void player.getAudioEngine().unlock();
     const token = ++songLoadToken;
+    localRead?.finish();
+    loadingTitle = title;
+    songBusy = true;
+    player.pause();
+    syncStageActions();
     const load = songLoad.then(async () => {
+      await assetsReady;
       if (token !== songLoadToken) return null;
-      const chart = await loadChart();
-      if (autoStart && token === songLoadToken && compactTouch?.matches && !portraitTouch?.matches) {
+      let chart: ChartData;
+      try {
+        if (store.getState().mode === 'replay') store.setMode('autoplay');
+        chart = await loadChart();
+      } finally {
+        if (token === songLoadToken) {
+          songBusy = false;
+          loadingTitle = '';
+          syncStageActions();
+        }
+      }
+      if (autoStart && token === songLoadToken && !portraitTouch?.matches && store.getState().mode === 'autoplay') {
         await player.play();
+      } else if (fromPicker && token === songLoadToken && (compactTouch?.matches || portraitTouch?.matches) &&
+          store.getState().activeDrawerTab === 'charts') {
+        store.setDrawerTab(null);
       }
       return chart;
     });
     songLoad = load.catch(() => undefined);
     return load;
+  }
+
+  function togglePlay(): void {
+    if (!player.getChart() || songBusy || booting || portraitTouch?.matches) return;
+    if (player.getState() === 'playing') player.pause();
+    else void player.play();
+  }
+
+  function stepMeasure(direction: number): void {
+    player.seek(bottomDock.stepMeasure(player.getAudioEngine().getMediaMs(), direction));
+  }
+
+  async function finishSongLoads(): Promise<void> {
+    for (;;) {
+      const pending = songLoad;
+      await localRead?.done;
+      await pending;
+      if (pending === songLoad && !localRead) return;
+    }
   }
 
   async function loadOfficialSongNow(
@@ -531,9 +620,7 @@ function bootstrapStudio(): void {
       return res.chart;
     } catch (err) {
       const locale = store.getState().locale;
-      showToast(isPackSong(song)
-        ? t(locale, 'packsLoadError')
-        : t(locale, 'toastOfficialLoadError', { msg: (err as Error).message }));
+      showToast(t(locale, 'toastOfficialLoadError'));
       throw err;
     }
   }
@@ -541,21 +628,41 @@ function bootstrapStudio(): void {
   let chartOverview: ChartOverview | undefined;
   // The chart loads before its title and difficulty reach the store.
   let metadataPending = false;
+  let importedReplay: ReplayData | undefined;
   store.subscribe((next, prev) => {
-    if (next.activeChart !== prev.activeChart) metadataPending = false;
+    if (next.activeChart !== prev.activeChart) {
+      metadataPending = false;
+      importedReplay = undefined;
+      headerBar.setReplayAvailable(false);
+    }
   });
   const headerBar = new HeaderBar(initialState, {
     onOpenOverview: (origin) => {
       if (!chartOverview) {
-        chartOverview = new ChartOverview(player, store, () => !metadataPending);
+        chartOverview = new ChartOverview(player, store, () => !metadataPending && !songBusy);
         root.append(chartOverview.element);
       }
       chartOverview.open(origin);
     },
     onModeChange: (mode) => {
+      if (mode === 'replay') {
+        if (!importedReplay || songBusy) return;
+        player.stop();
+        player.setMode(mode, importedReplay);
+      }
       store.setMode(mode);
     },
-    onToggleDrawer: (tab) => store.toggleDrawerTab(tab),
+    onToggleDrawer: (tab, origin) => {
+      if (store.getState().activeDrawerTab !== tab) drawerOrigin = origin;
+      store.toggleDrawerTab(tab);
+    },
+    onOpenLibrary: (query, origin) => {
+      drawerOrigin = origin;
+      store.setDrawerTab('charts');
+      loaderPanel.setLibraryQuery(query);
+      drawerTabBtns.get('charts')?.focus();
+    },
+    onOpenShortcuts: (origin) => openShortcuts(origin),
     onToggleTheater: () => store.setTheaterMode(!store.getState().theaterMode),
     onToggleLocale: () => {
       const next: StudioLocale = store.getState().locale === 'zh-CN' ? 'en' : 'zh-CN';
@@ -566,53 +673,46 @@ function bootstrapStudio(): void {
     },
   }, songPacks);
 
+  function setLoopA(): void {
+    const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
+    const curB = store.getState().loopEndMs;
+    const nextB = curB !== null && curB >= curMs + 250 ? curB : null;
+    store.setLoopRange(curMs, nextB);
+    showToast(t(store.getState().locale, 'toastLoopASet', { sec: (curMs / 1000).toFixed(2) }));
+  }
+
+  function setLoopB(): void {
+    const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
+    const curA = store.getState().loopStartMs ?? 0;
+    if (curMs >= curA + 250) {
+      store.setLoopRange(curA, curMs);
+      showToast(t(store.getState().locale, 'toastLoopABActive', {
+        a: (curA / 1000).toFixed(2), b: (curMs / 1000).toFixed(2),
+      }));
+    } else {
+      showToast(t(store.getState().locale, 'toastLoopBError'));
+    }
+  }
+
+  function clearLoop(): void {
+    store.setLoopRange(null, null);
+    showToast(t(store.getState().locale, 'toastLoopCleared'));
+  }
+
   const bottomDock = new BottomDock(initialState, {
-    onTogglePlay: () => {
-      if (player.getState() === 'playing') {
-        player.pause();
-      } else {
-        void player.play();
-      }
-    },
+    onTogglePlay: togglePlay,
     onRestart: () => {
       const wasPlaying = player.getState() === 'playing';
       player.stop();
       if (wasPlaying) void player.play();
     },
-    onStepMeasure: (deltaBars) => {
-      const curMs = player.getAudioEngine().getMediaMs();
-      const targetMs = computeMeasureMs(player.getChart(), curMs, deltaBars);
-      player.seek(targetMs);
-    },
+    onStepMeasure: stepMeasure,
     onSeek: (ms) => {
       player.seek(ms);
     },
-    onSetLoopA: () => {
-      const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
-      const curB = store.getState().loopEndMs;
-      const nextB = curB !== null && curB > curMs + 250 ? curB : null;
-      store.setLoopRange(curMs, nextB);
-      showToast(t(store.getState().locale, 'toastLoopASet', { sec: (curMs / 1000).toFixed(2) }));
-    },
-    onSetLoopB: () => {
-      const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
-      const curA = store.getState().loopStartMs ?? 0;
-      if (curMs > curA + 250) {
-        store.setLoopRange(curA, curMs);
-        showToast(
-          t(store.getState().locale, 'toastLoopABActive', {
-            a: (curA / 1000).toFixed(2),
-            b: (curMs / 1000).toFixed(2),
-          }),
-        );
-      } else {
-        showToast(t(store.getState().locale, 'toastLoopBError'));
-      }
-    },
-    onClearLoop: () => {
-      store.setLoopRange(null, null);
-      showToast(t(store.getState().locale, 'toastLoopCleared'));
-    },
+    onSetLoopA: setLoopA,
+    onSetLoopB: setLoopB,
+    onClearLoop: clearLoop,
     onLoopRangeDrag: (startMs, endMs) => {
       store.setLoopRange(startMs, endMs);
     },
@@ -641,7 +741,7 @@ function bootstrapStudio(): void {
     element.setDiagnostics?.(enabled);
   }
   const optionsPanel = new OptionsPanel(store, {
-    onTouchAirPreview: previewTouchAir,
+    onOpenInput: section => controllerPanel.openSection(section),
     onDiagnostics: enabled => {
       reportGpuTiming = enabled;
       syncDiagnostics();
@@ -724,83 +824,130 @@ function bootstrapStudio(): void {
     return chart;
   }
 
+  function replaceAudio(audioFile: File): Promise<void> {
+    const chart = player.getChart();
+    const token = songLoadToken;
+    const replace = songLoad.then(async () => {
+      const locale = store.getState().locale;
+      if (!chart || chart !== player.getChart() || token !== songLoadToken) {
+        showToast(t(locale, 'shellAudioChartChanged'));
+        throw new Error(t(locale, 'shellAudioChartChanged'));
+      }
+      songBusy = true;
+      player.pause();
+      syncStageActions();
+      const audio = player.getAudioEngine();
+      const position = audio.getMediaMs();
+      try {
+        await audio.loadBgm(audioFile, true);
+        audio.seek(position);
+        bottomDock.updateAudioDuration(audio.getDurationMs(), position);
+        showToast(t(locale, 'toastAttachedBgm'));
+      } catch (error) {
+        showToast(t(locale, 'shellAudioError'));
+        throw error;
+      } finally {
+        if (token === songLoadToken) {
+          songBusy = false;
+          syncStageActions();
+        }
+      }
+    });
+    songLoad = replace.catch(() => undefined);
+    return replace;
+  }
+
   const loaderPanel = new LoaderPanel(initialState, {
+    onReadLocalCharts: () => {
+      const token = ++songLoadToken;
+      localRead?.finish();
+      songBusy = true;
+      loadingTitle = '';
+      player.pause();
+      syncStageActions();
+      let resolve!: () => void;
+      const done = new Promise<void>((finish) => { resolve = finish; });
+      const read = {
+        done,
+        finish: () => {
+          resolve();
+          if (localRead === read) localRead = undefined;
+          if (token === songLoadToken) {
+            songBusy = false;
+            syncStageActions();
+          }
+        },
+      };
+      localRead = read;
+      return { isCurrent: () => token === songLoadToken, finish: read.finish };
+    },
     onLoadOfficialChart: async (song, diffIdx, attachedBgm) => {
       await loadOfficialSong(song, diffIdx, attachedBgm, true).catch(() => undefined);
     },
     onAttachOfficialBgm: async (song, audioFile) => {
       const active = store.getState().activeChart;
-      if (active.musicId === song.musicId) {
-        await player.getAudioEngine().loadBgm(audioFile);
-        bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
-      }
-      showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
+      if (active.musicId === song.musicId) await replaceAudio(audioFile);
     },
     onLoadDemo: async (demo, format) => {
-      if (compactTouch?.matches) {
-        await queueSongLoad(() => loadDemoByEntry(demo, format), true);
-      } else {
-        await loadDemoByEntry(demo, format);
-      }
+      await queueSongLoad(() => loadDemoByEntry(demo, format), true, demo.title);
     },
     onLoadLocalChart: async (text, filename, metaOverride, audioFile) => {
-      const detected = detectChartFormat(text, filename);
-      const format: ChartFormat = detected === 'unknown' ? 'c2s' : detected;
-      const chart = await player.load(
-        { text, filename, format },
-        audioFile !== undefined ? audioFile : undefined,
-      );
-      const bpm0 = chart.bpmTable[0]?.bpm ?? chart.header.bpmDef[0] ?? 120;
-      const diff = metaOverride?.difficulty ?? chart.header.difficulty ?? 3;
-      best.select(chart, localChartKey(text, format, diff));
-      const title =
-        metaOverride?.title ?? chart.header.title ?? filename.replace(/\.(c2s|sus|ugc)$/i, '');
-      const artist =
-        metaOverride?.artist ?? chart.header.artist ?? t(store.getState().locale, 'localChartArtist');
-      const level = metaOverride?.level ?? chart.header.level ?? 0;
+      await queueSongLoad(async () => {
+        const detected = detectChartFormat(text, filename);
+        const format: ChartFormat = detected === 'unknown' ? 'c2s' : detected;
+        const chart = await player.load(
+          { text, filename, format },
+          audioFile !== undefined ? audioFile : undefined,
+        );
+        const bpm0 = chart.bpmTable[0]?.bpm ?? chart.header.bpmDef[0] ?? 120;
+        const diff = metaOverride?.difficulty ?? chart.header.difficulty ?? 3;
+        best.select(chart, localChartKey(text, format, diff));
+        const title =
+          metaOverride?.title ?? chart.header.title ?? filename.replace(/\.(c2s|sus|ugc)$/i, '');
+        const artist =
+          metaOverride?.artist ?? chart.header.artist ?? t(store.getState().locale, 'localChartArtist');
+        const level = metaOverride?.level ?? chart.header.level ?? 0;
 
-      await syncStageForChart(DEFAULT_STAGE_ID);
-      applyPlayerHudSongInfo(player, {
-        title,
-        artist,
-        difficultyId: diff,
-        difficultyName: metaOverride?.difficultyLabel ?? getDifficultyLabel(diff),
-        level: Math.floor(level),
-        levelDecimal: Math.round((level % 1) * 100),
-        levelDisplay: level > 0 ? level.toFixed(1) : '—',
-        stageId:
-          store.getState().stageIdOverride !== 'auto'
-            ? store.getState().stageIdOverride
-            : DEFAULT_STAGE_ID,
-        jacketImage: null,
-        jacketUrl: null,
-      });
+        await syncStageForChart(DEFAULT_STAGE_ID);
+        applyPlayerHudSongInfo(player, {
+          title,
+          artist,
+          difficultyId: diff,
+          difficultyName: metaOverride?.difficultyLabel ?? getDifficultyLabel(diff),
+          level: Math.floor(level),
+          levelDecimal: Math.round((level % 1) * 100),
+          levelDisplay: level > 0 ? level.toFixed(1) : '—',
+          stageId:
+            store.getState().stageIdOverride !== 'auto'
+              ? store.getState().stageIdOverride
+              : DEFAULT_STAGE_ID,
+          jacketImage: null,
+          jacketUrl: null,
+        });
 
-      store.setActiveChart({
-        id: filename,
-        title,
-        subtitle: filename,
-        artist,
-        designer: metaOverride?.designer ?? chart.header.creator ?? '',
-        difficulty: diff,
-        difficultyLabel: metaOverride?.difficultyLabel ?? getDifficultyLabel(diff),
-        level,
-        bpmDisplay: metaOverride?.bpmDisplay ?? String(Math.round(bpm0)),
-        format,
-        isDemo: false,
-        stageId: DEFAULT_STAGE_ID,
-        musicXml: metaOverride?.musicXml,
-      });
-      bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
-      loaderPanel.updateChartTelemetry(chart);
-      refreshSnapshot();
-      showToast(t(store.getState().locale, 'toastLoadedLocal', { name: filename }));
+        store.setActiveChart({
+          id: filename,
+          title,
+          subtitle: filename,
+          artist,
+          designer: metaOverride?.designer ?? chart.header.creator ?? '',
+          difficulty: diff,
+          difficultyLabel: metaOverride?.difficultyLabel ?? getDifficultyLabel(diff),
+          level,
+          bpmDisplay: metaOverride?.bpmDisplay ?? String(Math.round(bpm0)),
+          format,
+          isDemo: false,
+          stageId: DEFAULT_STAGE_ID,
+          musicXml: metaOverride?.musicXml,
+        });
+        bottomDock.setChart(chart, player.getAudioEngine().getDurationMs());
+        loaderPanel.updateChartTelemetry(chart);
+        refreshSnapshot();
+        showToast(t(store.getState().locale, 'toastLoadedLocal', { name: title }));
+        return chart;
+      }, false, metaOverride?.title);
     },
-    onLoadLocalAudio: async (audioFile) => {
-      await player.getAudioEngine().loadBgm(audioFile);
-      bottomDock.setChart(player.getChart(), player.getAudioEngine().getDurationMs());
-      showToast(t(store.getState().locale, 'toastAttachedBgm', { name: audioFile.name }));
-    },
+    onLoadLocalAudio: replaceAudio,
     onImportSongPacks: async (files) => {
       store.setDrawerTab('charts');
       await songPacks.importFiles(files);
@@ -810,7 +957,7 @@ function bootstrapStudio(): void {
   function publishSongLibrary() {
     const songs = [...songPacks.songs, ...officialCatalog];
     loaderPanel.setOfficialCatalog(songs);
-    headerBar.setOfficialCatalog(songs);
+    headerBar.setOfficialCatalog(songs, catalogReady);
   }
   songPacks.onCatalogChange(publishSongLibrary);
 
@@ -830,14 +977,25 @@ function bootstrapStudio(): void {
       return replay;
     },
     onImportReplay: (replay) => {
+      const locale = store.getState().locale;
+      const header = player.getChart()?.header;
+      if (!header || songBusy || replay.chartId !== `${header.musicId}_${header.difficulty}`) {
+        throw new Error(t(locale, 'shellReplayWrongChart'));
+      }
+      const verification = player.verifyReplay(replay);
+      if (!verification?.valid) throw new Error(t(locale, 'shellReplayInvalid'));
+      importedReplay = replay;
+      headerBar.setReplayAvailable(true);
+      player.stop();
       player.setMode('replay', replay);
       store.setMode('replay');
-      showToast(t(store.getState().locale, 'toastLoadedReplay', { count: replay.inputs.length }));
+      showToast(t(locale, 'toastLoadedReplay'));
+      return verification;
     },
     onVerifyReplay: (replay) => player.verifyReplay(replay),
   });
 
-  const controllerPanel = new ControllerPanel(store);
+  const controllerPanel = new ControllerPanel(store, previewTouchAir);
   playerEl.canvasTouchTestSurface = controllerPanel.touchTestSurface;
 
   drawerBody.appendChild(optionsPanel.element);
@@ -850,7 +1008,7 @@ function bootstrapStudio(): void {
   root.appendChild(workspace);
   root.appendChild(bottomDock.element);
   root.appendChild(theaterExitBtn);
-  root.appendChild(rotatePrompt);
+  root.appendChild(shortcutHelp.element);
   stageViewport.append(optionsPanel.performance.overlay);
 
   // Now `<muni-player>` is connected and owns the real WebGL2 MuniPlayer instance
@@ -891,7 +1049,7 @@ function bootstrapStudio(): void {
   const exitResult = () => {
     player.stop();
     if (store.getState().theaterMode) store.setTheaterMode(false);
-    store.setDrawerTab('charts');
+    openLibraryFromStage();
   };
   resultDetails.addEventListener('click', toggleResultDetails);
   resultRetry.addEventListener('click', () => { void player.play(); });
@@ -1070,7 +1228,8 @@ function bootstrapStudio(): void {
     drawerEl.setAttribute('aria-label', t(locale, 'drawerAriaLabel'));
     closeDrawerBtn.title = t(locale, 'closeDrawerTitle');
     closeDrawerBtn.setAttribute('aria-label', t(locale, 'closeDrawerAria'));
-    theaterExitBtn.innerHTML = `${t(locale, 'exitTheater')} <span class="kbd-hint">F</span>`;
+    theaterExitBtn.textContent = t(locale, 'exitTheater');
+    stageViewport.setAttribute('aria-label', t(locale, 'shellPlayfield'));
     touchPause.setAttribute('aria-label', t(locale, 'touchPause'));
     rotatePrompt.textContent = t(locale, 'rotatePrompt');
     dropTitleEl.textContent = t(locale, 'dropOverlayTitle');
@@ -1167,31 +1326,78 @@ function bootstrapStudio(): void {
   // --- Subscribe Store Changes -> Player & Panels ---
   const syncKeyboardEnabled = () => {
     const s = store.getState();
-    const shouldCapture = !player.isResultVisible() && (s.mode === 'play' || s.activeDrawerTab === 'input');
+    const shouldCapture = !player.isResultVisible() && !controllerPanel.isListeningForKey() &&
+      (s.mode === 'play' && player.getState() === 'playing' ||
+        s.activeDrawerTab === 'input' && drawerEl.contains(document.activeElement));
     player.getKeyboardAdapter()?.setEnabled(shouldCapture);
   };
+
+  const drawerPanels = {
+    options: optionsPanel.element, charts: loaderPanel.element,
+    analytics: analyticsPanel.element, input: controllerPanel.element,
+  };
+  for (const id of drawerTabIds) {
+    drawerPanels[id].id = `studio-panel-${id}`;
+    drawerPanels[id].setAttribute('aria-labelledby', `studio-tab-${id}`);
+    drawerPanels[id].setAttribute('role', 'tabpanel');
+  }
 
   const syncDrawerDom = (tab: DrawerTab | null) => {
     const isOpen = tab !== null;
     root.dataset.drawerOpen = String(isOpen);
     drawerEl.dataset.open = String(isOpen);
+    drawerEl.toggleAttribute('inert', !isOpen);
+    drawerEl.setAttribute('aria-hidden', String(!isOpen));
     for (const [id, btn] of drawerTabBtns) {
       btn.setAttribute('aria-selected', String(tab === id));
+      btn.tabIndex = tab === id ? 0 : -1;
+      drawerPanels[id].dataset.active = String(tab === id);
+      drawerPanels[id].hidden = tab !== id;
     }
-    optionsPanel.element.dataset.active = String(tab === 'options');
-    loaderPanel.element.dataset.active = String(tab === 'charts');
-    analyticsPanel.element.dataset.active = String(tab === 'analytics');
-    controllerPanel.element.dataset.active = String(tab === 'input');
   };
+
+  function openLibraryFromStage(): void {
+    if (store.getState().activeDrawerTab === null) drawerOrigin = stageViewport;
+    store.setDrawerTab('charts');
+    drawerTabBtns.get('charts')?.focus();
+  }
+
+  function toggleDrawerFromStage(tab: DrawerTab): void {
+    if (store.getState().activeDrawerTab !== tab) drawerOrigin = stageViewport;
+    store.toggleDrawerTab(tab);
+  }
 
   root.dataset.theater = String(initialState.theaterMode);
   syncDrawerDom(initialState.activeDrawerTab);
   syncKeyboardEnabled();
+  document.addEventListener('focusin', syncKeyboardEnabled);
+  headerBar.setReplayAvailable(false);
+  syncStageActions();
 
   store.subscribe((next, prev) => {
-    if (next.theaterMode !== prev.theaterMode) root.dataset.theater = String(next.theaterMode);
+    if (next.theaterMode !== prev.theaterMode) {
+      root.dataset.theater = String(next.theaterMode);
+      if (next.theaterMode) {
+        headerBar.closePopover(false);
+        bottomDock.closeLoop(false);
+        shortcutHelp.close(false);
+        if (player.getState() !== 'playing') theaterExitBtn.focus();
+        else stageViewport.focus({ preventScroll: true });
+      } else if (document.activeElement === theaterExitBtn) {
+        headerBar.restoreTheaterFocus();
+      }
+    }
     if (next.activeDrawerTab !== prev.activeDrawerTab) {
       syncDrawerDom(next.activeDrawerTab);
+      if (next.activeDrawerTab) {
+        drawerTabBtns.get(next.activeDrawerTab)?.focus();
+      } else {
+        if (!next.theaterMode) {
+          drawerOrigin?.focus({ preventScroll: true });
+          if (!drawerOrigin || document.activeElement !== drawerOrigin) headerBar.focusSongPicker();
+        }
+        drawerOrigin = null;
+      }
     }
     if (next.quality !== prev.quality) {
       playerEl.setAttribute('quality', next.quality);
@@ -1291,6 +1497,7 @@ function bootstrapStudio(): void {
     }
     headerBar.syncState(next);
     bottomDock.syncState(next);
+    syncStageActions();
     optionsPanel.syncState(next);
     loaderPanel.syncState(next);
     controllerPanel.syncState(next);
@@ -1307,8 +1514,12 @@ function bootstrapStudio(): void {
   });
 
   // --- Wire Player Events -> HUD & Autoplay Touch-Deck Highlights ---
-  const activeAutoHits: Array<{ lane: number; width: number; isAir: boolean; expirePerfMs: number }> = [];
+  const activeAutoHits = Array.from({ length: 48 }, () => ({
+    lane: 0, width: 0, isAir: false, expirePerfMs: -Infinity,
+  }));
+  let nextAutoHit = 0;
   let batchStepping = false;
+  const autoMasks = { groundMask: 0, airMask: 0 };
   let touchHintShown = false;
   let headerVisible = false;
   let deckVisible = false;
@@ -1337,10 +1548,18 @@ function bootstrapStudio(): void {
     if (batchStepping || player.getState() !== 'playing' || player.getMode() === 'play') return;
     const tick = player.getChart()?.judgeTicks[entry.tickId];
     if (!tick) return;
-    const isAir = tick.category === 'AIR' || tick.category === 'AIR_ACTION' ||
+    const hit = activeAutoHits[nextAutoHit];
+    hit.lane = tick.lane;
+    hit.width = tick.width;
+    hit.isAir = tick.category === 'AIR' || tick.category === 'AIR_ACTION' ||
       tick.category === 'AIR_HOLD_TICK' || tick.category === 'AIR_SLIDE_TICK' || tick.category === 'AIR_CRUSH_TICK';
-    activeAutoHits.push({ lane: tick.lane, width: tick.width, isAir, expirePerfMs: performance.now() + 95 });
-    if (activeAutoHits.length > 48) activeAutoHits.splice(0, activeAutoHits.length - 48);
+    hit.expirePerfMs = performance.now() + 95;
+    nextAutoHit = (nextAutoHit + 1) % activeAutoHits.length;
+  }
+
+  function clearAutoHits(): void {
+    for (let i = 0; i < activeAutoHits.length; i++) activeAutoHits[i].expirePerfMs = -Infinity;
+    nextAutoHit = 0;
   }
 
   function updateInputLights(now: number, playing: boolean, curMs: number): void {
@@ -1349,8 +1568,8 @@ function bootstrapStudio(): void {
     if (inputVisible) controllerPanel.updateLiveMonitor(groundMask, airMask);
     if (!deckVisible) return;
     if (playing && player.getMode() !== 'play') {
-      const auto = computeAutoplayVisualMasks(player.getChart(), curMs, activeAutoHits, now);
-      bottomDock.updateSensorLights(groundMask, airMask, auto.groundMask, auto.airMask);
+      computeAutoplayVisualMasks(player.getChart(), curMs, activeAutoHits, now, autoMasks);
+      bottomDock.updateSensorLights(groundMask, airMask, autoMasks.groundMask, autoMasks.airMask);
     } else {
       bottomDock.updateSensorLights(groundMask, airMask, 0, 0);
     }
@@ -1376,11 +1595,11 @@ function bootstrapStudio(): void {
     const visible = !state.theaterMode && !portraitTouch?.matches && !document.hidden;
     headerVisible = visible;
     deckVisible = visible && state.touchDeckVisible;
-    analyticsVisible = visible && state.activeDrawerTab === 'analytics';
-    inputVisible = visible && state.activeDrawerTab === 'input';
-    optionsPanel.performance.setVisible(visible && state.activeDrawerTab === 'options');
+    analyticsVisible = !state.theaterMode && !document.hidden && state.activeDrawerTab === 'analytics';
+    inputVisible = !state.theaterMode && !document.hidden && state.activeDrawerTab === 'input';
+    optionsPanel.performance.setVisible(!state.theaterMode && !document.hidden && state.activeDrawerTab === 'options');
     syncDebugOverlay();
-    bottomDock.setTimelineVisibility(visible, visible && !narrow?.matches && !compactTouch?.matches);
+    bottomDock.setTimelineVisibility(visible);
     if (visible) {
       unsubscribeSnapshot ??= player.on('snapshot', onSnapshot);
       const playing = player.getState() === 'playing';
@@ -1398,7 +1617,7 @@ function bootstrapStudio(): void {
     else {
       unsubscribeJudge?.();
       unsubscribeJudge = undefined;
-      activeAutoHits.length = 0;
+      clearAutoHits();
     }
     const animate = deckVisible || inputVisible || (visible && player.getState() === 'playing');
     if (animate) uiRaf ??= requestAnimationFrame(uiLoop);
@@ -1431,10 +1650,20 @@ function bootstrapStudio(): void {
       return;
     }
     root.dataset.playing = 'true';
+    const mode = store.getState().mode;
+    if (mode === 'play') {
+      if (!manualHint.hidden) {
+        manualHintsSeen++;
+        try { localStorage.setItem(hintKey, String(manualHintsSeen)); } catch { /* Storage can be disabled. */ }
+      }
+      stageViewport.focus({ preventScroll: true });
+    }
+    syncStageActions();
+    syncKeyboardEnabled();
     bottomDock.setPlaying(true);
     if (compactTouch?.matches) store.setDrawerTab(null); // here the drawer floats over the field
     if (touch?.matches && !store.getState().touchDeckVisible) {
-      headerBar.setPopoverOpen(false);
+      headerBar.closePopover(false);
       store.setTheaterMode(true);
       requestAnimationFrame(measureStageSize);
     }
@@ -1465,9 +1694,14 @@ function bootstrapStudio(): void {
       previousResultFocus = null;
     }
   });
-  for (const query of [narrow, compactTouch, portraitTouch]) {
+  for (const query of [touch, compactTouch, portraitTouch]) {
     query?.addEventListener?.('change', () => {
-      if (query === portraitTouch && portraitTouch?.matches) player.pause();
+      if (query === portraitTouch && portraitTouch?.matches) {
+        player.pause();
+        store.setTheaterMode(false);
+        bottomDock.closeLoop(false);
+      }
+      syncStageActions();
       syncLiveUi();
     });
   }
@@ -1481,7 +1715,9 @@ function bootstrapStudio(): void {
     optionsPanel.setQualityPending(false);
     root.dataset.playing = 'false';
     bottomDock.setPlaying(false);
-    activeAutoHits.length = 0;
+    syncKeyboardEnabled();
+    syncStageActions();
+    clearAutoHits();
     syncLiveUi();
     bottomDock.updatePlaybackTime(curMs);
     refreshSnapshot(snapshot);
@@ -1504,7 +1740,7 @@ function bootstrapStudio(): void {
     });
   });
   player.on('seek', ({ curMs }) => {
-    activeAutoHits.length = 0;
+    clearAutoHits();
     bottomDock.updatePlaybackTime(curMs);
     refreshSnapshot();
   });
@@ -1536,140 +1772,105 @@ function bootstrapStudio(): void {
     });
   });
 
-  // --- Keyboard Shortcuts (Gameplay-Safe in PLAY mode; never hijacks browser Ctrl/Cmd/Alt) ---
-  window.addEventListener('keydown', (ev) => {
-    if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (controllerPanel.isListeningForKey()) return;
-    const target = ev.target as HTMLElement | null;
-    if (player.isResultVisible()) {
-      if (ev.code === 'Escape') {
-        ev.preventDefault();
-        exitResult();
-      } else if (!ev.repeat && ev.code === 'KeyD') {
-        ev.preventDefault();
-        toggleResultDetails();
-      } else if (!ev.repeat && ev.code === 'KeyR') {
-        ev.preventDefault();
-        void player.play();
-      }
-      return;
-    }
-    if (
-      target &&
-      (target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.tagName === 'SELECT' ||
-        target.isContentEditable)
-    ) {
-      return;
-    }
+  type Shortcut = readonly [code: string, key: string, label: I18nKey, run: () => void];
+  const uiShortcuts: readonly Shortcut[] = [
+    ['KeyL', 'L', 'tabCharts', openLibraryFromStage],
+    ['KeyO', 'O', 'tabOptions', () => toggleDrawerFromStage('options')],
+    ['KeyA', 'A', 'tabAnalytics', () => toggleDrawerFromStage('analytics')],
+    ['KeyI', 'I', 'tabInput', () => toggleDrawerFromStage('input')],
+  ];
+  const playbackShortcuts: readonly Shortcut[] = [
+    ['Space', '', 'transportPlay', togglePlay],
+    ['KeyP', 'P', 'transportPlay', togglePlay],
+    ['KeyR', 'R', 'restartAria', () => {
+      const wasPlaying = player.getState() === 'playing';
+      player.stop();
+      if (wasPlaying) void player.play();
+    }],
+    ['ArrowLeft', '←', 'prevBarAria', () => stepMeasure(-1)],
+    ['ArrowRight', '→', 'nextBarAria', () => stepMeasure(1)],
+    ['BracketLeft', '[', 'loopATitle', setLoopA],
+    ['BracketRight', ']', 'loopBTitle', setLoopB],
+    ['Backslash', '\\', 'loopClearTitle', clearLoop],
+    ['KeyF', 'F', 'theaterBtn', () => store.setTheaterMode(!store.getState().theaterMode)],
+  ];
+  const resultShortcuts: readonly Shortcut[] = [
+    ['KeyD', 'D', 'resultNotes', toggleResultDetails],
+    ['KeyR', 'R', 'resultRetry', () => { void player.play(); }],
+  ];
+  const pauseShortcut: Shortcut = ['KeyP', 'P', 'shortcutPauseInPlay', () => player.pause()];
 
+  function availableShortcuts(): readonly Shortcut[] {
     const state = store.getState();
-    const isPlayMode = state.mode === 'play';
-    const isPlaying = player.getState() === 'playing';
-    const kb = player.getKeyboardAdapter()?.getBindings();
-    const isGameplayKey = Boolean(kb && (kb.lanes[ev.code] || kb.air[ev.code]));
+    if (player.isResultVisible()) return resultShortcuts;
+    if (state.mode === 'play' && player.getState() === 'playing') {
+      const { lanes, air } = state.keyboardBindings;
+      return lanes.KeyP || air.KeyP ? [] : [pauseShortcut];
+    }
+    if (state.theaterMode) return playbackShortcuts;
+    return player.getChart() && !booting && !songBusy && !portraitTouch?.matches
+      ? [...uiShortcuts, ...playbackShortcuts] : uiShortcuts;
+  }
 
+  function openShortcuts(origin: HTMLElement): void {
+    if (shortcutHelp.close()) return;
+    headerBar.closePopover(false);
+    bottomDock.closeLoop(false);
+    const state = store.getState();
+    const playing = player.getState() === 'playing';
+    const exitLabel = state.activeDrawerTab ? 'closeDrawerAria' : state.theaterMode ? 'exitTheater'
+      : player.isResultVisible() ? 'resultBack' : playing ? 'transportPause' : 'shortcutClose';
+    const rows: [string, string][] = [['Esc', t(state.locale, exitLabel)]];
+    for (const [code, key, label] of availableShortcuts()) {
+      const copy = label === 'transportPlay' && playing ? 'transportPause'
+        : code === 'KeyF' && state.theaterMode ? 'exitTheater'
+        : code === 'KeyD' && showResultDetails ? 'resultSummary' : label;
+      rows.push([code === 'Space' ? t(state.locale, 'shortcutSpace') : key, t(state.locale, copy)]);
+    }
+    shortcutHelp.open(state.locale, origin, rows);
+  }
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.defaultPrevented || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey ||
+        controllerPanel.isListeningForKey()) return;
+    const target = ev.target instanceof HTMLElement ? ev.target : null;
+    if (ev.repeat) {
+      if ((ev.key === 'Enter' || ev.key === ' ') && target?.closest('button')) ev.preventDefault();
+      return;
+    }
+    const state = store.getState();
     if (ev.code === 'Escape') {
-      if (headerBar.isPopoverOpen()) {
-        headerBar.setPopoverOpen(false);
-      } else if (state.theaterMode) {
-        store.setTheaterMode(false);
-      } else if (state.activeDrawerTab !== null) {
-        store.setDrawerTab(null);
-      } else if (isPlaying) {
-        player.pause();
-      }
-      return;
-    }
-
-    if (isPlayMode && isPlaying) {
-      if (ev.code === 'KeyP' && !isGameplayKey) {
+      if (shortcutHelp.close() || headerBar.closePopover() || bottomDock.closeLoop()) {
         ev.preventDefault();
-        player.pause();
+        return;
       }
-      return;
-    }
-
-    if (ev.code === 'Space' && isPlayMode && !isPlaying && state.activeDrawerTab !== 'input') {
+      if (state.activeDrawerTab === 'options' && optionsPanel.clearSearch()) ev.preventDefault();
+      else if (state.activeDrawerTab !== null) store.setDrawerTab(null);
+      else if (state.theaterMode) store.setTheaterMode(false);
+      else if (player.isResultVisible()) exitResult();
+      else if (player.getState() === 'playing') player.pause();
+      else return;
       ev.preventDefault();
-      void player.play();
       return;
     }
 
-    if (isPlayMode && isGameplayKey) {
+    if (target?.isContentEditable || target?.closest('input, textarea, select, [role="slider"]')) return;
+    const onStage = !target || target === document.body || target === stageViewport || target === playerEl;
+    const manualPlay = state.mode === 'play' && player.getState() === 'playing';
+    if (ev.key === '?' && !manualPlay) {
+      ev.preventDefault();
+      openShortcuts(target && target !== document.body ? target : stageViewport);
       return;
     }
-
-    switch (ev.code) {
-      case 'Space':
-        ev.preventDefault();
-        if (isPlaying) player.pause();
-        else void player.play();
-        break;
-      case 'KeyP':
-        ev.preventDefault();
-        if (isPlaying) player.pause();
-        else void player.play();
-        break;
-      case 'KeyR': {
-        ev.preventDefault();
-        player.stop();
-        if (isPlaying) void player.play();
-        break;
-      }
-      case 'ArrowLeft':
-        ev.preventDefault();
-        player.seek(computeMeasureMs(player.getChart(), player.getAudioEngine().getMediaMs(), -1));
-        break;
-      case 'ArrowRight':
-        ev.preventDefault();
-        player.seek(computeMeasureMs(player.getChart(), player.getAudioEngine().getMediaMs(), 1));
-        break;
-      case 'BracketLeft': {
-        ev.preventDefault();
-        const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
-        const curB = store.getState().loopEndMs;
-        store.setLoopRange(curMs, curB !== null && curB > curMs + 250 ? curB : null);
-        break;
-      }
-      case 'BracketRight': {
-        ev.preventDefault();
-        const curMs = Math.max(0, player.getAudioEngine().getMediaMs());
-        const curA = store.getState().loopStartMs ?? 0;
-        if (curMs > curA + 250) store.setLoopRange(curA, curMs);
-        break;
-      }
-      case 'Backslash':
-        ev.preventDefault();
-        store.setLoopRange(null, null);
-        break;
-      case 'KeyO':
-        ev.preventDefault();
-        store.toggleDrawerTab('options');
-        break;
-      case 'KeyL':
-        ev.preventDefault();
-        store.toggleDrawerTab('charts');
-        break;
-      case 'KeyA':
-        ev.preventDefault();
-        store.toggleDrawerTab('analytics');
-        break;
-      case 'KeyI':
-        ev.preventDefault();
-        store.toggleDrawerTab('input');
-        break;
-      case 'KeyF':
-        ev.preventDefault();
-        store.setTheaterMode(!state.theaterMode);
-        break;
-    }
+    if (!onStage && !resultActions.contains(target)) return;
+    const shortcut = availableShortcuts().find(([code]) => code === ev.code);
+    if (!shortcut) return;
+    ev.preventDefault();
+    shortcut[3]();
   });
 
-  // --- Boot: Load Real Game-Asset Pack + Official Catalog + Prism Calibration BEFORE readyPromise resolves ---
-  // All WebGL2 textures are uploaded BEFORE frame 0 telemetry baselines are recorded (resourceAllocDelta === 0).
-  const readyPromise = (async () => {
+  // Apply assets before any queued chart commits or the initial chart is chosen.
+  assetsReady = (async () => {
     const renderer = player.getRenderer();
     const pack = location.protocol === 'file:' && !('muniplayAssets' in window) ? null : await loadGameAssetPack(DEFAULT_GAME_ASSETS_BASE_URL, {
       preloadHudClips: store.getState().arcadeHudVisible,
@@ -1699,7 +1900,7 @@ function bootstrapStudio(): void {
     studioCatalog = pack
       ? await loadStudioCatalog(DEFAULT_GAME_ASSETS_BASE_URL, catalog, pack.manifest)
       : EMPTY_CATALOG;
-    optionsPanel.setCatalog(studioCatalog);
+    optionsPanel.setCatalog(studioCatalog, !!pack);
     publishSongLibrary();
 
     if (pack?.manifest.seManifest) {
@@ -1711,22 +1912,52 @@ function bootstrapStudio(): void {
     }
     if (pack) await applySystemVoice(false);
     await applyProfileFromState();
+  })().catch((error: unknown) => {
+    console.warn('Could not initialize Studio assets', error);
+  });
 
-    if (songLoadToken === 0 && catalog.length > 0) {
+  const readyPromise = (async () => {
+    await assetsReady;
+    await songPacks.library.ready;
+    catalogReady = true;
+    publishSongLibrary();
+    let bootToken = 0;
+    if (songLoadToken === 0) {
       try {
-        await loadOfficialSong(catalog[0], catalog[0].difficulties.length - 1);
+        const song = [...songPacks.songs, ...officialCatalog].find((entry) =>
+          entry.difficulties.some((_, i) => libraryChartId(entry, i) === restoredChart));
+        if (song) {
+          bootToken = 1;
+          const idx = song.difficulties.findIndex((_, i) => libraryChartId(song, i) === restoredChart);
+          await loadOfficialSong(song, idx);
+        } else {
+          const demo = DEMO_CATALOG.find((entry) => restoredChart?.startsWith(entry.id + '.'));
+          const format = restoredChart?.endsWith('.sus') ? 'sus' : restoredChart?.endsWith('.ugc') ? 'ugc' : 'c2s';
+          if (demo) {
+            bootToken = 1;
+            await queueSongLoad(() => loadDemoByEntry(demo, format), false, demo.title);
+          }
+        }
       } catch {
-        await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
+        // Restore the default chart if the saved chart can no longer be loaded.
       }
-    } else if (songLoadToken === 0) {
-      await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
-    } else {
-      await songLoad;
-      if (!player.getChart()) await loadDemoByEntry(DEMO_CATALOG[0], 'c2s');
     }
-
-    // Synchronous baseline render ensures all GPU textures & VAOs are uploaded before readyPromise resolves
-    player.renderNow(0);
+    if (bootToken === songLoadToken && !player.getChart() && officialCatalog.length) {
+      const song = officialCatalog[0];
+      await loadOfficialSong(song, song.difficulties.length - 1).catch(() => null);
+    }
+    await finishSongLoads();
+    try {
+      if (!player.getChart()) {
+        const demo = DEMO_CATALOG[0];
+        await queueSongLoad(() => loadDemoByEntry(demo, 'c2s'), false, demo.title);
+      }
+      await finishSongLoads();
+      if (player.getState() !== 'playing') player.renderNow();
+    } finally {
+      booting = false;
+      syncStageActions();
+    }
   })();
 
   // --- Expose `window.__MUNIPLAY__` SDK & E2E Telemetry Handle ---
@@ -1740,7 +1971,9 @@ function bootstrapStudio(): void {
     async loadDemo(id, format = 'c2s') {
       const entry = getDemoById(id);
       if (!entry) throw new Error(`Unknown demo id "${id}"`);
-      return loadDemoByEntry(entry, format);
+      const chart = await queueSongLoad(() => loadDemoByEntry(entry, format), false, entry.title);
+      if (!chart) throw new DOMException('Load superseded', 'AbortError');
+      return chart;
     },
     async loadOfficial(musicId, diffId = 3) {
       const song = officialCatalog.find((s) => s.musicId === String(musicId));

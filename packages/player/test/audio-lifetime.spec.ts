@@ -56,6 +56,24 @@ it('applies wave offset to both live and rebuilt A–B loops', async () => {
   audio.dispose();
 });
 
+it('keeps the previous audio until a replacement decodes successfully', async () => {
+  const { audio } = fixture();
+  await audio.loadBgm(Uint8Array.of(10).buffer);
+  await audio.play(2300);
+  const pausedMs = audio.pause();
+  const decode = vi.spyOn(audio.getAudioContext()!, 'decodeAudioData')
+    .mockRejectedValueOnce(new Error('bad audio'));
+  await expect(audio.loadBgm(Uint8Array.of(2).buffer, true)).rejects.toThrow('bad audio');
+  expect(audio.hasBgm()).toBe(true);
+  expect(audio.getDurationMs()).toBe(10_000);
+  expect(audio.getMediaMs()).toBe(pausedMs);
+
+  await audio.loadBgm(Uint8Array.of(4).buffer, true);
+  expect(decode).toHaveBeenCalledTimes(2);
+  expect(audio.getDurationMs()).toBe(4000);
+  audio.dispose();
+});
+
 it('stops ground and AirHold sources on category or master mute', () => {
   const { audio, active } = fixture();
   vi.spyOn(audio.getSeBank(), 'getCueEntry').mockReturnValue({ gain: 1, buffer: {} as AudioBuffer });

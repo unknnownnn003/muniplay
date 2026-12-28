@@ -77,6 +77,7 @@ export const HID_CONTROLLER_PROFILES: Readonly<Record<'tasoller' | 'yuancon' | '
 
 export interface WebHidControllerOptions {
   slotId?: string;
+  onDisconnect?: () => void;
   profile?: HidControllerProfile;
 }
 
@@ -129,10 +130,13 @@ export class WebHidControllerAdapter {
   private readonly slotId: string;
   private profile: HidControllerProfile;
   private device: HidDeviceLike | null = null;
+  private disconnectSource: EventTarget | null = null;
+  private readonly onDisconnect?: () => void;
   private readonly pressureScratch = new Float32Array(32);
 
   constructor(hub: InputHub, options?: WebHidControllerOptions) {
     this.hub = hub;
+    this.onDisconnect = options?.onDisconnect;
     this.slotId = options?.slotId ?? 'webhid';
     this.profile = options?.profile ?? HID_CONTROLLER_PROFILES.tasoller;
     this.hub.registerAdapter(this.slotId);
@@ -189,11 +193,12 @@ export class WebHidControllerAdapter {
 
   async attachDevice(device: HidDeviceLike): Promise<void> {
     await this.disconnect();
-    this.device = device;
-    if (!device.opened) {
-      await device.open();
-    }
+    if (!device.opened) await device.open();
     device.addEventListener('inputreport', this.onInputReport);
+    this.device = device;
+    this.disconnectSource = typeof navigator === 'undefined' ? null
+      : (navigator as Navigator & { hid?: EventTarget }).hid ?? null;
+    this.disconnectSource?.addEventListener?.('disconnect', this.onDeviceRemoved);
   }
 
   async sendLedReport(rgb: Uint8Array): Promise<void> {
@@ -203,19 +208,22 @@ export class WebHidControllerAdapter {
   }
 
   async disconnect(): Promise<void> {
-    if (this.device) {
-      this.device.removeEventListener('inputreport', this.onInputReport);
-      if (this.device.opened) {
-        try {
-          await this.device.close();
-        } catch {
-          // ignore
-        }
-      }
-      this.device = null;
-    }
+    const device = this.device;
+    this.device = null;
+    this.disconnectSource?.removeEventListener?.('disconnect', this.onDeviceRemoved);
+    this.disconnectSource = null;
     this.hub.clearSlot(this.slotId);
+    if (device) {
+      device.removeEventListener('inputreport', this.onInputReport);
+      if (device.opened) await device.close().catch(() => {});
+    }
   }
+
+  private readonly onDeviceRemoved = (event: Event): void => {
+    if ((event as Event & { device: HidDeviceLike }).device === this.device && this.device) {
+      void this.disconnect().then(() => this.onDisconnect?.());
+    }
+  };
 
   dispose(): void {
     void this.disconnect();
