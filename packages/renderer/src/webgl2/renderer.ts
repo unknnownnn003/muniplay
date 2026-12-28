@@ -90,7 +90,7 @@ import {
   STAGE_PARTICLE_FLOATS,
   StageParticles,
 } from './acroarts.js';
-import { ArcadeNoteCollector, HELD_SPAN_FLOATS, HeldKind, createArcadeFrame } from './arcade-notes.js';
+import { ArcadeNoteCollector, HELD_SPAN_FLOATS, HeldKind, PASSED_NOTE_Z_MAX, createArcadeFrame } from './arcade-notes.js';
 import { FIELD_GEOMETRY } from './field-lines.js';
 import { getStagePalette } from './palettes.js';
 import { ARCADE_LAYOUT, ARCADE_VERTEX_FLOATS, ArcadeBatch, Material } from './arcade-batch.js';
@@ -1936,9 +1936,12 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     if (division) gl.bindSampler(0, null);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     drawCalls++;
+    const useArcadeNotes = pack !== null && this.arcadeNotes !== null;
+    const noteZMax = useArcadeNotes ? PASSED_NOTE_Z_MAX
+      : SPACE.Z_JUDGE + (state.snapshot.mode === 'autoplay' ? 2 : 14);
     drawCalls += this.judgeRangePass.draw(state, visualFrame, speedValue,
       wallEnabled ? Math.max(SPACE.VISIBILITY_Z_MIN, wallZ) : SPACE.VISIBILITY_Z_MIN,
-      this.camera.viewProj, vp.height, this.viewport.height);
+      noteZMax, useArcadeNotes, this.camera.viewProj, vp.height, this.viewport.height);
 
     // =========================================================================
     // PASS 4: Barlines & Beat Subdivisions ('barline_<color>' at Y=0.03, Z_half=1.45)

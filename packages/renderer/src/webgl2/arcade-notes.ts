@@ -66,7 +66,7 @@ const HOLD_END_PRIORITY = 31;
 const SLIDE_END_PRIORITY = 30;
 const DAMAGE_ARC_FRAMES = 49;
 /** Unhit notes keep scrolling until they leave the bottom of the screen. */
-const PASSED_NOTE_Z_MAX = 20;
+export const PASSED_NOTE_Z_MAX = 20;
 
 const HEAD_HIT = 1;
 const AIR_HIT = 2;
