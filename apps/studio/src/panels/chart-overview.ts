@@ -1055,16 +1055,16 @@ export class ChartOverview {
       this.syncSpritePack();
       // A stalled download must not block the export. The drawn notes are ready by then.
       const deadline = performance.now() + ATLAS_EXPORT_WAIT_MS;
-      let load: Promise<void> | null;
-      while ((load = this.atlasLoad ?? this.ribbonLoad) && performance.now() < deadline) {
-        await waitForExportAtlas(load, deadline - performance.now(), signal);
+      for (;;) {
+        // A pack can arrive while the art is baked, which starts the downloads again.
+        const load = performance.now() < deadline ? this.atlasLoad ?? this.ribbonLoad : null;
+        if (load) await waitForExportAtlas(load, deadline - performance.now(), signal);
+        else if (this.sprites.ribbonSkin.hasPending) {
+          this.requestDraw();
+          await waitForExportFrame(signal);
+        } else break;
         if (signal.aborted) return;
         this.syncSpritePack();
-      }
-      while (this.sprites.ribbonSkin.hasPending) {
-        this.requestDraw();
-        await waitForExportFrame(signal);
-        if (signal.aborted) return;
       }
       const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
       if (signal.aborted) return;

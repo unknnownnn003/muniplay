@@ -213,8 +213,8 @@ function barRadius(width: number, height: number, pixelScale: number): number {
 }
 
 function airFrameEdge(scale: number, pixelScale: number): number {
-  // Whole device pixels keep the thin edges from blurring into the field.
-  return Math.max(1, Math.round((scale < 0.8 ? 1 : 1.5) * pixelScale / scale)) / pixelScale;
+  // Whole device pixels keep the thin edges from blurring into the field. The cap keeps the frame within reach of a pick.
+  return Math.min(10, Math.max(1, Math.round((scale < 0.8 ? 1 : 1.5) * pixelScale / scale)) / pixelScale);
 }
 
 function crushFrameEdge(height: number, pixelScale: number): number {
