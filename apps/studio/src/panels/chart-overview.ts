@@ -1,6 +1,4 @@
-import {
-  JUDGE_RANGE_BOUNDS, JudgeRangeKind, SPACE, findChartColumn, formatNoteFraction, noteFraction,
-} from '@muniplay/core';
+import { findChartColumn } from '@muniplay/core';
 import type { MuniPlayer } from '@muniplay/player';
 import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
 import { chartOverviewText } from '../i18n/index.js';
@@ -8,14 +6,16 @@ import { loadJacketImage, resolveGameAssetUrl } from '../official-charts.js';
 import type { StudioStore } from '../store.js';
 import { createButton, setButtonLabel } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
+import { markGroup, updateMotionLegend } from './chart-overview-motion.js';
 import {
   GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
-  drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, overviewMarkBounds, playheadBounds,
+  drawOverview, gradeFill, hitOverview, overviewColumnHeight, overviewGrid, overviewMarkBounds, playheadBounds,
   prioritizeOverviewRibbonBakes, type DrawArea, type OverviewGrid, type OverviewMarkBounds,
 } from './chart-overview-draw.js';
+import { overviewDetail } from './chart-overview-detail.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
-import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewColumn, type OverviewMark } from './chart-overview-model.js';
-import { OverviewSprites, markColor } from './chart-overview-sprites.js';
+import { OverviewModel, type OverviewColumn, type OverviewMark } from './chart-overview-model.js';
+import { OverviewSprites } from './chart-overview-sprites.js';
 
 const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, density: false, ticks: false, judge: false };
 const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-height: 500px)';
@@ -103,7 +103,8 @@ export class ChartOverview {
   private readonly detail = node('aside', 'overview-detail');
   private readonly detailType = node('strong');
   private readonly detailRole = node('span', 'overview-detail-role');
-  private readonly detailPosition = node('div', 'overview-detail-position');
+  private readonly detailPosition = node('span', 'overview-detail-position');
+  private readonly detailBpm = node('span', 'overview-detail-bpm');
   private readonly detailBody = node('div', 'overview-detail-body');
   private readonly detailScrollHint = node('div', 'overview-detail-scroll-hint');
   private readonly detailStatus = node('span', 'overview-detail-status');
@@ -121,9 +122,10 @@ export class ChartOverview {
   private detailHeight = 0;
   private detailHeightLimit = Infinity;
   private detailSizeDirty = true;
-  private detailLocationDirty = false;
+  private detailHoldPosition = false;
   private detailFrame = 0;
-  private updateDetailLocation?: (mark: OverviewMark) => string;
+  private detailCard?: ReturnType<typeof overviewDetail>;
+  private detailWindow?: HTMLElement;
   private dockInset = 0;
   private compactDetail = false;
   private readonly tickLegend = node('div', 'overview-tick-legend');
@@ -132,6 +134,7 @@ export class ChartOverview {
   private readonly tickIdleLabel = node('span');
   private readonly legend = node('div', 'overview-judge-legend');
   private readonly legends = node('div', 'overview-legends');
+  private readonly motionLegend = node('div', 'overview-motion-legend');
   private readonly judgeTools = node('div', 'overview-judge-tools');
   private readonly heavenSwatch = node('span');
   private readonly toolbar = node('div', 'overview-toolbar');
@@ -230,7 +233,9 @@ export class ChartOverview {
     const detailLabels = node('div');
     const detailName = node('div', 'overview-detail-name');
     detailName.append(this.detailType, this.detailRole);
-    detailLabels.append(detailName, this.detailPosition);
+    const detailLocation = node('div', 'overview-detail-location');
+    detailLocation.append(this.detailPosition, this.detailBpm);
+    detailLabels.append(detailName, detailLocation);
     detailHeading.append(detailLabels, this.detailSeek);
     this.detailScrollHint.hidden = true;
     this.detailScrollHint.setAttribute('aria-hidden', 'true');
@@ -348,6 +353,9 @@ export class ChartOverview {
     this.tickLegend.setAttribute('role', 'group');
     this.tickLegend.id = 'overview-tick-legend';
     this.tickLegend.hidden = true;
+    this.motionLegend.hidden = true;
+    this.motionLegend.id = 'overview-motion-legend';
+    this.motionLegend.setAttribute('role', 'group');
     this.tickLegend.style.setProperty('--overview-tick-ink', TICK_LEGEND_INK);
     const idleItem = node('span');
     const idleSwatch = node('i', 'overview-idle-swatch');
@@ -371,7 +379,7 @@ export class ChartOverview {
           this.judgeTools.hidden = this.legend.hidden = !this.layers.judge;
           if (this.layers.judge) this.updateRanges();
         }
-        this.legends.hidden = !this.layers.judge && !this.layers.ticks;
+        this.syncMotionLegendVisibility();
         if (layer === 'ticks') {
           this.tickLegend.hidden = !this.layers.ticks;
           this.requestViewDraw();
@@ -386,6 +394,7 @@ export class ChartOverview {
         button.setAttribute('aria-controls', `${this.legend.id} ${this.judgeTools.id}`);
       }
       if (layer === 'ticks') button.setAttribute('aria-controls', this.tickLegend.id);
+      if (layer === 'tempo') button.setAttribute('aria-controls', this.motionLegend.id);
       this.layerControls.append(button);
     }
     for (let i = GRADES.length - 1; i >= 0; i--) {
@@ -406,7 +415,7 @@ export class ChartOverview {
     this.noteOutline.setAttribute('aria-hidden', 'true');
     this.noteOutline.hidden = true;
     this.viewport.append(this.canvas, this.crosshair, this.playhead, this.noteOutline, this.empty, this.detail, this.detailStatus, this.status);
-    this.legends.append(this.legend, this.tickLegend);
+    this.legends.append(this.legend, this.tickLegend, this.motionLegend);
     const top = node('div', 'overview-top');
     top.append(heading, this.toolbar, this.legends);
     this.element.append(top, this.viewport, this.settings);
@@ -626,6 +635,7 @@ export class ChartOverview {
     this.tickIdleLabel.textContent = copy.tickIdle;
     this.tickIdleLabel.title = copy.tickIdleHint;
     this.legend.setAttribute('aria-label', copy.judge);
+    this.refreshMotionLegend();
     this.empty.textContent = copy.empty;
     for (const { button, key, iconOnly } of this.buttonCopy) {
       if (!iconOnly) button.textContent = copy[key];
@@ -643,6 +653,17 @@ export class ChartOverview {
     this.heavenButton.setAttribute('aria-pressed', String(showHeaven));
     if (showHeaven) this.legend.prepend(this.heavenSwatch);
     else this.heavenSwatch.remove();
+  }
+
+  private refreshMotionLegend(): void {
+    this.motionLegend.setAttribute('aria-label', this.copy.tempo);
+    updateMotionLegend(this.motionLegend, this.model?.motion, this.copy);
+    this.syncMotionLegendVisibility();
+  }
+
+  private syncMotionLegendVisibility(): void {
+    this.motionLegend.hidden = !this.layers.tempo || !this.model?.motion.legend.length;
+    this.legends.hidden = !this.layers.judge && !this.layers.ticks && this.motionLegend.hidden;
   }
 
   private syncExport(): void {
@@ -671,6 +692,7 @@ export class ChartOverview {
       this.columnSelect.value = String(this.measuresPerColumn);
     }
     this.model = chart?.notes.length ? new OverviewModel(chart, this.measuresPerColumn) : null;
+    this.refreshMotionLegend();
     this.sprites.prepareRibbons(this.model?.ribbons ?? []);
     this.syncSpritePack(true);
     this.pinned = this.inspected = undefined;
@@ -860,6 +882,7 @@ export class ChartOverview {
 
   private fitScale(): number {
     const heightScale = this.height / this.grid.height;
+    if (this.layoutMode === 'height' && this.model?.columnLayout.adaptive) return heightScale;
     const resolution = this.model?.chart.header.resolution;
     const readingHeight = resolution ? this.measuresPerColumn * resolution * TICK_HEIGHT + this.grid.rowPadding : this.grid.height;
     return this.layoutMode === 'height'
@@ -942,6 +965,7 @@ export class ChartOverview {
   }
 
   private requestViewDraw(): void {
+    this.detailHoldPosition = false;
     if (this.pinned) {
       if (this.compactDetail) this.updateNoteOutline();
       else this.requestDetailPosition();
@@ -1006,7 +1030,7 @@ export class ChartOverview {
   private currentTick(): number {
     const model = this.model;
     if (!model) return 0;
-    return Math.max(0, Math.min(model.layout.endTick - 1, model.axis.atMs(this.mediaMs)));
+    return Math.max(0, Math.min(model.layout.endTick, model.axis.atMs(this.mediaMs)));
   }
 
   private centerAt(tick: number): void {
@@ -1087,14 +1111,17 @@ export class ChartOverview {
     const previousTick = previous?.tickIndex ?? -1;
     const tick = mark?.tickIndex ?? -1;
     this.inspected = mark;
-    if (mark && previous && tick < 0 && previousTick < 0 && mark.style === 'checkpoint' && previous.style === 'checkpoint' &&
-      mark.longJudgements === previous.longJudgements && this.updateDetailLocation) {
-      this.detailLocationDirty ||= mark.resTick !== previous.resTick || mark.lane !== previous.lane || mark.width !== previous.width;
+    if (tick >= 0) this.updateRanges();
+    const chart = this.model?.chart;
+    const groupChanged = this.layers.tempo && chart && this.model?.motion.groups.size &&
+      markGroup(chart, mark) !== markGroup(chart, previous);
+    if (redraw && ((this.layers.judge && previousTick !== tick) || groupChanged)) this.requestDraw();
+    if (mark?.longJudgements && mark.longJudgements === previous?.longJudgements && this.detailCard) {
+      this.updateDetailPoint(mark);
+      if (tick !== previousTick) this.updateDetailWindow(mark);
       this.requestDetailPosition();
       return false;
     }
-    if (tick >= 0) this.updateRanges();
-    if (redraw && this.layers.judge && previousTick !== tick) this.requestDraw();
     this.detailSide = undefined;
     this.renderDetail();
     return true;
@@ -1104,11 +1131,13 @@ export class ChartOverview {
     const model = this.model;
     const mark = this.inspected;
     this.detailSizeDirty = true;
-    this.detailLocationDirty = false;
+    this.detailHoldPosition = false;
+    this.detailWindow = undefined;
     this.cancelDetailPosition();
     this.detail.hidden = !mark;
+    this.detail.toggleAttribute('data-long', !!mark?.longJudgements);
     if (!model || !mark) {
-      this.updateDetailLocation = undefined;
+      this.detailCard = undefined;
       this.detailColumn = undefined;
       this.noteOutline.hidden = true;
       this.detailScrollHint.hidden = true;
@@ -1117,17 +1146,36 @@ export class ChartOverview {
       this.syncDetailPin();
       return;
     }
-    const { title, role, updateLocation, content } = overviewDetail(model, mark, this.copy);
-    this.detailType.textContent = title;
-    this.detailType.style.color = markColor(mark);
-    this.detailRole.textContent = role;
-    this.updateDetailLocation = updateLocation;
-    this.detailPosition.textContent = updateLocation(mark);
-    this.detailBody.replaceChildren(...content);
+    const card = this.detailCard = overviewDetail(model, mark, this.copy, this.player.getPlayOptions(), !!this.spritePack,
+      this.player.getMode() === 'autoplay');
+    this.detailType.textContent = card.title;
+    this.detailType.style.color = card.color;
+    this.detailBody.replaceChildren(...card.content);
+    this.updateDetailPoint(mark);
+    this.updateDetailWindow(mark);
     this.detailBody.scrollTop = 0;
     setButtonLabel(this.detailSeek, this.copy.detailSeek);
     this.syncDetailPin();
     this.positionDetail();
+  }
+
+  private updateDetailPoint(mark: OverviewMark): void {
+    const card = this.detailCard!;
+    const role = card.getRole(mark);
+    const position = card.updateLocation(mark);
+    const bpm = card.bpmFor(mark);
+    if (this.detailRole.textContent !== role) this.detailRole.textContent = role;
+    if (this.detailPosition.textContent !== position) this.detailPosition.textContent = position;
+    if (this.detailBpm.textContent !== bpm) this.detailBpm.textContent = bpm;
+  }
+
+  private updateDetailWindow(mark: OverviewMark): void {
+    const table = this.detailCard!.windowFor(mark);
+    if (!table && !this.detailWindow) return;
+    this.detailWindow?.remove();
+    if (table) this.detailBody.append(table);
+    this.detailWindow = table;
+    this.detailSizeDirty = true;
   }
 
   private syncDetailPin(): void {
@@ -1232,13 +1280,15 @@ export class ChartOverview {
     this.cancelDetailPosition();
     const mark = this.inspected;
     if (!mark) return;
-    if (this.detailLocationDirty && this.updateDetailLocation) {
-      this.detailLocationDirty = false;
-      const text = this.updateDetailLocation(mark);
-      if (text !== this.detailPosition.textContent) this.detailPosition.textContent = text;
-      if (this.compactDetail) this.detailSizeDirty = true;
-    }
     this.updateNoteOutline();
+    if (!this.compactDetail && this.detailHoldPosition) {
+      if (this.detailSizeDirty) {
+        this.measureDetail();
+        const room = Math.max(0, this.height - this.detailY - DETAIL_GAP);
+        this.limitDetailHeight(room < this.detailHeight ? room : Infinity);
+      }
+      return;
+    }
     const keepPosition = this.pinned && this.noteOutline.hidden && Number.isFinite(this.detailX);
     if (keepPosition && !this.compactDetail && !this.detailSizeDirty) return;
     if (this.detailSizeDirty) this.measureDetail();
@@ -1283,6 +1333,7 @@ export class ChartOverview {
     const x = side === 'right' ? right + DETAIL_GAP : side === 'left' ? left - w - DETAIL_GAP : (left + right - w) / 2;
     const y = side === 'below' ? bottom + DETAIL_GAP : side === 'above' ? top - h - DETAIL_GAP : (top + bottom - h) / 2;
     this.placeDetailAt(x, y, h);
+    this.detailHoldPosition = !!mark.longJudgements;
   }
 
   private placeDetailAt(left: number, top: number, height: number): void {
@@ -1451,192 +1502,4 @@ export class ChartOverview {
   }
 }
 
-const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
-const signedMs = (value: number, magnitude: string) => magnitude === '0' ? '0' : `${value < 0 ? '−' : '+'}${magnitude}`;
-
-function detailLanes(): HTMLElement {
-  const wrapper = node('span', 'overview-detail-lanes');
-  const track = node('span', 'overview-detail-track');
-  track.setAttribute('aria-hidden', 'true');
-  track.append(document.createElement('b'));
-  for (let i = 0; i < SPACE.LANE_COUNT; i++) track.append(document.createElement('i'));
-  wrapper.append(track, document.createTextNode(''));
-  return wrapper;
-}
-
-function updateDetailLanes(wrapper: HTMLElement, lane: number, width: number, copy: OverviewCopy, showWidth: boolean): void {
-  const fill = wrapper.querySelector('b')!;
-  fill.style.left = `${lane / SPACE.LANE_COUNT * 100}%`;
-  fill.style.width = `${width / SPACE.LANE_COUNT * 100}%`;
-  const first = Math.floor(lane + 1e-6) + 1;
-  const last = Math.ceil(lane + width - 1e-6);
-  const label = first === last
-    ? copy.laneSingle.replace('{lanes}', String(first))
-    : copy.laneSpan.replace('{lanes}', `${first}–${last}`);
-  const rounded = compact(width);
-  const value = Math.abs(+rounded - width) > 1e-6 ? `≈${rounded}` : rounded;
-  wrapper.lastChild!.textContent = showWidth ? `${label} · ${copy.laneWidth.replace('{width}', value)}` : label;
-}
-
-function detailDuration(model: OverviewModel, start: number, end: number, copy: OverviewCopy): string {
-  const { measures } = model.source;
-  let beats = 0;
-  for (let i = firstIndex(measures, start, atMeasureEnd); i < measures.length && measures[i].startTick < end; i++) {
-    const bar = measures[i];
-    beats += Math.max(0, Math.min(end, bar.endTick) - Math.max(start, bar.startTick)) * bar.denominator / model.chart.header.resolution;
-  }
-  const { numerator, denominator, approximate } = noteFraction(beats, 1);
-  let factor = denominator;
-  while (factor % 2 === 0) factor /= 2;
-  while (factor % 5 === 0) factor /= 5;
-  let value: string;
-  if (factor === 1) value = String(numerator / denominator);
-  else {
-    const whole = Math.floor(numerator / denominator);
-    const part = `${numerator % denominator}/${denominator}`;
-    value = whole ? copy.mixedBeats.replace('{whole}', String(whole)).replace('{part}', part) : part;
-  }
-  return (beats === 1 ? copy.beatLength : copy.beatLengthPlural).replace('{beats}', (approximate ? '≈' : '') + value);
-}
-
-function detailJudgeTable(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy): HTMLElement | undefined {
-  const ranges = model.ranges;
-  const rows = model.rowsForMark(mark);
-  if (!ranges || !rows?.length) return undefined;
-  const split = rows.length > 1;
-  const table = document.createElement('table');
-  table.setAttribute('aria-label', copy.window);
-  const header = table.createTHead().insertRow();
-  for (const label of [...(split ? [copy.windowLanes] : []), copy.grade, copy.windowTiming]) {
-    const cell = document.createElement('th');
-    cell.scope = 'col';
-    cell.textContent = label;
-    header.append(cell);
-  }
-  for (const row of rows) {
-    const body = table.createTBody();
-    const append = (name: string, color: string, early: number | undefined, late: number | undefined) => {
-      const tr = body.insertRow();
-      const grade = document.createElement('th');
-      grade.scope = 'row';
-      grade.textContent = name;
-      grade.style.color = color;
-      tr.append(grade);
-      const before = early === undefined ? '—' : compact(Math.abs(early), 1);
-      const after = late === undefined ? '—' : compact(Math.abs(late), 1);
-      tr.insertCell().textContent = early !== undefined && late !== undefined && early < 0 && late > 0 && before === after
-        ? `±${after}`
-        : `${early === undefined ? before : signedMs(early, before)} / ${late === undefined ? after : signedMs(late, after)}`;
-    };
-    const first = row * JUDGE_RANGE_BOUNDS;
-    const b = ranges.bounds;
-    if (ranges.kind[row] === JudgeRangeKind.MINE) {
-      append(copy.MINE, gradeInk('mine'), b[first], b[first + 1]);
-    } else {
-      for (let j = model.showHeaven ? 4 : 3; j >= 0; j--) {
-        const early = b[first + j];
-        const late = b[first + 9 - j];
-        const merged = j === 3 && !model.showHeaven;
-        const hasEarly = early < (merged ? late : b[first + j + 1]);
-        const hasLate = (merged ? early : b[first + 8 - j]) < late;
-        if (hasEarly || hasLate) append(GRADE_LABELS[j], gradeInk(GRADES[j]), hasEarly ? early : undefined, hasLate ? late : undefined);
-      }
-    }
-    if (split && body.rows.length) {
-      const cell = document.createElement('th');
-      cell.scope = 'rowgroup';
-      cell.rowSpan = body.rows.length;
-      const span = detailLanes();
-      updateDetailLanes(span, ranges.lane[row], ranges.width[row], copy, false);
-      cell.append(span);
-      body.rows[0].prepend(cell);
-    }
-  }
-  return table;
-}
-
-export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy) {
-  const { source, chart } = model;
-  const tick = chart.judgeTicks[mark.tickIndex];
-  const resolution = chart.header.resolution;
-
-  const parent = tick && model.notesById.get(tick.noteId);
-  const combined = mark.kind === 'EXTAP' && (parent?.kind === 'HOLD' || parent?.kind === 'SLIDE');
-  const direction = mark.direction && mark.style === 'arrow'
-    ? (mark.direction.startsWith('AD') ? copy.AIR_DOWN : copy.AIR_UP) +
-      (mark.direction.endsWith('L') ? ` ${copy.AIR_LEFT}` : mark.direction.endsWith('R') ? ` ${copy.AIR_RIGHT}` : '')
-    : '';
-  const title = [copy[mark.kind], combined ? copy[parent.kind] : '', direction].filter(Boolean).join(' · ');
-  const long = mark.longJudgements;
-  const role = !long ? ''
-    : tick?.category === 'AIR_ACTION' ? (mark.style === 'tail' ? copy.longAirEnd : copy.longAirAction)
-    : mark.style === 'tail' ? (mark.airTail ? copy.longAirTail : copy.longTail)
-    : mark.style === 'checkpoint' ? (tick?.countsInTotal ? copy.longCheckpoint : copy.longBody)
-    : copy.longHead;
-
-  const noteValue = (gap: number) => formatNoteFraction(noteFraction(gap, resolution));
-  const span = detailLanes();
-  const gaps = node('dl', 'overview-detail-gaps');
-  gaps.title = copy.neighborHint;
-  for (const [label, arrow] of [[copy.previousNote, '↓'], [copy.nextNote, '↑']]) {
-    const item = document.createElement('div');
-    const key = document.createElement('dt');
-    const indicator = document.createElement('span');
-    indicator.setAttribute('aria-hidden', 'true');
-    indicator.textContent = arrow;
-    key.append(indicator, label);
-    item.append(key, document.createElement('dd'));
-    gaps.append(item);
-  }
-  const [previousGap, nextGap] = gaps.querySelectorAll('dd');
-
-  function describePosition(at: number): string {
-    const bar = source.measures[Math.min(firstIndex(source.measures, at + 1e-7, atMeasureEnd), source.measures.length - 1)];
-    const beat = noteFraction(Math.max(0, at - bar.startTick), resolution / bar.denominator);
-    const whole = Math.floor(beat.numerator / beat.denominator);
-    const remainder = beat.numerator % beat.denominator;
-    return copy.position.replace('{bar}', String(bar.number)).replace('{beat}', String(whole + 1))
-      + (remainder ? copy.beatOffset.replace('{fraction}', `${beat.approximate ? '≈' : ''}${remainder}/${beat.denominator}`) : '');
-  }
-
-  // Between its judged points a long note has no position of its own, only where the pointer happens to be.
-  const between = long && !tick && mark.style === 'checkpoint'
-    ? `${describePosition(long.startTick)} → ${describePosition(long.endTick)}` : '';
-
-  function updateLocation(current: OverviewMark): string {
-    updateDetailLanes(span, current.lane, current.width, copy, true);
-    if (between) return between;
-    const at = tick?.resTick ?? model.axis.toTick(current.resTick);
-    const i = firstIndex(source.moments, at - 1e-7, atTick);
-    const prev = source.moments[i - 1];
-    const next = source.moments[Math.abs((source.moments[i]?.resTick ?? Infinity) - at) < 1e-7 ? i + 1 : i];
-    previousGap.textContent = prev ? noteValue(at - prev.resTick) : copy.noNeighbor;
-    nextGap.textContent = next ? noteValue(next.resTick - at) : copy.noNeighbor;
-    return describePosition(at);
-  }
-
-  const content: HTMLElement[] = between ? [span] : [span, gaps];
-  if (long) {
-    const summary = node('div', 'overview-detail-long');
-    const length = copy.longLength.replace('{duration}', detailDuration(model, long.startTick, long.endTick, copy));
-    const count = long.onlyStart ? copy.longOnlyStart : long.count === 1 ? copy.longTickOnce : copy.longTickCount.replace('{count}', long.text);
-    summary.append(`${length} · ${count}`);
-    if (long.count >= 2) {
-      const spacing = document.createElement('div');
-      spacing.textContent = long.minGap === long.maxGap
-        ? copy.longTickGap.replace('{gap}', noteValue(long.minGap))
-        : copy.longTickGapRange.replace('{min}', noteValue(long.minGap)).replace('{max}', noteValue(long.maxGap));
-      summary.append(spacing);
-    }
-    if (long.idleTicks > 0 && !long.onlyStart) {
-      const idle = document.createElement('div');
-      const idleText = long.airTail ? copy.longTickIdleAir : copy.longTickIdle;
-      idle.textContent = idleText.replace('{duration}', detailDuration(model, long.endTick - long.idleTicks, long.endTick, copy));
-      summary.append(idle);
-    }
-    content.push(summary);
-  }
-  const table = detailJudgeTable(model, mark, copy);
-  if (table) content.push(table);
-  return { title, role, updateLocation, content };
-}
+export { overviewDetail };

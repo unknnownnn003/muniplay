@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
-import { DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, parseC2s, parseSus } from '@muniplay/core';
+import {
+  DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, MS_PER_FRAME, SPACE, calcPosZ, findChartColumn,
+  getDcmMultiplier, getEffectiveDeltaFrame, layoutChartColumns, parseC2s, parseSus, resolveSpeedValue,
+} from '@muniplay/core';
 import type { MuniPlayer, MuniPlayerEventMap } from '@muniplay/player';
 import * as renderer from '@muniplay/renderer';
 import type { GameAssetPack } from '@muniplay/renderer';
@@ -8,8 +11,11 @@ import {
   COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds, prioritizeOverviewRibbonBakes,
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
+import { layoutOverviewColumns } from '../src/panels/chart-overview-columns.js';
+import { noteAppearance } from '../src/panels/chart-overview-appearance.js';
 import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
+import { formatOverviewFraction } from '../src/panels/chart-overview-rhythm.js';
 import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, markColor, overviewSpriteFamily } from '../src/panels/chart-overview-sprites.js';
 import { ChartOverview, overviewDetail } from '../src/panels/chart-overview.js';
 import { chartOverviewText, type StudioLocale } from '../src/i18n/index.js';
@@ -112,7 +118,7 @@ it.each([0.12, 0.48, 1.7])('keeps fixed-size grid labels inside their own gutter
     const right = (line.x + FIELD_WIDTH) * scale;
     expect(line.x).toBe(INSET + i * COLUMN_WIDTH + FIELD_LEFT);
     expect(column).toContainEqual(expect.objectContaining({ text: String(i), y: line.y * scale, size: 11 }));
-    expect(column.some(label => label.text.includes(i === 0 ? '120' : '180') && label.size === 10)).toBe(true);
+    expect(column.some(label => label.text.includes(i === 0 ? '120' : '180') && label.size === 10 && label.y === line.y * scale)).toBe(true);
     expect(column.some(label => label.left > right)).toBe(true);
     for (const label of column) {
       expect(label.right).toBeLessThanOrEqual(label.left < left ? left : end);
@@ -125,6 +131,56 @@ it.each([0.12, 0.48, 1.7])('keeps fixed-size grid labels inside their own gutter
   }
   expect(labels.every(({ left }) => left >= INSET * scale)).toBe(true);
   if (scale > 1) expect(labels.some(({ text }) => text === '×1.5')).toBe(true);
+  expect(ctx.measureText).not.toHaveBeenCalled();
+});
+
+it('draws a continuous stop rail at its authored times and keeps distance changes separate', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'TAP\t0\t360\t0\t4',
+    'SFL\t0\t36\t24\t0', 'SFL\t0\t60\t24\t0', 'SFL\t0\t108\t24\t0',
+    'DCM\t0\t168\t48\t0.5',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const field = playheadBounds(model.columns[0], 0, 0, grid);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, tempo: true }, grid,
+    { left: 0, top: 0, right: grid.width, bottom: grid.height, scale: 1 });
+  const strip = (start: number, end: number) => fills.filter(({ x, y, h }) =>
+    x < field.x && Math.abs(y - (field.y - end * TICK_HEIGHT)) < 1e-6 && Math.abs(h - (end - start) * TICK_HEIGHT) < 1e-6);
+  const [firstStop] = strip(36, 84);
+  expect(firstStop).toBeDefined();
+  expect(strip(108, 132)[0].x).toBe(firstStop.x);
+  expect(strip(168, 216)).toHaveLength(2);
+  expect(strip(168, 216).every(({ x }) => x < firstStop.x)).toBe(true);
+  expect(ctx.fillText.mock.calls.filter(([text]) => text === '×0')).toEqual([
+    ['×0', expect.any(Number), field.y - 36 * TICK_HEIGHT, expect.any(Number)],
+  ]);
+  expect(ctx.measureText).not.toHaveBeenCalled();
+});
+
+it('draws only populated timing zones, groups identical curves, and reveals a selected curve before its zone', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'TAP\t0\t144\t0\t4', 'TAP\t0\t144\t8\t4',
+    'SLP\t0\t48\t48\t-2\t3', 'SLA\t0\t120\t0\t4\t48\t3',
+    'SLP\t0\t48\t48\t-2\t6', 'SLA\t0\t120\t8\t4\t48\t6',
+    'SLP\t0\t48\t48\t100\t9', 'SLA\t0\t120\t4\t4\t48\t9',
+    'SLA\t0\t192\t0\t4\t48\t3',
+  ].join('\n')), 1);
+  expect([...model.motion.groups.keys()]).toEqual([3, 6]);
+  expect(model.motion.groups.get(3)).toBe(model.motion.groups.get(6));
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const field = playheadBounds(model.columns[0], 0, 0, grid);
+  const view = { left: 0, top: 0, right: grid.width, bottom: grid.height, scale: 1.5 };
+  drawOverview(canvasContext, model, { ...NO_LAYERS, tempo: true }, grid, view);
+  const zones = fills.filter(({ y, h }) => y === field.y - 168 * TICK_HEIGHT && h === 48 * TICK_HEIGHT);
+  expect(zones.filter(({ w }) => w === FIELD_WIDTH / 4).map(({ x }) => x)).toEqual([field.x, field.x + FIELD_WIDTH / 2]);
+  const beforeZone = () => fills.filter(({ x, y, h }) => x < field.x && y === field.y - 96 * TICK_HEIGHT && h === 48 * TICK_HEIGHT);
+  expect(beforeZone()).toHaveLength(0);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, tempo: true }, grid, { ...view, focusedMark: model.marks[0] });
+  expect(beforeZone()).toHaveLength(2);
   expect(ctx.measureText).not.toHaveBeenCalled();
 });
 
@@ -335,6 +391,7 @@ it('keeps ink spill from eligible marks without admitting notes beyond a four-ti
     'MET\t1\t0\t96\t1', 'MET\t1\t4\t4\t4', 'TAP\t1\t4\t0\t4', 'AUR\t1\t4\t0\t4\tTAP\tDEF',
     'TAP\t0\t288\t12\t4', 'AHD\t0\t288\t12\t4\tTAP\t100\tDEF', 'TAP\t1\t6\t8\t4',
   ].join('\n')), 1);
+  model.useColumns(layoutOverviewColumns(layoutChartColumns(model.layout, 1), model.layout.measures));
   const [first, short, third] = model.columns;
   expect(short.endTick - short.startTick).toBe(4);
   expect(first.contextEnd).toBe(short.endTick);
@@ -357,6 +414,59 @@ it('keeps ink spill from eligible marks without admitting notes beyond a four-ti
   expect(hitOverview(model, outside.x + 10 * LANE_WIDTH, outside.y, grid, 2)).toBeNull();
   const original = playheadBounds(third, 2, ghost.resTick, grid);
   expect(hitOverview(model, original.x + 10 * LANE_WIDTH, original.y, grid, 2)?.mark).toBe(ghost);
+});
+
+const splitMeasureText = [
+  'BPM\t0\t0\t120', 'MET\t2\t0\t4\t16', 'MET\t6\t0\t4\t4',
+  'SLD\t3\t336\t0\t4\t144\t6\t4', 'TAP\t4\t24\t8\t4', 'TAP\t9\t24\t0\t2',
+].join('\n');
+
+it('splits an oversized measure at a beat and labels its continuation at the split', () => {
+  const model = new OverviewModel(parseC2s(splitMeasureText), 2);
+  const [first, before, after] = model.columns;
+  expect(model.columns.map(({ startTick, endTick }) => endTick - startTick)).toEqual([768, 768, 768, 768, 768]);
+  expect(before.endTick).toBe(1536);
+  expect(after.startTick).toBe(before.endTick);
+  expect(after.firstMeasure).toBe(before.endMeasure - 1);
+  expect(before.contextEnd).toBe(before.endTick + 48);
+  expect(after.contextStart).toBe(after.startTick - 48);
+  expect(first.continuation).toBe('');
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  drawOverview(canvasContext, model, { ...NO_LAYERS, measures: true, lanes: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
+  const seam = playheadBounds(after, 2, after.startTick, grid);
+  expect(ctx.fillText).toHaveBeenCalledWith('2↳', seam.x - 3.5, seam.y, expect.any(Number));
+  const tap = model.marks.find(mark => mark.resTick === 1560)!;
+  for (const i of [1, 2]) {
+    const line = playheadBounds(model.columns[i], i, tap.resTick, grid);
+    expect(hitOverview(model, line.x + 10 * LANE_WIDTH, line.y, grid, 1)?.mark).toBe(tap);
+  }
+  expect(findChartColumn(model.columns, before.endTick)).toBe(2);
+
+  const wideBeat = new OverviewModel(parseC2s(splitMeasureText.replace('2\t0\t4\t16', '2\t0\t1\t4')), 2);
+  const columns = wideBeat.columnLayout.forCount(11);
+  expect(columns[2].endTick).toBeCloseTo(wideBeat.layout.endTick * 3 / 11);
+  expect(wideBeat.axis.toTick(columns[2].endTick) % 384).not.toBe(0);
+});
+
+it('merges one- and twelve-tick measures into the reading columns without drawing a stack of bars', () => {
+  const chart = parseC2s([
+    'MET\t1\t0\t384\t1', 'MET\t1\t12\t32\t1', 'MET\t1\t72\t4\t4', 'TAP\t5\t24\t0\t4',
+  ].join('\n'));
+  const model = new OverviewModel(chart, 1);
+  const grid = overviewGrid(model);
+  expect(model.columns.length).toBeLessThan(8);
+  expect(model.source.measures.length).toBeGreaterThan(20);
+  const { canvasContext, ctx } = recordCanvas();
+  const fills = trackFills(ctx);
+  drawOverview(canvasContext, model, { ...NO_LAYERS, measures: true, lanes: true }, grid,
+    { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  const tiny = new Set(model.source.measures.filter(bar => bar.endTick - bar.startTick <= 12).map(bar => String(bar.number)));
+  const numbers = ctx.fillText.mock.calls.map(([text]) => text);
+  expect(numbers).toContain('0');
+  expect(numbers.some(text => tiny.has(text))).toBe(false);
+  expect(fills.filter(fill => fill.color === '#657b96').length).toBeLessThan(model.source.measures.length);
 });
 
 it('exports a long chart as a readable PNG and budgets fewer pixels on a tablet', () => {
@@ -410,6 +520,30 @@ it('packs export columns by length when a few measures are much longer', () => {
   expect(grid.rows).toBe(1);
 });
 
+it('exports continuations of a very long measure without shrinking the entire PNG to its height', async () => {
+  const chart = parseC2s([
+    'MET\t2\t0\t4\t96', 'MET\t26\t0\t4\t4', 'TAP\t0\t24\t0\t4',
+    'TAP\t23\t24\t0\t4', 'TAP\t40\t24\t0\t4',
+  ].join('\n'));
+  const model = new OverviewModel(chart, 2);
+  const { columns, bitmap } = planOverviewPng(model, 8, true);
+  const tallest = Math.max(...columns.map(column => column.endTick - column.startTick));
+  expect(tallest).toBeLessThan(384 * 6);
+  expect(columns.some(column => column.continuation === '2↳')).toBe(true);
+  expect(bitmap.width / bitmap.height).toBeGreaterThan(1.5);
+  expect(bitmap.scale).toBeGreaterThan(1);
+  const viewColumns = model.columns;
+  const tile = recordCanvas();
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+    .mockReturnValueOnce(recordCanvas().canvasContext).mockReturnValueOnce(tile.canvasContext);
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
+  await exportChartOverview(model, { ...NO_LAYERS, measures: true }, new StudioStore().getState().activeChart,
+    chartOverviewText('en'), new OverviewSprites());
+  expect(tile.ctx.fillText.mock.calls.map(([text]) => text)).toContain('2↳');
+  expect(model.columns).toBe(viewColumns);
+});
+
 it('fills the export evenly when the tempo rises partway through', () => {
   const chart = parseC2s(['BPM\t0\t0\t193', 'BPM\t64\t0\t240',
     ...Array.from({ length: 154 }, (_, bar) => `TAP\t${bar}\t0\t4\t4`)].join('\n'));
@@ -425,6 +559,32 @@ it('scales the windows of a chart that only has mines', () => {
   const [early, late] = model.rangeTicks;
   expect(late).toBeGreaterThan(early);
   expect(range.span).toBeCloseTo(late - early);
+});
+
+it.each([0.2, 1.4])('paints and picks the mine crosses at scale %s above simultaneous notes, as the game does', (scale) => {
+  const model = new OverviewModel(parseC2s('MNE\t0\t48\t4\t8\nTAP\t0\t48\t8\t4'), 1);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 48, grid);
+  const { ctx, canvasContext } = recordCanvas();
+  const paints: { color: string; alpha: number }[] = [];
+  const starts: number[][] = [];
+  let from = 0;
+  ctx.beginPath.mockImplementation(() => { from = ctx.moveTo.mock.calls.length; });
+  ctx.fill.mockImplementation(() => {
+    paints.push({ color: ctx.fillStyle, alpha: ctx.globalAlpha });
+    if (ctx.fillStyle === NOTE_COLORS.MINE) starts.push(...ctx.moveTo.mock.calls.slice(from));
+  });
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale });
+  expect(paints.findIndex(({ color }) => color === NOTE_COLORS.MINE)).toBeGreaterThanOrEqual(0);
+  expect(paints.findIndex(({ color }) => color === NOTE_COLORS.TAP)).toBeLessThan(paints.findIndex(({ color }) => color === NOTE_COLORS.MINE));
+  expect(paints.find(({ color }) => color === NOTE_COLORS.MINE)?.alpha).toBeLessThan(1);
+  const hit = (x: number) => hitOverview(model, x, line.y, grid, scale)?.mark?.kind;
+  expect(starts.length).toBeGreaterThan(2);
+  const firstCenter = (starts[1][0] + starts[0][0]) / 2 + (starts[1][0] - starts[0][0]) * 0.16;
+  const secondCenter = firstCenter + starts[2][0] - starts[0][0];
+  expect(hit(firstCenter)).toBe('MINE');
+  expect(hit((firstCenter + secondCenter) / 2)).toBeUndefined();
+  expect(Array.from({ length: 16 }, (_, i) => hit(line.x + (8 + i / 4) * LANE_WIDTH))).toContain('TAP');
 });
 
 it.each([1, 9, 50, 100, 400])('exports %s bars in one row with columns tall enough to balance the picture', (bars) => {
@@ -2223,6 +2383,36 @@ it.each([{ locale: 'en', bars: 1 }, { locale: 'zh-CN', bars: 80 }, { locale: 'ja
   },
 );
 
+it.each(['en', 'zh-CN', 'ja'] as const)('exports the %s motion legend only with the tempo layer enabled', async (locale) => {
+  const model = new OverviewModel(parseC2s([
+    'TAP\t0\t48\t0\t4', 'SFL\t0\t0\t96\t0', 'DCM\t0\t0\t96\t0.5',
+    'SLP\t0\t0\t96\t-1\t3', 'SLA\t0\t0\t0\t4\t96\t3',
+  ].join('\n')), 1);
+  const bitmap = recordCanvas();
+  const tile = recordCanvas();
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+    .mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext)
+    .mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
+  const copy = chartOverviewText(locale);
+  const meta = new StudioStore().getState().activeChart;
+  const sprite = new OverviewSprites();
+  const plan = planOverviewPng(model, undefined, false, true, true);
+  await exportChartOverview(model, { ...NO_LAYERS, ticks: true, tempo: true }, meta, copy, sprite);
+  const drawn = bitmap.ctx.fillText.mock.calls;
+  const tick = drawn.find(([text]) => text === copy.tickTotalWithEnds)!;
+  for (const label of [copy.motionStopRate, copy.motionReverseRate, copy.motionDistance, copy.motionGroups]) {
+    const [, x, y, width] = drawn.find(([text]) => text === label)!;
+    expect(y).toBeGreaterThan(tick[2]);
+    expect(y).toBeLessThan(plan.header);
+    expect(x + width).toBeLessThan(plan.grid.width);
+  }
+  bitmap.ctx.fillText.mockClear();
+  await exportChartOverview(model, NO_LAYERS, meta, copy, sprite);
+  expect(bitmap.ctx.fillText.mock.calls.some(([text]) => text === copy.motionGroups)).toBe(false);
+});
+
 it.each([1, 100])('exports a proportional title with an ellipsis and bounded metadata for %s bars', async (bars) => {
   const chart = parseC2s(Array.from({ length: bars }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
   const model = new OverviewModel(chart, 2);
@@ -2584,6 +2774,25 @@ it('redraws on hover changes and keeps the judge highlight pinned after a touch 
   panel.close();
 });
 
+it('uses the BPM layer for the timing legend and leaves the controls alone on charts without timing changes', () => {
+  const text = 'SLP\t0\t0\t96\t-1\t2\nSLA\t0\t0\t0\t4\t96\t2\nTAP\t0\t48\t0\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  const legend = panel.element.querySelector<HTMLElement>('.overview-motion-legend')!;
+  const toggle = panel.element.querySelector<HTMLButtonElement>('[aria-controls="overview-motion-legend"]')!;
+  expect(legend.hidden).toBe(false);
+  expect(legend.textContent).toContain(chartOverviewText('zh-CN').motionGroups);
+  toggle.click();
+  expect(legend.hidden).toBe(true);
+  toggle.click();
+  expect(legend.hidden).toBe(false);
+  panel.setChart('TAP\t0\t48\t0\t4');
+  expect(legend.hidden).toBe(true);
+  expect(legend.children).toHaveLength(0);
+  expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  panel.close();
+});
+
 it('defaults the long-note layer off and reports its length and judgement spacing either way', () => {
   const text = 'BPM\t0\t0\t120\nHLD\t0\t48\t2\t4\t192';
   const panel = assetPanel(text, null);
@@ -2602,7 +2811,9 @@ it('defaults the long-note layer off and reports its length and judgement spacin
   const detail = panel.element.querySelector('[data-testid="overview-detail"]')!;
   expect(detail.textContent).toContain('HOLD');
   expect(detail.textContent).toContain('长条中段');
-  expect(detail.textContent).toContain('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍 + 1/2');
+  const span = detail.querySelector('.overview-detail-span');
+  expect(span?.textContent).toBe('第 1 拍 + 1/2 → 第 3 拍 + 1/2');
+  expect(span?.getAttribute('title')).toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍 + 1/2');
   expect(detail.textContent).not.toContain('距前一音符');
   expect(detail.textContent).toContain('全长 2 拍 · 共判定 5 次');
   expect(detail.textContent).toContain('每隔 1/8 判一次');
@@ -2616,13 +2827,13 @@ it('defaults the long-note layer off and reports its length and judgement spacin
   expect(detail.textContent).toContain('全长 2 拍 · 共判定 5 次');
   panel.setLocale('en');
   expect(legend.textContent).toBe('One judgement12Long-note totalNot judged');
-  expect(detail.textContent).toContain('Length 2 beats · 5 judgements');
+  expect(detail.textContent).toContain('2 beats · 5 judgements');
   expect(detail.textContent).toContain('Judged every 1/8');
   toggle.click();
   panel.paint();
   expect(toggle.getAttribute('aria-pressed')).toBe('false');
   expect(legend.hidden).toBe(true);
-  expect(detail.textContent).toContain('Length 2 beats · 5 judgements');
+  expect(detail.textContent).toContain('2 beats · 5 judgements');
   expect(detail.textContent).toContain('Judged every 1/8');
   panel.close();
 });
@@ -2672,6 +2883,51 @@ it('shows exact fractional beat offsets and spaces chords by distinct times acro
   panel.close();
 });
 
+it('shows the BPM played in through a short correction and a launch spike', () => {
+  const text = [
+    'BPM\t0\t0\t120', 'BPM\t1\t0\t200', 'BPM\t1\t96\t2600', 'BPM\t1\t97\t104', 'BPM\t1\t98\t200',
+    'BPM\t1\t120\t2600', 'BPM\t1\t121\t104', 'BPM\t1\t122\t200',
+    'BPM\t2\t0\t7040', 'BPM\t3\t0\t114',
+    'TAP\t1\t96\t2\t2', 'TAP\t1\t97\t6\t2', 'TAP\t1\t120\t2\t2',
+    'TAP\t2\t48\t10\t2', 'TAP\t3\t144\t14\t2',
+  ].join('\n');
+  const { axis, columns } = new OverviewModel(parseC2s(text), 2);
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  for (const [tick, lane, bpm, position] of [
+    [480, 3, 200, '第 1 小节 · 第 2 拍'],
+    [481, 7, 200, '第 1 小节 · 第 2 拍 + 1/96'],
+    [504, 3, 200, '第 1 小节 · 第 2 拍 + 1/4'],
+    [816, 11, 200, '第 2 小节 · 第 1 拍 + 1/2'],
+    [1296, 15, 114, '第 3 小节 · 第 2 拍 + 1/2'],
+  ] as const) {
+    const point = noteScreenPosition(panel, text, axis.toPosition(tick), lane, findChartColumn(columns, axis.toPosition(tick)));
+    mouseAt(panel.canvas, 'pointermove', point.x, point.y);
+    expect(panel.element.querySelector('.overview-detail-bpm')?.textContent).toBe(`${bpm} BPM`);
+    expect(panel.element.querySelector('.overview-detail-position')?.textContent).toBe(position);
+    expect(noteOutline(panel).y).toBeCloseTo(point.y);
+  }
+  panel.close();
+});
+
+it('shows the mine danger window even when the judgement layer is hidden', () => {
+  const text = 'BPM\t0\t0\t120\nMNE\t0\t96\t4\t1';
+  const model = new OverviewModel(parseC2s(text), 2);
+  model.setRanges(DEFAULT_PLAY_OPTIONS);
+  const [early, late] = model.ranges!.bounds;
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 96, 4.5);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  const warning = panel.element.querySelector('.overview-detail-mine');
+  expect(warning?.textContent).toContain('不能碰');
+  expect(warning?.textContent).toContain(`危险时段：−${+Math.abs(early).toFixed(1)} 至 +${+late.toFixed(1)} 毫秒`);
+  expect(panel.element.querySelector('.overview-detail table')).toBeNull();
+  panel.close();
+});
+
 it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tail', () => {
   const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t144\t8\t2\nAIR\t0\t192\t8\t2\tSLD\tDEF';
   const panel = assetPanel(text, null);
@@ -2685,24 +2941,33 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   moveTo(48, 6);
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('起点');
   expect(detail.textContent).toContain('全长 1.5 拍 · 共判定 3 次');
-  expect(detail.textContent).toContain('尾部带 AIR，最后 0.5 拍不判定');
+  expect(detail.textContent).toContain('尾接 AIR · 可早松 0.5 拍');
+  const route = detail.querySelector('.overview-diagram-route');
+  const cursor = detail.querySelector('.overview-diagram-cursor')!;
+  const yAtCursor = () => Number(cursor.getAttribute('y1'));
+  expect(yAtCursor()).toBe(89);
+  expect(route).not.toBeNull();
+  expect(route?.getAttribute('d')).toBe('M18.5 89L32 7L38.75 7L32 89Z');
+  expect(detail.querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 64 96');
   moveTo(96, 6);
-  expect(detail.querySelector('.overview-detail-lanes')?.textContent).toBe('6–9 轨 · ≈3.33 格宽');
-  const fill = detail.querySelector<HTMLElement>('.overview-detail-track b')!;
-  expect(parseFloat(fill.style.left)).toBeCloseTo(100 / 3);
-  expect(parseFloat(fill.style.width)).toBeCloseTo(100 * 3.333333 / 16);
+  expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(23);
+  expect(Number(cursor.getAttribute('x2'))).toBeCloseTo(34.25);
   const summary = detail.querySelector('.overview-detail-long');
   moveTo(120, 8);
   panel.paint();
-  expect(detail.querySelector('.overview-detail-position')?.textContent).toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍');
-  expect(detail.querySelector('.overview-detail-lanes')?.textContent).toBe('7–9 轨 · 3 格宽');
+  expect(detail.querySelector('.overview-detail-position')?.textContent).toBe('第 0 小节 · 第 2 拍 + 1/4');
+  expect(detail.querySelector('.overview-detail-span span')?.textContent).toBe('第 1 拍 + 1/2 → 第 3 拍');
+  expect(detail.querySelector('.overview-detail-span')?.getAttribute('title')).toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍');
+  expect(yAtCursor()).toBeCloseTo(48);
+  expect(detail.querySelector('.overview-detail-track')).toBeNull();
   expect(detail.querySelector('.overview-detail-long')).toBe(summary);
-  expect(detail.querySelector('.overview-detail-track b')).toBe(fill);
+  expect(detail.querySelector('.overview-diagram-cursor')).toBe(cursor);
+  expect(summary?.querySelector('.overview-detail-facts')?.children).toHaveLength(4);
   moveTo(96, 6);
   overviewButton(panel, '长条判定点').click();
   panel.paint();
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('中途判定点');
-  expect(detail.querySelector('.overview-detail-gaps')).not.toBeNull();
+  expect(detail.querySelector('.overview-detail-gaps')).toBeNull();
   const checkpoint = noteOutline(panel);
   const center = noteScreenPosition(panel, text, 96, 7);
   expect(checkpoint.x).toBeCloseTo(center.x);
@@ -2711,11 +2976,13 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   expect(checkpoint.height).toBeGreaterThanOrEqual(7);
   moveTo(192, 9);
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('终点不判定');
+  expect(detail.querySelector('.overview-diagram-route')).toBe(route);
+  expect(yAtCursor()).toBe(7);
   expect(detail.querySelector('table')).toBeNull();
   panel.close();
 });
 
-it('coalesces slide body placement without remeasuring the card between pointer moves', () => {
+it('keeps the slide card anchored without remeasuring while the pointer follows the body', () => {
   const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t192\t8\t4';
   const panel = assetPanel(text, null);
   panel.open();
@@ -2740,7 +3007,8 @@ it('coalesces slide body placement without remeasuring the card between pointer 
   move(132);
   expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(previousY);
   panel.paint();
-  expect(paint.mock.calls.filter(([key]) => key === '--overview-detail-y')).toHaveLength(1);
+  expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(previousY);
+  expect(paint.mock.calls.some(([key]) => key === '--overview-detail-y')).toBe(false);
   expect(paint.mock.calls.some(([key]) => key === '--overview-detail-height')).toBe(false);
   expect(width).not.toHaveBeenCalled();
   expect(height).not.toHaveBeenCalled();
@@ -2749,6 +3017,35 @@ it('coalesces slide body placement without remeasuring the card between pointer 
   panel.paint();
   expect(width).toHaveBeenCalledTimes(1);
   expect(height).toHaveBeenCalledTimes(1);
+  panel.close();
+});
+
+it('keeps the full slide and its card in place as the selected point crosses columns', () => {
+  const text = [
+    'BPM\t0\t0\t120', 'SLD\t1\t0\t0\t4\t384\t12\t2', 'SLD\t2\t0\t12\t2\t384\t0\t6',
+  ].join('\n');
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  Object.defineProperties(detail, { offsetWidth: { value: 300 }, offsetHeight: { value: 180 } });
+  const first = noteScreenPosition(panel, text, 576, 7.5);
+  mouseAt(panel.canvas, 'pointermove', first.x, first.y);
+  const summary = detail.querySelector('.overview-detail-long');
+  const width = summary?.querySelector('.overview-detail-span span + span');
+  expect(width?.textContent).toBe('4 → 6 格宽');
+  expect(width?.getAttribute('title')).toBe('1–4 轨 → 1–6 轨 · 4 → 6 格宽 · 2–6 格宽');
+  expect(summary?.textContent).toContain('左右折返 1 次 · 横移 11 格');
+  const x = detail.style.getPropertyValue('--overview-detail-x');
+  const y = detail.style.getPropertyValue('--overview-detail-y');
+  const second = noteScreenPosition(panel, text, 960, 8, 1);
+  mouseAt(panel.canvas, 'pointermove', second.x, second.y);
+  panel.paint();
+  expect(detail.querySelector('.overview-detail-long')).toBe(summary);
+  expect(detail.style.getPropertyValue('--overview-detail-x')).toBe(x);
+  expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(y);
+  expect(noteOutline(panel).x).toBeCloseTo(second.x);
+  expect(Number(summary?.querySelector('.overview-diagram-cursor')?.getAttribute('y1'))).toBeCloseTo(27.5);
   panel.close();
 });
 
@@ -2764,11 +3061,77 @@ it('describes a tutorial stop that suppresses the end of a normal hold without m
   const { x, y } = noteScreenPosition(panel, text, 0, 6);
   mouseAt(panel.canvas, 'pointermove', x, y);
   const detail = panel.element.querySelector('.overview-detail-long')!;
-  expect(detail.textContent).toContain('最后 1 拍不判定');
+  expect(detail.textContent).toContain('可早松 1 拍');
   expect(detail.textContent).not.toContain('AIR');
   expect(panel.element.querySelector('.overview-idle-swatch')?.nextElementSibling?.getAttribute('title'))
     .toBe('长条仍在延伸，但这段不再判定');
   panel.close();
+});
+
+it.each([
+  ['SFL\t0\t240\t96\t0', 'stop', 1],
+  ['SFL\t0\t192\t192\t-1', 'reverse', -1],
+  ['SFL\t0\t378\t6\t1000', 'sudden', 1000],
+] as const)('measures the final visible approach through %s with the core projection', (event, appearance, hitRate) => {
+  const chart = parseC2s(`BPM\t0\t0\t120\n${event}\nTAP\t1\t0\t0\t4`);
+  const point = chart.judgeTicks[0];
+  for (const speed of [6, 10]) {
+    const result = noteAppearance(chart, point, { ...DEFAULT_PLAY_OPTIONS, speed });
+    expect(result).toMatchObject({ group: null, hitRate, appearance });
+    const entry = point.msec - result.visibleBeats * 500;
+    const zAt = (ms: number) => calcPosZ(getEffectiveDeltaFrame(chart, 0, ms, point.msec), resolveSpeedValue(speed));
+    expect(zAt(entry)).toBeCloseTo(appearance === 'reverse' ? SPACE.Z_JUDGE + 14 : SPACE.VISIBILITY_Z_MIN, 2);
+    if (appearance === 'reverse') expect(zAt(entry - 0.01)).toBeGreaterThan(SPACE.Z_JUDGE + 14);
+    else expect(zAt(entry - 0.01)).toBeLessThan(SPACE.VISIBILITY_Z_MIN);
+  }
+});
+
+it('counts visible beats on both sides of a tempo change at the same world scroll speed', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nBPM\t1\t0\t240\nTAP\t1\t192\t0\t4');
+  const point = chart.judgeTicks[0];
+  const result = noteAppearance(chart, point);
+  expect(result).toMatchObject({ appearance: 'normal', hitRate: 1 });
+  expect(result.visibleBeats).toBeGreaterThan(2);
+  const entry = 2000 - (result.visibleBeats - 2) * 500;
+  const delta = getEffectiveDeltaFrame(chart, 0, entry, point.msec);
+  expect(calcPosZ(delta, resolveSpeedValue(DEFAULT_PLAY_OPTIONS.speed))).toBeCloseTo(SPACE.VISIBILITY_Z_MIN, 4);
+});
+
+it('uses the effective timestamp for a DCM entry and honours the offset gate in the detail', () => {
+  const chart = parseC2s([
+    'BPM\t0\t0\t120', 'TAP\t1\t0\t0\t4', 'SFL\t0\t0\t384\t2', 'DCM\t0\t360\t255\t0.1',
+  ].join('\n'));
+  const point = chart.judgeTicks[0];
+  const result = noteAppearance(chart, point);
+  expect(result.appearance).toBe('sudden');
+  expect(result.hitRate).toBeCloseTo(0.2, 6);
+  const entry = point.msec - result.visibleBeats * 500;
+  const multiplierAt = (ms: number) => getDcmMultiplier(chart, ms / MS_PER_FRAME,
+    getEffectiveDeltaFrame(chart, 0, ms, point.msec), true, true);
+  expect(multiplierAt(entry - 0.01)).toBe(1);
+  expect(multiplierAt(entry + 0.01)).toBe(Math.fround(0.1));
+  expect(noteAppearance(chart, point, { ...DEFAULT_PLAY_OPTIONS, applyOffsetA: false }))
+    .toMatchObject({ appearance: 'variable', hitRate: 2 });
+});
+
+it('describes different timing groups at a Hold head and its unjudged end', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'SFL\t0\t0\t384\t0.5',
+    'SLA\t0\t0\t0\t4\t384\t1', 'SLP\t0\t0\t384\t2\t1',
+    'SLA\t0\t192\t0\t4\t192\t2', 'SLP\t0\t0\t384\t-1\t2',
+    'HLD\t0\t96\t0\t4\t144', 'AIR\t0\t240\t0\t4\tHLD\tDEF',
+  ].join('\n')), 1);
+  const copy = chartOverviewText('zh-CN');
+  const head = model.marks.find(mark => mark.style === 'head')!;
+  const tail = model.marks.find(mark => mark.airTail)!;
+  for (const mark of [head, tail]) {
+    const motion = overviewDetail(model, mark, copy).content
+      .filter(item => item.className === 'overview-detail-motion').map(item => item.textContent);
+    expect(motion).toEqual([
+      expect.stringContaining('起点 · 时间组 #1 · 变速接近击打时 ×2'),
+      expect.stringContaining('终点 · 时间组 #2 · 倒退而来击打时 ×−1'),
+    ]);
+  }
 });
 
 it('describes unequal judgement spacing and mixed beat lengths in Japanese', () => {
@@ -2778,13 +3141,102 @@ it('describes unequal judgement spacing and mixed beat lengths in Japanese', () 
   expect(title).toBe('HOLD');
   expect(role).toBe('始点');
   expect(updateLocation(head)).toBe('0 小節目 · 1 拍目 + 1/2');
-  expect(content[0].textContent).toBe('5–8 レーン · 幅 4 レーン');
-  expect(content[2].textContent).toBe('長さ 1.75 拍 · 判定は計 5 回判定間隔 1/16–1/8');
+  expect(content[0].querySelector('.overview-detail-primary')?.textContent).toBe('長さ 1.75 拍 · 判定は計 5 回');
+  expect(content[0].querySelector('.overview-detail-span')?.textContent).toBe('1 拍目 + 1/2 → 3 拍目 + 1/4');
+  expect(content[0].querySelector('.overview-detail-facts')?.textContent).toContain('判定間隔 1/16–1/8');
+});
+
+it.each([
+  ['zh-CN', '全长 约 15 拍', '第 0 小节 → 第 3 小节', '第 1 小节 · 第 2 拍', '全长 1/96 拍'],
+  ['en', 'about 15 beats', 'Measure 0 → Measure 3', 'Measure 1 · beat 2', '1/96 beats'],
+  ['ja', '長さ 約 15 拍', '0 小節目 → 3 小節目', '1 小節目 · 2 拍目', '長さ 1/96 拍'],
+] as const)('rounds near-beat positions and lengths without flattening a one-tick slide in %s',
+  (locale, length, span, beat, shortLength) => {
+    const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t0\t1\t4\t4\t1438\nSLD\t0\t1\t8\t4\t1\t8\t4'), 2);
+    const hold = model.marks.find(mark => mark.kind === 'HOLD' && mark.style === 'head')!;
+    const copy = chartOverviewText(locale);
+    const card = overviewDetail(model, hold, copy);
+    expect(card.content[0].querySelector('.overview-detail-primary')?.textContent).toContain(length);
+    expect(card.content[0].querySelector('.overview-detail-span')?.textContent).toBe(span);
+    const grid = overviewGrid(model);
+    const at = model.axis.toPosition(497.24);
+    const pos = playheadBounds(model.columns[0], 0, at, grid);
+    const hover = hitOverview(model, pos.x + LANE_WIDTH * 6, pos.y, grid, 1)?.mark;
+    expect(hover?.tickIndex).toBe(-1);
+    expect(card.updateLocation(hover!)).toBe(beat);
+    const slide = model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!;
+    const shortCard = overviewDetail(model, slide, copy).content[0];
+    expect(shortCard.querySelector('.overview-detail-primary')?.textContent).toContain(shortLength);
+    expect(shortCard.querySelector('.overview-detail-span span')?.textContent).toMatch(/ \+ 1\/96 → .+ \+ 1\/48$/);
+  },
+);
+
+it('shows a single interval when chart tick offsets differ by one tick', () => {
+  const model = new OverviewModel(parseC2s('SLD\t0\t0\t0\t4\t47\t4\t4\nSLD\t0\t47\t4\t4\t48\t8\t4'), 1);
+  const head = model.marks[0];
+  expect(head.longJudgements).toMatchObject({ minGap: 47, maxGap: 48 });
+  const [card] = overviewDetail(model, head, chartOverviewText('zh-CN')).content;
+  expect(card.textContent).toContain('每隔 1/8 判一次');
+  expect(card.textContent).not.toContain('尾接');
+});
+
+it('describes Air Slide height and action positions from the attached note', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'TAP\t0\t48\t0\t4', 'ASD\t0\t48\t0\t4\tTAP\t5\t96\t8\t2\t9\tDEF',
+    'ASC\t0\t144\t8\t2\tASD\t9\t192\t4\t4\t3\tDEF',
+  ].join('\n')), 1);
+  const arrow = model.marks.find(mark => mark.kind === 'AIR_SLIDE' && mark.style === 'arrow')!;
+  const action = model.marks.find(mark => model.chart.judgeTicks[mark.tickIndex]?.category === 'AIR_ACTION')!;
+  const card = overviewDetail(model, arrow, chartOverviewText('zh-CN'));
+  const summary = card.content[0];
+  expect(summary.textContent).toContain('抬手保持 1.5 秒 · 挥手 1 次');
+  expect(summary.textContent).toContain('接在 TAP 上');
+  expect(summary.textContent).toContain('高度 5 → 3');
+  expect(summary.querySelector('.overview-detail-facts > :last-child')?.getAttribute('title')).toContain('高度 3–9');
+  expect(summary.querySelector('.overview-diagram-actions')?.getAttribute('d')).toMatch(/^M35.38 58.67/);
+  expect(card.getRole(action)).toBe('中途挥手');
+  card.updateLocation(action);
+  expect(Number(summary.querySelector('.overview-diagram-cursor')?.getAttribute('y1'))).toBeCloseTo(61.67);
+});
+
+it('can point at the unjudged Air Hold end without inheriting the parent Slide path', () => {
+  const model = new OverviewModel(parseC2s([
+    'SLD\t0\t48\t0\t4\t96\t8\t4', 'AHX\t0\t144\t8\t4\tSLD\t96\tDEF',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const end = playheadBounds(model.columns[0], 0, 240, grid);
+  const mark = hitOverview(model, end.x + 10 * LANE_WIDTH, end.y + 0.25, grid, 1)?.mark;
+  expect(mark?.kind).toBe('AIR_HOLD');
+  expect(mark?.resTick).toBe(240);
+  const card = overviewDetail(model, mark!, chartOverviewText('zh-CN'));
+  expect(card.role).toBe('终点不判定');
+  expect(card.content[0].textContent).toContain('接在 SLIDE 上');
+  expect(card.content[0].textContent).toContain('无需额外挥手');
+  expect(card.content[0].querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 270 16');
+  expect(card.content[0].querySelector('.overview-diagram-route')).toBeNull();
+});
+
+it('shows the full Air Crush count, interval and required action at each bar', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nALD\t0\t48\t0\t4\t48\t5\t192\t12\t4\t5\tNON'), 1);
+  const marks = model.marks.filter(mark => mark.kind === 'AIR_CRUSH');
+  const card = overviewDetail(model, marks[1], chartOverviewText('zh-CN'));
+  expect(marks.length).toBeGreaterThan(2);
+  expect(card.role).toBe(`挥手 2/${marks.length}`);
+  expect(card.content[0].textContent).toContain(`挥手 ${marks.length} 次`);
+  expect(card.content[0].textContent).toContain('每隔 1/8 挥手一次');
+  expect(card.content[0].querySelector('svg')?.getAttribute('aria-label')).toContain('在每个菱形处挥手');
+  expect((card.content[0].querySelector('.overview-diagram-actions')?.getAttribute('d')?.match(/M/g) ?? [])).toHaveLength(marks.length);
+  const lanes = card.content[0].querySelector('.overview-diagram-lane-track')!;
+  card.updateLocation(marks[0]);
+  expect(lanes.getAttribute('visibility')).toBe('hidden');
+  card.updateLocation(marks[1]);
+  expect(lanes.getAttribute('visibility')).toBe('visible');
+  expect(Number(lanes.querySelector('line')?.getAttribute('x1'))).toBeCloseTo(210 + marks[1].lane * 54 / 16);
 });
 
 it.each([
   ['zh-CN', '全长 1 又 1/3 拍', '全长 0.25 拍 · 只判起点'],
-  ['en', 'Length 1 and 1/3 beats', 'Length 0.25 beats · Only the start is judged'],
+  ['en', '1 and 1/3 beats', '0.25 beats · Only the start is judged'],
   ['ja', '長さ 1 と 1/3 拍', '長さ 0.25 拍 · 始点のみ判定'],
 ] as const)('formats non-terminating beat lengths and single-start slides in %s', (locale, mixed, onlyStart) => {
   const model = new OverviewModel(parseC2s([
@@ -2794,8 +3246,8 @@ it.each([
   const copy = chartOverviewText(locale);
   const hold = model.marks.find(mark => mark.kind === 'HOLD')!;
   const slide = model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!;
-  expect(overviewDetail(model, hold, copy).content[2].textContent).toContain(mixed);
-  expect(overviewDetail(model, slide, copy).content[2].textContent).toBe(onlyStart);
+  expect(overviewDetail(model, hold, copy).content[0].querySelector('.overview-detail-primary')?.textContent).toContain(mixed);
+  expect(overviewDetail(model, slide, copy).content[0].querySelector('.overview-detail-primary')?.textContent).toBe(onlyStart);
 });
 
 it('defaults to merged JC windows, splits JHV on demand and persists the display setting', () => {
@@ -3075,7 +3527,9 @@ it.each([
   expect(detail.querySelector('strong')?.textContent).toBe(type);
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('长条中段');
   expect(detail.querySelector('.overview-detail-position')?.textContent)
-    .toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍 + 1/2');
+    .toBe('第 0 小节 · 第 2 拍 + 1/3');
+  expect(detail.querySelector('.overview-detail-span')?.textContent)
+    .toBe('第 1 拍 + 1/2 → 第 3 拍 + 1/2');
   expect(detail.querySelector('.overview-detail-gaps')).toBeNull();
   detail.querySelector('button')!.click();
   expect(panel.seek).toHaveBeenCalledOnce();
@@ -3621,6 +4075,32 @@ it('previews and seeks to the adjacent measure at its actual tempo from an exten
   panel.close();
 });
 
+it('outlines a picked copy and follows the playhead in the continuation of a split measure', () => {
+  const panel = assetPanel(splitMeasureText, null, { width: 280, height: 552 });
+  const { axis } = new OverviewModel(parseC2s(splitMeasureText), 2);
+  panel.open();
+  panel.paint();
+  const copy = noteScreenPosition(panel, splitMeasureText, 1560, 10, 1);
+  mouseAt(panel.canvas, 'pointermove', copy.x, copy.y);
+  expect(noteOutline(panel).x).toBeCloseTo(copy.x);
+  expect(noteOutline(panel).y).toBeCloseTo(copy.y);
+  const blank = noteScreenPosition(panel, splitMeasureText, 1566, 15, 1);
+  mouseAt(panel.canvas, 'pointerdown', blank.x, blank.y);
+  mouseAt(panel.canvas, 'pointerup', blank.x, blank.y);
+  expect(panel.seek).toHaveBeenCalledExactlyOnceWith(axis.toMs(1566));
+
+  overviewButton(panel, '跟随播放').click();
+  panel.snapshot(axis.toMs(1560));
+  panel.paint();
+  const head = noteScreenPosition(panel, splitMeasureText, 1560, 0, 2);
+  expect(head.x).toBeLessThan(head.sx * (INSET + 2 * COLUMN_WIDTH + FIELD_LEFT));
+  const playhead = panel.element.querySelector<HTMLElement>('.overview-playhead')!;
+  const [, x, y] = /translate\(([^p]+)px, ([^p]+)px\)/.exec(playhead.style.transform)!;
+  expect(Number(x)).toBeCloseTo(head.x);
+  expect(Number(y)).toBeCloseTo(head.y);
+  panel.close();
+});
+
 it('tracks the picked seam copy across zoom and transfers to the note when the seam is removed', () => {
   const text = 'BPM\t0\t0\t120\nTAP\t1\t360\t4\t4\nTAP\t2\t24\t8\t4\nTAP\t2\t96\t8\t4';
   const panel = assetPanel(text, null);
@@ -3700,5 +4180,70 @@ it('spaces a tuplet written with BPM changes evenly, as the game scrolls it', ()
     expect(model.axis.toMs(mark.resTick)).toBeCloseTo(tick.msec, 1);
     expect(model.axis.atMs(tick.msec)).toBeCloseTo(mark.resTick, 1);
   }
-  expect(model.rhythmLabels.slice(0, 5).map(({ text }) => text)).toEqual(['1/64', '1/64', '1/64', '1/64', '1/16']);
+  expect(model.rhythm.moments.slice(0, 5).map(({ text }) => text)).toEqual(Array(5).fill('1/40'));
+});
+
+it('labels sustained BPM changes at their actual time while skipping a short round trip and a launch spike', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t200', 'BPM\t0\t48\t2600', 'BPM\t0\t49\t104', 'BPM\t0\t50\t200',
+    'BPM\t0\t96\t8000', 'BPM\t0\t384\t180', 'BPM\t1\t96\t205', 'BPM\t1\t120\t180',
+    'TAP\t2\t12\t0\t4',
+  ].join('\n')), 2);
+  const labels = model.columns.flatMap(column => column.tempoLabels)
+    .filter(label => label.text.startsWith('BPM'));
+  expect(labels.map(label => [model.axis.toTick(label.resTick), label.compact])).toEqual([
+    [0, '200'], [384, '180'], [480, '205'], [504, '180'],
+  ]);
+  expect(model.chart.bpmTable).toHaveLength(8);
+});
+
+it('shares rhythm fractions across notes within four milliseconds without chaining distinct strikes', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t200', 'BPM\t0\t48\t2600', 'BPM\t0\t51\t200',
+    'TAP\t0\t0\t0\t4', 'TAP\t0\t48\t0\t4', 'TAP\t0\t49\t4\t4', 'TAP\t0\t51\t8\t4',
+    'TAP\t0\t52\t12\t4', 'TAP\t0\t53\t0\t4', 'TAP\t0\t96\t0\t4',
+  ].join('\n')), 2);
+  const { axis, rhythm } = model;
+  expect(rhythm.moments.map(moment => axis.toTick(moment.resTick))).toEqual([0, 48, 53, 96]);
+  expect(rhythm.fractionsAt(axis.toPosition(49))).toEqual(rhythm.fractionsAt(axis.toPosition(48)));
+  expect(rhythm.fractionsAt(axis.toPosition(51)).previous).toMatchObject({ numerator: 1, denominator: 8 });
+  expect(model.marks.map(mark => axis.toTick(mark.resTick))).toEqual([0, 48, 49, 51, 52, 53, 96]);
+});
+
+it('marks a distinct but very short interval without rounding to an arbitrary subdivision', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t200', 'BPM\t0\t48\t2600', 'BPM\t0\t49\t78', 'BPM\t0\t50\t200',
+    'TAP\t0\t48\t0\t4', 'TAP\t0\t50\t4\t4', 'TAP\t0\t96\t0\t4',
+  ].join('\n')), 1);
+  const { axis, rhythm } = model;
+  expect(rhythm.moments.map(moment => axis.toTick(moment.resTick))).toEqual([48, 50, 96]);
+  expect(rhythm.moments[0].text).toBe('<1/64');
+  expect(formatOverviewFraction(rhythm.fractionsAt(axis.toPosition(48)).next)).toBe('<1/64');
+  expect(formatOverviewFraction({ numerator: 1, denominator: 128, approximate: false })).toBe('1/128');
+});
+
+it('keeps the column count bounded for broken meters', () => {
+  for (const meter of ['MET\t1\t0\t4\t1000000', 'MET\t0\t0\t384\t1']) {
+    const model = new OverviewModel(parseC2s(`BPM\t0\t0\t120\n${meter}\nTAP\t0\t0\t0\t4\nTAP\t12\t0\t0\t4`), 2);
+    expect(model.columns.length).toBeLessThanOrEqual(1000);
+    expect(planOverviewPng(model, 8, false).columns.length).toBeLessThanOrEqual(1000);
+  }
+});
+
+it('puts the playhead in the column of the note it was sent to when a bar is split across columns', () => {
+  const taps = Array.from({ length: 24 }, (_, i) => `TAP\t${i}\t0\t0\t4`);
+  const chart = parseC2s(['BPM\t0\t0\t183.7', 'MET\t0\t0\t4\t4', 'MET\t4\t0\t4\t40', 'MET\t14\t0\t4\t4', ...taps].join('\n'));
+  const model = new OverviewModel(chart, 2);
+  expect(model.columns.some(({ continuation }) => continuation)).toBe(true);
+  for (const tick of chart.judgeTicks) {
+    const position = model.axis.toPosition(tick.resTick);
+    expect(findChartColumn(model.columns, model.axis.atMs(Math.fround(tick.msec)))).toBe(findChartColumn(model.columns, position));
+  }
+});
+
+it('draws and picks a mine above a Hold that starts at the same time', () => {
+  const model = new OverviewModel(parseC2s('BPM\t0\t0\t120\nHLD\t0\t96\t0\t8\t96\nMNE\t0\t96\t0\t1'), 1);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 96, grid);
+  expect(hitOverview(model, line.x + LANE_WIDTH / 2, line.y, grid, 4, 4, 1, 0, undefined, false, false)?.mark?.kind).toBe('MINE');
 });

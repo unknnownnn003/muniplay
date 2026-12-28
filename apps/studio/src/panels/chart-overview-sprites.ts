@@ -185,7 +185,11 @@ function bakeSprite(mark: OverviewMark, width: number, source: CanvasSurface, re
   drawSlicedNote(ctx, source, rect, w, height);
   ctx.restore();
   const frameColor = isAirAction(mark) ? airActionFrameColor(source, rect) : undefined;
-  return { surface, ctx, height, frameColor, readyHeights: 0, pendingHeights: 0 };
+  let ink: ImageData | undefined;
+  if (mark.kind === 'MINE') {
+    try { ink = ctx.getImageData(0, 0, w, height); } catch { /* Texture can still be drawn. */ }
+  }
+  return { surface, ctx, height, frameColor, ink, readyHeights: 0, pendingHeights: 0 };
 }
 
 function bakeArrow(mark: OverviewMark, lanes: number, parts: NonNullable<ReturnType<typeof meshParts>>,

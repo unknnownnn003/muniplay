@@ -148,6 +148,12 @@ export function getEffectiveDeltaFrame(
   return (effNoteMs - curMs) / MS_PER_FRAME;
 }
 
+export function getDcmEvaluationMs(curFrame: number, deltaFrame: number): number {
+  // b41518..b41537 and 11f9975 use separately rounded add/mul/add.
+  const f = Math.fround;
+  return f(f(f(f(curFrame) + f(deltaFrame)) * f(MS_PER_FRAME)) + 1);
+}
+
 /**
  * Evaluates the DCM speed multiplier.
  * Matches SDHD verified rule: evaluated at `(curFrame + deltaFrame) * MS_PER_FRAME + 1.0`
@@ -164,9 +170,7 @@ export function getDcmMultiplier(
   const dcms = chart.dcmIntervals;
   if (dcms.length === 0) return 1.0;
 
-  // b41518..b41537 and 11f9975 use separately rounded add/mul/add.
-  const f = Math.fround;
-  const evalMs = f(f(f(f(curFrame) + f(deltaFrame)) * f(MS_PER_FRAME)) + 1);
+  const evalMs = getDcmEvaluationMs(curFrame, deltaFrame);
   for (let i = 0; i < dcms.length; i++) {
     const d = dcms[i];
     if (d.rate === 0) continue;

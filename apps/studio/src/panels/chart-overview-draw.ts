@@ -10,6 +10,8 @@ import {
 } from './chart-overview-sprites.js';
 import { GRADES, GRADE_LABELS, isAirRange, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
 import { FIELD_INK, GROUND_RIBBON_OPACITY, type OverviewRibbonSkin, type RibbonStamp } from './chart-overview-ribbon-skin.js';
+import { drawMotionLabels, drawMotionMembership, drawMotionRails, drawMotionZones, markGroup, motionGutter } from './chart-overview-motion.js';
+import { mineContains, mineCount, mineGlyphWidth, minePath } from './chart-overview-mine.js';
 
 export { GRADES, GRADE_LABELS, TICK_HEIGHT };
 
@@ -34,6 +36,7 @@ const MEASURE_LINE = '#657b96';
 const BAR_NUMBER_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
 const LABEL_FONT = `500 10px ${OVERVIEW_FONT_FAMILY}`;
 const LABEL_HEIGHT = 12;
+const BAR_DIGIT_WIDTH = 6.6;
 
 /** The colour a grade's window is filled with, for the legends. */
 export function gradeFill(grade: keyof typeof JUDGE_GRADE_COLORS): string {
@@ -81,7 +84,8 @@ export interface DrawArea {
 }
 
 /** Lays the columns out in one row, or in as many rows as best fill the given aspect ratio. */
-export function overviewGrid(model: { readonly columns: readonly OverviewColumnSpan[] }, aspect?: number): OverviewGrid {
+export function overviewGrid(model: { readonly columns: readonly OverviewColumnSpan[];
+  readonly columnLayout?: { readonly adaptive: boolean } }, aspect?: number): OverviewGrid {
   const count = model.columns.length;
   const markInset = count > 1 ? OVERVIEW_MARK_REACH : INSET;
   let longest = 0;
@@ -99,6 +103,10 @@ export function overviewGrid(model: { readonly columns: readonly OverviewColumnS
   };
   if (aspect === undefined) return best;
   const distance = (width: number, height: number, slots: number) => {
+    if (model.columnLayout?.adaptive) {
+      const vacancy = 1 - count / (Math.ceil(count / slots) * slots);
+      return Math.log(Math.max(width / aspect, height) / rowHeight) + 0.12 * vacancy;
+    }
     const empty = Math.ceil(count / slots) - count / slots;
     // A nearly empty last row is more costly than a small aspect mismatch.
     const penalty = 0.18 * empty + 0.8 * Math.max(0, empty - 0.8);
@@ -144,8 +152,9 @@ export function prioritizeOverviewRibbonBakes(skin: OverviewRibbonSkin, columns:
   }
 }
 
-const AIR_LAYER = 10;
-const MARK_LAYERS = 13;
+const MINE_LAYER = 10;
+const AIR_LAYER = 11;
+const MARK_LAYERS = 14;
 /** The game's own alpha over the notes. The rest goes under them, so the band stands out without recolouring notes. */
 const AIR_BAND_OVER = 27 / 255;
 const AIR_BAND_UNDER = 0.17;
@@ -159,6 +168,7 @@ function markLayer(mark: OverviewMark): number {
   // Ground notes can cross the frame rails without losing their edges.
   if (mark.framesNote && isAirAction(mark)) return 0;
   if (isAirMark(kind)) return style === 'checkpoint' ? AIR_LAYER : style === 'arrow' ? AIR_LAYER + 1 : AIR_LAYER + 2;
+  if (kind === 'MINE') return MINE_LAYER;
   if (style === 'checkpoint') return 0;
   if (mark.airTail) return 3;
   if (style === 'tail') return kind === 'HOLD' ? 1 : 2;
@@ -174,6 +184,7 @@ function snapPixel(value: number, pixelScale: number, pixelOffset: number): numb
 const markPaint = {
   left: 0, top: 0, width: 0, height: 0, shear: 0, outline: 0, pixels: 0, sprite: undefined as OverviewSprite | undefined,
   inkLeft: 0, inkTop: 0, inkRight: 0, inkBottom: 0, edge: 0, side: 0,
+  mineCount: 0, minePitch: 0, mineGlyph: 0,
 };
 
 function layoutMarkPaint(mark: OverviewMark, field: number, y: number, sy: number, sx: number, oy: number, airEdge: number,
@@ -203,6 +214,17 @@ function layoutMarkPaint(mark: OverviewMark, field: number, y: number, sy: numbe
   markPaint.inkRight = markPaint.left + width + Math.max(0, shear) + stroke;
   markPaint.inkTop = markPaint.top - stroke;
   markPaint.inkBottom = markPaint.top + height + stroke;
+  markPaint.mineCount = 0;
+  if (mark.kind === 'MINE' && !sprite && width > 0) {
+    const count = mineCount(width, height, sx);
+    const pitch = width / count;
+    const glyph = mineGlyphWidth(pitch, height, sx);
+    markPaint.mineCount = count;
+    markPaint.minePitch = pitch;
+    markPaint.mineGlyph = glyph;
+    markPaint.inkLeft += (pitch - glyph) / 2;
+    markPaint.inkRight -= (pitch - glyph) / 2;
+  }
   markPaint.pixels = pixels;
   markPaint.sprite = sprite;
   return markPaint;
@@ -246,7 +268,8 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
   if (mark.height <= 0) return;
   const arrow = mark.style === 'arrow';
   const action = isAirAction(mark);
-  const { left: x, top, width, height, shear, outline, pixels, sprite, inkTop, inkBottom, edge, side } =
+  const { left: x, top, width, height, shear, outline, pixels, sprite, inkLeft, inkTop, inkBottom, edge, side,
+    mineCount: count, minePitch, mineGlyph } =
     layoutMarkPaint(mark, left, y, pixelScale, pixelScaleX, pixelOffsetY, airEdge, sprites);
   if (width <= 0 || inkTop >= clipBottom || inkBottom <= clipTop) return;
   ctx.globalAlpha = mark.style === 'checkpoint' || (mark.kind === 'AIR_CRUSH' && !sprite?.frame) ? 0.68 : 1;
@@ -271,6 +294,17 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
         ctx.lineWidth = outline;
         ctx.stroke();
       }
+    } else if (count) {
+      ctx.beginPath();
+      minePath(ctx, inkLeft, top, height, minePitch, mineGlyph, count);
+      // The dark edge only shows on a long note, where the crosses would otherwise fade into its colour.
+      ctx.globalAlpha = 0.7;
+      ctx.strokeStyle = '#171923';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 2 / pixelScale;
+      ctx.stroke();
+      ctx.globalAlpha = 0.85;
+      ctx.fill();
     } else if (mark.style === 'checkpoint') {
       ctx.fillRect(x, top, width, height);
     } else if (mark.framesNote || (mark.kind === 'AIR_CRUSH' && height * pixelScale >= 3)) {
@@ -722,15 +756,14 @@ function drawRhythm(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
   const fieldEdge = right * scale;
   const labelX = fieldEdge + 5;
   const labelWidth = gutter - 6;
-  const { moments } = model.layout;
-  const labels = model.rhythmLabels;
+  const { moments } = model.rhythm;
   ctx.textAlign = 'left';
   ctx.font = LABEL_FONT;
   for (let i = firstIndex(moments, Math.max(low, column.startTick), atTick); i < moments.length; i++) {
     const tick = moments[i].resTick;
     if (tick >= column.endTick || tick > high) break;
-    const label = labels[i];
-    const changed = label.text !== '' && label.text !== labels[i - 1]?.text;
+    const label = moments[i];
+    const changed = label.text !== '' && label.text !== moments[i - 1]?.text;
     const y = tickY(base, tick) * scale;
     ctx.fillStyle = changed ? '#a4b1c6' : '#6d7c94';
     ctx.fillRect(fieldEdge + 1, y - 0.5, Math.min(gutter - 2, changed ? 3 : 2), 1);
@@ -748,22 +781,35 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
   x: number, base: number, startBar: number, low: number, high: number, scale: number): void {
   const edge = x * scale;
   const gutter = FIELD_LEFT * scale;
-  const right = edge - 3.5;
+  const motionWidth = layers.tempo ? motionGutter(model.motion, gutter) : 0;
+  const motionRight = edge - Math.max(3.5, motionWidth);
   const showDensity = layers.density && gutter >= 60;
-  const labelWidth = gutter - (showDensity ? 26 : 4.5);
+  const labelRoom = gutter - (showDensity ? 26 : 4.5) - Math.max(0, motionWidth - 3.5);
+  const separateMotion = motionWidth > 0 && column.motion.hasLabels && labelRoom >= 51;
+  const motionLabelWidth = separateMotion ? Math.min(35, labelRoom - 23) : labelRoom;
+  const inset = separateMotion ? motionLabelWidth + 2 : 0;
+  const right = motionRight - inset;
+  const labelWidth = labelRoom - inset;
   if (labelWidth < 5.5 || INSET * scale < LABEL_HEIGHT / 2) return;
   const bars = model.layout.measures;
+  const { showBar } = model.columnLayout;
   ctx.textAlign = 'right';
   if (layers.measures) {
     ctx.font = BAR_NUMBER_FONT;
     ctx.fillStyle = '#eef2f9';
+    if (column.continuation && column.startTick >= low && column.startTick <= high &&
+      column.continuation.length * 5.5 <= labelWidth) {
+      ctx.fillText(column.continuation, right, tickY(base, column.startTick) * scale,
+        Math.min(column.continuation.length * BAR_DIGIT_WIDTH, labelWidth));
+    }
     for (let j = startBar; j < column.endMeasure; j++) {
       const { startTick } = bars[j];
       if (startTick > high) break;
       const text = model.measureLabels[j];
-      if (startTick < low || text.length * 5.5 > labelWidth ||
-        (j > column.firstMeasure && (startTick - bars[j - 1].startTick) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
-      ctx.fillText(text, right, tickY(base, startTick) * scale, labelWidth);
+      if (!showBar[j] || startTick < Math.max(low, column.startTick) || text.length * 5.5 > labelWidth ||
+        (j > column.firstMeasure && showBar[j - 1] &&
+          (startTick - Math.max(column.startTick, bars[j - 1].startTick)) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
+      ctx.fillText(text, right, tickY(base, startTick) * scale, Math.min(text.length * BAR_DIGIT_WIDTH, labelWidth));
     }
   }
   ctx.font = LABEL_FONT;
@@ -772,8 +818,9 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
     for (let j = startBar; j < column.endMeasure; j++) {
       const { startTick } = bars[j];
       if (startTick > high) break;
-      if (startTick < low ||
-        (j > column.firstMeasure && (startTick - bars[j - 1].startTick) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
+      if (!showBar[j] || startTick < Math.max(low, column.startTick) ||
+        (j > column.firstMeasure && showBar[j - 1] &&
+          (startTick - Math.max(column.startTick, bars[j - 1].startTick)) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
       ctx.fillText(model.densityLabels[j], edge - gutter + 21, tickY(base, startTick) * scale, 20);
     }
   }
@@ -782,20 +829,29 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
     for (let j = 0; j < column.tempoLabels.length; j++) {
       const label = column.tempoLabels[j];
       if (label.resTick > high) break;
-      const text = label.text.length * 5 <= labelWidth ? label.text : label.compact;
-      if (text.length * 5 > labelWidth) continue;
-      let y = tickY(base, label.resTick) * scale;
+      let width = labelWidth;
+      const y = tickY(base, label.resTick) * scale;
       if (layers.measures) {
-        const barY = tickY(base, bars[label.measure].startTick) * scale;
-        y = Math.min(y, barY - LABEL_HEIGHT);
-        const nextBar = label.measure + 1 < column.endMeasure;
-        const nextTick = nextBar ? bars[label.measure + 1].startTick : column.endTick;
-        if (y - tickY(base, nextTick) * scale < (nextBar ? LABEL_HEIGHT : 0)) continue;
+        const barY = tickY(base, Math.max(column.startTick, bars[label.measure].startTick)) * scale;
+        const nextBar = label.measure + 1;
+        const hasNext = nextBar < column.endMeasure;
+        const nextY = tickY(base, hasNext ? bars[nextBar].startTick : column.endTick) * scale;
+        const barText = label.measure === column.firstMeasure && column.continuation
+          ? column.continuation : showBar[label.measure] ? model.measureLabels[label.measure] : '';
+        let reserved = barY - y < LABEL_HEIGHT ? barText.length * BAR_DIGIT_WIDTH : 0;
+        if (hasNext && showBar[nextBar] && y - nextY < LABEL_HEIGHT) {
+          reserved = Math.max(reserved, model.measureLabels[nextBar].length * BAR_DIGIT_WIDTH);
+        }
+        if (reserved) width -= reserved + 0.5;
       }
+      const text = label.text.length * 5 <= width ? label.text : label.compact;
+      if (text.length * (width < labelWidth ? 2.7 : 5) > width) continue;
       if (lastY - y < LABEL_HEIGHT) continue;
       lastY = y;
-      if (label.resTick >= low) ctx.fillText(text, right, y, labelWidth);
+      if (label.resTick >= low) ctx.fillText(text, right - (labelWidth - width), y, width);
     }
+    drawMotionLabels(ctx, column, bars, layers.measures, separateMotion, motionRight, motionLabelWidth, base, low, high,
+      TICK_HEIGHT, scale);
   }
 }
 
@@ -842,12 +898,15 @@ function shadeMarkSpill(ctx: CanvasRenderingContext2D, marks: readonly OverviewM
     if (!earlier && seam - y > OVERVIEW_MARK_REACH) break;
     if (earlier && y - seam > OVERVIEW_MARK_REACH) continue;
     if (mark.height <= 0 || (ticks && mark.rung)) continue;
-    const { width, inkLeft, inkRight, inkTop, inkBottom, edge, side } = layoutMarkPaint(mark, x, y, pixelScale, pixelScaleX, pixelOffsetY, airEdge, sprites);
+    const { width, height, inkLeft, inkRight, inkTop, inkBottom, edge, side,
+      mineCount: count, minePitch, mineGlyph } = layoutMarkPaint(mark, x, y, pixelScale, pixelScaleX, pixelOffsetY, airEdge, sprites);
     const airFrame = edge > 0 && isAirAction(mark);
     const from = Math.max(clipTop, earlier ? inkTop : seam, airFrame ? inkTop : -Infinity);
     const to = Math.min(clipBottom, earlier ? seam : inkBottom, airFrame ? inkBottom : Infinity);
     if (width <= 0 || from >= to) continue;
-    if (airFrame) {
+    if (count) {
+      minePath(ctx, inkLeft, inkTop, height, minePitch, mineGlyph, count, (from - inkTop) / height, (to - inkTop) / height);
+    } else if (airFrame) {
       const upper = Math.min(to, inkTop + edge);
       const lower = Math.max(from, inkBottom - edge);
       if (upper > from) ctx.rect(inkLeft, from, width, upper - from);
@@ -866,6 +925,9 @@ function shadeMarkSpill(ctx: CanvasRenderingContext2D, marks: readonly OverviewM
 
 export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers, grid: OverviewGrid, view: DrawArea, sprites?: OverviewSprites): void {
   const { axis, source, layout, columns, chart } = model;
+  const motion = layers.tempo && model.motion.legend.length ? model.motion : undefined;
+  const focusedGroup = motion ? markGroup(chart, view.focusedMark) : 0;
+  const focus = motion?.groups.get(focusedGroup);
   const first = Math.max(0, Math.floor((view.left - INSET) / COLUMN_WIDTH));
   const end = Math.min(grid.columnsPerRow, Math.ceil((view.right - INSET) / COLUMN_WIDTH));
   const inverseScale = 1 / view.scale;
@@ -909,6 +971,8 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
 
       ctx.fillStyle = FIELD_INK;
       ctx.fillRect(x, fieldTop, FIELD_WIDTH, height);
+      if (motion?.groups.size) drawMotionZones(ctx, column.motion, focus, x, tickBase,
+        Math.max(startTick, from), Math.min(endTick, to), LANE_WIDTH, TICK_HEIGHT, view.scale, LABEL_FONT);
       if (layers.lanes) {
         for (let lane = 1; lane < 16; lane++) {
           ctx.fillStyle = lane % 4 === 0 ? '#34465e' : '#29394e';
@@ -920,30 +984,41 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.fillRect(x + FIELD_WIDTH - 1, fieldTop, 1, height);
 
       const gridBar = firstIndex(layout.measures, from, atMeasureEnd);
+      const sourceFrom = axis.toTick(from);
+      const sourceTo = axis.toTick(to);
+      const { showBar } = model.columnLayout;
+      if (column.continuation) {
+        ctx.fillStyle = MEASURE_LINE;
+        ctx.fillRect(x, base - 0.65, FIELD_WIDTH, 1.3);
+      }
       for (let j = gridBar; j < layout.measures.length; j++) {
         const bar = layout.measures[j];
         if (bar.startTick > to) break;
-        const main = j >= column.firstMeasure && j < column.endMeasure;
+        const main = bar.startTick >= startTick && bar.startTick < endTick;
         const bottom = tickY(tickBase, bar.startTick);
-        if (main) {
+        if (main && showBar[j]) {
           ctx.fillStyle = MEASURE_LINE;
           ctx.fillRect(x, bottom - 0.65, FIELD_WIDTH, 1.3);
         }
-        if (layers.lanes) {
+        if (layers.lanes && showBar[j]) {
           const { startTick: sourceStart, endTick: sourceEnd } = source.measures[j];
           const beat = chart.header.resolution / bar.denominator;
           if ((bar.endTick - bar.startTick) * beat / (sourceEnd - sourceStart) * TICK_HEIGHT * view.scale >= 5) {
             ctx.fillStyle = '#42556d';
-            for (let tick = sourceStart + beat; tick < sourceEnd; tick += beat) {
+            const firstBeat = Math.max(1, Math.ceil((sourceFrom - sourceStart) / beat - 1e-7));
+            for (let i = firstBeat; ; i++) {
+              const tick = sourceStart + i * beat;
+              if (tick >= sourceEnd || tick > sourceTo + 1e-7) break;
               const at = axis.toPosition(tick);
               if (at >= from && at <= to) ctx.fillRect(x, tickY(tickBase, at) - 0.4, FIELD_WIDTH, 0.8);
             }
           }
         }
-        if (main && layers.density && FIELD_LEFT * view.scale >= 3) {
-          const length = Math.min(1, bar.count / 64) * (bottom - tickY(tickBase, bar.endTick));
+        if (j >= column.firstMeasure && j < column.endMeasure && showBar[j] && layers.density && FIELD_LEFT * view.scale >= 3) {
+          const start = tickY(tickBase, Math.max(startTick, bar.startTick));
+          const length = Math.min(1, bar.count / 64) * (start - tickY(tickBase, Math.min(endTick, bar.endTick)));
           ctx.fillStyle = bar.count >= 48 ? '#fc9f76' : '#66bacb';
-          ctx.fillRect(x - 1.25 * inverseScale, bottom - length, inverseScale, length);
+          ctx.fillRect(x - 1.25 * inverseScale, start - length, inverseScale, length);
         }
       }
       ctx.fillStyle = MEASURE_LINE;
@@ -1061,15 +1136,11 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.restore();
       ctx.globalAlpha = 1;
 
-      if (layers.tempo && FIELD_LEFT * view.scale >= 3) {
-        ctx.fillStyle = '#6d7c94';
-        for (let j = 0; j < column.soflan.length; j++) {
-          const interval = layout.soflan[column.soflan[j]];
-          if (interval.startTick > high || interval.endTick < low) continue;
-          const sy = tickY(tickBase, Math.min(endTick, interval.endTick));
-          ctx.fillRect(x - (1.8 + Math.abs(interval.timelineId % 3) * 0.6) * inverseScale, sy, 0.55 * inverseScale,
-            tickY(tickBase, Math.max(startTick, interval.startTick)) - sy);
-        }
+      if (motion) {
+        drawMotionMembership(ctx, motion, chart, column.marks, firstIndex(column.marks, Math.max(startTick, low), atTick),
+          Math.min(endTick, high), x, tickBase, LANE_WIDTH, TICK_HEIGHT, view.scale);
+        drawMotionRails(ctx, motion, column, focusedGroup, x, tickBase, Math.max(startTick, low), Math.min(endTick, high),
+          TICK_HEIGHT, FIELD_LEFT * view.scale, view.scale);
       }
       if (layers.rhythm || layers.measures || layers.tempo || layers.density) {
         ctx.save();
@@ -1124,7 +1195,8 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     const mark = column.marks[i];
     if (mark.resTick > high) break;
     if (mark.height <= 0 || (ticks && mark.rung)) continue;
-    const { left, top, width, height, shear, outline, sprite, inkLeft, inkRight, inkTop: markTop, inkBottom: markBottom, edge, side } =
+    const { left, top, width, height, shear, outline, sprite, inkLeft, inkRight, inkTop: markTop, inkBottom: markBottom,
+      edge, side, mineCount: count, minePitch, mineGlyph } =
       layoutMarkPaint(mark, field, tickY(base, mark.resTick), pixelScale, pixelScaleX, pixelOffsetY, airEdge, sprites);
     const stroke = outline / 2;
     if (width <= 0 || markTop >= inkBottom || markBottom <= inkTop) continue;
@@ -1143,7 +1215,8 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     } else {
       const touchWidth = mark.style === 'checkpoint' ? width : mark.width * LANE_WIDTH;
       if (Math.abs(dx) > (touch ? touchWidth : width) / 2 || delta > height / 2 + slop) continue;
-      if (sprite?.frame) ink = spriteContains(sprite, 0.5 + dx / width, v);
+      if (count) ink = mineContains(x - inkLeft, v, minePitch, mineGlyph, count);
+      else if (sprite && (sprite.frame || mark.kind === 'MINE')) ink = spriteContains(sprite, 0.5 + dx / width, v);
       else if (mark.framesNote) {
         const inside = delta <= height / 2 && Math.abs(dx) <= width / 2;
         ink = inside && (height / 2 - delta <= edge || width / 2 - Math.abs(dx) <= side);
@@ -1168,17 +1241,22 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   if (best && (!ticks || priority > 1)) return { resTick: best.resTick, mark: best };
   if (y < tickY(base, column.contextEnd) || y > tickY(base, column.contextStart)) return best ? { resTick: best.resTick, mark: best } : null;
   let body: OverviewRibbon | undefined;
+  let bodyTick = resTick;
   let bodyLane = 0;
   let bodyWidth = 0;
   let touchRung: OverviewRung | undefined;
   let touchGap = Infinity;
   for (let i = column.ribbons.length - 1; i >= 0; i--) {
     const ribbon = column.ribbons[i];
-    const j = firstIndex(ribbon.points, resTick, atTick);
+    const tail = ribbon.judgements.endPosition;
+    const picksEnd = ribbon.judgements.idleTicks > 0 && tail <= column.contextEnd &&
+      Math.abs(tail - resTick) * TICK_HEIGHT <= Math.max(0.8, 1 / scale);
+    const at = picksEnd ? tail : resTick;
+    const j = firstIndex(ribbon.points, at, atTick);
     const a = ribbon.points[j - 1];
     const b = ribbon.points[j];
     if (!a || !b || b.resTick <= a.resTick) continue;
-    const u = (resTick - a.resTick) / (b.resTick - a.resTick);
+    const u = (at - a.resTick) / (b.resTick - a.resTick);
     const start = a.lane + (b.lane - a.lane) * u;
     const width = a.width + (b.width - a.width) * u;
     if (Math.abs(lane - start - width / 2) > ribbonWidth(ribbon.kind, width) / 2) continue;
@@ -1201,6 +1279,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     }
     if (!body) {
       body = ribbon;
+      bodyTick = at;
       bodyLane = start;
       bodyWidth = width;
     }
@@ -1208,7 +1287,7 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
   }
   if (best) return { resTick: best.resTick, mark: best };
   if (touchRung) return { resTick: touchRung.resTick, mark: touchRung.mark };
-  if (body) return { resTick, mark: { resTick, lane: bodyLane, width: bodyWidth, kind: body.kind, style: 'checkpoint',
+  if (body) return { resTick: bodyTick, mark: { resTick: bodyTick, lane: bodyLane, width: bodyWidth, kind: body.kind, style: 'checkpoint',
     tickIndex: -1, color: body.color, height: 1.6, longJudgements: body.judgements } };
   return { resTick };
 }
