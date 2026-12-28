@@ -33,6 +33,7 @@ test.describe('03 — Manual PLAY Mode Input, Timing Grades, Combo & Score Conse
 
     // Open Options drawer and ensure Judge Detail = ALL (fastLateMode = ALL)
     await page.locator('[data-testid="drawer-trigger-options"]').click();
+    await page.getByTestId('opt-categories').locator('[data-value="timing"]').click();
     await page.locator('[data-testid="opt-judge-detail-jcr"] button[data-value="ALL"]').click();
 
     const modeAndOpts = await page.evaluate(() => ({
@@ -50,6 +51,25 @@ test.describe('03 — Manual PLAY Mode Input, Timing Grades, Combo & Score Conse
     );
     expect(kbGroundMask & 1).toBe(1);
     await page.keyboard.up('KeyA');
+
+    await page.keyboard.press('Escape');
+    const pausedOptions = await page.evaluate(async () => {
+      const api = window.__MUNIPLAY__!;
+      await api.player.play();
+      api.player.pause();
+      const before = api.getPlayOptions().offsetB;
+      api.store.setPlayOptions({ offsetB: 1.3 });
+      return { before, paused: api.getPlayOptions().offsetB };
+    });
+    expect(pausedOptions.paused).toBe(pausedOptions.before);
+    await page.getByTestId('stage-viewport').focus();
+    await page.keyboard.press('KeyA');
+    await expect(page.getByTestId('studio-drawer')).toHaveAttribute('data-open', 'false');
+    await page.keyboard.press('Space');
+    await expect.poll(() => page.evaluate(() => window.__MUNIPLAY__!.player.getState())).toBe('playing');
+    await page.evaluate(() => window.__MUNIPLAY__!.player.stop());
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.getPlayOptions().offsetB)).toBe(1.3);
+    await page.evaluate(offsetB => window.__MUNIPLAY__!.store.setPlayOptions({ offsetB }), pausedOptions.before);
 
     // Load deterministic 4-TAP calibration chart and execute exact timed hits
     const outcome = await page.evaluate(async (c2sText) => {

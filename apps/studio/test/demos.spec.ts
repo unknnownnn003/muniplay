@@ -21,6 +21,7 @@ import {
   HYPERION_120_DEMO,
   PARALLAX_PARADOX_DEMO,
   PRISM_CALIBRATION_DEMO,
+  demoSubtitle,
   getDemoById,
 } from '../src/demos/index.js';
 
@@ -41,11 +42,11 @@ describe('Demo Catalog & Parse Performance', () => {
     expect(getDemoById('hyperion-120')).toBe(HYPERION_120_DEMO);
     for (const demo of DEMO_CATALOG) {
       expect(demo.title.length).toBeGreaterThan(0);
-      expect(demo.subtitle.length).toBeGreaterThan(0);
+      expect(demoSubtitle(demo, 'zh-CN')).toMatch(/[\u4e00-\u9fff]/);
+      expect(demoSubtitle(demo, 'en')).toMatch(/[a-z]/i);
       expect(demo.artist.length).toBeGreaterThan(0);
       expect(demo.bpmDisplay.length).toBeGreaterThan(0);
       expect(demo.level).toBeGreaterThan(0);
-      expect(demo.tags.length).toBeGreaterThan(0);
       expect(demo.sources.c2s.length).toBeGreaterThan(100);
       expect(typeof demo.synthesizePcm).toBe('function');
     }

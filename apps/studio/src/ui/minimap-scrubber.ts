@@ -1,4 +1,5 @@
 import type { ChartData } from '@muniplay/core';
+import { type StudioLocale, t } from '../i18n/index.js';
 import { formatTimeMs } from './primitives.js';
 
 export interface MinimapScrubberOptions {
@@ -17,6 +18,12 @@ const HANDLE_HIT_PX = 9;
  */
 export class MinimapScrubber {
   readonly element: HTMLDivElement;
+  private readonly slider: HTMLInputElement;
+  private locale: StudioLocale = 'en';
+  private sliderLabels: string[] = [];
+  private lastSliderSecond = -1;
+  private hoverLabel = '';
+  private hoverWidth = 0;
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
   private readonly base = document.createElement('canvas');
@@ -51,8 +58,17 @@ export class MinimapScrubber {
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'scrubber-canvas';
     this.canvas.dataset.testid = 'minimap-scrubber';
-    this.canvas.setAttribute('aria-label', 'Timeline minimap scrubber');
-    this.element.appendChild(this.canvas);
+    this.canvas.setAttribute('aria-hidden', 'true');
+    this.slider = document.createElement('input');
+    this.slider.type = 'range';
+    this.slider.className = 'scrubber-slider';
+    this.slider.dataset.testid = 'playback-position';
+    this.slider.min = '0';
+    this.slider.step = 'any';
+    this.slider.disabled = true;
+    this.slider.addEventListener('input', () => this.opts.onSeek(this.slider.valueAsNumber * 1000));
+    this.slider.addEventListener('keydown', this.onSliderKey);
+    this.element.append(this.canvas, this.slider);
     this.ctx = this.canvas.getContext('2d');
     this.baseCtx = this.ctx ? this.base.getContext('2d') : null;
     this.playedBaseCtx = this.ctx ? this.playedBase.getContext('2d') : null;
@@ -85,11 +101,13 @@ export class MinimapScrubber {
 
     if (!chart) {
       this.durationMs = 1000;
+      this.updateSliderLabels();
       this.draw();
       return;
     }
 
     this.durationMs = Math.max(1000, chart.finalMsec + 1500, audioDurationMs);
+    this.updateSliderLabels();
     const invDur = 1 / this.durationMs;
     const ticks = chart.judgeTicks;
     for (let i = 0; i < ticks.length; i++) {
@@ -106,6 +124,7 @@ export class MinimapScrubber {
 
   setProgress(curMs: number): void {
     this.curMs = Math.max(0, Math.min(this.durationMs, curMs));
+    this.updateSlider();
     if (this.curMs !== this.lastDrawnMs || this.baseDirty) this.draw();
   }
 
@@ -130,9 +149,52 @@ export class MinimapScrubber {
     return this.durationMs;
   }
 
-  setAriaLabel(label: string): void {
-    this.canvas.setAttribute('aria-label', label);
+  setLocale(locale: StudioLocale): void {
+    this.locale = locale;
+    this.slider.setAttribute('aria-label', t(locale, 'scrubberAria'));
+    this.updateSliderLabels();
   }
+
+  setEnabled(enabled: boolean): void {
+    this.slider.disabled = !enabled;
+  }
+
+  private updateSliderLabels(): void {
+    const duration = formatTimeMs(this.durationMs);
+    this.slider.max = String(this.durationMs / 1000);
+    this.sliderLabels = Array.from({ length: Math.floor(this.durationMs / 1000) + 1 }, (_, i) =>
+      t(this.locale, 'scrubberPosition', { time: formatTimeMs(i * 1000).slice(0, -3), duration }));
+    this.lastSliderSecond = -1;
+    this.curMs = Math.min(this.curMs, this.durationMs);
+    this.updateSlider();
+  }
+
+  private updateSlider(): void {
+    if (this.slider.valueAsNumber !== this.curMs / 1000) this.slider.valueAsNumber = this.curMs / 1000;
+    const second = Math.floor(this.curMs / 1000);
+    if (this.lastSliderSecond === second) return;
+    this.lastSliderSecond = second;
+    this.slider.setAttribute('aria-valuetext', this.sliderLabels[second]);
+  }
+
+  private readonly onSliderKey = (ev: KeyboardEvent): void => {
+    let ms = this.curMs;
+    switch (ev.key) {
+      case 'ArrowLeft':
+      case 'ArrowDown': ms -= 1000; break;
+      case 'ArrowRight':
+      case 'ArrowUp': ms += 1000; break;
+      case 'PageDown': ms -= 10_000; break;
+      case 'PageUp': ms += 10_000; break;
+      case 'Home': ms = 0; break;
+      case 'End': ms = this.durationMs; break;
+      default: return;
+    }
+    ev.preventDefault();
+    if (ev.repeat || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    this.setProgress(Math.max(0, Math.min(this.durationMs, ms)));
+    this.opts.onSeek(this.curMs);
+  };
 
   dispose(): void {
     this.resizeObserver?.disconnect();
@@ -169,7 +231,7 @@ export class MinimapScrubber {
   }
 
   private readonly onPointerDown = (ev: PointerEvent): void => {
-    if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+    if (this.slider.disabled || (ev.button !== 0 && ev.pointerType === 'mouse')) return;
     ev.preventDefault();
     try {
       this.canvas.setPointerCapture(ev.pointerId);
@@ -180,28 +242,32 @@ export class MinimapScrubber {
     const rect = this.canvas.getBoundingClientRect();
     const localX = ev.clientX - rect.left;
 
-    if (this.loopStartMs !== null && Math.abs(localX - this.msToX(this.loopStartMs)) <= HANDLE_HIT_PX) {
-      this.dragTarget = 'loopA';
-      return;
-    }
-    if (this.loopEndMs !== null && Math.abs(localX - this.msToX(this.loopEndMs)) <= HANDLE_HIT_PX) {
-      this.dragTarget = 'loopB';
+    const a = this.loopStartMs === null ? Infinity : Math.abs(localX - this.msToX(this.loopStartMs));
+    const b = this.loopEndMs === null ? Infinity : Math.abs(localX - this.msToX(this.loopEndMs));
+    if (Math.min(a, b) <= HANDLE_HIT_PX) {
+      this.dragTarget = a <= b ? 'loopA' : 'loopB';
       return;
     }
 
     this.dragTarget = 'playhead';
     const ms = this.clientXToMs(ev.clientX);
-    this.curMs = ms;
-    this.draw();
+    this.setProgress(ms);
     this.opts.onSeek(ms);
   };
 
   private readonly onPointerMove = (ev: PointerEvent): void => {
+    if (this.slider.disabled) return;
     const ms = this.clientXToMs(ev.clientX);
     this.hoverMs = ms;
+    this.hoverLabel = formatTimeMs(ms);
+    if (this.ctx) {
+      this.ctx.font = '500 10px JetBrains Mono, monospace';
+      this.hoverWidth = this.ctx.measureText(this.hoverLabel).width + 8;
+    }
 
     if (this.dragTarget === 'playhead') {
       this.curMs = ms;
+      this.updateSlider();
       this.opts.onSeek(ms);
     } else if (this.dragTarget === 'loopA') {
       const end = this.loopEndMs ?? this.durationMs;
@@ -372,14 +438,13 @@ export class MinimapScrubber {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
       ctx.fillRect(hx, 0, 1, h);
 
-      const label = formatTimeMs(this.hoverMs);
       ctx.font = '500 10px JetBrains Mono, monospace';
-      const tw = ctx.measureText(label).width + 8;
+      const tw = this.hoverWidth;
       const tx = Math.max(2, Math.min(w - tw - 2, hx - tw / 2));
       ctx.fillStyle = 'rgba(11, 15, 23, 0.9)';
       ctx.fillRect(tx, h - 16, tw, 14);
       ctx.fillStyle = '#eef2f9';
-      ctx.fillText(label, tx + 4, h - 6);
+      ctx.fillText(this.hoverLabel, tx + 4, h - 6);
     }
 
     // 7. Live Playhead Cursor

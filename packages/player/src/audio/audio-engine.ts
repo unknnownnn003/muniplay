@@ -564,12 +564,14 @@ export class AudioEngine {
   /**
    * Loads a BGM source (`AudioBuffer`, `ArrayBuffer`, `Blob`, URL string, or `null` for silent chart-only mode).
    */
-  async loadBgm(source: AudioSourceInput | null): Promise<void> {
-    if (this.disposed) return;
+  async loadBgm(source: AudioSourceInput | null, signal?: AbortSignal): Promise<void> {
+    if (this.disposed || signal?.aborted) return;
     const id = ++this.bgmLoadId;
-    this.stop();
-    this.clearBgm();
-    if (!source) return;
+    if (!source) {
+      this.stop();
+      this.clearBgm();
+      return;
+    }
 
     let url = typeof source === 'string' ? source : null;
     let blob = typeof Blob !== 'undefined' && source instanceof Blob ? source : null;
@@ -581,26 +583,30 @@ export class AudioEngine {
       if (ctx) {
         let bytes: ArrayBuffer | undefined;
         if (url && typeof fetch === 'function') {
-          const resp = await fetch(url);
+          const resp = await fetch(url, { signal });
           if (!resp.ok) throw new Error(`Failed to fetch BGM from ${url}: ${resp.status}`);
           bytes = await resp.arrayBuffer();
-          if (this.disposed || id !== this.bgmLoadId) return;
+          if (this.disposed || id !== this.bgmLoadId || signal?.aborted) return;
           if (typeof Blob !== 'undefined') blob = new Blob([bytes], { type: 'audio/mpeg' });
         } else if (blob) {
           bytes = await blob.arrayBuffer();
         } else if (source instanceof ArrayBuffer) {
           bytes = source.slice(0);
         }
-        if (this.disposed || id !== this.bgmLoadId) return;
+        if (this.disposed || id !== this.bgmLoadId || signal?.aborted) return;
         if (bytes) buffer = await ctx.decodeAudioData(bytes);
       }
     }
-    // Commit all fields together. No owned URL exists while a request can fail or be superseded.
-    if (this.disposed || id !== this.bgmLoadId) return;
+    // Keep the current source until its replacement is ready.
+    if (this.disposed || id !== this.bgmLoadId || signal?.aborted) return;
+    let ownsUrl = false;
     if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       url = URL.createObjectURL(blob);
-      this.bgmObjectUrlOwned = true;
+      ownsUrl = true;
     }
+    this.stop();
+    this.clearBgm();
+    this.bgmObjectUrlOwned = ownsUrl;
     this.bgmSourceUrl = url;
     this.bgmBuffer = buffer;
     this.bgmDurationMs = (buffer?.duration ?? 0) * 1000;

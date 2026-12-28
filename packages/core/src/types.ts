@@ -510,6 +510,9 @@ export interface StepResult {
   seEvents: readonly SeEvent[];
 }
 
+type ReplayExpectedCounts = Omit<JudgeGradeCounts, 'fast' | 'late'> &
+  Partial<Pick<JudgeGradeCounts, 'fast' | 'late'>>;
+
 export interface ReplayData {
   skill?: import('./skills.js').SkillRuntime | null;
   gaugeConfig?: import('./simulation/score.js').ResolvedGaugeConfig;
@@ -525,7 +528,7 @@ export interface ReplayData {
   scrollChanges?: { sample: number; speed: PlayOptions['speed']; applyDcm: boolean }[];
   expectedScore: number;
   expectedMaxCombo: number;
-  expectedCounts: JudgeGradeCounts;
+  expectedCounts: ReplayExpectedCounts;
 }
 
 export interface ReplayVerificationResult {
@@ -535,6 +538,6 @@ export interface ReplayVerificationResult {
   actualMaxCombo: number;
   expectedMaxCombo: number;
   actualCounts: JudgeGradeCounts;
-  expectedCounts: JudgeGradeCounts;
+  expectedCounts: ReplayExpectedCounts;
   mismatchReason?: string;
 }

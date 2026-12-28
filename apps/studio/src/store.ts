@@ -145,6 +145,23 @@ interface PersistedPreferences {
 const STORAGE_KEY = 'muniplay.studio.prefs.v1';
 
 const VALID_LOCALES = new Set<StudioLocale>(['zh-CN', 'en']);
+const LAST_CHART_KEY = 'muniplay.studio.last-chart.v1';
+
+export function lastStudioChart(): string | null {
+  try {
+    return window.localStorage.getItem(LAST_CHART_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function rememberStudioChart(chart: ActiveChartMetadata): void {
+  try {
+    if (chart.demoId || chart.musicId) window.localStorage.setItem(LAST_CHART_KEY, chart.id);
+  } catch {
+    // Storage can be disabled.
+  }
+}
 const VALID_FIELD_WALL_THEMES = new Set<FieldWallId>(['0001', '0002', '0003']);
 const VALID_HUD_FRAME_THEMES = new Set<ArcadeHudFrameTheme>(['mate', 'verse', 'sun']);
 
@@ -210,12 +227,12 @@ export function resolveJudgeDetailToPlayOptions(
 function cloneBindings(src: KeyboardBindingConfig): KeyboardBindingConfig {
   const lanes: KeyboardBindingConfig['lanes'] = {};
   for (const [k, v] of Object.entries(src.lanes)) {
-    lanes[k] = { lanes: [...v.lanes], row: v.row };
+    if (k !== 'Tab' && k !== 'Escape') lanes[k] = { lanes: [...v.lanes], row: v.row };
   }
-  return {
-    lanes,
-    air: { ...src.air },
-  };
+  const air = { ...src.air };
+  delete air.Tab;
+  delete air.Escape;
+  return { lanes, air };
 }
 
 function loadPersisted(): PersistedPreferences {
@@ -287,7 +304,7 @@ export class StudioStore {
   private state: StudioState;
   private readonly listeners = new Set<StoreListener>();
 
-  constructor(defaultTouchDeckVisible = true) {
+  constructor(defaultTouchDeckVisible = true, browserLanguage = 'zh-CN') {
     const saved = loadPersisted();
     const detail = saved.judgeDetail ?? saved.playOptions?.judgeDetail;
     const defaults: JudgeDetailMatrix = { jcr: 'ALL', jus: 'ALL', atk: 'ALL' };
@@ -323,8 +340,8 @@ export class StudioStore {
         ? cloneBindings(saved.keyboardBindings)
         : cloneBindings(DEFAULT_KEYBOARD_BINDINGS);
 
-    const locale: StudioLocale =
-      saved.locale && VALID_LOCALES.has(saved.locale) ? saved.locale : 'zh-CN';
+    const locale: StudioLocale = saved.locale && VALID_LOCALES.has(saved.locale)
+      ? saved.locale : /^zh(?:-|$)/i.test(browserLanguage) ? 'zh-CN' : 'en';
 
     const fieldWallTheme: FieldWallId =
       saved.fieldWallTheme && VALID_FIELD_WALL_THEMES.has(saved.fieldWallTheme)
@@ -460,7 +477,7 @@ export class StudioStore {
     this.commit({ ...this.state, judgeRanges }, true);
   }
 
-  resetPlayOptions(): void {
+  resetPlayOptions({ preserveInput = false } = {}): void {
     const judgeDetail = ARCADE_JUDGE_DETAIL;
     this.commit(
       {
@@ -472,7 +489,11 @@ export class StudioStore {
         stageIdOverride: 'auto',
         fieldWallTheme: '0001',
         hudFrameTheme: 'mate',
-        playOptions: normalizePlayOptions({ ...DEFAULT_PLAY_OPTIONS, ...resolveJudgeDetailToPlayOptions(judgeDetail) }),
+        playOptions: normalizePlayOptions({
+          ...DEFAULT_PLAY_OPTIONS,
+          ...resolveJudgeDetailToPlayOptions(judgeDetail),
+          inputRateHz: preserveInput ? this.state.playOptions.inputRateHz : DEFAULT_PLAY_OPTIONS.inputRateHz,
+        }),
         judgeDetail,
         judgeRanges: DEFAULT_JUDGE_RANGE_CONFIG,
         stagePalette: 0,
@@ -481,7 +502,7 @@ export class StudioStore {
         bgmVolume: 0.85,
         masterSeVolume: 0.85,
         sePreset: 'A',
-        touchAirOptions: DEFAULT_TOUCH_AIR_OPTIONS,
+        touchAirOptions: preserveInput ? this.state.touchAirOptions : DEFAULT_TOUCH_AIR_OPTIONS,
         skillId: '000000',
         skillGrade: 1,
         characterId: '000000',
@@ -639,6 +660,7 @@ export class StudioStore {
   }
 
   setActiveChart(activeChart: ActiveChartMetadata): void {
+    rememberStudioChart(activeChart);
     this.commit({ ...this.state, activeChart, loopStartMs: null, loopEndMs: null }, false);
   }
 

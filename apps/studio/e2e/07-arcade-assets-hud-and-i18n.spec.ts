@@ -28,6 +28,7 @@ async function loadOfficialViaUi(
   const drawer = page.locator('[data-testid="studio-drawer"]');
   const isOpen = (await drawer.getAttribute('data-open')) === 'true';
   if (!isOpen) {
+    await page.getByTestId('official-charts-quick').click();
     await page.locator('[data-testid="drawer-trigger-charts"]').click();
     await expect(drawer).toHaveAttribute('data-open', 'true');
   } else {
@@ -52,7 +53,7 @@ async function loadOfficialViaUi(
   // Close drawer so the 16:9 arcade stage is completely unobstructed
   await page.keyboard.press('Escape');
   await expect(drawer).toHaveAttribute('data-open', 'false');
-  await page.waitForTimeout(260);
+  await expect(page.getByTestId('transport-play')).toBeEnabled({ timeout: 15_000 });
 
   // Verify stage ID matched the official song's extracted stage
   const activeStage = await page.evaluate(() => {
@@ -116,6 +117,8 @@ async function stepToDenseFrame(
 }
 
 test.describe('07 — Arcade Assets, 2D Surfboard HUD, Bilingual i18n & Official 1080p Showcase', () => {
+  test.use({ locale: 'zh-CN' });
+
   test('verifies zh-CN/en toggle, 4-quadrant Surfboard HUD pixels, 4 official charts at 1080p, and AJC clear banner', async ({
     page,
   }) => {
@@ -134,7 +137,7 @@ test.describe('07 — Arcade Assets, 2D Surfboard HUD, Bilingual i18n & Official
     await page.evaluate(() => window.__MUNIPLAY__!.readyPromise);
 
     // -------------------------------------------------------------------------
-    // (a) Default Chinese ('zh-CN') UI + live bilingual toggle ('zh-CN' <-> 'en')
+    // (a) Browser-selected Chinese ('zh-CN') UI + live bilingual toggle ('zh-CN' <-> 'en')
     // -------------------------------------------------------------------------
     const initialLang = await page.evaluate(() => ({
       htmlLang: document.documentElement.lang,
@@ -150,23 +153,23 @@ test.describe('07 — Arcade Assets, 2D Surfboard HUD, Bilingual i18n & Official
     expect(initialLang.officialCount).toBeGreaterThanOrEqual(8);
 
     // Verify Chinese labels in header before toggling
-    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('选项');
-    await expect(page.locator('[data-testid="drawer-trigger-charts"]')).toContainText('谱面');
-    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('影院');
+    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('设置');
+    await expect(page.locator('[data-testid="official-charts-quick"]')).toContainText('选曲');
+    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('隐藏操作栏');
 
     // Toggle to English ('en')
     await page.locator('[data-testid="locale-switch"]').click();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('Options');
-    await expect(page.locator('[data-testid="drawer-trigger-charts"]')).toContainText('Charts');
-    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('Theater');
+    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('Settings');
+    await expect(page.locator('[data-testid="official-charts-quick"]')).toContainText('Songs');
+    await expect(page.locator('[data-testid="theater-toggle"]')).toContainText('Hide controls');
     expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getLocale())).toBe('en');
 
     // Toggle back to Chinese ('zh-CN')
     await page.locator('[data-testid="locale-switch"]').click();
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
-    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('选项');
-    await expect(page.locator('[data-testid="drawer-trigger-charts"]')).toContainText('谱面');
+    await expect(page.locator('[data-testid="drawer-trigger-options"]')).toContainText('设置');
+    await expect(page.locator('[data-testid="official-charts-quick"]')).toContainText('选曲');
     expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getLocale())).toBe('zh-CN');
 
     // -------------------------------------------------------------------------

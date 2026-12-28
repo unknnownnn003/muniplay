@@ -33,6 +33,8 @@ test.describe('04 — Play Options Drawer Live Wiring & WebGL2 Visual Diff', () 
     // 2. Mirror -> ON
     await page.locator('[data-testid="opt-mirror"]').click();
 
+    const categories = page.getByTestId('opt-categories');
+    await categories.locator('[data-value="display"]').click();
     // 3. Field Color -> -5
     await page.locator('[data-testid="opt-field-color"]').fill('-5');
     await page.locator('[data-testid="opt-field-color"]').dispatchEvent('input');
@@ -41,16 +43,25 @@ test.describe('04 — Play Options Drawer Live Wiring & WebGL2 Visual Diff', () 
     await page.locator('[data-testid="opt-field-wall"]').fill('16');
     await page.locator('[data-testid="opt-field-wall"]').dispatchEvent('input');
 
+    await categories.locator('[data-value="timing"]').click();
     // 5. Judge Pos -> 3 (天 Sky)
     await page.locator('[data-testid="opt-judge-pos"] button[data-value="3"]').click();
 
     // 6. Field Info -> BORDER_SSS
     await page.locator('[data-testid="opt-field-info"]').selectOption('BORDER_SSS');
 
+    await categories.locator('[data-value="play"]').click();
     // 7. Track Skip -> SSS+
     await page.locator('[data-testid="opt-track-skip"]').selectOption('SSS+');
 
-    // Close drawer so full viewport screenshot compares the exact same unobstructed stage
+    const search = page.getByTestId('opt-search');
+    await search.fill('mirror');
+    await expect(page.getByTestId('opt-mirror')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(search).toHaveValue('');
+    await expect(page.getByTestId('studio-drawer')).toHaveAttribute('data-open', 'true');
+
+    // Compare the same unobstructed stage after closing the drawer.
     await page.keyboard.press('Escape');
     await expect(page.locator('[data-testid="studio-drawer"]')).toHaveAttribute('data-open', 'false');
 

@@ -154,6 +154,13 @@ export function createSegmented<T extends string | number>(props: {
   return { element: root, setValue, setLabels };
 }
 
+let controlDescriptionId = 0;
+
+function describeControl(control: HTMLElement, description: HTMLElement): void {
+  if (!description.id) description.id = `control-description-${++controlDescriptionId}`;
+  control.setAttribute('aria-describedby', description.id);
+}
+
 export interface SwitchControl {
   readonly element: HTMLDivElement;
   setChecked(checked: boolean): void;
@@ -196,6 +203,7 @@ export function createSwitch(props: {
   const thumb = document.createElement('span');
   thumb.className = 'switch-thumb';
   sw.appendChild(thumb);
+  if (descEl) describeControl(sw, descEl);
 
   let state = props.checked;
   sw.addEventListener('click', () => {
@@ -223,6 +231,7 @@ export function createSwitch(props: {
           labelWrap.appendChild(descEl);
         }
         descEl.textContent = description;
+        describeControl(sw, descEl);
       }
     },
   };
@@ -230,13 +239,15 @@ export function createSwitch(props: {
 
 export interface SliderControl {
   readonly element: HTMLDivElement;
+  readonly input: HTMLInputElement;
   setValue(value: number): void;
-  setLabel(label: string, resetTitle?: string): void;
+  setLabel(label: string, resetTitle?: string, description?: string): void;
   refreshReadout(): void;
 }
 
 export function createSlider(props: {
   label: string;
+  description?: string;
   min: number;
   max: number;
   step: number;
@@ -283,8 +294,17 @@ export function createSlider(props: {
   input.setAttribute('aria-label', props.label);
   if (props.testId) input.dataset.testid = props.testId;
 
+  const desc = props.description ? document.createElement('span') : null;
+  if (desc) {
+    desc.className = 'ctrl-desc';
+    desc.textContent = props.description!;
+    describeControl(input, desc);
+  }
+
   function renderReadouts(v: number): void {
-    valEl.textContent = props.formatValue(v);
+    const value = props.formatValue(v);
+    valEl.textContent = value;
+    input.setAttribute('aria-valuetext', value);
     if (props.formatSub) {
       subEl.textContent = props.formatSub(v);
     }
@@ -305,20 +325,23 @@ export function createSlider(props: {
   input.addEventListener('dblclick', applyReset);
   valEl.addEventListener('dblclick', applyReset);
 
-  renderReadouts(props.value);
+  renderReadouts(Number(input.value));
 
   wrap.appendChild(top);
   wrap.appendChild(input);
+  if (desc) wrap.appendChild(desc);
 
   return {
     element: wrap,
+    input,
     setValue(v: number): void {
       input.value = String(v);
-      renderReadouts(v);
+      renderReadouts(Number(input.value));
     },
-    setLabel(label: string, resetTitle?: string): void {
+    setLabel(label: string, resetTitle?: string, description?: string): void {
       lbl.textContent = label;
       input.setAttribute('aria-label', label);
+      if (desc && description !== undefined) desc.textContent = description;
       if (resetTitle !== undefined) {
         valEl.title = resetTitle;
       }
@@ -379,6 +402,7 @@ export function createSelect<T extends string>(props: {
   }
 
   populateOptions(props.options, props.value);
+  if (descEl) describeControl(select, descEl);
 
   select.addEventListener('change', () => {
     props.onChange(select.value as T);
@@ -403,6 +427,7 @@ export function createSelect<T extends string>(props: {
           labelWrap.appendChild(descEl);
         }
         descEl.textContent = description;
+        describeControl(select, descEl);
       }
     },
     setOptions(options: ReadonlyArray<{ value: T; label: string }>): void {

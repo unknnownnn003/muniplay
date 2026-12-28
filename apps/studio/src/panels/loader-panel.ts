@@ -1,966 +1,749 @@
-import {
-  type ChartData,
-  type ChartFormat,
-  type FumenSlot,
-  type MusicMetadata,
-  parseMusicXml,
-} from '@muniplay/core';
+import { type ChartData, type ChartFormat, type SusAirDownDirMode } from '@muniplay/core';
 import type { OfficialChartMeta } from '@muniplay/renderer';
-import { DEMO_CATALOG, type DemoEntry } from '../demos/index.js';
+import { DEMO_CATALOG, demoSubtitle, type DemoEntry } from '../demos/index.js';
 import { type StudioLocale, t } from '../i18n/index.js';
 import { formatChartLevel } from '../official-charts.js';
 import { isSongPackFile, type SongPackControls } from '../song-pack/controls.js';
-import { LibraryJackets, searchLibrary } from '../song-pack/gallery.js';
+import { LibraryJackets, librarySearch, searchLibrary } from '../song-pack/gallery.js';
 import { isPackSong, libraryChartId } from '../song-pack/indexer.js';
 import type { ActiveChartMetadata, StudioState } from '../store.js';
+import { createButton, createSection, formatTimeMs, getDifficultyCode, setButtonLabel } from '../ui/primitives.js';
 import {
-  createButton,
-  createSection,
-  formatTimeMs,
-  getDifficultyCode,
-  setButtonLabel,
-} from '../ui/primitives.js';
+  AUDIO_EXTENSIONS, CHART_EXT, continueLocalImport, extractDroppedFiles, localAudioChoices, localAudioKey, matchLocalChart,
+  parseLocalChart, readLocalImport, stageLocalAudio,
+  type ImportMessage, type LocalChartChoice, type LocalChartFile, type LocalImportFiles,
+} from './local-chart-import.js';
 
-export interface LoadedLocalBundle {
-  musicXml?: MusicMetadata;
-  chartFiles: Map<string, { name: string; text: string }>;
-  audioFile?: File;
+export { extractDroppedFiles };
+
+export interface LocalChartRead {
+  readonly signal: AbortSignal;
+  done: Promise<void>;
+  isCurrent(): boolean;
+  finish(): void;
 }
 
 export interface LoaderPanelCallbacks {
-  onLoadOfficialChart: (
-    song: OfficialChartMeta,
-    difficultyIndex: number,
-    attachedBgm?: File | null,
-  ) => Promise<void>;
-  onAttachOfficialBgm: (song: OfficialChartMeta, audioFile: File) => Promise<void>;
-  onLoadDemo: (demo: DemoEntry, format: ChartFormat) => Promise<void>;
-  onLoadLocalChart: (
-    text: string,
-    filename: string,
-    metaOverride?: Partial<ActiveChartMetadata>,
-    audioFile?: File | null,
-  ) => Promise<void>;
-  onLoadLocalAudio: (audioFile: File) => Promise<void>;
+  onReadLocalCharts?: () => LocalChartRead;
+  onLoadOfficialChart: (song: OfficialChartMeta, difficultyIndex: number) => Promise<unknown>;
+  onLoadDemo: (demo: DemoEntry, format: ChartFormat) => Promise<unknown>;
+  onLoadLocalChart: (entry: LocalChartFile, metadata: Partial<ActiveChartMetadata>, file: File | null, request?: LocalChartRead) =>
+    Promise<{ audioRejected: boolean } | null>;
+  onLoadLocalAudio: (file: File, target: ActiveChartMetadata) => Promise<boolean>;
   onImportSongPacks: (files: File[]) => Promise<void>;
 }
 
-const CHART_EXT_RE = /\.(c2s|sus|ugc)$/i;
-const AUDIO_EXT_RE = /\.(mp3|ogg|wav|flac|m4a|opus|aac)$/i;
+type AudioSource = 'song' | 'guide' | 'silent' | 'demo' | File;
 
-interface FsEntryLike {
-  readonly isFile: boolean;
-  readonly isDirectory: boolean;
-  readonly name: string;
-  file?: (success: (f: File) => void, error?: (err: unknown) => void) => void;
-  createReader?: () => {
-    readEntries: (success: (entries: FsEntryLike[]) => void, error?: (err: unknown) => void) => void;
-  };
+const PAGE_SIZE = 48;
+const FUMEN_ORDER = [3, 2, 4, 1, 0, 5];
+
+function fileInput(accept: string, onPick: (files: File[]) => void, multiple = false): HTMLInputElement {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.multiple = multiple;
+  input.accept = accept;
+  input.hidden = true;
+  input.addEventListener('change', () => {
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    if (files.length) onPick(files);
+  });
+  return input;
 }
 
-function normalizeBasename(path: string): string {
-  const parts = path.split(/[\\/]/);
-  return (parts[parts.length - 1] ?? path).toLowerCase();
-}
-
-async function readAllDirectoryEntries(dirEntry: FsEntryLike): Promise<FsEntryLike[]> {
-  if (!dirEntry.createReader) return [];
-  const reader = dirEntry.createReader();
-  const all: FsEntryLike[] = [];
-  for (;;) {
-    const batch = await new Promise<FsEntryLike[]>((resolve) => {
-      try {
-        reader.readEntries(
-          (entries) => resolve(entries),
-          () => resolve([]),
-        );
-      } catch {
-        resolve([]);
-      }
-    });
-    if (batch.length === 0) break;
-    all.push(...batch);
-  }
-  return all;
-}
-
-async function collectEntryFiles(entry: FsEntryLike, out: File[], depth = 0): Promise<void> {
-  if (depth > 8) return;
-  if (entry.isFile && entry.file) {
-    const f = await new Promise<File | null>((resolve) => {
-      try {
-        entry.file!(
-          (file) => resolve(file),
-          () => resolve(null),
-        );
-      } catch {
-        resolve(null);
-      }
-    });
-    if (f) out.push(f);
-  } else if (entry.isDirectory) {
-    const children = await readAllDirectoryEntries(entry);
-    for (let i = 0; i < children.length; i++) {
-      await collectEntryFiles(children[i], out, depth + 1);
-    }
-  }
-}
-
-/**
- * Recursively extracts all dropped files — including full song folders — using
- * `DataTransferItem.webkitGetAsEntry()` with graceful fallback to `dataTransfer.files`.
- */
-export async function extractDroppedFiles(dataTransfer: DataTransfer | null): Promise<File[]> {
-  if (!dataTransfer) return [];
-  const items = dataTransfer.items;
-  if (items && items.length > 0) {
-    const entries: FsEntryLike[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i] as DataTransferItem & { webkitGetAsEntry?: () => FsEntryLike | null };
-      if (typeof item.webkitGetAsEntry === 'function') {
-        const entry = item.webkitGetAsEntry();
-        if (entry) entries.push(entry);
-      }
-    }
-    if (entries.length > 0) {
-      const out: File[] = [];
-      for (let i = 0; i < entries.length; i++) {
-        await collectEntryFiles(entries[i], out, 0);
-      }
-      if (out.length > 0) return out;
-    }
-  }
-  return dataTransfer.files ? Array.from(dataTransfer.files) : [];
+function detailsControl(className: string) {
+  const details = document.createElement('details');
+  details.className = className;
+  const summary = document.createElement('summary');
+  details.appendChild(summary);
+  return { details, summary };
 }
 
 export class LoaderPanel {
-  readonly element: HTMLDivElement;
-
+  readonly element = document.createElement('div');
   private locale: StudioLocale;
   private activeChartMeta: ActiveChartMetadata;
+  private airMode: SusAirDownDirMode;
+  private playing = false;
   private officialCatalog: OfficialChartMeta[] = [];
   private officialCatalogLoaded = false;
   private readonly attachedOfficialBgm = new Map<string, File>();
-  private pendingBgmSong: OfficialChartMeta | null = null;
-  private lastTelemetryChart: ChartData | null = null;
-
-  // Section headings
-  private readonly officialSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
-  private readonly officialListEl: HTMLDivElement;
-  private readonly officialSearchEl: HTMLInputElement;
-  private readonly officialPagerEl: HTMLDivElement;
-  private officialQuery = '';
-  private officialPage = 0;
-  private readonly packView: ReturnType<SongPackControls['createView']>;
+  private readonly guideSongs = new Set<string>();
   private readonly jackets: LibraryJackets;
-  private readonly officialBgmInput: HTMLInputElement;
 
-  private readonly demosSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
+  private readonly officialSection = createSection('');
+  private readonly officialList = document.createElement('div');
+  private readonly libraryStatus = document.createElement('div');
+  private readonly search = document.createElement('input');
+  private readonly pager = document.createElement('div');
+  private readonly packView: ReturnType<SongPackControls['createView']>;
+  private page = 0;
+
+  private readonly demoSection = detailsControl('panel-section panel-details');
+  private readonly formatSection = detailsControl('demo-formats');
   private readonly demoCards = new Map<string, HTMLDivElement>();
-  private readonly demoLoadButtons: HTMLButtonElement[] = [];
-  private readonly prismFormatButtons = new Map<ChartFormat, HTMLButtonElement>();
+  private readonly demoButtons: HTMLButtonElement[] = [];
+  private readonly demoSubtitles: HTMLDivElement[] = [];
+  private readonly prismButtons = new Map<ChartFormat, HTMLButtonElement>();
 
-  private readonly localSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
-  private readonly dropzoneEl: HTMLDivElement;
-  private readonly dzTextEl: HTMLDivElement;
-  private readonly pickFilesBtn: HTMLButtonElement;
-  private readonly pickFolderBtn: HTMLButtonElement;
-  private readonly fileInput: HTMLInputElement;
-  private readonly dirInput: HTMLInputElement;
+  private readonly audioControls = document.createElement('div');
+  private readonly localDesc = document.createElement('div');
+  private readonly audioTarget = document.createElement('span');
+  private readonly sourceLabel = document.createElement('div');
+  private readonly localStatus = document.createElement('div');
+  private readonly cardAudioStatus = document.createElement('div');
+  private readonly audioChoices = document.createElement('div');
+  private readonly pickFilesButton: HTMLButtonElement;
+  private readonly folderButton: HTMLButtonElement;
+  private readonly audioButton: HTMLButtonElement;
+  private readonly audioInput: HTMLInputElement;
+  private pickAudio: { chart: ActiveChartMetadata; fromCard: boolean } | null = null;
+  private cardAudioFeedback: { chart: ActiveChartMetadata; messages: ImportMessage[] } | null = null;
+  private readonly fumenSection = createSection('');
+  private readonly fumenList = document.createElement('div');
+  private readonly statsSection = detailsControl('panel-section panel-details');
+  private readonly statsGrid = document.createElement('div');
+  private chart: ChartData | null = null;
+  private audioSource: AudioSource = 'silent';
 
-  private readonly fumenSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
-  private readonly fumenSection: HTMLElement;
-  private readonly fumenListEl: HTMLDivElement;
-  private readonly fumenTitleEl: HTMLSpanElement;
+  private bundle: LocalImportFiles | null = null;
+  private currentLocal: { entry: LocalChartFile; target: ActiveChartMetadata; choice: LocalChartChoice } | null = null;
+  private readonly localAudio = new WeakMap<object, File>();
+  private localQueue: Promise<void> = Promise.resolve();
+  private messages: ImportMessage[] = [];
+  private libraryMessage: ImportMessage | undefined;
+  private chooseAudio: { files: File[]; target: ActiveChartMetadata } | null = null;
 
-  private readonly statsSecHead: { titleEl: HTMLHeadingElement; tagEl: HTMLSpanElement | null };
-  private readonly statsGridEl: HTMLDivElement;
-  private readonly statusEl: HTMLDivElement;
-
-  private activeBundle: LoadedLocalBundle | null = null;
-  private activeFumenFile = '';
-  private lastLoadedAudioFile: File | null = null;
-
-  constructor(
-    initialState: StudioState,
-    private readonly callbacks: LoaderPanelCallbacks,
-    songPacks: SongPackControls,
-  ) {
-    this.locale = initialState.locale;
-    this.activeChartMeta = initialState.activeChart;
-
-    this.element = document.createElement('div');
+  constructor(initial: StudioState, private readonly callbacks: LoaderPanelCallbacks, songPacks: SongPackControls) {
+    this.locale = initial.locale;
+    this.activeChartMeta = initial.activeChart;
+    this.airMode = initial.playOptions.susAirDownDirMode;
     this.element.className = 'drawer-panel';
     this.element.dataset.panel = 'charts';
     this.element.setAttribute('role', 'tabpanel');
 
-    // =========================================================================
-    // 1. Official CHUNITHM MATE Showcase Gallery (Top of Charts Drawer!)
-    // =========================================================================
-    const officialSec = createSection(
-      t(this.locale, 'chartsSecOfficialTitle'),
-      t(this.locale, 'chartsSecOfficialTag'),
-    );
-    this.officialSecHead = officialSec;
-    this.packView = songPacks.createView(this.locale, true);
+    this.officialList.className = 'official-gallery';
+    this.officialList.dataset.testid = 'official-charts-gallery';
+    this.libraryStatus.className = 'ctrl-desc library-status';
+    this.libraryStatus.setAttribute('role', 'status');
+    this.search.type = 'search';
+    this.search.className = 'select-field library-search';
+    this.search.dataset.testid = 'official-search';
+    this.search.addEventListener('input', () => this.setLibrarySearch(this.search.value));
+    this.pager.className = 'library-pager';
+    this.packView = songPacks.createView(this.locale);
     this.jackets = new LibraryJackets(songPacks.library);
-    officialSec.section.appendChild(this.packView.element);
+    this.officialSection.section.dataset.testid = 'chart-dropzone';
+    this.localDesc.className = this.localStatus.className = this.sourceLabel.className = 'ctrl-desc';
+    this.localStatus.dataset.testid = 'local-import-status';
+    this.localStatus.setAttribute('role', 'status');
+    this.cardAudioStatus.className = 'ctrl-desc';
+    this.cardAudioStatus.setAttribute('role', 'status');
+    this.audioTarget.className = 'ctrl-desc';
+    this.audioTarget.id = 'local-audio-target';
+    this.audioChoices.className = 'local-audio-choices';
 
-    this.officialSearchEl = document.createElement('input');
-    this.officialSearchEl.type = 'search';
-    this.officialSearchEl.className = 'select-field';
-    this.officialSearchEl.dataset.testid = 'official-search';
-    this.officialSearchEl.placeholder = t(this.locale, 'loadSearchPlaceholder');
-    this.officialSearchEl.style.width = '100%';
-    this.officialSearchEl.setAttribute('aria-label', this.officialSearchEl.placeholder);
-    this.officialSearchEl.style.marginBottom = '8px';
-    this.officialSearchEl.addEventListener('input', () => {
-      this.officialQuery = this.officialSearchEl.value.trim().toLowerCase();
-      this.officialPage = 0;
-      this.renderOfficialGallery();
+    const files = fileInput('.zip,.c2s,.sus,.ugc,.xml,' + AUDIO_EXTENSIONS, (selected) => {
+      void this.handleFiles(selected);
+    }, true);
+    const folder = fileInput('', (selected) => { void this.handleFiles(selected); }, true);
+    folder.setAttribute('webkitdirectory', '');
+    this.audioInput = fileInput(AUDIO_EXTENSIONS, ([file]) => {
+      const pick = this.pickAudio;
+      if (!pick) return;
+      this.pickAudio = null;
+      void this.enqueueLocal(() => this.attachLocalAudio(file, pick.chart, [], pick.fromCard));
     });
 
-    this.officialPagerEl = document.createElement('div');
-    this.officialPagerEl.style.display = 'flex';
-    this.officialPagerEl.style.justifyContent = 'center';
-    this.officialPagerEl.style.marginTop = '8px';
-    this.officialPagerEl.style.alignItems = 'center';
-    this.officialPagerEl.style.gap = '8px';
-
-    this.officialListEl = document.createElement('div');
-    this.officialListEl.className = 'official-gallery';
-    this.officialListEl.dataset.testid = 'official-charts-gallery';
-
-    this.officialBgmInput = document.createElement('input');
-    this.officialBgmInput.type = 'file';
-    this.officialBgmInput.accept = '.mp3,.ogg,.wav,.flac,.m4a,.opus,.aac';
-    this.officialBgmInput.style.display = 'none';
-    this.officialBgmInput.addEventListener('change', () => {
-      const f = this.officialBgmInput.files?.[0];
-      const song = this.pendingBgmSong;
-      this.officialBgmInput.value = '';
-      this.pendingBgmSong = null;
-      if (f && song) {
-        this.attachedOfficialBgm.set(song.musicId, f);
-        this.renderOfficialGallery();
-        void this.callbacks.onAttachOfficialBgm(song, f);
-      }
+    this.pickFilesButton = createButton({
+      label: '', variant: 'ghost', testId: 'pick-files-btn', onClick: () => files.click(),
     });
-
-    officialSec.section.appendChild(this.officialSearchEl);
-    officialSec.section.appendChild(this.officialListEl);
-    officialSec.section.appendChild(this.officialPagerEl);
-    officialSec.section.appendChild(this.officialBgmInput);
-    this.element.appendChild(officialSec.section);
-    this.renderOfficialGallery();
-
-    // =========================================================================
-    // 2. Bundled Clean-Room Showcase Demos (3 Built-In)
-    // =========================================================================
-    const demosSec = createSection(
-      t(this.locale, 'chartsSecDemosTitle'),
-      t(this.locale, 'chartsSecDemosTag'),
-    );
-    this.demosSecHead = demosSec;
-
-    for (const demo of DEMO_CATALOG) {
-      const card = document.createElement('div');
-      card.className = 'demo-card';
-      card.dataset.demoId = demo.id;
-      card.dataset.testid = `demo-card-${demo.id}`;
-
-      const top = document.createElement('div');
-      top.className = 'demo-card-top';
-
-      const info = document.createElement('div');
-      const title = document.createElement('div');
-      title.className = 'demo-title';
-      title.textContent = demo.title;
-      const sub = document.createElement('div');
-      sub.className = 'demo-sub';
-      sub.textContent = demo.subtitle;
-      info.appendChild(title);
-      info.appendChild(sub);
-
-      const pill = document.createElement('span');
-      pill.className = 'diff-pill tabular';
-      pill.dataset.diff = String(demo.difficulty);
-      pill.textContent = `${getDifficultyCode(demo.difficulty)} ${demo.level.toFixed(1)}`;
-
-      top.appendChild(info);
-      top.appendChild(pill);
-
-      const tags = document.createElement('div');
-      tags.className = 'demo-tags';
-      for (const tg of demo.tags) {
-        const chip = document.createElement('span');
-        chip.className = 'tag-chip';
-        chip.textContent = tg;
-        tags.appendChild(chip);
-      }
-
-      const actions = document.createElement('div');
-      actions.className = 'demo-actions';
-
-      const metaLbl = document.createElement('span');
-      metaLbl.className = 'section-tag';
-      metaLbl.textContent = `BPM ${demo.bpmDisplay}`;
-      actions.appendChild(metaLbl);
-
-      const btnWrap = document.createElement('div');
-      btnWrap.style.display = 'flex';
-      btnWrap.style.gap = '4px';
-
-      if (demo.id === 'prism-calibration') {
-        const formats: ChartFormat[] = ['c2s', 'sus', 'ugc'];
-        for (const fmt of formats) {
-          const btn = createButton({
-            label: `.${fmt.toUpperCase()}`,
-            variant: 'ghost',
-            testId: `load-demo-prism-${fmt}`,
-            onClick: () => {
-              void this.callbacks.onLoadDemo(demo, fmt);
-            },
-          });
-          this.prismFormatButtons.set(fmt, btn);
-          btnWrap.appendChild(btn);
-        }
-      } else {
-        const loadBtn = createButton({
-          label: t(this.locale, 'chartsLoadDemoBtn'),
-          variant: 'primary',
-          testId: `load-demo-${demo.id}`,
-          onClick: () => {
-            void this.callbacks.onLoadDemo(demo, demo.defaultFormat);
-          },
-        });
-        this.demoLoadButtons.push(loadBtn);
-        btnWrap.appendChild(loadBtn);
-      }
-
-      actions.appendChild(btnWrap);
-
-      card.appendChild(top);
-      card.appendChild(tags);
-      card.appendChild(actions);
-
-      this.demoCards.set(demo.id, card);
-      demosSec.section.appendChild(card);
-    }
-
-    this.element.appendChild(demosSec.section);
-
-    // =========================================================================
-    // 3. Local Chart / Music.xml / Audio Loader
-    // =========================================================================
-    const localSec = createSection(
-      t(this.locale, 'chartsSecLocalTitle'),
-      t(this.locale, 'chartsSecLocalTag'),
-    );
-    this.localSecHead = localSec;
-
-    this.dropzoneEl = document.createElement('div');
-    this.dropzoneEl.className = 'dropzone';
-    this.dropzoneEl.dataset.testid = 'chart-dropzone';
-
-    this.dzTextEl = document.createElement('div');
-    this.dzTextEl.className = 'ctrl-desc';
-    this.dzTextEl.textContent = t(this.locale, 'chartsDropzoneDesc');
-
-    this.fileInput = document.createElement('input');
-    this.fileInput.type = 'file';
-    this.fileInput.multiple = true;
-    this.fileInput.accept = '.zip,.c2s,.sus,.ugc,.xml,.mp3,.ogg,.wav,.flac,.m4a,.opus,.aac';
-    this.fileInput.style.display = 'none';
-    this.fileInput.addEventListener('change', () => {
-      if (this.fileInput.files && this.fileInput.files.length > 0) {
-        void this.handleFiles(Array.from(this.fileInput.files));
-        this.fileInput.value = '';
-      }
+    this.folderButton = createButton({
+      label: '', variant: 'ghost', testId: 'pick-folder-btn', onClick: () => folder.click(),
     });
-
-    this.dirInput = document.createElement('input');
-    this.dirInput.type = 'file';
-    this.dirInput.multiple = true;
-    this.dirInput.setAttribute('webkitdirectory', '');
-    this.dirInput.style.display = 'none';
-    this.dirInput.addEventListener('change', () => {
-      if (this.dirInput.files && this.dirInput.files.length > 0) {
-        void this.handleFiles(Array.from(this.dirInput.files));
-        this.dirInput.value = '';
-      }
+    const actions = document.createElement('div');
+    actions.className = 'library-import-actions';
+    actions.append(this.pickFilesButton, this.folderButton);
+    this.audioButton = createButton({
+      label: '', variant: 'ghost', testId: 'replace-current-audio', onClick: () => this.openAudioPicker(),
     });
-
-    const dzBtns = document.createElement('div');
-    dzBtns.className = 'dropzone-actions';
-    this.pickFilesBtn = createButton({
-      label: t(this.locale, 'chartsSelectFilesBtn'),
-      variant: 'primary',
-      testId: 'pick-files-btn',
-      onClick: () => this.fileInput.click(),
-    });
-    this.pickFolderBtn = createButton({
-      label: t(this.locale, 'chartsSelectFolderBtn'),
-      variant: 'ghost',
-      testId: 'pick-folder-btn',
-      onClick: () => this.dirInput.click(),
-    });
-    dzBtns.appendChild(this.pickFilesBtn);
-    dzBtns.appendChild(this.pickFolderBtn);
-
-    this.statusEl = document.createElement('div');
-    this.statusEl.className = 'ctrl-desc mono';
-    this.statusEl.textContent = '';
-
-    this.dropzoneEl.appendChild(this.dzTextEl);
-    this.dropzoneEl.appendChild(dzBtns);
-    this.dropzoneEl.appendChild(this.statusEl);
-    this.dropzoneEl.appendChild(this.fileInput);
-    this.dropzoneEl.appendChild(this.dirInput);
-
-    this.dropzoneEl.addEventListener('dragover', (ev) => {
-      ev.preventDefault();
-      this.dropzoneEl.dataset.dragover = 'true';
-    });
-    this.dropzoneEl.addEventListener('dragleave', () => {
-      this.dropzoneEl.dataset.dragover = 'false';
-    });
-    this.dropzoneEl.addEventListener('drop', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      this.dropzoneEl.dataset.dragover = 'false';
-      void extractDroppedFiles(ev.dataTransfer).then((files) => {
-        if (files.length > 0) {
-          void this.handleFiles(files);
-        }
-      });
-    });
-
-    localSec.section.appendChild(this.dropzoneEl);
-    this.element.appendChild(localSec.section);
-
-    // =========================================================================
-    // 4. Music.xml Multi-Difficulty Selector (auto-populated when XML present)
-    // =========================================================================
-    const fumenSec = createSection(
-      t(this.locale, 'chartsSecFumenTitle'),
-      t(this.locale, 'chartsSecFumenTag'),
-    );
-    this.fumenSecHead = fumenSec;
-    this.fumenSection = fumenSec.section;
-    this.fumenSection.style.display = 'none';
-    this.fumenTitleEl = document.createElement('span');
-    this.fumenTitleEl.className = 'ctrl-desc';
-    this.fumenListEl = document.createElement('div');
-    this.fumenListEl.className = 'fumen-list';
-    this.fumenSection.appendChild(this.fumenTitleEl);
-    this.fumenSection.appendChild(this.fumenListEl);
-    this.element.appendChild(this.fumenSection);
-
-    // =========================================================================
-    // 5. Active Chart Inspection Telemetry
-    // =========================================================================
-    const statsSec = createSection(
-      t(this.locale, 'chartsSecStatsTitle'),
-      t(this.locale, 'chartsSecStatsTag'),
-    );
-    this.statsSecHead = statsSec;
-    this.statsGridEl = document.createElement('div');
-    this.statsGridEl.className = 'stat-grid-3';
-    statsSec.section.appendChild(this.statsGridEl);
-    this.element.appendChild(statsSec.section);
-
-    this.syncState(initialState);
+    this.audioButton.setAttribute('aria-describedby', this.audioTarget.id);
+    this.audioControls.className = 'local-audio-controls';
+    this.audioControls.append(this.audioTarget, this.audioButton, this.sourceLabel);
+    this.fumenSection.section.hidden = true;
+    this.fumenList.className = 'fumen-list';
+    this.fumenSection.section.appendChild(this.fumenList);
+    this.officialSection.titleEl.parentElement!.append(actions);
+    this.officialSection.section.append(files, folder, this.audioInput, this.localDesc, this.search,
+      this.packView.feedback, this.localStatus, this.audioChoices, this.audioControls, this.fumenSection.section,
+      this.libraryStatus, this.officialList, this.pager, this.packView.management);
+    this.statsGrid.className = 'stat-grid-3';
+    this.statsSection.details.hidden = true;
+    this.statsSection.details.appendChild(this.statsGrid);
+    this.buildDemos();
+    this.element.append(this.officialSection.section,
+      this.statsSection.details, this.demoSection.details);
+    this.applyLocale();
+    this.syncState(initial);
   }
 
   getAttachedOfficialBgm(musicId: string): File | null {
     return this.attachedOfficialBgm.get(musicId) ?? null;
   }
 
-  setOfficialCatalog(catalog: OfficialChartMeta[]): void {
+  setOfficialCatalog(catalog: OfficialChartMeta[], loaded = true): void {
     this.officialCatalog = catalog;
-    this.officialCatalogLoaded = true;
-    this.updateLibraryCount();
-    this.renderOfficialGallery();
+    this.officialCatalogLoaded = loaded;
+    this.renderGallery();
   }
 
-  private updateLibraryCount(): void {
-    const tag = this.officialSecHead.tagEl;
-    if (!tag) return;
-    const count = this.officialCatalog.length;
-    const charts = this.officialCatalog.reduce((acc, song) => acc + song.difficulties.length, 0);
-    tag.textContent = count === 0
-      ? t(this.locale, 'chartsSecOfficialTag')
-      : this.locale === 'zh-CN' ? `${count} 曲 · ${charts} 谱` : `${count} SONGS · ${charts} CHARTS`;
+  setLibrarySearch(query: string): void {
+    this.search.value = query;
+    this.libraryMessage = undefined;
+    this.page = 0;
+    this.renderGallery();
   }
 
-  private renderOfficialGallery(): void {
-    const loc = this.locale;
+  setPlaybackActive(playing: boolean): void {
+    if (this.playing === playing) return;
+    this.playing = playing;
+    this.syncLibraryAudioButtons();
+  }
+
+  setAudioSource(source: AudioSource, musicId?: string): void {
+    this.audioSource = source;
+    if (musicId) {
+      if (source === 'guide') this.guideSongs.add(musicId);
+      else this.guideSongs.delete(musicId);
+    }
+    this.renderAudioTarget();
+    this.syncLibraryAudioButtons();
+  }
+
+  private openAudioPicker(fromCard = false): void {
+    this.pickAudio = { chart: this.activeChartMeta, fromCard };
+    this.audioInput.click();
+  }
+
+  private renderAudioTarget(): void {
+    const chart = this.activeChartMeta;
+    this.audioControls.hidden = !this.chart || Boolean(chart.musicId) ||
+      (this.currentLocal?.target !== chart && !(this.audioSource instanceof File));
+    setButtonLabel(this.audioButton, t(this.locale, this.audioSource === 'silent' ? 'chartsAddAudio' : 'chartsOfficialAttachBgm'));
+    this.audioTarget.textContent = this.chart
+      ? t(this.locale, 'chartsAudioTarget', { title: chart.title, diff: getDifficultyCode(chart.difficulty) })
+      : t(this.locale, 'chartsAudioNeedsChart');
+    this.sourceLabel.textContent = !this.chart ? '' : this.audioSource instanceof File
+      ? t(this.locale, 'chartsAudioFile', { name: this.audioSource.name })
+      : t(this.locale, this.audioSource === 'guide' ? 'packsGuide' : this.audioSource === 'silent'
+        ? 'chartsAudioSilent' : this.audioSource === 'demo' ? 'chartsAudioDemo' : 'chartsAudioSong');
+  }
+
+  private syncLibraryAudioButtons(): void {
+    for (const button of this.officialList.querySelectorAll<HTMLButtonElement>('.btn-attach-bgm')) {
+      const id = button.dataset.musicId!;
+      const active = this.activeChartMeta.musicId === id;
+      const usesGuide = this.guideSongs.has(id);
+      const missing = usesGuide || (!this.attachedOfficialBgm.has(id) && button.dataset.available !== 'true');
+      button.hidden = !(active && this.playing);
+      if (!button.hidden) {
+        setButtonLabel(button, t(this.locale, missing ? 'chartsAddAudio' : 'chartsOfficialAttachBgm'));
+      }
+      const note = button.parentElement!.querySelector<HTMLElement>('.library-audio-note')!;
+      note.textContent = missing ? t(this.locale, active && usesGuide ? 'chartsGuideAudio' : 'chartsNoAudio') : '';
+    }
+    this.renderCardAudioFeedback();
+  }
+
+  private renderCardAudioFeedback(): void {
+    const feedback = this.cardAudioFeedback;
+    if (!feedback || feedback.chart !== this.activeChartMeta) {
+      this.cardAudioStatus.remove();
+      return;
+    }
+    const card = this.officialList.querySelector<HTMLElement>('.official-card[data-active="true"]');
+    if (card && card !== this.cardAudioStatus.parentElement) card.appendChild(this.cardAudioStatus);
+    if (!card && !this.cardAudioStatus.isConnected) this.libraryStatus.after(this.cardAudioStatus);
+    const copy = feedback.messages.map(message => t(this.locale, ...message)).join('\n');
+    if (this.cardAudioStatus.textContent !== copy) this.cardAudioStatus.textContent = copy;
+  }
+
+  private syncLibrarySelection(): void {
+    for (const card of this.officialList.querySelectorAll<HTMLElement>('.official-card')) {
+      const active = this.activeChartMeta.musicId === card.dataset.musicId;
+      card.dataset.active = String(active);
+      for (const pill of card.querySelectorAll<HTMLButtonElement>('.diff-pill-btn')) {
+        const selected = active && pill.dataset.chartId === this.activeChartMeta.id;
+        pill.dataset.active = String(selected);
+        pill.setAttribute('aria-pressed', String(selected));
+      }
+    }
+    this.syncLibraryAudioButtons();
+  }
+
+  private renderLibraryMessage(): void {
+    this.libraryStatus.textContent = this.libraryMessage ? t(this.locale, ...this.libraryMessage) : '';
+  }
+
+  private renderGallery(): void {
     this.jackets.clear();
-    this.officialListEl.replaceChildren();
-    this.officialPagerEl.replaceChildren();
-
-    if (!this.officialCatalogLoaded) {
-      const loading = document.createElement('div');
-      loading.className = 'ctrl-desc';
-      loading.textContent = t(loc, 'chartsOfficialLoading');
-      this.officialListEl.appendChild(loading);
+    this.officialList.replaceChildren();
+    this.pager.replaceChildren();
+    const loc = this.locale;
+    this.search.disabled = !this.officialCatalog.length;
+    if (!this.officialCatalog.length) {
+      this.libraryStatus.textContent = t(loc, this.officialCatalogLoaded ? 'packsEmpty' : 'songPickerLoading');
+      this.renderCardAudioFeedback();
       return;
     }
 
-    if (this.officialCatalog.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'ctrl-desc';
-      empty.textContent = t(loc, 'packsEmpty');
-      this.officialListEl.appendChild(empty);
+    const filtered = searchLibrary(this.officialCatalog, this.search.value);
+    const search = librarySearch(this.search.value);
+    const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    this.page = Math.min(this.page, pages - 1);
+    this.renderLibraryMessage();
+
+    if (!filtered.length) {
+      this.libraryStatus.textContent = t(loc, 'loadNoResults');
+      this.renderCardAudioFeedback();
+      this.pager.appendChild(createButton({
+        label: t(loc, 'libraryClearSearch'), variant: 'ghost',
+        onClick: () => { this.setLibrarySearch(''); this.search.focus(); },
+      }));
       return;
     }
 
-    const filtered = searchLibrary(this.officialCatalog, this.officialQuery);
-    const pageSize = 48;
-    const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
-    this.officialPage = Math.min(this.officialPage, pages - 1);
-    const start = this.officialPage * pageSize;
-    const visible = filtered.slice(start, start + pageSize);
-
-    if (filtered.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'ctrl-desc';
-      empty.textContent = t(loc, 'loadNoResults');
-      this.officialListEl.appendChild(empty);
-      return;
-    }
-
+    const visible = filtered.slice(this.page * PAGE_SIZE, (this.page + 1) * PAGE_SIZE);
     for (const song of visible) {
-      const fromPack = isPackSong(song);
-      const isSongActive = this.activeChartMeta.musicId === song.musicId;
-      const attachedBgm = this.attachedOfficialBgm.get(song.musicId) ?? null;
-      const topDiff = song.difficulties[song.difficulties.length - 1];
-      const activeDiff =
-        isSongActive
-          ? song.difficulties.find((_, i) => libraryChartId(song, i) === this.activeChartMeta.id) ?? topDiff
-          : topDiff;
-
+      const pack = isPackSong(song) ? song : null;
+      const active = this.activeChartMeta.musicId === song.musicId;
       const card = document.createElement('div');
       card.className = 'official-card';
       card.dataset.musicId = song.musicId;
-      card.dataset.active = String(isSongActive);
-
+      card.dataset.active = String(active);
       const header = document.createElement('div');
       header.className = 'official-card-head';
-
-      const jacket = this.jackets.create(song, 'official-jacket');
-
       const info = document.createElement('div');
       info.className = 'official-info';
-
       const title = document.createElement('div');
       title.className = 'official-title';
-      title.textContent = song.title;
-      title.title = song.title;
-
+      title.textContent = title.title = song.title;
       const artist = document.createElement('div');
       artist.className = 'official-artist';
-      artist.textContent = song.artist;
-
-      const badges = document.createElement('div');
-      badges.className = 'official-badges';
-
-      const stageBadge = document.createElement('span');
-      stageBadge.className = 'tag-chip official-stage-chip';
-      stageBadge.textContent = fromPack
-        ? t(loc, 'packsSource', { name: song.packName })
-        : song.stageName || `Stage ${song.stageId}`;
-
-      const bpmChip = document.createElement('span');
-      bpmChip.className = 'tag-chip';
-      const bpmVal = activeDiff?.bpmDef ? Math.round(activeDiff.bpmDef) : '—';
-      bpmChip.textContent = `BPM ${bpmVal}`;
-
-      badges.appendChild(stageBadge);
-      badges.appendChild(bpmChip);
-      if (fromPack && !song.audioEntry && !attachedBgm) {
-        const guide = document.createElement('span');
-        guide.className = 'tag-chip';
-        guide.textContent = t(loc, 'chartsOfficialGuideAudio');
-        badges.appendChild(guide);
+      artist.textContent = artist.title = song.artist;
+      info.append(title, artist);
+      if (pack) {
+        const source = document.createElement('div');
+        source.className = 'official-artist';
+        source.textContent = source.title = t(loc, 'packsSource', { name: pack.packName });
+        info.appendChild(source);
       }
+      header.append(this.jackets.create(song, 'official-jacket'), info);
 
-      info.appendChild(title);
-      info.appendChild(artist);
-      info.appendChild(badges);
-
-      header.appendChild(jacket);
-      header.appendChild(info);
-
-      // Note designer & Audio source row
-      const metaRow = document.createElement('div');
-      metaRow.className = 'official-meta-row';
-
-      const creator = document.createElement('span');
-      creator.className = 'official-creator mono';
-      creator.textContent = activeDiff?.creator
-        ? `${t(loc, 'chartsOfficialDesignerPrefix')}: ${activeDiff.creator}`
-        : fromPack ? '' : `ID ${song.musicId}`;
-      creator.title = creator.textContent;
-
-      const hasBgm = Boolean(attachedBgm || song.bgmFile || (fromPack && song.audioEntry));
-      const bgmBtn = createButton({
-        label: hasBgm
-          ? t(loc, 'chartsOfficialBgmReady')
-          : t(loc, 'chartsOfficialAttachBgm'),
-        variant: 'ghost',
-        className: 'btn-attach-bgm',
-        testId: `attach-bgm-${song.musicId}`,
-        onClick: () => {
-          this.pendingBgmSong = song;
-          this.officialBgmInput.click();
-        },
-      });
-      if (fromPack) bgmBtn.style.minHeight = '40px';
-      if (hasBgm) {
-        bgmBtn.dataset.active = 'true';
-        bgmBtn.title = attachedBgm ? attachedBgm.name : (song.bgmFile ?? (fromPack ? song.audioEntry?.path ?? '' : ''));
-      } else {
-        bgmBtn.title = t(loc, 'chartsOfficialGuideAudio');
-      }
-
-      metaRow.appendChild(creator);
-      metaRow.appendChild(bgmBtn);
-
-      // Difficulty pills row (BAS / ADV / EXP / MAS / ULT)
       const pills = document.createElement('div');
       pills.className = 'official-diff-pills';
-      song.difficulties.forEach((diff, idx) => {
+      song.difficulties.forEach((diff, index) => {
+        if (!search.matchesDifficulty(song, diff)) return;
         const pill = document.createElement('button');
         pill.type = 'button';
         pill.className = 'diff-pill-btn tabular';
         pill.dataset.diff = String(diff.id);
-        pill.dataset.testid = `load-official-${song.musicId}-${diff.id}`;
-        const pillActive = isSongActive && libraryChartId(song, idx) === this.activeChartMeta.id;
-        if (fromPack) {
-          pill.dataset.testid = 'load-pack-chart';
-          pill.style.minHeight = '40px';
-          pill.style.minWidth = '40px';
-        }
-        pill.dataset.active = String(pillActive);
+        pill.dataset.testid = pack ? 'load-pack-chart' : `load-official-${song.musicId}-${diff.id}`;
+        pill.dataset.chartId = libraryChartId(song, index);
         pill.textContent = `${getDifficultyCode(diff.id)} ${formatChartLevel(song, diff)}`;
-        pill.title = fromPack
-          ? `${diff.type} · ${diff.file}`
-          : `${diff.type} ${diff.constant.toFixed(1)} · ${diff.totalNotes} notes · ${diff.creator || ''}`;
-        pill.addEventListener('click', () => {
-          void this.callbacks.onLoadOfficialChart(
-            song,
-            idx,
-            this.attachedOfficialBgm.get(song.musicId) ?? null,
-          );
+        pill.addEventListener('click', async () => {
+          const pending: ImportMessage = ['shellLoadingSong', { title: song.title }];
+          this.libraryMessage = pending;
+          this.renderLibraryMessage();
+          try {
+            await this.callbacks.onLoadOfficialChart(song, index);
+            if (this.libraryMessage === pending) {
+              this.libraryMessage = undefined;
+              this.renderLibraryMessage();
+            }
+          } catch {
+            if (this.libraryMessage !== pending) return;
+            this.libraryMessage = ['chartsLibraryLoadFailed', { title: song.title }];
+            this.renderLibraryMessage();
+          }
         });
         pills.appendChild(pill);
       });
-
-      card.appendChild(header);
-      card.appendChild(metaRow);
-      card.appendChild(pills);
-      this.officialListEl.appendChild(card);
+      const audio = createButton({
+        label: t(loc, 'chartsOfficialAttachBgm'), variant: 'ghost', className: 'btn-attach-bgm',
+        testId: `attach-bgm-${song.musicId}`, onClick: () => this.openAudioPicker(true),
+      });
+      audio.dataset.musicId = song.musicId;
+      audio.dataset.available = String(Boolean(song.bgmFile || pack?.audioEntry));
+      const audioNote = document.createElement('span');
+      audioNote.className = 'ctrl-desc library-audio-note';
+      info.appendChild(audioNote);
+      card.append(header, pills, audio);
+      this.officialList.appendChild(card);
     }
 
-    if (pages > 1) {
-      const pageButton = (step: number) => {
-        const button = createButton({
-          label: t(loc, step > 0 ? 'libraryNext' : 'libraryPrevious'),
-          testId: step > 0 ? 'official-show-more' : 'official-show-previous',
-          onClick: () => {
-            this.officialPage += step;
-            this.renderOfficialGallery();
-            this.officialPagerEl.querySelector<HTMLButtonElement>(
-              step > 0 ? '[data-testid="official-show-more"]:enabled' : '[data-testid="official-show-previous"]:enabled',
-            )?.focus();
-          },
+    this.syncLibrarySelection();
+    if (pages <= 1) return;
+    const label = document.createElement('span');
+    label.className = 'ctrl-desc';
+    label.textContent = t(loc, 'libraryPage', { page: this.page + 1, pages });
+    this.pager.append(
+      this.pageButton(0, 'libraryFirst', 'official-show-first', '«'),
+      this.pageButton(this.page - 1, 'libraryPrevious', 'official-show-previous', '‹'),
+      label,
+      this.pageButton(this.page + 1, 'libraryNext', 'official-show-more', '›', pages),
+      this.pageButton(pages - 1, 'libraryLast', 'official-show-last', '»', pages),
+    );
+  }
+
+  private pageButton(next: number, key: 'libraryFirst' | 'libraryPrevious' | 'libraryNext' | 'libraryLast',
+    testId: string, glyph: string, pages = Infinity): HTMLButtonElement {
+    const label = t(this.locale, key);
+    const button = createButton({
+      label: glyph, variant: 'ghost', testId, onClick: () => {
+        this.page = next;
+        this.renderGallery();
+        this.libraryStatus.textContent = this.pager.querySelector('span.ctrl-desc')?.textContent ?? '';
+        const first = this.officialList.querySelector<HTMLButtonElement>('.diff-pill-btn');
+        first?.focus({ preventScroll: true });
+        this.officialList.scrollIntoView?.({ block: 'start' });
+      },
+    });
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.disabled = next === this.page || next < 0 || next >= pages;
+    return button;
+  }
+
+  private buildDemos(): void {
+    this.demoSection.summary.dataset.testid = 'show-demo-charts';
+    this.formatSection.summary.dataset.testid = 'show-demo-formats';
+    for (const demo of DEMO_CATALOG) {
+      const card = document.createElement('div');
+      card.className = 'demo-card';
+      card.dataset.testid = `demo-card-${demo.id}`;
+      const top = document.createElement('div');
+      top.className = 'demo-card-top';
+      const info = document.createElement('div');
+      const title = document.createElement('div');
+      title.className = 'demo-title';
+      title.textContent = demo.title;
+      const subtitle = document.createElement('div');
+      subtitle.className = 'demo-sub';
+      this.demoSubtitles.push(subtitle);
+      info.append(title, subtitle);
+      const pill = document.createElement('span');
+      pill.className = 'diff-pill tabular';
+      pill.dataset.diff = String(demo.difficulty);
+      pill.textContent = `${getDifficultyCode(demo.difficulty)} ${demo.level.toFixed(1)}`;
+      top.append(info, pill);
+      const actions = document.createElement('div');
+      actions.className = 'demo-actions';
+      const bpm = document.createElement('span');
+      bpm.className = 'ctrl-desc';
+      bpm.textContent = `BPM ${demo.bpmDisplay}`;
+      const load = (format: ChartFormat) => {
+        void this.callbacks.onLoadDemo(demo, format).catch(() => {
+          this.messages = [['chartsLibraryLoadFailed', { title: demo.title }]];
+          this.renderImportMessages();
         });
-        button.style.minHeight = '40px';
-        button.disabled = this.officialPage + step < 0 || this.officialPage + step >= pages;
-        return button;
       };
-      const pageLabel = document.createElement('span');
-      pageLabel.className = 'ctrl-desc';
-      pageLabel.textContent = t(loc, 'libraryPage', { page: this.officialPage + 1, pages });
-      this.officialPagerEl.append(pageButton(-1), pageLabel, pageButton(1));
+      const play = createButton({
+        label: '', variant: 'primary', testId: `load-demo-${demo.id}`, onClick: () => load(demo.defaultFormat),
+      });
+      this.demoButtons.push(play);
+      actions.append(bpm, play);
+      card.append(top, actions);
+      if (demo.id === 'prism-calibration') {
+        const formats = document.createElement('div');
+        formats.className = 'demo-format-actions';
+        for (const format of ['c2s', 'sus', 'ugc'] as const) {
+          const button = createButton({
+            label: format.toUpperCase(), variant: 'ghost', testId: `load-demo-prism-${format}`, onClick: () => load(format),
+          });
+          this.prismButtons.set(format, button);
+          formats.appendChild(button);
+        }
+        this.formatSection.details.appendChild(formats);
+        card.appendChild(this.formatSection.details);
+      }
+      this.demoCards.set(demo.id, card);
+      this.demoSection.details.appendChild(card);
     }
   }
 
   private applyLocale(): void {
     const loc = this.locale;
-    this.officialSecHead.titleEl.textContent = t(loc, 'chartsSecOfficialTitle');
+    this.officialSection.titleEl.textContent = t(loc, 'tabCharts');
     this.packView.setLocale(loc);
-    this.officialSearchEl.placeholder = t(loc, 'loadSearchPlaceholder');
-    this.officialSearchEl.setAttribute('aria-label', this.officialSearchEl.placeholder);
-    this.updateLibraryCount();
-    this.demosSecHead.titleEl.textContent = t(loc, 'chartsSecDemosTitle');
-    if (this.demosSecHead.tagEl) this.demosSecHead.tagEl.textContent = t(loc, 'chartsSecDemosTag');
-    for (const btn of this.demoLoadButtons) {
-      setButtonLabel(btn, t(loc, 'chartsLoadDemoBtn'));
-    }
-
-    this.localSecHead.titleEl.textContent = t(loc, 'chartsSecLocalTitle');
-    if (this.localSecHead.tagEl) this.localSecHead.tagEl.textContent = t(loc, 'chartsSecLocalTag');
-    this.dzTextEl.textContent = t(loc, 'chartsDropzoneDesc');
-    setButtonLabel(this.pickFilesBtn, t(loc, 'chartsSelectFilesBtn'));
-    setButtonLabel(this.pickFolderBtn, t(loc, 'chartsSelectFolderBtn'));
-
-    this.fumenSecHead.titleEl.textContent = t(loc, 'chartsSecFumenTitle');
-    if (this.fumenSecHead.tagEl) this.fumenSecHead.tagEl.textContent = t(loc, 'chartsSecFumenTag');
-
-    this.statsSecHead.titleEl.textContent = t(loc, 'chartsSecStatsTitle');
-    if (this.statsSecHead.tagEl) this.statsSecHead.tagEl.textContent = t(loc, 'chartsSecStatsTag');
-
-    this.renderOfficialGallery();
-    if (this.lastTelemetryChart) {
-      this.updateChartTelemetry(this.lastTelemetryChart);
-    }
+    this.search.placeholder = t(loc, 'loadSearchPlaceholder');
+    this.search.setAttribute('aria-label', this.search.placeholder);
+    this.demoSection.summary.textContent = t(loc, 'chartsSecDemosTitle');
+    this.formatSection.summary.textContent = t(loc, 'chartsDemoFormats');
+    this.demoSubtitles.forEach((el, index) => { el.textContent = demoSubtitle(DEMO_CATALOG[index], loc); });
+    for (const button of this.demoButtons) setButtonLabel(button, t(loc, 'chartsLoadDemoBtn'));
+    this.localDesc.textContent = t(loc, 'chartsDropzoneDesc');
+    setButtonLabel(this.pickFilesButton, t(loc, 'chartsSelectFilesBtn'));
+    setButtonLabel(this.folderButton, t(loc, 'chartsSelectFolderBtn'));
+    this.fumenSection.titleEl.textContent = t(loc, 'chartsSecFumenTitle');
+    this.statsSection.summary.textContent = t(loc, 'chartsSecStatsTitle');
+    this.renderAudioTarget();
+    this.renderGallery();
+    this.renderImportMessages();
+    this.renderLocalChoices();
+    this.updateChartTelemetry(this.chart);
   }
 
-  async handleFiles(files: File[]): Promise<void> {
-    if (files.length === 0) return;
-    const packs = files.filter(isSongPackFile);
-    if (packs.length) {
-      await this.callbacks.onImportSongPacks(packs);
-      files = files.filter((file) => !isSongPackFile(file));
+  handleFiles(files: File[], target = this.activeChartMeta, request?: LocalChartRead): Promise<void> {
+    if (!files.length) {
+      request?.finish();
+      return Promise.resolve();
     }
-
-    let xmlMeta: MusicMetadata | undefined;
-    const chartFiles = new Map<string, { name: string; text: string }>();
-    let audioFile: File | undefined;
-
-    for (const file of files) {
-      const name = file.name;
-      const lower = normalizeBasename(name);
-      if (lower === 'music.xml' || lower.endsWith('.xml')) {
-        try {
-          const xmlText = await file.text();
-          if (xmlText.includes('<MusicData') || xmlText.includes('<fumens>')) {
-            xmlMeta = parseMusicXml(xmlText);
-          }
-        } catch {
-          // Ignore non-Music.xml files
-        }
-      } else if (CHART_EXT_RE.test(lower)) {
-        const text = await file.text();
-        chartFiles.set(lower, { name, text });
-      } else if (AUDIO_EXT_RE.test(lower)) {
-        audioFile = file;
-      }
+    if (!request && files.some((file) => CHART_EXT.test(file.name) || /\.xml$/i.test(file.name))) {
+      request = this.callbacks.onReadLocalCharts?.();
     }
-
-    // Audio-only drop attaches audio to current chart and preserves it on activeBundle
-    if (chartFiles.size === 0 && !xmlMeta && audioFile) {
-      if (this.activeBundle) {
-        this.activeBundle.audioFile = audioFile;
+    return this.enqueueLocal(async () => {
+      try {
+        await this.importFiles(files, target, request);
+      } finally {
+        request?.finish();
       }
-      this.lastLoadedAudioFile = audioFile;
-      await this.callbacks.onLoadLocalAudio(audioFile);
-      this.statusEl.textContent = t(this.locale, 'chartsStatusBgm', { name: audioFile.name });
-      return;
-    }
-
-    if (xmlMeta) {
-      this.activeBundle = { musicXml: xmlMeta, chartFiles, audioFile };
-      this.renderFumenSelector(xmlMeta, chartFiles);
-
-      // Prefer Master -> Expert -> first available slot present in dropped files
-      const preferredOrder = [3, 2, 4, 1, 0, 5];
-      let chosenSlot: FumenSlot | undefined;
-      for (const tid of preferredOrder) {
-        const slot = xmlMeta.fumens.find(
-          (f) => f.typeId === tid && chartFiles.has(normalizeBasename(f.file)),
-        );
-        if (slot) {
-          chosenSlot = slot;
-          break;
-        }
-      }
-      if (!chosenSlot && xmlMeta.fumens.length > 0) {
-        chosenSlot = xmlMeta.fumens.find((f) => chartFiles.has(normalizeBasename(f.file)));
-      }
-
-      if (chosenSlot) {
-        await this.loadFumenSlot(chosenSlot);
-        return;
-      }
-    }
-
-    // Direct single/multi chart load
-    const firstChart = chartFiles.values().next().value;
-    if (firstChart) {
-      if (!xmlMeta && chartFiles.size > 1) {
-        this.activeBundle = { chartFiles, audioFile };
-        this.renderMultiChartSelector(chartFiles);
-        await this.loadLocalChartEntry(normalizeBasename(firstChart.name));
-        return;
-      }
-      if (!xmlMeta) {
-        this.activeBundle = { chartFiles, audioFile };
-        this.fumenSection.style.display = 'none';
-      } else {
-        this.fumenSection.style.display = 'flex';
-      }
-      const audioArg = this.resolveAudioForLoad(audioFile);
-      await this.callbacks.onLoadLocalChart(firstChart.text, firstChart.name, undefined, audioArg);
-      this.statusEl.textContent = t(this.locale, 'chartsStatusLoaded', {
-        name: `${firstChart.name}${audioFile ? ` + ${audioFile.name}` : ''}`,
-      });
-    } else if (xmlMeta) {
-      this.statusEl.textContent = t(this.locale, 'chartsStatusXmlOnly', { title: xmlMeta.title });
-    } else {
-      this.statusEl.textContent = t(this.locale, 'chartsStatusNoneFound');
-    }
-  }
-
-  private resolveAudioForLoad(audioFile: File | undefined): File | null | undefined {
-    if (audioFile) {
-      if (audioFile === this.lastLoadedAudioFile) {
-        return undefined;
-      }
-      this.lastLoadedAudioFile = audioFile;
-      return audioFile;
-    }
-    this.lastLoadedAudioFile = null;
-    return null;
-  }
-
-  private renderMultiChartSelector(
-    chartFiles: Map<string, { name: string; text: string }>,
-  ): void {
-    this.fumenSection.style.display = 'flex';
-    this.fumenTitleEl.textContent = t(this.locale, 'chartsFolderCount', { count: chartFiles.size });
-    this.fumenListEl.innerHTML = '';
-
-    for (const [key, entry] of chartFiles) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'fumen-row';
-      btn.dataset.fumenFile = key;
-      btn.dataset.active = String(this.activeFumenFile === key);
-
-      const left = document.createElement('div');
-      left.style.display = 'flex';
-      left.style.alignItems = 'center';
-      left.style.gap = '8px';
-
-      const name = document.createElement('span');
-      name.className = 'ctrl-label';
-      name.textContent = entry.name;
-      left.appendChild(name);
-
-      const ext = entry.name.split('.').pop()?.toUpperCase() ?? 'CHART';
-      const right = document.createElement('span');
-      right.className = 'section-tag';
-      right.textContent = ext;
-
-      btn.appendChild(left);
-      btn.appendChild(right);
-      btn.addEventListener('click', () => {
-        void this.loadLocalChartEntry(key);
-      });
-      this.fumenListEl.appendChild(btn);
-    }
-  }
-
-  private async loadLocalChartEntry(key: string): Promise<void> {
-    if (!this.activeBundle) return;
-    const entry = this.activeBundle.chartFiles.get(key);
-    if (!entry) return;
-    this.activeFumenFile = key;
-    const audioArg = this.resolveAudioForLoad(this.activeBundle.audioFile);
-    await this.callbacks.onLoadLocalChart(entry.text, entry.name, undefined, audioArg);
-    const rows = this.fumenListEl.querySelectorAll<HTMLButtonElement>('.fumen-row');
-    for (let i = 0; i < rows.length; i++) {
-      rows[i].dataset.active = String(rows[i].dataset.fumenFile === this.activeFumenFile);
-    }
-    this.statusEl.textContent = t(this.locale, 'chartsStatusLoaded', {
-      name: `${entry.name}${this.activeBundle.audioFile ? ` + ${this.activeBundle.audioFile.name}` : ''}`,
     });
   }
 
-  private renderFumenSelector(
-    meta: MusicMetadata,
-    chartFiles: Map<string, { name: string; text: string }>,
-  ): void {
-    this.fumenSection.style.display = 'flex';
-    this.fumenTitleEl.textContent = `${meta.title} — ${meta.artist}`;
-    this.fumenListEl.innerHTML = '';
+  private enqueueLocal(work: () => Promise<void>): Promise<void> {
+    this.localQueue = this.localQueue.then(work).catch(() => {
+      this.messages = [['chartsImportFailed']];
+      this.renderImportMessages();
+    });
+    return this.localQueue;
+  }
 
-    for (const slot of meta.fumens) {
-      const slotKey = normalizeBasename(slot.file);
-      const hasFile = chartFiles.has(slotKey);
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'fumen-row';
-      btn.disabled = !hasFile;
-      btn.dataset.fumenFile = slotKey;
-      btn.dataset.active = String(this.activeFumenFile === slotKey);
+  private async importFiles(files: File[], target: ActiveChartMetadata, request?: LocalChartRead): Promise<void> {
+    const packs = files.filter(isSongPackFile);
+    const local = files.filter((file) => !isSongPackFile(file));
+    this.messages = local.length ? [['chartsFilesReading']] : [];
+    this.chooseAudio = null;
+    this.renderImportMessages();
+    if (packs.length) await this.callbacks.onImportSongPacks(packs);
+    if (!local.length || (request && !request.isCurrent())) {
+      this.messages = [];
+      this.renderImportMessages();
+      return;
+    }
+    const reading = readLocalImport(local, this.airMode);
+    const incoming = request ? await Promise.race([reading, request.done]) : await reading;
+    if (!incoming || (request && !request.isCurrent())) {
+      this.messages = [];
+      this.renderImportMessages();
+      return;
+    }
+    this.messages = [...incoming.issues];
+    if (!incoming.charts.size && !incoming.metadata.size) {
+      const audios = Array.from(incoming.audio.values());
+      const pending = this.pendingMetadata();
+      if (audios.length && pending && this.bundle) {
+        stageLocalAudio(this.bundle, pending, audios);
+        this.messages.push(['chartsAudioWaiting', { title: pending.music.title || '—' }]);
+        this.reportMissingCharts();
+      } else if (audios.length && !this.chart) {
+        this.messages.push(['chartsAudioNeedsChart']);
+      } else if (audios.length > 1) {
+        this.chooseAudio = { files: audios, target };
+        this.messages.push(['chartsAudioChoose', { title: target.title }]);
+      } else if (audios.length === 1) {
+        await this.attachLocalAudio(audios[0], target, this.messages);
+        return;
+      }
+      this.renderImportMessages();
+      return;
+    }
 
-      const left = document.createElement('div');
-      left.style.display = 'flex';
-      left.style.alignItems = 'center';
-      left.style.gap = '8px';
+    this.bundle = continueLocalImport(this.bundle, incoming);
+    const choices = this.renderLocalChoices();
+    this.reportMissingCharts();
+    const matched = choices.filter((choice) => choice.slot);
+    const preferred = matched.find((choice) => this.currentLocal?.entry === choice.entry) ??
+      FUMEN_ORDER.map((difficulty) => matched.find((choice) => choice.slot?.typeId === difficulty)).find(Boolean);
+    const choice = preferred ?? matched[0] ?? choices[0];
+    if (choice) await this.loadLocalChoice(choice, this.messages, request);
+    else this.renderImportMessages();
+  }
 
-      const pill = document.createElement('span');
-      pill.className = 'diff-pill tabular';
-      pill.dataset.diff = String(slot.typeId);
-      pill.textContent = `${getDifficultyCode(slot.typeId)} ${slot.level.toFixed(1)}`;
+  private pendingMetadata() {
+    const bundle = this.bundle;
+    if (!bundle || bundle.charts.size || bundle.metadata.size !== 1) return undefined;
+    return bundle.metadata.values().next().value;
+  }
 
-      const name = document.createElement('span');
-      name.className = 'ctrl-label';
-      name.textContent = slot.notesDesigner || slot.file;
-
-      left.appendChild(pill);
-      left.appendChild(name);
-
-      const right = document.createElement('span');
-      right.className = 'section-tag';
-      right.textContent = hasFile ? slot.file : t(this.locale, 'chartsFumenMissing');
-
-      btn.appendChild(left);
-      btn.appendChild(right);
-      btn.addEventListener('click', () => {
-        void this.loadFumenSlot(slot);
-      });
-      this.fumenListEl.appendChild(btn);
+  private reportMissingCharts(): void {
+    const bundle = this.bundle;
+    if (!bundle) return;
+    for (const xml of bundle.metadata.values()) {
+      for (const slot of xml.music.fumens) {
+        if (slot.file && !matchLocalChart(bundle, xml, slot)) {
+          this.messages.push(['chartsFumenMissing', { name: slot.file }]);
+        }
+      }
     }
   }
 
-  private async loadFumenSlot(slot: FumenSlot): Promise<void> {
-    if (!this.activeBundle?.musicXml) return;
-    const slotKey = normalizeBasename(slot.file);
-    const entry = this.activeBundle.chartFiles.get(slotKey);
-    if (!entry) return;
+  private renderLocalChoices(): LocalChartChoice[] {
+    this.fumenList.replaceChildren();
+    const bundle = this.bundle;
+    const choices: LocalChartChoice[] = [];
+    if (bundle) {
+      for (const xml of bundle.metadata.values()) {
+        for (const slot of xml.music.fumens) {
+          const entry = matchLocalChart(bundle, xml, slot);
+          if (entry) choices.push({ entry, metadata: xml, slot });
+        }
+      }
+      for (const entry of bundle.charts.values()) {
+        if (!choices.some((choice) => choice.entry === entry)) choices.push({ entry });
+      }
+    }
+    this.fumenSection.section.hidden = choices.length < 2;
+    if (choices.length < 2) return choices;
+    for (const choice of choices) {
+      const { entry, metadata, slot } = choice;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'fumen-row';
+      button.dataset.fumenFile = entry.path;
+      const active = this.activeChartMeta === this.currentLocal?.target &&
+        this.currentLocal.entry === entry && this.currentLocal.choice.slot === slot;
+      button.dataset.active = String(active);
+      const label = document.createElement('span');
+      label.className = 'ctrl-label';
+      label.textContent = metadata?.music.title || entry.name;
+      button.appendChild(label);
+      if (slot) {
+        const pill = document.createElement('span');
+        pill.className = 'diff-pill tabular';
+        pill.dataset.diff = String(slot.typeId);
+        pill.textContent = `${getDifficultyCode(slot.typeId)} ${slot.level.toFixed(1)}`;
+        button.appendChild(pill);
+      }
+      button.addEventListener('click', () => {
+        const request = this.callbacks.onReadLocalCharts?.();
+        void this.enqueueLocal(async () => {
+          try {
+            if (this.bundle !== bundle || (request && !request.isCurrent())) return;
+            this.messages = [];
+            this.reportMissingCharts();
+            await this.loadLocalChoice(choice, this.messages, request);
+          } finally {
+            request?.finish();
+          }
+        });
+      });
+      this.fumenList.appendChild(button);
+    }
+    return choices;
+  }
 
-    this.activeFumenFile = slotKey;
-    const meta = this.activeBundle.musicXml;
-    const audioArg = this.resolveAudioForLoad(this.activeBundle.audioFile);
-    await this.callbacks.onLoadLocalChart(
-      entry.text,
-      entry.name,
-      {
-        title: meta.title || entry.name,
-        artist: meta.artist || t(this.locale, 'localChartArtist'),
+  private async loadLocalChoice(choice: LocalChartChoice, messages: ImportMessage[], request?: LocalChartRead): Promise<void> {
+    const { entry, metadata, slot } = choice;
+    const bundle = this.bundle!;
+    const music = metadata?.music;
+    const title = music?.title || entry.parsed.header.title || entry.name.split('/').pop()!.replace(/\.[^.]+$/, '');
+    this.chooseAudio = null;
+    try {
+      if (entry.airMode !== this.airMode && entry.parsed.header.format === 'sus') {
+        entry.parsed = parseLocalChart(entry.text, entry.name, this.airMode);
+        entry.airMode = this.airMode;
+      }
+      const audioKey = localAudioKey(choice);
+      const candidates = localAudioChoices(bundle, choice);
+      const file = this.localAudio.get(audioKey) ?? this.localAudio.get(entry) ??
+        (candidates.length === 1 ? candidates[0] : null);
+      const result = await this.callbacks.onLoadLocalChart(entry, slot ? {
+        title,
+        artist: music?.artist || t(this.locale, 'localChartArtist'),
         designer: slot.notesDesigner,
         difficulty: slot.typeId,
         difficultyLabel: slot.typeName,
         level: slot.level,
         bpmDisplay: slot.defaultBpm > 0 ? String(slot.defaultBpm) : undefined,
-        musicXml: meta,
-      },
-      audioArg,
-    );
-
-    const rows = this.fumenListEl.querySelectorAll<HTMLButtonElement>('.fumen-row');
-    for (let i = 0; i < rows.length; i++) {
-      rows[i].dataset.active = String(rows[i].dataset.fumenFile === this.activeFumenFile);
+        musicXml: music,
+      } : {}, file, request);
+      if (!result) {
+        messages.push(['chartsLoadSuperseded', { title }]);
+      } else {
+        this.currentLocal = { entry, target: this.activeChartMeta, choice };
+        this.renderAudioTarget();
+        messages.push(['chartsStatusLoaded', { name: title }]);
+        if (result.audioRejected && file) {
+          this.localAudio.delete(audioKey);
+          this.localAudio.delete(entry);
+          messages.push(['chartsAudioInvalid', { name: file.name }]);
+        } else if (file) {
+          this.localAudio.set(audioKey, file);
+        } else if (candidates.length > 1) {
+          this.chooseAudio = { files: candidates, target: this.activeChartMeta };
+          messages.push(['chartsAudioChoose', { title }]);
+        }
+      }
+    } catch {
+      messages.push(['chartsLibraryLoadFailed', { title }]);
     }
-    this.statusEl.textContent = t(this.locale, 'chartsStatusLoaded', {
-      name: `${meta.title} [${getDifficultyCode(slot.typeId)} ${slot.level.toFixed(1)}]`,
+    this.messages = messages;
+    this.renderImportMessages();
+    this.renderLocalChoices();
+  }
+
+  private async attachLocalAudio(file: File, target: ActiveChartMetadata, messages: ImportMessage[] = [],
+    fromCard = false): Promise<void> {
+    this.chooseAudio = null;
+    try {
+      if (!await this.callbacks.onLoadLocalAudio(file, target)) {
+        messages.push(['chartsAudioTargetChanged', { title: target.title }]);
+      } else {
+        const local = this.currentLocal;
+        if (local?.target === target) this.localAudio.set(localAudioKey(local.choice), file);
+        if (target.musicId) {
+          this.attachedOfficialBgm.set(target.musicId, file);
+          this.guideSongs.delete(target.musicId);
+          this.syncLibraryAudioButtons();
+        }
+        messages.push(['chartsStatusBgm', { name: file.name, title: target.title }]);
+      }
+    } catch {
+      messages.push(['chartsAudioInvalid', { name: file.name }]);
+    }
+    if (fromCard && target === this.activeChartMeta) {
+      this.cardAudioFeedback = { chart: target, messages };
+      this.renderCardAudioFeedback();
+    } else {
+      this.messages = messages;
+      this.renderImportMessages();
+    }
+  }
+
+  private renderImportMessages(): void {
+    this.localStatus.textContent = this.messages.map((message) => t(this.locale, ...message)).join('\n');
+    this.audioChoices.replaceChildren();
+    const choice = this.chooseAudio;
+    if (!choice || choice.target !== this.activeChartMeta) return;
+    const select = document.createElement('select');
+    select.className = 'select-field';
+    select.setAttribute('aria-label', t(this.locale, 'chartsAudioChoose', { title: choice.target.title }));
+    for (const [index, file] of choice.files.entries()) {
+      const option = document.createElement('option');
+      option.value = String(index);
+      option.textContent = file.webkitRelativePath || file.name;
+      select.appendChild(option);
+    }
+    const button = createButton({
+      label: t(this.locale, 'chartsOfficialAttachBgm'), variant: 'ghost',
+      onClick: () => {
+        const file = choice.files[select.selectedIndex];
+        if (file) void this.enqueueLocal(() => this.attachLocalAudio(file, choice.target));
+      },
     });
+    this.audioChoices.append(select, button);
   }
 
   syncState(state: StudioState): void {
@@ -968,50 +751,68 @@ export class LoaderPanel {
     const chartChanged = state.activeChart !== this.activeChartMeta;
     this.locale = state.locale;
     this.activeChartMeta = state.activeChart;
-
-    if (localeChanged) {
-      this.applyLocale();
-    } else if (chartChanged && this.officialCatalogLoaded) {
-      this.renderOfficialGallery();
+    this.airMode = state.playOptions.susAirDownDirMode;
+    if (localeChanged) this.applyLocale();
+    else if (chartChanged) {
+      this.cardAudioFeedback = null;
+      if (this.chooseAudio && this.chooseAudio.target !== state.activeChart) {
+        this.chooseAudio = null;
+        this.messages = [];
+        this.renderImportMessages();
+      }
+      this.syncLibrarySelection();
+      this.renderAudioTarget();
+      this.renderLocalChoices();
     }
-
     for (const [id, card] of this.demoCards) {
       card.dataset.active = String(state.activeChart.isDemo && state.activeChart.demoId === id);
     }
-    for (const [fmt, btn] of this.prismFormatButtons) {
-      const isSelected =
-        state.activeChart.isDemo &&
-        state.activeChart.demoId === 'prism-calibration' &&
-        state.activeChart.format === fmt;
-      btn.dataset.active = String(isSelected);
+    for (const [format, button] of this.prismButtons) {
+      button.dataset.active = String(state.activeChart.demoId === 'prism-calibration' && state.activeChart.format === format);
     }
   }
 
   updateChartTelemetry(chart: ChartData | null): void {
-    this.lastTelemetryChart = chart;
-    if (!chart) {
-      this.statsGridEl.innerHTML = '';
-      return;
-    }
-    const loc = this.locale;
+    this.chart = chart;
+    this.statsSection.details.hidden = !chart;
+    this.renderAudioTarget();
+    if (!chart) return;
     const c = chart.judgeCounts;
-    const items: ReadonlyArray<[string, string]> = [
-      [t(loc, 'statJudges'), String(c.all)],
-      [t(loc, 'statNotes'), String(chart.notes.length)],
-      [t(loc, 'statDuration'), formatTimeMs(chart.finalMsec)],
-      ['TAP / FLK', `${c.tap} / ${c.flk}`],
-      ['HLD / SLD', `${c.hld} / ${c.sld}`],
-      ['AIR / MNE', `${c.air} / ${c.mne}`],
-      [t(loc, 'statBpmSegs'), String(chart.bpmTable.length)],
-      [t(loc, 'statSoflan'), String(chart.soflanIntervals.length)],
-      [t(loc, 'statDcmGates'), String(chart.dcmIntervals.length)],
+    let min = Infinity;
+    let max = 0;
+    for (const { bpm } of chart.bpmTable) {
+      min = Math.min(min, bpm);
+      max = Math.max(max, bpm);
+    }
+    if (!max) min = max = chart.header.bpmDef[0] || 0;
+    const bpm = (value: number) => String(Number(value.toFixed(2)));
+    let slowest = 1;
+    let fastest = 1;
+    for (const { speedRate } of chart.soflanIntervals) {
+      slowest = Math.min(slowest, speedRate);
+      fastest = Math.max(fastest, speedRate);
+    }
+    const items: Array<[string, string | number]> = [
+      [t(this.locale, 'statJudges'), c.all],
+      [t(this.locale, 'statDuration'), formatTimeMs(chart.finalMsec)],
+      ['BPM', min === max ? bpm(min) : `${bpm(min)}–${bpm(max)}`],
+      ['TAP', c.tap], ['HOLD', c.hld], ['SLIDE', c.sld],
+      ['AIR', c.air], ['FLICK', c.flk], ['MINE', c.mne],
     ];
+    if (slowest !== fastest) items.push([t(this.locale, 'statSoflan'), `${bpm(slowest)}×–${bpm(fastest)}×`]);
+    this.statsGrid.replaceChildren(...items.map(([name, value]) => this.chartStat(name, value)));
+  }
 
-    this.statsGridEl.innerHTML = items
-      .map(
-        ([k, v]) =>
-          `<div class="stat-cell"><span class="stat-k">${k}</span><span class="stat-v">${v}</span></div>`,
-      )
-      .join('');
+  private chartStat(name: string, value: string | number): HTMLElement {
+    const cell = document.createElement('div');
+    cell.className = 'stat-cell';
+    const label = document.createElement('span');
+    label.className = 'stat-k';
+    label.textContent = name;
+    const number = document.createElement('span');
+    number.className = 'stat-v';
+    number.textContent = String(value);
+    cell.append(label, number);
+    return cell;
   }
 }

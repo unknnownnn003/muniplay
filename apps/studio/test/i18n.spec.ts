@@ -35,10 +35,10 @@ describe('Bilingual i18n Dictionary Parity (zh-CN default / en)', () => {
   });
 
   it('interpolates template placeholders cleanly in both locales', () => {
-    expect(t('zh-CN', 'toastLoadedOfficial', { title: 'LAMIA', diff: 'MAS', lv: '15+' })).toContain(
+    expect(t('zh-CN', 'toastLoadedLibrary', { title: 'LAMIA', diff: 'MAS', lv: '15+' })).toContain(
       'LAMIA',
     );
-    expect(t('en', 'toastLoadedOfficial', { title: 'LAMIA', diff: 'MAS', lv: '15+' })).toContain(
+    expect(t('en', 'toastLoadedLibrary', { title: 'LAMIA', diff: 'MAS', lv: '15+' })).toContain(
       'MAS 15+',
     );
   });

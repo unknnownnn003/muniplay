@@ -8,12 +8,18 @@ type Route = NonNullable<LongNote['note']['slideNodes']>;
 const coord = (n: number) => +n.toFixed(2);
 const laneWidth = 54 / SPACE.LANE_COUNT;
 const laneX = (lane: number) => 5 + lane * laneWidth;
+export const SLIDE_DIAGRAM_WIDTH = 156;
+export const SLIDE_DIAGRAM_BOTTOM = 108;
+export const SLIDE_DIAGRAM_TOP = 26;
+export const SLIDE_DIAGRAM_LANE = (SLIDE_DIAGRAM_WIDTH - 24) / SPACE.LANE_COUNT;
+export const slideDiagramX = (lane: number) => 12 + lane * SLIDE_DIAGRAM_LANE;
 
-function svg<K extends keyof SVGElementTagNameMap>(tag: K, attributes: Record<string, string | number>): SVGElementTagNameMap[K] {
+export function detailSvg<K extends keyof SVGElementTagNameMap>(tag: K, attributes: Record<string, string | number>): SVGElementTagNameMap[K] {
   const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
   return element;
 }
+const svg = detailSvg;
 
 function setLine(line: SVGLineElement, x1: number, y1: number, x2: number, y2: number): void {
   if (line.x1) {
@@ -48,33 +54,39 @@ function diamond(x: number, y: number): string {
   return `M${coord(x)} ${coord(y - 3)}l3 3l-3 3l-3 -3Z`;
 }
 
-function routeShape(model: OverviewModel, route: Route, yAt: (position: number) => number): string {
+function routeShape(model: OverviewModel, route: Route, yAt: (position: number) => number, xAt: typeof laneX): string {
   let path = '';
   for (const point of route) {
-    path += `${path ? 'L' : 'M'}${coord(laneX(point.lane))} ${coord(yAt(model.axis.toPosition(point.resTick)))}`;
+    path += `${path ? 'L' : 'M'}${coord(xAt(point.lane))} ${coord(yAt(model.axis.toPosition(point.resTick)))}`;
   }
   for (let i = route.length - 1; i >= 0; i--) {
     const point = route[i];
-    path += `L${coord(laneX(point.lane + point.width))} ${coord(yAt(model.axis.toPosition(point.resTick)))}`;
+    path += `L${coord(xAt(point.lane + point.width))} ${coord(yAt(model.axis.toPosition(point.resTick)))}`;
   }
   return path + 'Z';
 }
 
 function slideDiagram(model: OverviewModel, long: LongNote, route: Route, yAt: (position: number) => number,
   air: boolean, copy: OverviewCopy) {
-  const root = surface(air ? copy.detailAirRouteDiagram : copy.detailRouteDiagram, 64, 96);
+  const root = surface(air ? copy.detailAirRouteDiagram : copy.detailRouteDiagram, air ? 64 : SLIDE_DIAGRAM_WIDTH, air ? 96 : 115);
+  if (!air) root.setAttribute('preserveAspectRatio', 'none');
+  const xAt = air ? laneX : slideDiagramX;
   if (air) root.classList.add(long.note.airColor === 'PNK' ? 'overview-detail-diagram-pink' : 'overview-detail-diagram-air');
   let guides = '';
-  for (let lane = 0; lane <= SPACE.LANE_COUNT; lane += 4) guides += `M${laneX(lane)} 5V91`;
+  for (let lane = 0; lane <= SPACE.LANE_COUNT; lane += 4) {
+    guides += `M${xAt(lane)} ${air ? 5 : SLIDE_DIAGRAM_TOP - 2}V${air ? 91 : SLIDE_DIAGRAM_BOTTOM + 2}`;
+  }
   root.append(svg('path', { class: 'overview-diagram-guides', d: guides }));
-  const shape = routeShape(model, route, yAt);
-  root.append(svg('path', { class: 'overview-diagram-route', d: shape }));
+  const chartRoute = svg('g', {});
+  root.append(chartRoute);
+  const shape = routeShape(model, route, yAt, xAt);
+  chartRoute.append(svg('path', { class: 'overview-diagram-route', d: shape }));
 
   const head = route[0];
   const tail = route[route.length - 1];
   const cap = (point: Route[number], capClass: string) => {
     const y = yAt(model.axis.toPosition(point.resTick));
-    root.append(svg('line', { class: capClass, x1: laneX(point.lane), x2: laneX(point.lane + point.width), y1: y, y2: y }));
+    chartRoute.append(svg('line', { class: capClass, x1: xAt(point.lane), x2: xAt(point.lane + point.width), y1: y, y2: y }));
   };
   cap(head, 'overview-diagram-cap');
   cap(tail, long.tail?.airTail ? 'overview-diagram-air-cap'
@@ -86,23 +98,23 @@ function slideDiagram(model: OverviewModel, long: LongNote, route: Route, yAt: (
   for (const mark of long.scored) {
     const y = coord(yAt(mark.resTick));
     const category = model.chart.judgeTicks[mark.tickIndex].category;
-    if (category === 'AIR_ACTION') actions += diamond(laneX(mark.lane + mark.width / 2), y);
+    if (category === 'AIR_ACTION') actions += diamond(xAt(mark.lane + mark.width / 2), y);
     else if (mark.resTick > long.startPosition && mark.resTick < long.endPosition && lastCheck - y >= 1.6) {
       const span = mark.rung ?? mark;
-      checks += `M${coord(laneX(span.lane))} ${y}H${coord(laneX(span.lane + span.width))}`;
+      checks += `M${coord(xAt(span.lane))} ${y}H${coord(xAt(span.lane + span.width))}`;
       lastCheck = y;
     }
   }
-  if (checks) root.append(svg('path', { class: 'overview-diagram-checks', d: checks }));
-  if (actions) root.append(svg('path', { class: 'overview-diagram-actions', d: actions }));
+  if (checks) chartRoute.append(svg('path', { class: 'overview-diagram-checks', d: checks }));
+  if (actions) chartRoute.append(svg('path', { class: 'overview-diagram-actions', d: actions }));
   const cursor = svg('line', { class: 'overview-diagram-cursor' });
-  root.append(cursor);
+  chartRoute.append(cursor);
   return {
-    root,
+    root, chartRoute,
     move(mark: OverviewMark) {
       const y = yAt(mark.resTick);
-      const center = laneX(mark.lane + mark.width / 2);
-      const half = sameSpan(mark, head) || sameSpan(mark, tail) ? 1.8 : Math.max(1.8, mark.width * laneWidth / 2);
+      const center = xAt(mark.lane + mark.width / 2);
+      const half = sameSpan(mark, head) || sameSpan(mark, tail) ? 1.8 : Math.max(1.8, mark.width * (xAt(1) - xAt(0)) / 2);
       setLine(cursor, center - half, y, center + half, y);
     },
   };
@@ -151,7 +163,7 @@ function timelineDiagram(model: OverviewModel, long: LongNote, progress: (positi
     root.append(laneTrack);
   }
   let lanesVisible = false;
-  return { root, move: (mark: OverviewMark) => {
+  return { root, chartRoute: undefined, move: (mark: OverviewMark) => {
     const x = xAt(mark.resTick);
     setLine(cursor, x, 2, x, 14);
     if (laneTrack && laneCursor) {
@@ -167,6 +179,8 @@ export function detailDiagram(model: OverviewModel, long: LongNote, kind: Overvi
   const span = long.endPosition - long.startPosition;
   const progress = (at: number) => span > 0 ? Math.max(0, Math.min(1, (at - long.startPosition) / span)) : 0;
   const route = kind === 'SLIDE' ? long.note.slideNodes : kind === 'AIR_SLIDE' ? long.note.airSlideNodes : undefined;
-  return route?.length ? slideDiagram(model, long, route, at => 89 - 82 * progress(at), kind === 'AIR_SLIDE', copy)
+  const bottom = kind === 'AIR_SLIDE' ? 89 : SLIDE_DIAGRAM_BOTTOM;
+  return route?.length ? slideDiagram(model, long, route,
+    at => bottom - (SLIDE_DIAGRAM_BOTTOM - SLIDE_DIAGRAM_TOP) * progress(at), kind === 'AIR_SLIDE', copy)
     : timelineDiagram(model, long, progress, kind === 'AIR_CRUSH', copy);
 }

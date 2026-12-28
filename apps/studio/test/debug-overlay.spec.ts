@@ -25,6 +25,7 @@ it('shares recent playback samples with the report and only writes changed overl
   const diagnostics = vi.fn();
   Object.defineProperty(element, 'setDiagnostics', { value: diagnostics });
   store.setDrawerTab('options');
+  document.querySelector<HTMLButtonElement>('[data-testid="opt-categories"] [data-value="display"]')!.click();
   const toggle = document.querySelector<HTMLButtonElement>('[data-testid="performance-debug-overlay"]')!;
   const gpuTiming = document.querySelector<HTMLButtonElement>('[data-testid="performance-gpu-timing"]')!;
   const overlay = document.querySelector<HTMLElement>('[data-testid="stage-debug-overlay"]')!;
@@ -42,7 +43,7 @@ it('shares recent playback samples with the report and only writes changed overl
   gpuTiming.click();
   expect(diagnostics.mock.calls).toEqual([[true]]);
   store.setLocale('en');
-  expect(toggle.getAttribute('aria-label')).toBe('Debug overlay');
+  expect(toggle.getAttribute('aria-label')).toBe('Show performance during play');
 
   const intervals = vi.spyOn(window, 'setInterval');
   let now = performance.now();

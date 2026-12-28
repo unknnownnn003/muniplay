@@ -5,6 +5,7 @@ import { detailDiagram } from './chart-overview-detail-diagram.js';
 import { markTimeline } from './chart-overview-groups.js';
 import { atMeasureEnd, atTick, firstIndex, type OverviewModel, type OverviewMark } from './chart-overview-model.js';
 import { formatOverviewFraction } from './chart-overview-rhythm.js';
+import { OverviewSlideGuide } from './chart-overview-slide-guide.js';
 import { markColor } from './chart-overview-sprites.js';
 
 type OverviewCopy = ReturnType<typeof chartOverviewText>;
@@ -251,20 +252,8 @@ function describeRoute(long: LongNote, kind: OverviewMark['kind'], copy: Overvie
   let maxWidth = head.width;
   let minHeight = air?.[0].height ?? 0;
   let maxHeight = minHeight;
-  let previousCenter = head.lane + head.width / 2;
-  let minCenter = previousCenter;
-  let maxCenter = previousCenter;
-  let previousSide = 0;
-  let turns = 0;
   for (let i = 1; i < points.length; i++) {
     const point = points[i];
-    const center = point.lane + point.width / 2;
-    const side = Math.abs(center - previousCenter) < 1e-6 ? 0 : Math.sign(center - previousCenter);
-    if (side && previousSide && side !== previousSide) turns++;
-    if (side) previousSide = side;
-    previousCenter = center;
-    minCenter = Math.min(minCenter, center);
-    maxCenter = Math.max(maxCenter, center);
     minWidth = Math.min(minWidth, point.width);
     maxWidth = Math.max(maxWidth, point.width);
     if (air) {
@@ -272,7 +261,6 @@ function describeRoute(long: LongNote, kind: OverviewMark['kind'], copy: Overvie
       maxHeight = Math.max(maxHeight, air[i].height);
     }
   }
-  const span = compact(maxCenter - minCenter, 1);
   const start = describeLanes(head.lane, head.width, copy);
   const end = describeLanes(tail.lane, tail.width, copy);
   const lanePath = start === end ? start : `${start} → ${end}`;
@@ -280,17 +268,13 @@ function describeRoute(long: LongNote, kind: OverviewMark['kind'], copy: Overvie
     : `${compact(head.width)} → ${compact(tail.width)}`;
   const widthRange = head.width !== tail.width && (minWidth < Math.min(head.width, tail.width) || maxWidth > Math.max(head.width, tail.width))
     ? copy.laneWidth.replace('{width}', `${compact(minWidth)}–${compact(maxWidth)}`) : '';
-  const movement = [
-    turns ? copy.detailTurns.replace('{count}', String(turns)) : '',
-    span !== '0' ? copy.detailSweep.replace('{width}', span) : '',
-  ].filter(Boolean).join(' · ');
   const destination = air?.[air.length - 1].height ?? 0;
   const origin = air?.[0].height ?? 0;
   const height = !air || minHeight === maxHeight ? '' : origin === destination ? `${compact(minHeight)}–${compact(maxHeight)}`
     : `${compact(origin)} → ${compact(destination)}`;
   const heightRange = height && origin !== destination && (minHeight < Math.min(origin, destination) || maxHeight > Math.max(origin, destination))
     ? copy.detailAirHeight.replace('{height}', `${compact(minHeight)}–${compact(maxHeight)}`) : '';
-  return { lanePath, width: width ? copy.laneWidth.replace('{width}', width) : '', widthRange, movement,
+  return { lanePath, width: width ? copy.laneWidth.replace('{width}', width) : '', widthRange,
     height: height ? copy.detailAirHeight.replace('{height}', height) : '', heightRange };
 }
 
@@ -303,6 +287,7 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
   const route = describeRoute(long, kind, copy);
   if (route) summary.classList.add('overview-detail-long-route');
   const diagram = detailDiagram(model, long, kind, copy);
+  const slide = kind === 'SLIDE' ? new OverviewSlideGuide(copy, long, diagram.root, diagram.chartRoute) : undefined;
   const facts = node('div', 'overview-detail-facts');
   const row = (text: string, className?: string, hint = text) => {
     const line = node('div', className);
@@ -319,7 +304,7 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
   const time = copy.detailSeconds.replace('{seconds}', seconds === '0' && long.endTick > long.startTick ? '<0.01' : seconds);
   const length = air ? copy.detailAirTime.replace('{time}', time)
     : copy.longLength.replace('{duration}', detailDuration(model, long.startTick, long.endTick, copy));
-  const primary = row(length, 'overview-detail-primary', `${length} · ${air || crush ? actions : count}`);
+  const primary = row(length, slide ? undefined : 'overview-detail-primary', `${length} · ${air || crush ? actions : count}`);
   const total = node('span', actionCount ? 'overview-detail-action-count' : undefined);
   total.textContent = air || crush ? actions : count;
   primary.append(' · ', total);
@@ -333,10 +318,14 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
   rangeText.setAttribute('aria-label', range.title);
   range.append(rangeText);
   if (route?.width) {
-    const width = node('span');
-    width.textContent = route.width;
-    width.title = [route.lanePath, route.width, route.widthRange].filter(Boolean).join(' · ');
-    range.append(width);
+    const hint = [route.lanePath, route.width, route.widthRange].filter(Boolean).join(' · ');
+    if (slide) row(route.width, 'overview-slide-width', hint);
+    else {
+      const width = node('span');
+      width.textContent = route.width;
+      width.title = hint;
+      range.append(width);
+    }
   }
 
   const spacing = detailSpacing(long, model.chart.header.resolution, copy, crush);
@@ -349,8 +338,7 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
       attachment ? copy.detailTail.replace('{note}', attachment) : '',
       idle ? copy.detailRelease.replace('{duration}', idle) : '',
     ].filter(Boolean).join(' · ');
-    const description = tail || route?.movement;
-    if (description) row(description, undefined, [description, tail ? route?.movement : ''].filter(Boolean).join(' · '));
+    if (tail) row(tail);
   } else if (air) {
     const parent = copy.detailParent.replace('{note}', copy[long.note.kind]);
     const end = route?.height || (idle ? copy.longTickIdle.replace('{duration}', idle) : '');
@@ -358,8 +346,13 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
       [parent, end, route?.heightRange, directionText(long.scored[0]?.direction, copy)].filter(Boolean).join(' · '));
   }
 
-  summary.append(diagram.root, facts);
-  return { summary, move: diagram.move };
+  if (slide) {
+    summary.classList.add('overview-detail-slide');
+    const text = node('div', 'overview-slide-text');
+    text.append(slide.intro, facts);
+    summary.append(slide.figure, text, slide.rule);
+  } else summary.append(diagram.root, facts);
+  return { summary, move: diagram.move, slide };
 }
 
 function detailMine(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy): HTMLElement {
@@ -456,6 +449,6 @@ export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: O
     const segment = bpms[Math.max(0, firstIndex(bpms, current.resTick + 1e-7, atTick) - 1)];
     return segment ? `${compact(segment.bpm)} BPM` : '';
   };
-  return { title, color: markColor(head), role: getRole(mark), content, updateLocation, getRole, bpmFor,
+  return { title, color: markColor(head), role: getRole(mark), content, updateLocation, getRole, bpmFor, slide: detail?.slide,
     windowFor: (current: OverviewMark) => current.kind === 'MINE' ? undefined : detailJudgeTable(model, current, copy) };
 }

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import {
   DEFAULT_PLAY_OPTIONS, JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind, MS_PER_FRAME, SPACE, calcPosZ, findChartColumn,
-  getDcmMultiplier, getEffectiveDeltaFrame, layoutChartColumns, parseC2s, parseSus, resolveSpeedValue,
+  getDcmMultiplier, getEffectiveDeltaFrame, layoutChartColumns, parseC2s, parseSus, resolveSpeedValue, transformChartMirror,
+  type PlayOptions, type SlideGuideStep,
 } from '@muniplay/core';
 import type { MuniPlayer, MuniPlayerEventMap } from '@muniplay/player';
 import * as renderer from '@muniplay/renderer';
@@ -12,8 +13,10 @@ import {
 } from '../src/panels/chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap, planOverviewPng } from '../src/panels/chart-overview-export.js';
 import { layoutOverviewColumns } from '../src/panels/chart-overview-columns.js';
+import { OverviewHitStack } from '../src/panels/chart-overview-hit-stack.js';
 import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../src/panels/chart-overview-model.js';
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
+import { describeSlideGuide } from '../src/panels/chart-overview-slide-steps.js';
 import { formatOverviewFraction } from '../src/panels/chart-overview-rhythm.js';
 import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, markColor, overviewSpriteFamily } from '../src/panels/chart-overview-sprites.js';
 import { ChartOverview, overviewDetail } from '../src/panels/chart-overview.js';
@@ -47,6 +50,10 @@ function recordCanvas() {
 
 function pixelData(width: number, height: number): ImageData {
   return { width, height, data: new Uint8ClampedArray(width * height * 4), colorSpace: 'srgb' };
+}
+
+function stackMarks(hits: OverviewHitStack) {
+  return Array.from({ length: hits.count }, (_, i) => hits.markAt(i));
 }
 
 it('draws aligned ticks for every visible moment and emphasizes changes in note values', () => {
@@ -363,6 +370,12 @@ it('keeps ink spill from eligible marks without admitting notes beyond a four-ti
   expect(hitOverview(model, outside.x + 10 * LANE_WIDTH, outside.y, grid, 2)).toBeNull();
   const original = playheadBounds(third, 2, ghost.resTick, grid);
   expect(hitOverview(model, original.x + 10 * LANE_WIDTH, original.y, grid, 2)?.mark).toBe(ghost);
+  const hits = new OverviewHitStack();
+  const head = first.marks.find(mark => mark.kind === 'TAP' && mark.resTick === first.contextEnd)!;
+  hitOverview(model, edge.x + 2 * LANE_WIDTH, edge.y, grid, 2, 2, 2, 0, undefined, false, false, undefined, hits);
+  expect(stackMarks(hits)).toEqual([head, arrow]);
+  hitOverview(model, outside.x + 10 * LANE_WIDTH, outside.y, grid, 2, 2, 2, 0, undefined, false, false, undefined, hits);
+  expect(hits.count).toBe(0);
 });
 
 const splitMeasureText = [
@@ -1469,6 +1482,11 @@ it.each(['flat', 'official'] as const)('draws and picks a thin Air-Action frame 
     expect(pick(top.y + top.h / 2)).toEqual({ resTick: 96, mark: action });
     expect(pick(purple[0].y + purple[0].h / 2)?.mark).toBe(crush);
     expect(pick(line.y, true)?.mark).toBe(note);
+    const hits = new OverviewHitStack();
+    const center = hitOverview(model, line.x + 4 * LANE_WIDTH, line.y, grid, scale, pixelScale, pixelScale, pixelOffsetY,
+      sprites, true, false, undefined, hits);
+    expect(center?.mark).toBe(note);
+    expect(stackMarks(hits)).toEqual([note, action]);
     expect(ctx.drawImage).not.toHaveBeenCalled();
   }
 });
@@ -1809,6 +1827,40 @@ it('stacks notes in the layer order of the game', () => {
     NOTE_COLORS.EXTAP, 'line #6dff0b', '#ff01b4'].map(ink => inks.lastIndexOf(ink));
   expect(order).not.toContain(-1);
   expect(order).toEqual([...order].sort((a, b) => a - b));
+});
+
+it.each([false, true])('picks fully covered taps and distinct long notes with the tick layer set to %s', (ticks) => {
+  const model = new OverviewModel(parseC2s([
+    'HLD\t0\t48\t4\t4\t192', 'SLD\t0\t48\t4\t4\t192\t4\t4',
+    'TAP\t0\t144\t4\t4', 'TAP\t0\t144\t4\t4', 'CHR\t0\t144\t4\t4\tCE',
+    'TAP\t0\t144\t8\t4', 'TAP\t0\t149\t4\t4',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 144, grid);
+  const hits = new OverviewHitStack();
+  const x = line.x + 6 * LANE_WIDTH;
+  const pick = (y: number, stack?: OverviewHitStack) =>
+    hitOverview(model, x, y, grid, 2, 2, 2, 0, undefined, false, ticks, undefined, stack);
+  const original = pick(line.y);
+  expect(pick(line.y, hits)?.mark).toBe(original?.mark);
+  const candidates = stackMarks(hits);
+  expect(candidates.map(mark => mark.kind)).toEqual(['EXTAP', 'TAP', 'TAP', 'SLIDE', 'HOLD']);
+  expect(candidates.every(mark => mark.resTick === 144 && mark.tickIndex >= 0)).toBe(true);
+  expect(candidates[1].tickIndex).not.toBe(candidates[2].tickIndex);
+  pick(line.y + 12, hits);
+  expect(stackMarks(hits).map(mark => [mark.kind, mark.tickIndex])).toEqual([['SLIDE', -1], ['HOLD', -1]]);
+});
+
+it.each([
+  ['TAP\t0\t96\t4\t4\nAHD\t0\t96\t4\t4\tTAP\t192\tDEF', ['TAP', 'AIR_HOLD']],
+  ['CHR\t0\t96\t4\t4\tCE\nAIR\t0\t96\t4\t4\tCHR\tDEF', ['EXTAP', 'AIR']],
+] as const)('offers the attached arrow from its exact head without adding nearby arrows', (head, kinds) => {
+  const model = new OverviewModel(parseC2s(`${head}\nTAP\t0\t120\t4\t4\nAIR\t0\t120\t4\t4\tTAP\tDEF`), 1);
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, 96, grid);
+  const hits = new OverviewHitStack();
+  hitOverview(model, line.x + 6 * LANE_WIDTH, line.y, grid, 2, 2, 2, 0, undefined, false, false, undefined, hits);
+  expect(stackMarks(hits).map(mark => [mark.kind, mark.resTick])).toEqual(kinds.map(kind => [kind, 96]));
 });
 
 it('draws a Crush as a hollow frame and a Flick as a solid bar', () => {
@@ -2375,20 +2427,25 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null, { widt
   const baked = recordCanvas();
   let chart = parseC2s(chartText);
   let pack = initialPack;
+  let playOptions = DEFAULT_PLAY_OPTIONS;
   let refreshChart: () => void;
+  let refreshOptions: () => void;
   let snapshot: (value: { curMs: number }) => void;
   const seek = vi.fn();
   const player = {
-    seek, getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getPlayOptions: () => DEFAULT_PLAY_OPTIONS,
+    seek, getMode: () => 'auto', getChart: () => chart, getAssetPack: () => pack, getPlayOptions: () => playOptions,
     getAudioEngine: () => ({ getMediaMs: () => 0, getDurationMs: () => chart.finalMsec }),
     on: (key: string, listener: (...args: never[]) => void) => {
       if (key === 'load') refreshChart = listener;
+      if (key === 'optionschange') refreshOptions = listener;
       if (key === 'snapshot') snapshot = listener as typeof snapshot;
       return () => {};
     },
   } as unknown as MuniPlayer;
   const store = new StudioStore();
-  const panel = new ChartOverview(player, store, () => true);
+  let ready = true;
+  const exportCancelled = vi.fn();
+  const panel = new ChartOverview(player, store, () => ready, exportCancelled);
   panel.element.showModal = () => { panel.element.open = true; };
   panel.element.close = () => { panel.element.open = false; };
   const viewport = panel.element.querySelector('.overview-viewport')!;
@@ -2401,7 +2458,8 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null, { widt
   });
   const origin = document.createElement('button');
   return {
-    field, baked, skin, canvas, seek, element: panel.element,
+    field, baked, skin, canvas, seek, element: panel.element, exportCancelled,
+    setReady: (value: boolean) => { ready = value; panel.syncExport(); },
     hasFrame: () => frames.size > 0,
     snapshot: (curMs: number) => snapshot({ curMs }),
     chooseSkin: (value: 'official' | 'flat') => {
@@ -2414,12 +2472,17 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null, { widt
     setLocale: (locale: StudioLocale) => store.setLocale(locale),
     setJacket: (jacketUrl: string | null) => store.setActiveChart({ ...store.getState().activeChart, jacketUrl }),
     setChart: (text: string) => { chart = parseC2s(text); refreshChart(); },
-    paint: () => {
+    setOptions: (next: Partial<PlayOptions>) => {
+      if (next.mirror !== undefined && next.mirror !== playOptions.mirror) chart = transformChartMirror(chart);
+      playOptions = { ...playOptions, ...next };
+      refreshOptions();
+    },
+    paint: (time = 0) => {
       field.ctx.drawImage.mockClear();
       for (const id of [...frames.keys()]) {
         const callback = frames.get(id);
         frames.delete(id);
-        callback?.(0);
+        callback?.(time);
       }
       return field.ctx.drawImage.mock.calls.map(([source]) => source as HTMLCanvasElement);
     },
@@ -2837,24 +2900,25 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   const route = detail.querySelector('.overview-diagram-route');
   const cursor = detail.querySelector('.overview-diagram-cursor')!;
   const yAtCursor = () => Number(cursor.getAttribute('y1'));
-  expect(yAtCursor()).toBe(89);
+  expect(yAtCursor()).toBe(108);
   expect(route).not.toBeNull();
-  expect(route?.getAttribute('d')).toBe('M18.5 89L32 7L38.75 7L32 89Z');
-  expect(detail.querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 64 96');
+  expect(route?.getAttribute('d')).toBe('M45 108L78 26L94.5 26L78 108Z');
+  expect(detail.querySelector('.overview-detail-diagram')?.getAttribute('viewBox')).toBe('0 0 156 115');
   moveTo(96, 6);
-  expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(23);
-  expect(Number(cursor.getAttribute('x2'))).toBeCloseTo(34.25);
+  expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(56);
+  expect(Number(cursor.getAttribute('x2'))).toBeCloseTo(83.5);
   const summary = detail.querySelector('.overview-detail-long');
   moveTo(120, 8);
   panel.paint();
   expect(detail.querySelector('.overview-detail-position')?.textContent).toBe('第 0 小节 · 第 2 拍 + 1/4');
   expect(detail.querySelector('.overview-detail-span span')?.textContent).toBe('第 1 拍 + 1/2 → 第 3 拍');
   expect(detail.querySelector('.overview-detail-span')?.getAttribute('title')).toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍');
-  expect(yAtCursor()).toBeCloseTo(48);
+  expect(yAtCursor()).toBeCloseTo(67);
   expect(detail.querySelector('.overview-detail-track')).toBeNull();
   expect(detail.querySelector('.overview-detail-long')).toBe(summary);
   expect(detail.querySelector('.overview-diagram-cursor')).toBe(cursor);
-  expect(summary?.querySelector('.overview-detail-facts')?.children).toHaveLength(4);
+  expect(summary?.querySelector('.overview-detail-facts')?.children).toHaveLength(5);
+  expect(summary?.querySelector('.overview-slide-width')?.textContent).toBe('4 → 2 格宽');
   moveTo(96, 6);
   overviewButton(panel, '长条判定点').click();
   panel.paint();
@@ -2869,7 +2933,7 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   moveTo(192, 9);
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('终点不判定');
   expect(detail.querySelector('.overview-diagram-route')).toBe(route);
-  expect(yAtCursor()).toBe(7);
+  expect(yAtCursor()).toBe(26);
   expect(detail.querySelector('table')).toBeNull();
   panel.close();
 });
@@ -2912,6 +2976,213 @@ it('keeps the slide card anchored without remeasuring while the pointer follows 
   panel.close();
 });
 
+it('shows sliding contact, scrubs immediately and loops from the picked time after a pause', () => {
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t0\t4\t192\t12\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const hover = (tick: number) => {
+    const { x, y } = noteScreenPosition(panel, text, tick, 2 + (tick - 48) / 16);
+    mouseAt(panel.canvas, 'pointermove', x, y);
+  };
+  const figure = () => panel.element.querySelector('.overview-slide-figure')!;
+  const keys = (state: string) => [...figure().querySelectorAll('.overview-slide-keys rect')]
+    .flatMap((key, i) => key.getAttribute('data-state') === state ? [i + 1] : []);
+  hover(96);
+  expect(figure().hasAttribute('data-ready')).toBe(false);
+  vi.advanceTimersByTime(40);
+  expect(figure().querySelector('.overview-detail-diagram')?.getAttribute('aria-label')).toBe('1–4 滑到 13–16');
+  expect(figure().querySelector('.overview-slide-speed')?.textContent).toBe('慢放 0.5×');
+  expect(figure().querySelector('.overview-slide-legend')?.textContent).toBe('按住有效先空着');
+  expect(keys('counting')).toEqual([4, 5, 6, 7]);
+  expect(keys('open')).toEqual([3, 8]);
+  expect(keys('wait')).toEqual([9]);
+  panel.paint();
+  vi.advanceTimersByTime(359);
+  expect(panel.hasFrame()).toBe(false);
+  vi.advanceTimersByTime(1);
+  panel.paint(400);
+  panel.paint(1000);
+  expect(keys('counting')).toEqual([8, 9, 10, 11]);
+  panel.paint(3054.1666667);
+  expect(keys('counting')).toEqual([8, 9, 10, 11]);
+  hover(144);
+  expect(keys('counting')).toEqual([7, 8, 9, 10]);
+  panel.paint();
+  expect(panel.hasFrame()).toBe(false);
+  vi.advanceTimersByTime(400);
+  panel.paint(3500);
+  Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+  try {
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(panel.hasFrame()).toBe(false);
+  } finally {
+    Reflect.deleteProperty(document, 'hidden');
+  }
+  document.dispatchEvent(new Event('visibilitychange'));
+  vi.advanceTimersByTime(1);
+  expect(panel.hasFrame()).toBe(true);
+  mouseAt(panel.canvas, 'pointerleave', 0, 0);
+  panel.paint();
+  expect(panel.hasFrame()).toBe(false);
+  panel.close();
+});
+
+it('lists the stops of a slide with quick shifts and highlights the matching number as it plays', () => {
+  const text = [
+    'BPM\t0\t0\t120', 'SLD\t0\t48\t0\t4\t96\t0\t4', 'SLD\t0\t144\t0\t4\t6\t9\t4',
+    'SLD\t0\t150\t9\t4\t96\t9\t4', 'SLD\t0\t246\t9\t4\t6\t2\t4', 'SLD\t0\t252\t2\t4\t96\t2\t4',
+    'SLD\t0\t348\t2\t4\t6\t11\t4', 'SLD\t0\t354\t11\t4\t96\t11\t4',
+    'SLD\t1\t66\t11\t4\t6\t4\t4', 'SLD\t1\t72\t4\t4\t96\t4\t4',
+  ].join('\n');
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 90, 2);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  vi.advanceTimersByTime(40);
+  const card = panel.element.querySelector('.overview-detail-slide')!;
+  expect(card.querySelector('.overview-slide-chain')?.textContent)
+    .toBe('① 1–4 → ② 7–10 → ③ 6–9 → ④ 9–12 → ⑤ 8–11');
+  const numbers = card.querySelectorAll('.overview-slide-number');
+  expect(Array.from(numbers, item => item.textContent)).toEqual(['1', '2', '3', '4', '5']);
+  expect(numbers[0].parentElement?.lastElementChild?.classList.contains('overview-slide-hand')).toBe(true);
+  expect(card.querySelector('.overview-slide-step.is-current')?.textContent).toBe('① 1–4');
+  vi.advanceTimersByTime(360);
+  panel.paint(400);
+  panel.paint(920);
+  expect(card.querySelector('.overview-slide-step.is-current')?.textContent).toBe('② 7–10');
+  expect(card.querySelector('.overview-slide-number.is-current')).toBe(numbers[1]);
+  panel.close();
+});
+
+it('folds brief pauses into the surrounding motion and preserves a quick shift between real holds', () => {
+  const copy = chartOverviewText('zh-CN');
+  const describe = (parts: Array<[SlideGuideStep['kind'], number, number, number]>) => {
+    let ms = 0;
+    const steps = parts.map(([kind, fromLane, toLane, duration]) => {
+      const fromMs = ms;
+      ms += duration;
+      return { kind, fromMs, toMs: ms, fromLane, toLane, fromWidth: 4, toWidth: 4 };
+    });
+    return describeSlideGuide({ status: 'ready', possible: true, verified: false, steps, hand: [], lanes: [],
+      tolerance: null, bodyTolerance: null }, copy).lines;
+  };
+  expect(describe([['hold', 12, 12, 38], ['slide', 12, 5, 64], ['hold', 5, 5, 17]]))
+    .toEqual(['13–16 滑到 6–9']);
+  expect(describe([['slide', 12, 8, 100], ['hold', 8, 8, 45], ['slide', 8, 3, 90],
+    ['hold', 3, 3, 19], ['slide', 3, 9, 100]])).toEqual(['① 13–16 滑到 4–7', '② 滑到 10–13']);
+  expect(describe([['hold', 0, 0, 77], ['slide', 0, 8, 17], ['hold', 8, 8, 383]]))
+    .toEqual(['① 按住 1–4', '② 换到 9–12', '③ 按住到尾']);
+});
+
+it('shows an early held key separately from counting keys and explains the rule only when pinned', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('prefers-reduced-motion') }));
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t192\t8\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 48, 6);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  vi.advanceTimersByTime(40);
+  const rule = panel.element.querySelector<HTMLElement>('.overview-slide-rule')!;
+  expect(rule.hidden).toBe(true);
+  expect(panel.element.querySelector('.overview-slide-conclusion')?.textContent).toBe('按住 6–9 不动');
+  const keys = panel.element.querySelectorAll('.overview-slide-keys rect');
+  expect(keys[7].getAttribute('data-state')).toBe('counting');
+  expect(keys[8].getAttribute('data-state')).toBe('held-wait');
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  expect(rule.hidden).toBe(false);
+  expect(rule.textContent).toBe('键要在蓝条到之前空着，提前压住不算。');
+  const next = noteScreenPosition(panel, text, 96, 7);
+  mouseAt(panel.canvas, 'pointermove', next.x, next.y);
+  expect(keys[8].getAttribute('data-state')).toBe('counting');
+  panel.paint();
+  vi.advanceTimersByTime(1500);
+  expect(panel.hasFrame()).toBe(false);
+  expect(keys[8].getAttribute('data-state')).toBe('counting');
+  panel.close();
+});
+
+it('caches an ExTAP slide guide, recalculates timing changes and uses the mirrored chart', () => {
+  const text = 'BPM\t0\t0\t120\nSXD\t0\t48\t4\t4\t192\t4\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const move = (lane: number) => {
+    const { x, y } = noteScreenPosition(panel, text, 48, lane);
+    mouseAt(panel.canvas, 'pointermove', x, y);
+  };
+  const detail = panel.element.querySelector('.overview-detail')!;
+  const conclusion = () => detail.querySelector('.overview-slide-conclusion')?.textContent;
+  move(6);
+  expect(detail.querySelector('strong')?.textContent).toBe('ExTAP · SLIDE');
+  expect(conclusion()).toBe('正在找划法…');
+  vi.advanceTimersByTime(40);
+  expect(conclusion()).toBe('按住 5–8 不动');
+  const trackTransform = () => detail.querySelector('.overview-diagram-route')?.parentElement?.getAttribute('transform');
+  const before = trackTransform();
+  mouseAt(panel.canvas, 'pointerleave', 0, 0);
+  move(6);
+  expect(conclusion()).toBe('按住 5–8 不动');
+  panel.setOptions({ judgePreset: 'lv2', offsetB: 1.4, offsetA: 0.7, applyOffsetA: true });
+  expect(conclusion()).toBe('正在找划法…');
+  vi.advanceTimersByTime(40);
+  expect(conclusion()).toBe('按住 5–8 不动');
+  expect(trackTransform()).not.toBe(before);
+  panel.setOptions({ mirror: true });
+  panel.paint();
+  move(10);
+  expect(conclusion()).toBe('正在找划法…');
+  vi.advanceTimersByTime(40);
+  expect(conclusion()).toBe('按住 9–12 不动');
+  vi.advanceTimersByTime(360);
+  expect(panel.hasFrame()).toBe(true);
+  panel.close();
+  expect(panel.hasFrame()).toBe(false);
+});
+
+it('pins a mirrored ExTAP slide guide on the official skin in the landscape dock', () => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('orientation: landscape') }));
+  const text = 'BPM\t0\t0\t120\nSXD\t0\t48\t4\t4\t192\t4\t4';
+  const panel = assetPanel(text, testPack('/pack/', atlasCanvas()), { width: 844, height: 390 });
+  panel.open();
+  panel.chooseSkin('official');
+  panel.setOptions({ mirror: true });
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  const { x, y } = noteScreenPosition(panel, text, 48, 10, 0, 1);
+  mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
+  mouseAt(panel.canvas, 'pointerup', x, y, 'touch');
+  vi.advanceTimersByTime(40);
+  expect(panel.skin.value).toBe('official');
+  expect(detail.dataset.pinned).toBe('true');
+  expect(detail.hasAttribute('data-slide-guide')).toBe(true);
+  expect(detail.querySelector('strong')?.textContent).toBe('ExTAP · SLIDE');
+  expect(detail.querySelector('.overview-slide-conclusion')?.textContent).toBe('按住 9–12 不动');
+  expect(detail.querySelectorAll('.overview-slide-keys rect[data-state="counting"]')).toHaveLength(4);
+  panel.close();
+});
+
+it('keeps the original path and offers no demonstration for an impossible slide', () => {
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t16\t1\t192\t8\t1';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 144, 12.5);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  const route = panel.element.querySelector('.overview-diagram-route');
+  expect(route).not.toBeNull();
+  vi.advanceTimersByTime(1000);
+  expect(panel.element.querySelector('.overview-slide-conclusion')?.textContent).toBe('这根 SLIDE 无法单手全 JHV。');
+  expect(panel.element.querySelector('.overview-diagram-route')).toBe(route);
+  expect(panel.element.querySelector('.overview-slide-figure')?.hasAttribute('data-ready')).toBe(false);
+  panel.paint();
+  expect(panel.hasFrame()).toBe(false);
+  panel.close();
+});
+
 it('keeps the full slide and its card in place as the selected point crosses columns', () => {
   const text = [
     'BPM\t0\t0\t120', 'SLD\t1\t0\t0\t4\t384\t12\t2', 'SLD\t2\t0\t12\t2\t384\t0\t6',
@@ -2924,10 +3195,11 @@ it('keeps the full slide and its card in place as the selected point crosses col
   const first = noteScreenPosition(panel, text, 576, 7.5);
   mouseAt(panel.canvas, 'pointermove', first.x, first.y);
   const summary = detail.querySelector('.overview-detail-long');
-  const width = summary?.querySelector('.overview-detail-span span + span');
+  expect(summary?.querySelector('.overview-detail-span')?.textContent).toBe('第 1 小节 → 第 3 小节');
+  const width = summary?.querySelector('.overview-slide-width');
   expect(width?.textContent).toBe('4 → 6 格宽');
   expect(width?.getAttribute('title')).toBe('1–4 轨 → 1–6 轨 · 4 → 6 格宽 · 2–6 格宽');
-  expect(summary?.textContent).toContain('左右折返 1 次 · 横移 11 格');
+  expect(summary?.querySelector('.overview-slide-conclusion')?.textContent).toBe('正在找划法…');
   const x = detail.style.getPropertyValue('--overview-detail-x');
   const y = detail.style.getPropertyValue('--overview-detail-y');
   const second = noteScreenPosition(panel, text, 960, 8, 1);
@@ -2937,7 +3209,11 @@ it('keeps the full slide and its card in place as the selected point crosses col
   expect(detail.style.getPropertyValue('--overview-detail-x')).toBe(x);
   expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(y);
   expect(noteOutline(panel).x).toBeCloseTo(second.x);
-  expect(Number(summary?.querySelector('.overview-diagram-cursor')?.getAttribute('y1'))).toBeCloseTo(27.5);
+  expect(Number(summary?.querySelector('.overview-diagram-cursor')?.getAttribute('y1'))).toBeCloseTo(46.5);
+  vi.advanceTimersByTime(40);
+  expect([...summary!.querySelectorAll('.overview-slide-step')].map(step => step.textContent))
+    .toEqual(['① 1–4 滑到 12–15', '② 滑到 2–5']);
+  expect(summary!.querySelectorAll('.overview-slide-number')).toHaveLength(2);
   panel.close();
 });
 
@@ -2992,7 +3268,7 @@ it.each([
     expect(card.updateLocation(hover!)).toBe(beat);
     const slide = model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!;
     const shortCard = overviewDetail(model, slide, copy).content[0];
-    expect(shortCard.querySelector('.overview-detail-primary')?.textContent).toContain(shortLength);
+    expect(shortCard.querySelector('.overview-detail-facts > div')?.textContent).toContain(shortLength);
     expect(shortCard.querySelector('.overview-detail-span span')?.textContent).toMatch(/ \+ 1\/96 → .+ \+ 1\/48$/);
   },
 );
@@ -3015,6 +3291,7 @@ it('describes Air Slide height and action positions from the attached note', () 
   const action = model.marks.find(mark => model.chart.judgeTicks[mark.tickIndex]?.category === 'AIR_ACTION')!;
   const card = overviewDetail(model, arrow, chartOverviewText('zh-CN'));
   const summary = card.content[0];
+  expect(card.slide).toBeUndefined();
   expect(summary.textContent).toContain('抬手保持 1.5 秒 · 挥手 1 次');
   expect(summary.textContent).toContain('接在 TAP 上');
   expect(summary.textContent).toContain('高度 5 → 3');
@@ -3073,7 +3350,7 @@ it.each([
   const hold = model.marks.find(mark => mark.kind === 'HOLD')!;
   const slide = model.marks.find(mark => mark.kind === 'SLIDE' && mark.style === 'head')!;
   expect(overviewDetail(model, hold, copy).content[0].querySelector('.overview-detail-primary')?.textContent).toContain(mixed);
-  expect(overviewDetail(model, slide, copy).content[0].querySelector('.overview-detail-primary')?.textContent).toBe(onlyStart);
+  expect(overviewDetail(model, slide, copy).content[0].querySelector('.overview-detail-facts > div')?.textContent).toBe(onlyStart);
 });
 
 it('defaults to merged JC windows, splits JHV on demand and persists the display setting', () => {
@@ -3117,7 +3394,7 @@ it('defaults to merged JC windows, splits JHV on demand and persists the display
   expect(windows()).toEqual([['JC', '±100']]);
   expect(new StudioStore().getState().overviewShowHeaven).toBe(false);
 
-  const air = overviewButton(panel, '显示 AIR');
+  const air = overviewButton(panel, '显示 AIR 判定区间');
   expect(air.getAttribute('aria-pressed')).toBe('false');
   panel.paint();
   air.click();
@@ -3379,6 +3656,189 @@ it('pins the center note with Enter, announces it and lets Escape close the over
   expect(panel.seek).not.toHaveBeenCalled();
 });
 
+it('cycles a pinned stack with clicks, focusable buttons and brackets while keeping the card anchored', () => {
+  const chart = 'CHR\t0\t192\t6\t4\tCE\nTAP\t0\t192\t4\t8\nTAP\t0\t192\t4\t8\nTAP\t0\t260\t6\t4';
+  const panel = assetPanel(chart, null);
+  document.body.append(panel.element);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 192, 8);
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  const hint = detail.querySelector<HTMLElement>('.overview-detail-stack-hint')!;
+  const rail = detail.querySelector<HTMLElement>('.overview-detail-stack')!;
+  Object.defineProperties(detail, { offsetWidth: { value: 300 }, offsetHeight: { value: 135 } });
+  const tap = (offset = 0) => {
+    mouseAt(panel.canvas, 'pointerdown', x + offset, y);
+    mouseAt(panel.canvas, 'pointerup', x + offset, y);
+  };
+  const selected = () => rail.querySelector('[aria-pressed="true"]')?.textContent;
+  const position = () => ['--overview-detail-x', '--overview-detail-y'].map(key => detail.style.getPropertyValue(key));
+  const status = () => panel.element.querySelector('.overview-detail-status')?.textContent;
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  expect(detail.querySelector('strong')?.textContent).toBe('ExTAP');
+  expect(hint.textContent).toBe('1 / 3 · 点击固定后切换');
+  expect(rail.hidden).toBe(true);
+
+  tap();
+  const buttons = [...rail.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  const counter = rail.querySelector('.overview-stack-count')!;
+  const anchor = position();
+  const width = noteOutline(panel).width;
+  expect(hint.hidden).toBe(true);
+  expect(rail.getAttribute('aria-label')).toBe('重叠音符');
+  expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual(['ExTAP', 'TAP 5–12 · #1', 'TAP 5–12 · #2']);
+  expect(rail.querySelectorAll('.overview-stack-step[hidden]')).toHaveLength(2);
+  expect(selected()).toBe('ExTAP');
+  expect(counter.textContent).toBe('1 / 3');
+  tap(3);
+  expect(selected()).toBe(buttons[1].textContent);
+  expect(noteOutline(panel).width).toBeGreaterThan(width);
+  expect(counter.textContent).toBe('2 / 3');
+  expect(status()).toContain('2 / 3');
+  buttons[2].focus();
+  expect(document.activeElement).toBe(buttons[2]);
+  buttons[2].click();
+  expect(selected()).toBe(buttons[2].textContent);
+  expect(status()).toContain('3 / 3');
+  tap();
+  expect(selected()).toBe('ExTAP');
+  buttons[0].dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true }));
+  expect(selected()).toBe(buttons[2].textContent);
+  panel.canvas.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+  expect(selected()).toBe('ExTAP');
+  expect(position()).toEqual(anchor);
+
+  panel.canvas.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, clientX: x, clientY: y }));
+  panel.paint();
+  tap();
+  expect(selected()).toBe('ExTAP');
+  mouseAt(panel.canvas, 'pointerdown', x, y - 28);
+  mouseAt(panel.canvas, 'pointerup', x, y - 28);
+  expect(detail.hidden).toBe(true);
+  expect(status()).toBe('');
+  panel.close();
+});
+
+it('cycles and scrolls a dense touch stack at 390 × 844 after the dock reveals its notes', () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const chart = Array(30).fill('HLD\t0\t24\t4\t4\t192').join('\n');
+  const panel = assetPanel(chart, null, { width: 390, height: 844 });
+  panel.open();
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  Object.defineProperty(detail, 'offsetHeight', { value: 110 });
+  const rail = detail.querySelector<HTMLElement>('.overview-detail-stack')!;
+  const choices = rail.querySelector<HTMLElement>('.overview-stack-choices')!;
+  const scrollFrame = choices.parentElement!;
+  const counter = rail.querySelector('.overview-stack-count')!;
+  Object.defineProperties(choices, { clientWidth: { value: 160 }, scrollWidth: { value: 30 * 84 + 8 } });
+  const tap = () => {
+    const { x, y } = noteScreenPosition(panel, chart, 24, 6);
+    mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
+    mouseAt(panel.canvas, 'pointerup', x, y, 'touch');
+  };
+  tap();
+  panel.paint();
+  const buttons = [...rail.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  buttons.forEach((button, index) => Object.defineProperties(button, {
+    offsetLeft: { value: index * 84 + 4 }, offsetWidth: { value: 76 },
+  }));
+  expect(detail.dataset.pinned).toBe('true');
+  expect(detail.hasAttribute('data-stack')).toBe(true);
+  expect(rail.hidden).toBe(false);
+  expect(buttons).toHaveLength(30);
+  expect(counter.textContent).toBe('1 / 30');
+  expect(scrollFrame.hasAttribute('data-scroll-start')).toBe(false);
+  expect(scrollFrame.hasAttribute('data-scroll-end')).toBe(true);
+  choices.scrollLeft = 140;
+  choices.dispatchEvent(new Event('scroll'));
+  expect(scrollFrame.hasAttribute('data-scroll-start')).toBe(true);
+  expect(scrollFrame.hasAttribute('data-scroll-end')).toBe(true);
+  expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
+  tap();
+  expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
+  expect(counter.textContent).toBe('2 / 30');
+  const previous = overviewButton(panel, '上一个重叠音符');
+  const next = overviewButton(panel, '下一个重叠音符');
+  expect(previous.hidden || next.hidden).toBe(false);
+  next.click();
+  expect(counter.textContent).toBe('3 / 30');
+  previous.click();
+  expect(counter.textContent).toBe('2 / 30');
+  buttons[29].click();
+  expect(buttons[29].getAttribute('aria-pressed')).toBe('true');
+  expect(choices.scrollLeft).toBeGreaterThan(0);
+  expect(scrollFrame.hasAttribute('data-scroll-start')).toBe(true);
+  expect(scrollFrame.hasAttribute('data-scroll-end')).toBe(false);
+  next.click();
+  expect(counter.textContent).toBe('1 / 30');
+  previous.click();
+  expect(counter.textContent).toBe('30 / 30');
+  tap();
+  expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
+  expect(choices.scrollLeft).toBe(0);
+  expect(detail.hidden).toBe(false);
+  panel.close();
+});
+
+it.each([false, true])('uses Slide endpoints and ribbon colors while keeping the original first hit (ExTAP %s)', (withExTap) => {
+  const slides = [8, 0, 4, 12].map(lane => `SXC\t0\t192\t0\t16\t96\t${lane}\t4\tSLD\tUP`);
+  const chart = [withExTap ? 'CHR\t0\t192\t0\t16\tUP' : '', ...slides].join('\n');
+  const panel = assetPanel(chart, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 192, 8);
+  const tap = () => {
+    mouseAt(panel.canvas, 'pointerdown', x, y);
+    mouseAt(panel.canvas, 'pointerup', x, y);
+  };
+  tap();
+  const choices = [...panel.element.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  expect(choices.map(button => button.textContent)).toEqual(withExTap
+    ? ['ExTAP', 'SLIDE → 1–4', 'SLIDE → 5–8', 'SLIDE → 9–12', 'SLIDE → 13–16']
+    : ['SLIDE → 13–16', 'SLIDE → 1–4', 'SLIDE → 5–8', 'SLIDE → 9–12']);
+  expect(choices.map(button => button.style.getPropertyValue('--overview-stack-ink')))
+    .toEqual(withExTap ? [NOTE_COLORS.EXTAP, ...Array(4).fill('#409dae')] : Array(4).fill('#409dae'));
+  expect(choices[0].getAttribute('aria-pressed')).toBe('true');
+  tap();
+  expect(choices[1].getAttribute('aria-pressed')).toBe('true');
+  panel.close();
+});
+
+it('uses starting lanes for Slides with distinct starts', () => {
+  const chart = 'SLD\t0\t192\t0\t8\t96\t8\t4\nSLD\t0\t192\t4\t8\t96\t8\t4';
+  const panel = assetPanel(chart, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 192, 6);
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  expect([...panel.element.querySelectorAll('.overview-stack-choice')].map(button => button.textContent))
+    .toEqual(['SLIDE 5–12', 'SLIDE 1–8']);
+  panel.close();
+});
+
+it('keeps a selected long note in the stack and picks its rung when the tick layer is enabled', () => {
+  const chart = 'HLD\t0\t48\t4\t4\t192\nTAP\t0\t96\t4\t4';
+  const panel = assetPanel(chart, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 96, 5.5);
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  const role = () => panel.element.querySelector('.overview-detail-role')?.textContent;
+  const buttons = [...panel.element.querySelectorAll<HTMLButtonElement>('.overview-stack-choice')];
+  expect(buttons.map(button => button.textContent)).toEqual(['TAP', 'HOLD']);
+  buttons[1].click();
+  expect(role()).toBe('长条中段');
+  overviewButton(panel, chartOverviewText('zh-CN').ticks).click();
+  expect(role()).toBe('中途判定点');
+  expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
+  overviewButton(panel, chartOverviewText('zh-CN').ticks).click();
+  expect(role()).toBe('长条中段');
+  panel.close();
+});
+
 it.each(['zoom', 'follow'] as const)('clears stale hover when stationary %s moves the note away', (change) => {
   const chartText = 'BPM\t0\t0\t120\nTAP\t0\t48\t4\t4\nFLK\t40\t48\t4\t4\tR';
   const panel = assetPanel(chartText, null);
@@ -3450,7 +3910,7 @@ it('waits for official ribbon pixels before encoding the PNG', async () => {
   panel.open();
   panel.chooseSkin('official');
   expect(load).toHaveBeenCalledExactlyOnceWith('/pack/hold.png', expect.any(AbortSignal));
-  overviewButton(panel, '保存 PNG').click();
+  overviewButton(panel, '保存全谱 PNG').click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
   expect(encode).not.toHaveBeenCalled();
@@ -3514,7 +3974,7 @@ it('yields during the PNG ribbon bake and encodes only after its last batch', as
   });
   panel.open();
   panel.chooseSkin('official');
-  overviewButton(panel, '保存 PNG').click();
+  overviewButton(panel, '保存全谱 PNG').click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
   ribbon.resolve(atlasCanvas());
@@ -3544,7 +4004,7 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   panel.open();
   if (change === 'heaven') overviewButton(panel, '判定区间').click();
   panel.chooseSkin('official');
-  const png = overviewButton(panel, '保存 PNG');
+  const png = overviewButton(panel, '保存全谱 PNG');
   png.click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -3555,9 +4015,13 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   if (change === 'close') {
     panel.close();
     expect(vi.getTimerCount()).toBe(0);
+    expect(panel.exportCancelled).toHaveBeenCalledExactlyOnceWith('已取消导出谱面图。');
     panel.open();
   } else if (change === 'chart') {
+    panel.setReady(false);
     panel.setChart('TAP\t0\t96\t4\t4');
+    expect(png.disabled).toBe(true);
+    panel.setReady(true);
   } else if (change === 'skin') {
     panel.chooseSkin('flat');
   } else {
@@ -3565,7 +4029,7 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   }
   expect(clearWait).toHaveBeenCalledOnce();
   expect(png.disabled).toBe(false);
-  expect(png.textContent).toBe('保存 PNG');
+  expect(png.textContent).toBe('保存全谱 PNG');
   png.click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -3587,9 +4051,9 @@ it.each(['close', 'chart', 'skin', 'heaven'] as const)('cancels the PNG atlas wa
   const blob = new Blob(['png'], { type: 'image/png' });
   toBlob.mock.calls[0][0](blob);
   await vi.advanceTimersByTimeAsync(0);
-  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob);
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob, expect.anything());
   expect(png.disabled).toBe(false);
-  expect(png.textContent).toBe('保存 PNG');
+  expect(png.textContent).toBe('保存全谱 PNG');
   panel.close();
 });
 
@@ -3599,7 +4063,7 @@ it('ignores obsolete PNG encoder callbacks after reopening', async () => {
   const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
   const panel = assetPanel('TAP\t0\t48\t0\t4', null);
   panel.open();
-  const png = overviewButton(panel, '保存 PNG');
+  const png = overviewButton(panel, '保存全谱 PNG');
   png.click();
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -3620,7 +4084,7 @@ it('ignores obsolete PNG encoder callbacks after reopening', async () => {
   const blob = new Blob(['new']);
   toBlob.mock.calls[1][0](blob);
   await vi.advanceTimersByTimeAsync(0);
-  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob);
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\.png$/), blob, expect.anything());
   expect(png.disabled).toBe(false);
   panel.close();
 });
@@ -3630,11 +4094,12 @@ it('reports mobile PNG progress and failure in the overview', async () => {
   const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(() => {});
   const panel = assetPanel('TAP\t0\t48\t0\t4', null);
   panel.open();
-  const png = overviewButton(panel, '保存 PNG');
+  const png = overviewButton(panel, '保存全谱 PNG');
   const status = panel.element.querySelector('.overview-status')!;
   png.click();
   expect(png.disabled).toBe(true);
   expect(png.textContent).toBe('正在保存…');
+  expect(png.getAttribute('aria-label')).toBe('正在保存…');
   expect(status.textContent).toBe('正在保存…');
   panel.paint();
   await vi.advanceTimersByTimeAsync(0);
@@ -3642,8 +4107,26 @@ it('reports mobile PNG progress and failure in the overview', async () => {
   encode.mock.calls[0][0](null);
   await vi.advanceTimersByTimeAsync(0);
   expect(png.disabled).toBe(false);
-  expect(status.textContent).toBe('无法保存谱面图片。');
+  expect(status.textContent).toBe('无法保存谱面图，请重试。');
   panel.close();
+});
+
+it('remembers the first note inspection across overview instances', () => {
+  const text = 'BPM\t0\t0\t120\nTAP\t0\t48\t0\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  const status = () => panel.element.querySelector('.overview-status')!.textContent;
+  expect(status()).toBe('点按音符查看详情。');
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 48, 2);
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  expect(status()).toBe('');
+  panel.close();
+  const reopened = assetPanel(text, null);
+  reopened.open();
+  expect(reopened.element.querySelector('.overview-status')?.textContent).toBe('');
+  reopened.close();
 });
 
 it('seeks from a blank chart position and detaches playback listeners and restores focus on Escape', () => {
@@ -3718,7 +4201,7 @@ it('keeps the same display controls across layouts and closes the mobile sheet b
   const close = overviewButton(panel, '关闭显示设置');
   const heading = sheet.querySelector('h3')!;
   const judge = overviewButton(panel, '判定区间');
-  const fit = overviewButton(panel, '适应屏幕');
+  const fit = overviewButton(panel, '查看全谱');
   const zoom = overviewButton(panel, '放大');
   const legend = panel.element.querySelector<HTMLElement>('.overview-judge-legend')!;
   const tickLegend = panel.element.querySelector<HTMLElement>('.overview-tick-legend')!;
@@ -3733,11 +4216,11 @@ it('keeps the same display controls across layouts and closes the mobile sheet b
 
   fit.click();
   expect(fit.getAttribute('aria-pressed')).toBeNull();
-  expect(fit.textContent).toBe('适应高度');
-  expect(fit.getAttribute('aria-label')).toBe('适应高度');
+  expect(fit.textContent).toBe('列高铺满');
+  expect(fit.getAttribute('aria-label')).toBe('列高铺满');
   fit.click();
-  expect(fit.textContent).toBe('适应屏幕');
-  expect(fit.getAttribute('aria-label')).toBe('适应屏幕');
+  expect(fit.textContent).toBe('查看全谱');
+  expect(fit.getAttribute('aria-label')).toBe('查看全谱');
   fit.click();
   trigger.click();
   expect(sheet.open).toBe(true);
@@ -3770,7 +4253,7 @@ it('keeps the same display controls across layouts and closes the mobile sheet b
   expect(document.activeElement).toBe(judge);
   expect(judge.getAttribute('aria-pressed')).toBe('true');
   expect(fit.getAttribute('aria-pressed')).toBe('true');
-  expect(fit.textContent).toBe('适应屏幕');
+  expect(fit.textContent).toBe('查看全谱');
 
   media.matches = true;
   media.dispatchEvent(new Event('change'));
@@ -3954,7 +4437,7 @@ it('tracks the picked seam copy across zoom and transfers to the note when the s
   const select = panel.element.querySelector<HTMLSelectElement>('.overview-column-select select')!;
   select.value = '4';
   select.dispatchEvent(new Event('change'));
-  overviewButton(panel, '适应屏幕').click();
+  overviewButton(panel, '查看全谱').click();
   panel.paint();
   const merged = noteScreenPosition(panel, text, tick, 10, 0, 4);
   expect(noteOutline(panel).element.hidden).toBe(false);

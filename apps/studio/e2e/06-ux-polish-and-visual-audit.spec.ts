@@ -82,8 +82,10 @@ test.describe('06 — UX Polish, Hotkey Safety, Docked Drawer & Visual Audit Cap
       fullPage: false,
     });
 
-    // 4. Open Analytics drawer -> capture after-03 (verifying unclipped -100..+100 histogram & crisp AJC PACE badge)
+    // 4. Capture Analytics with no manual hits.
     await page.locator('[data-testid="drawer-trigger-analytics"]').click();
+    await expect(page.getByTestId('analytics-mean-ms')).toBeVisible();
+    await expect(page.locator('.timing-histogram')).toBeHidden();
     await page.waitForTimeout(120);
     await page.evaluate(() => {
       window.__MUNIPLAY__!.player.renderNow();
@@ -94,6 +96,7 @@ test.describe('06 — UX Polish, Hotkey Safety, Docked Drawer & Visual Audit Cap
     });
 
     // 5. Open Charts drawer -> capture after-04
+    await page.getByTestId('official-charts-quick').click();
     await page.locator('[data-testid="drawer-trigger-charts"]').click();
     await page.waitForTimeout(120);
     await page.evaluate(() => {

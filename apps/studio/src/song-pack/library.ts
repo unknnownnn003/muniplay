@@ -90,10 +90,15 @@ export class SongPackLibrary {
     return result;
   }
 
-  import(file: File, progress?: (value: PackProgress) => void, saving?: () => void) {
+  import(file: File, progress?: (value: PackProgress) => void, saving?: () => void,
+    confirmReplace?: (existing: StoredPack) => boolean) {
     return this.schedule(async () => {
       const index = await indexSongPack(file, progress);
       const pack: StoredPack = { ...index, blob: file.slice(0) };
+      const existing = this.packs.get(pack.id);
+      if (pack.songs.length && existing && confirmReplace && !confirmReplace(existing)) {
+        return { pack, saved: false, cancelled: true };
+      }
       let saved = false;
       if (pack.songs.length) {
         this.packs.set(pack.id, pack);
@@ -108,7 +113,7 @@ export class SongPackLibrary {
           }
         }
       }
-      return { pack, saved };
+      return { pack, saved, cancelled: false };
     });
   }
 

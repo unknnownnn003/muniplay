@@ -3,7 +3,8 @@ interface MuniPlayHost {
 }
 
 /** Downloads a file, or opens the system save dialog in the Android app, whose WebView cannot download. */
-export async function saveFile(name: string, blob: Blob): Promise<void> {
+export async function saveFile(name: string, blob: Blob, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
   const host = (window as { MuniPlayHost?: MuniPlayHost }).MuniPlayHost;
   if (host) {
     const dataUrl = await new Promise<string>((resolve, reject) => {
@@ -12,7 +13,7 @@ export async function saveFile(name: string, blob: Blob): Promise<void> {
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(blob);
     });
-    host.saveFile(name, blob.type, dataUrl.slice(dataUrl.indexOf(',') + 1));
+    if (!signal?.aborted) host.saveFile(name, blob.type, dataUrl.slice(dataUrl.indexOf(',') + 1));
     return;
   }
   const url = URL.createObjectURL(blob);

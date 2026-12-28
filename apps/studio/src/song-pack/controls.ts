@@ -1,14 +1,15 @@
 import type { StudioLocale } from '../i18n/index.js';
 import { t } from '../i18n/index.js';
-import { createButton, setButtonLabel } from '../ui/primitives.js';
+import { createButton } from '../ui/primitives.js';
 import { type PackSong } from './indexer.js';
 import { SongPackLibrary } from './library.js';
 import { ZipDeflateUnavailable } from './zip.js';
 
+type PackIssue = { type: 'invalid' | 'deflateUnavailable' | 'cancelled'; name: string };
 type Status =
-  | { type: 'reading' | 'saving' | 'invalid' | 'deflateUnavailable' | 'deleteFailed'; name: string }
+  | { type: 'reading' | 'saving' | 'deleteFailed' | 'removed'; name: string }
   | { type: 'checking'; name: string; done: number; total: number }
-  | { type: 'done'; count: number; skipped: number; temporary: boolean };
+  | { type: 'done'; count: number; skipped: number; temporary: boolean; issues: PackIssue[] };
 
 export function isSongPackFile(file: File): boolean {
   return /\.zip$/i.test(file.name) || /^(application\/zip|application\/x-zip-compressed)$/i.test(file.type);
@@ -16,26 +17,14 @@ export function isSongPackFile(file: File): boolean {
 
 export class SongPackControls {
   readonly library = new SongPackLibrary();
-  private readonly input = document.createElement('input');
   private readonly views: SongPackView[] = [];
   private readonly listeners: Array<() => void> = [];
   private status: Status | null = null;
   private busy = false;
   private queue: Promise<void> = Promise.resolve();
-  private loading = true;
 
   constructor() {
-    this.input.type = 'file';
-    this.input.accept = '.zip,application/zip,application/x-zip-compressed';
-    this.input.hidden = true;
-    document.body.appendChild(this.input);
-    this.input.addEventListener('change', () => {
-      const file = this.input.files?.[0];
-      this.input.value = '';
-      if (file) void this.importFiles([file]);
-    });
     void this.library.ready.then(() => {
-      this.loading = false;
       this.catalogChanged();
     });
   }
@@ -48,9 +37,11 @@ export class SongPackControls {
     this.listeners.push(listener);
   }
 
-  createView(locale: StudioLocale, manage = false): SongPackView {
-    const view = new SongPackView(locale, manage, () => this.input.click(), (id, name) => {
-      void this.schedule(() => this.remove(id, name));
+  createView(locale: StudioLocale): SongPackView {
+    const view = new SongPackView(locale, (id, name, language) => {
+      if (window.confirm(t(language, 'packsConfirmDelete', { name }))) {
+        void this.schedule(() => this.remove(id, name));
+      }
     });
     this.views.push(view);
     this.render();
@@ -72,12 +63,13 @@ export class SongPackControls {
     let count = 0;
     let skipped = 0;
     let temporary = false;
+    const issues: PackIssue[] = [];
     for (const file of files) {
       this.status = { type: 'reading', name: file.name };
       this.render(false);
       let lastUpdate = -Infinity;
       try {
-        const { pack, saved } = await this.library.import(file, ({ done, total }) => {
+        const { pack, saved, cancelled } = await this.library.import(file, ({ done, total }) => {
           const now = performance.now();
           if (done !== total && now - lastUpdate < 90) return;
           lastUpdate = now;
@@ -86,22 +78,27 @@ export class SongPackControls {
         }, () => {
           this.status = { type: 'saving', name: file.name };
           this.render(false);
-        });
-        count += pack.songs.length;
-        skipped += pack.skipped;
-        temporary ||= pack.songs.length > 0 && !saved;
-        this.status = { type: 'done', count, skipped, temporary };
-        if (pack.songs.length) this.catalogChanged();
+        }, (existing) => window.confirm(t(this.views[0]?.language ?? 'zh-CN', 'packsConfirmReplace', {
+          name: existing.name,
+        })));
+        if (cancelled || !pack.songs.length) {
+          issues.push({ type: cancelled ? 'cancelled' : 'invalid', name: file.name });
+        } else {
+          count += pack.songs.length;
+          skipped += pack.skipped;
+          temporary ||= !saved;
+        }
       } catch (error) {
-        this.status = {
+        issues.push({
           type: error instanceof ZipDeflateUnavailable ? 'deflateUnavailable' : 'invalid',
           name: file.name,
-        };
-        this.render(false);
+        });
       }
     }
     this.busy = false;
-    this.render();
+    this.status = { type: 'done', count, skipped, temporary, issues };
+    if (count) this.catalogChanged();
+    else this.render();
   }
 
   private async remove(id: string, name: string): Promise<void> {
@@ -110,6 +107,7 @@ export class SongPackControls {
     this.render();
     try {
       await this.library.delete(id);
+      this.status = { type: 'removed', name };
     } catch {
       this.status = { type: 'deleteFailed', name };
     }
@@ -123,51 +121,32 @@ export class SongPackControls {
   }
 
   private render(manage = true): void {
-    for (const view of this.views) view.update(this.library, this.status, this.busy, this.loading, manage);
+    for (const view of this.views) view.update(this.library, this.status, this.busy, manage);
   }
 }
 
 class SongPackView {
-  readonly element = document.createElement('div');
-  private readonly button: HTMLButtonElement;
+  readonly feedback = document.createElement('div');
+  readonly management = document.createElement('details');
   private readonly progress = document.createElement('progress');
   private readonly status = document.createElement('div');
-  private readonly storageNote = document.createElement('div');
-  private details?: HTMLDetailsElement;
-  private summary?: HTMLElement;
-  private rows?: HTMLDivElement;
+  private readonly summary = document.createElement('summary');
+  private readonly rows = document.createElement('div');
   private refreshLocale?: () => void;
 
   constructor(
     private locale: StudioLocale,
-    manage: boolean,
-    pick: () => void,
-    private readonly remove: (id: string, name: string) => void,
+    private readonly remove: (id: string, name: string, locale: StudioLocale) => void,
   ) {
-    this.button = createButton({
-      label: t(locale, 'packsImport'), variant: 'primary',
-      testId: manage ? 'song-pack-import-drawer' : 'song-pack-import-quick', onClick: pick,
-    });
-    this.button.style.minHeight = '40px';
-    this.button.style.width = '100%';
-    this.element.style.marginBottom = '8px';
+    this.feedback.className = 'pack-feedback';
     this.progress.style.width = '100%';
     this.status.className = 'ctrl-desc';
     this.status.setAttribute('role', 'status');
     this.status.dataset.testid = 'song-pack-status';
-    this.storageNote.className = 'ctrl-desc';
-    this.element.append(this.button, this.progress, this.status, this.storageNote);
-
-    if (manage) {
-      this.details = document.createElement('details');
-      this.summary = document.createElement('summary');
-      this.summary.className = 'ctrl-label';
-      this.summary.style.minHeight = '40px';
-      this.summary.style.lineHeight = '40px';
-      this.rows = document.createElement('div');
-      this.details.append(this.summary, this.rows);
-      this.element.appendChild(this.details);
-    }
+    this.feedback.append(this.progress, this.status);
+    this.management.className = 'pack-management';
+    this.summary.className = 'ctrl-label';
+    this.management.append(this.summary, this.rows);
   }
 
   setLocale(locale: StudioLocale): void {
@@ -175,15 +154,16 @@ class SongPackView {
     this.refreshLocale?.();
   }
 
-  update(library: SongPackLibrary, status: Status | null, busy: boolean, loading: boolean, manage: boolean): void {
-    this.refreshLocale = () => this.update(library, status, busy, loading, true);
+  get language(): StudioLocale {
+    return this.locale;
+  }
+
+  update(library: SongPackLibrary, status: Status | null, busy: boolean, manage: boolean): void {
+    this.refreshLocale = () => this.update(library, status, busy, true);
     const loc = this.locale;
-    setButtonLabel(this.button, t(loc, 'packsImport'));
-    this.button.disabled = busy;
     this.progress.hidden = status?.type !== 'reading' && status?.type !== 'checking' && status?.type !== 'saving';
-    this.progress.setAttribute('aria-label', t(loc, 'packsImport'));
+    this.progress.setAttribute('aria-label', t(loc, 'packsReadingProgress'));
     this.progress.removeAttribute('value');
-    this.storageNote.textContent = !loading && !library.canSave ? t(loc, 'packsStorageUnavailable') : '';
 
     let message = '';
     switch (status?.type) {
@@ -194,19 +174,28 @@ class SongPackView {
         message = t(loc, 'packsChecking', status);
         break;
       case 'saving': message = t(loc, 'packsSaving', status); break;
-      case 'invalid': message = t(loc, 'packsInvalid', status); break;
-      case 'deflateUnavailable': message = t(loc, 'packsDeflateUnavailable', status); break;
       case 'deleteFailed': message = t(loc, 'packsDeleteFailed', status); break;
+      case 'removed': message = t(loc, 'packsRemoved', status); break;
       case 'done':
-        message = t(loc, 'packsDone', { count: status.count, skipped: status.skipped });
+        if (status.count) {
+          message = t(loc, status.skipped ? 'packsDoneSkipped' : 'packsDone', {
+            count: status.count, skipped: status.skipped,
+          });
+        }
         if (status.temporary) message += ' ' + t(loc, 'packsNotSaved');
+        for (const issue of status.issues) {
+          const key = issue.type === 'invalid' ? 'packsInvalid' :
+            issue.type === 'cancelled' ? 'packsReplaceCancelled' : 'packsDeflateUnavailable';
+          message += (message ? '\n' : '') + t(loc, key, issue);
+        }
         break;
     }
     if (this.status.textContent !== message) this.status.textContent = message;
 
-    if (!manage || !this.rows || !this.summary || !this.details) return;
+    this.feedback.hidden = !message && this.progress.hidden;
+    if (!manage) return;
     const packs = library.list();
-    this.details.hidden = packs.length === 0;
+    this.management.hidden = packs.length === 0;
     this.summary.textContent = t(loc, 'packsManage', { count: packs.length });
     this.rows.replaceChildren();
     for (const pack of packs) {
@@ -217,7 +206,7 @@ class SongPackView {
       label.textContent = t(loc, 'packsSummary', { name: pack.name, count: pack.songs.length });
       if (!library.isSaved(pack)) label.textContent += ' · ' + t(loc, 'packsSessionOnly');
       const button = createButton({
-        label: t(loc, 'packsDelete'), variant: 'ghost', onClick: () => this.remove(pack.id, pack.name),
+        label: t(loc, 'packsDelete'), variant: 'ghost', onClick: () => this.remove(pack.id, pack.name, loc),
       });
       button.setAttribute('aria-label', t(loc, 'packsDeleteName', { name: pack.name }));
       button.style.minHeight = '40px';
