@@ -2068,6 +2068,36 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
   expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(false);
 });
 
+it('fades the unjudged end of a Hold or Slide with an AIR tail only while the long-note ticks are shown', () => {
+  const model = new OverviewModel(parseC2s([
+    'BPM\t0\t0\t120', 'HLD\t0\t0\t0\t4\t192', 'AIR\t0\t192\t0\t4\tHLD\tDEF', 'HLD\t0\t0\t4\t4\t192',
+    'SLD\t0\t0\t8\t4\t24\t8\t4', 'AIR\t0\t24\t8\t4\tSLD\tDEF',
+  ].join('\n')), 1);
+  const [airHold, plainHold, shortSlide] = [0, 4, 8].map(lane => model.columns[0].ribbons.find(({ points }) => points[0].lane === lane)!);
+  const ticks = model.chart.judgeTicks.filter(tick => tick.category === 'HOLD_TICK' && tick.lane === 0).map(tick => tick.resTick);
+  expect(airHold.idleFrom).toBe(Math.max(...ticks));
+  expect(airHold.idleFrom).toBeLessThan(192);
+  expect(airHold.judgements.idleMs).toBeCloseTo((192 - airHold.idleFrom!) * 2000 / 384);
+  expect(plainHold.idleFrom).toBeUndefined();
+  expect(plainHold.judgements.idleMs).toBe(0);
+  // Too short for a body judgement, so only its head is judged.
+  expect(shortSlide.idleFrom).toBe(0);
+
+  const grid = overviewGrid(model);
+  const line = playheadBounds(model.columns[0], 0, airHold.idleFrom!, grid);
+  for (const ticksShown of [false, true]) {
+    const { ctx, canvasContext } = recordCanvas();
+    const bodies: number[] = [];
+    ctx.fill.mockImplementation(() => { if (ctx.fillStyle === '#ca834b') bodies.push(ctx.globalAlpha); });
+    drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: ticksShown }, grid,
+      { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
+    expect(bodies).toHaveLength(ticksShown ? 3 : 2);
+    expect(bodies.filter(alpha => alpha < 0.2)).toHaveLength(ticksShown ? 1 : 0);
+    const splits = ctx.rect.mock.calls.filter(([, y]) => Math.abs(y - line.y) < 1e-6);
+    expect(splits).toHaveLength(ticksShown ? 1 : 0);
+  }
+});
+
 it('puts the jacket beside the song details in the PNG and keeps the old layout without one', async () => {
   const model = new OverviewModel(parseC2s('TAP\t0\t0\t0\t4\nTAP\t9\t0\t0\t4'), 1);
   vi.stubGlobal('matchMedia', () => ({ matches: false }));
@@ -2555,7 +2585,7 @@ it('defaults the long-note layer off and refreshes the hovered total and spacing
   panel.paint();
   expect(toggle.getAttribute('aria-pressed')).toBe('true');
   expect(legend.hidden).toBe(false);
-  expect(legend.textContent).toBe('判定一次12整条判定总数');
+  expect(legend.textContent).toBe('判定一次12整条判定总数不判定');
   expect(Array.from(legend.querySelectorAll('.overview-tick-bars'), bars => bars.children.length)).toEqual([1, 3]);
   expect(legend.querySelector('[title]')?.getAttribute('title')).toContain('计分头尾');
   expect(detail.textContent).toContain('计分判定 5 次 · 间隔 250 ms');

@@ -486,6 +486,8 @@ function ribbonSide(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, from:
 const TICK_INK: Record<OverviewRibbon['kind'], string> = {
   HOLD: '#ffdbb1', SLIDE: '#bdf5ff', AIR_HOLD: '#dcffab', AIR_SLIDE: '#b8ffca',
 };
+const IDLE_PARTS = [false, true] as const;
+const IDLE_OPACITY = 0.22;
 export const TICK_LEGEND_INK = TICK_INK.SLIDE;
 export const TICK_LEGEND_TOTAL = '12';
 const TICK_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
@@ -585,7 +587,7 @@ function drawRibbonStamp(ctx: CanvasRenderingContext2D, stamp: RibbonStamp, x: n
 }
 
 function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
-  low: number, high: number, scale: number, sprites?: OverviewSprites, underNotes = false): void {
+  low: number, high: number, scale: number, sprites?: OverviewSprites, underNotes = false, opacity = 1): void {
   const { points, kind } = ribbon;
   if (points[0].resTick > high || points[points.length - 1].resTick < low) return;
   const from = Math.max(0, firstIndex(points, low, atTick) - 1);
@@ -598,7 +600,7 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   const tailY = tickY(base, points[points.length - 1].resTick);
   if (art?.body) {
     if (air && underNotes) return;
-    ctx.globalAlpha = air ? AIR_BAND_OVER : GROUND_RIBBON_OPACITY;
+    ctx.globalAlpha = air ? AIR_BAND_OVER : GROUND_RIBBON_OPACITY * opacity;
     drawRibbonStamp(ctx, art.body, x, tailY);
   } else {
     ctx.fillStyle = color;
@@ -609,11 +611,11 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
     if (profile) {
       ctx.save();
       ctx.clip();
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = opacity;
       ctx.drawImage(profile, x, tailY, FIELD_WIDTH, (points[points.length - 1].resTick - points[0].resTick) * TICK_HEIGHT);
       ctx.restore();
     } else {
-      ctx.globalAlpha = !air ? 0.48 : underNotes ? AIR_BAND_UNDER : AIR_BAND_OVER;
+      ctx.globalAlpha = !air ? 0.48 * opacity : underNotes ? AIR_BAND_UNDER : AIR_BAND_OVER;
       ctx.fill();
     }
   }
@@ -638,6 +640,28 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   ctx.strokeStyle = air ? airLineColor(ribbon.color) : '#a5dbe5';
   ribbonSide(ctx, ribbon, from, to, 0, x, base, true);
   ctx.stroke();
+}
+
+/** Fades the end of a ground long note that nothing judges, so the full-strength part is the part to hold. */
+function drawJudgedRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
+  low: number, high: number, scale: number, sprites?: OverviewSprites): void {
+  const { idleFrom, points } = ribbon;
+  if (idleFrom === undefined || idleFrom >= high) {
+    drawRibbon(ctx, ribbon, x, base, low, high, scale, sprites);
+    return;
+  }
+  const split = tickY(base, idleFrom);
+  const top = tickY(base, points[points.length - 1].resTick);
+  const bottom = tickY(base, points[0].resTick);
+  for (const idle of IDLE_PARTS) {
+    if (!idle && (idleFrom <= low || split >= bottom)) continue;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, idle ? top : split, FIELD_WIDTH, idle ? split - top : bottom - split);
+    ctx.clip();
+    drawRibbon(ctx, ribbon, x, base, low, high, scale, sprites, false, idle ? IDLE_OPACITY : 1);
+    ctx.restore();
+  }
 }
 
 function drawGroundRibbonGuides(ctx: CanvasRenderingContext2D, skin: OverviewRibbonSkin, ribbons: readonly OverviewRibbon[],
@@ -944,7 +968,9 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       const { ribbons } = column;
       for (const kind of GROUND_RIBBONS) {
         for (let j = 0; j < ribbons.length; j++) {
-          if (ribbons[j].kind === kind) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
+          if (ribbons[j].kind !== kind) continue;
+          if (layers.ticks) drawJudgedRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
+          else drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
         }
         if (layers.judge || groundSkin) continue;
         for (let j = 0; j < ribbons.length; j++) {

@@ -60,6 +60,8 @@ interface LongJudgements {
   readonly text: string;
   readonly minGap: number;
   readonly maxGap: number;
+  /** Time before the end of a Hold or Slide that nothing judges. An AIR on the tail ends the body early. */
+  readonly idleMs: number;
 }
 
 export interface OverviewRung extends LanePoint {
@@ -72,6 +74,8 @@ export interface OverviewRibbon {
   readonly points: readonly LanePoint[];
   readonly judgements: LongJudgements;
   readonly rungs: readonly OverviewRung[];
+  /** Last judged position of a Hold or Slide whose tail is not judged. */
+  readonly idleFrom?: number;
   readonly color?: string;
   readonly textureV?: Float64Array;
   readonly hideGuide?: boolean;
@@ -475,7 +479,7 @@ function ribbonPointAt(points: readonly LanePoint[], resTick: number): LanePoint
 }
 
 function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[], marks: readonly OverviewMark[],
-  chart: ChartData, color?: string): OverviewRibbon {
+  chart: ChartData, color?: string, endMsec?: number): OverviewRibbon {
   const scored = marks.filter(mark => chart.judgeTicks[mark.tickIndex]?.countsInTotal);
   let minGap = Infinity;
   let maxGap = 0;
@@ -498,9 +502,12 @@ function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[],
     rungs.push({ mark, resTick: mark.resTick, lane: lane + (width - span) / 2, width: span,
       maxHeight: Math.min(8, Math.max(0.25, 0.28 * gap * TICK_HEIGHT)) });
   }
-  const judgements = { count: scored.length, text: String(scored.length), minGap, maxGap };
+  const last = scored[scored.length - 1];
+  const idleFrom = endMsec !== undefined && last && last.resTick < points[points.length - 1].resTick ? last.resTick : undefined;
+  const idleMs = idleFrom === undefined ? 0 : endMsec! - chart.judgeTicks[last.tickIndex].msec;
+  const judgements = { count: scored.length, text: String(scored.length), minGap, maxGap, idleMs };
   for (const mark of marks) mark.longJudgements = judgements;
-  return { kind, points, judgements, rungs, color, zigzag: kind === 'SLIDE' && isZigzag(points) };
+  return { kind, points, judgements, rungs, idleFrom, color, zigzag: kind === 'SLIDE' && isZigzag(points) };
 }
 
 function ribbonBounds(ribbon: OverviewRibbon, low: number, high: number) {
@@ -739,7 +746,7 @@ export class OverviewModel {
     const place = ({ resTick, lane, width }: LanePoint): LanePoint => ({ resTick: this.axis.toPosition(resTick), lane, width });
     for (const note of notes) {
       const tail = place({ resTick: note.endResTick, lane: note.endLane, width: note.endWidth });
-      if (note.kind === 'HOLD') this.ribbons.push(buildRibbon('HOLD', [place(note), tail], groundMarks.get(note.id) ?? [], chart));
+      if (note.kind === 'HOLD') this.ribbons.push(buildRibbon('HOLD', [place(note), tail], groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec));
       // SUS curve controls are already sampled into canonical slide nodes.
       if (note.slideNodes) {
         const points = note.slideNodes.map(place);
@@ -758,7 +765,7 @@ export class OverviewModel {
           }
           start = end;
         }
-        this.ribbons.push({ ...buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart),
+        this.ribbons.push({ ...buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec),
           textureV, hideGuide: note.slideMode === 1 });
       }
       if (note.airSlideNodes) {

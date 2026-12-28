@@ -126,6 +126,21 @@ function drawTickLegend(ctx: CanvasRenderingContext2D, copy: ReturnType<typeof c
   ctx.font = captionFont;
   ctx.fillStyle = '#a4b1c6';
   ctx.fillText(copy.tickTotalWithEnds, textX, y, right - textX);
+
+  const idleX = compact ? captionX + ctx.measureText(copy.tickOnce).width + unit * 1.4
+    : textX + ctx.measureText(copy.tickTotalWithEnds).width + unit * 1.4;
+  if (compact) y -= unit * 1.25;
+  const edge = unit * 0.09;
+  ctx.fillStyle = '#409dae';
+  ctx.globalAlpha = 0.2;
+  ctx.fillRect(idleX, y - size * 0.6, size, size * 1.2);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#7fe3f5';
+  ctx.fillRect(idleX, y - size * 0.6, edge, size * 1.2);
+  ctx.fillRect(idleX + size - edge, y - size * 0.6, edge, size * 1.2);
+  ctx.fillStyle = '#a4b1c6';
+  const idleText = idleX + size + gap;
+  ctx.fillText(copy.tickIdle, idleText, y, Math.max(1, right - idleText));
 }
 
 function drawJacket(ctx: CanvasRenderingContext2D, image: HTMLImageElement, x: number, y: number, size: number): void {

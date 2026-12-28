@@ -97,6 +97,7 @@ export class ChartOverview {
   private readonly tickLegend = node('div', 'overview-tick-legend');
   private readonly tickOnceLabel = node('span');
   private readonly tickTotalLabel = node('span');
+  private readonly tickIdleLabel = node('span');
   private readonly legend = node('div', 'overview-judge-legend');
   private readonly judgeTools = node('div', 'overview-judge-tools');
   private readonly heavenSwatch = node('span');
@@ -259,7 +260,11 @@ export class ChartOverview {
     this.tickLegend.id = 'overview-tick-legend';
     this.tickLegend.hidden = true;
     this.tickLegend.style.setProperty('--overview-tick-ink', TICK_LEGEND_INK);
-    this.tickLegend.append(tickLegendItem(this.tickOnceLabel, false), tickLegendItem(this.tickTotalLabel, true));
+    const idleItem = node('span');
+    const idleSwatch = node('i', 'overview-idle-swatch');
+    idleSwatch.setAttribute('aria-hidden', 'true');
+    idleItem.append(idleSwatch, this.tickIdleLabel);
+    this.tickLegend.append(tickLegendItem(this.tickOnceLabel, false), tickLegendItem(this.tickTotalLabel, true), idleItem);
     this.legend.setAttribute('role', 'group');
     this.judgeTools.id = 'overview-judge-tools';
     this.heavenButton = this.button('heaven', () => this.store.setOverviewShowHeaven(!this.store.getState().overviewShowHeaven));
@@ -440,6 +445,8 @@ export class ChartOverview {
     this.tickOnceLabel.textContent = copy.tickOnce;
     this.tickTotalLabel.textContent = copy.tickTotal;
     this.tickTotalLabel.title = copy.tickTotalWithEnds;
+    this.tickIdleLabel.textContent = copy.tickIdle;
+    this.tickIdleLabel.title = copy.tickIdleHint;
     this.legend.setAttribute('aria-label', copy.judge);
     this.empty.textContent = copy.empty;
     for (const { button, key, iconOnly } of this.buttonCopy) {
@@ -916,6 +923,7 @@ export class ChartOverview {
       const gap = min === max ? String(min) : `${min}–${max}`;
       const summary = copy.longTickCount.replace('{count}', String(long.count));
       lines.push(long.count >= 2 ? `${summary} · ${copy.longTickGap.replace('{gap}', gap)}` : summary);
+      if (long.idleMs > 0) lines.push(copy.longTickIdle.replace('{ms}', String(Math.round(long.idleMs))));
     }
     info.append(type);
     for (const text of lines) {
