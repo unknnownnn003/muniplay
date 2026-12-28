@@ -16,6 +16,10 @@ export const AIR_CHEVRON_THICKNESS = 1 - AIR_CHEVRON_RISE;
 export const OVERVIEW_MARK_REACH = 27;
 export const AIR_ACTION_BAR_HEIGHT = 4.5;
 const TICK_LABEL_HEIGHT = 13;
+export const TICK_ICON_SIZE = 7;
+export const TICK_ICON_GAP = 3;
+export const TICK_TOTAL_DIGIT_WIDTH = 6;
+const TICK_TOTAL_END_PAD = 1;
 export const MIN_TICK_LABEL_SCALE = 0.5;
 const TICK_LABEL_SCALES = [MIN_TICK_LABEL_SCALE, 0.6, 0.7, 0.8, 1, 1.25, 1.6];
 // Keep the canvas stack in sync with --font-ui in tokens.css.
@@ -488,7 +492,7 @@ function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[],
     rungs.push({ mark, resTick: mark.resTick, lane: lane + (width - span) / 2, width: span,
       maxHeight: Math.min(8, Math.max(0.25, 0.28 * gap * TICK_HEIGHT)) });
   }
-  const judgements = { count: scored.length, text: `×${scored.length}`, minGap, maxGap };
+  const judgements = { count: scored.length, text: String(scored.length), minGap, maxGap };
   for (const mark of marks) mark.longJudgements = judgements;
   return { kind, points, judgements, rungs, color, zigzag: kind === 'SLIDE' && isZigzag(points) };
 }
@@ -594,7 +598,7 @@ function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn
   if (!rungs.length) return;
   const start = points[0].resTick;
   const tail = points[points.length - 1];
-  const width = judgements.text.length * 6.5 + 4;
+  const width = TICK_ICON_SIZE + TICK_ICON_GAP + judgements.text.length * TICK_TOTAL_DIGIT_WIDTH + TICK_TOTAL_END_PAD;
   let widest = 0;
   for (const point of points) widest = Math.max(widest, ribbonWidth(ribbon.kind, point.width));
   for (const minScale of TICK_LABEL_SCALES) {

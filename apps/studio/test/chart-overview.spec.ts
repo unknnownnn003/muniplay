@@ -12,7 +12,7 @@ import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../s
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, markColor, overviewSpriteFamily } from '../src/panels/chart-overview-sprites.js';
 import { ChartOverview } from '../src/panels/chart-overview.js';
-import { chartOverviewText } from '../src/i18n/index.js';
+import { chartOverviewText, type StudioLocale } from '../src/i18n/index.js';
 import { StudioStore } from '../src/store.js';
 import * as fileSave from '../src/ui/save-file.js';
 
@@ -1795,7 +1795,7 @@ it('replaces checkpoint dots with inset rungs under notes while keeping the judg
 
   fills.length = 0;
   drawOverview(canvasContext, model, { ...NO_LAYERS, judge: true, ticks: true }, grid, area);
-  const rungs = fills.filter(fill => fill.color === '#ffdbb1');
+  const rungs = fills.filter(fill => fill.color === '#ffdbb1' && fill.w !== 7);
   expect(fills.filter(fill => fill.color === CRITICAL_FILL)).toEqual(ranges);
   expect(fills.some(fill => fill.color === NOTE_COLORS.HOLD && fill.w === 3.6)).toBe(false);
   expect(rungs).toHaveLength(3);
@@ -1806,7 +1806,7 @@ it('replaces checkpoint dots with inset rungs under notes while keeping the judg
     expect(rungs[i].y + rungs[i].h / 2).toBeCloseTo(line.y);
     expect(rungs[i].h * area.scale).toBeCloseTo(2.9);
   }
-  expect(ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['×5']);
+  expect(ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['5']);
   expect(ctx.measureText).not.toHaveBeenCalled();
   const line = playheadBounds(model.columns[0], 0, 144, grid);
   const hit = (lane: number) => hitOverview(model, line.x + lane * LANE_WIDTH, line.y, grid, 2, 2, 2, 0, undefined, false, true);
@@ -1815,7 +1815,7 @@ it('replaces checkpoint dots with inset rungs under notes while keeping the judg
   expect(hit(5.99)?.mark?.tickIndex).toBe(-1);
   fills.length = 0;
   drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid, { ...area, scale: 0.6, pixelScale: 1.2 });
-  expect(fills.filter(fill => fill.color === '#ffdbb1').map(fill => fill.h * 1.2)).toEqual([2, 2, 2]);
+  expect(fills.filter(fill => fill.color === '#ffdbb1' && fill.w !== 7).map(fill => fill.h * 1.2)).toEqual([2, 2, 2]);
 });
 
 it('tracks the moving Air Slide ribbon at each scored body tick, above Hold rungs and below TAPs', () => {
@@ -1829,7 +1829,7 @@ it('tracks the moving Air Slide ribbon at each scored body tick, above Hold rung
   const line = playheadBounds(model.columns[0], 0, 96, grid);
   drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
     { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
-  const rungs = fills.filter(({ color }) => color === '#b8ffca');
+  const rungs = fills.filter(({ color, w }) => color === '#b8ffca' && w !== 7);
   expect(rungs).toHaveLength(2);
   expect(rungs.map(({ x, y, w, h }) => [x - line.x, y + h / 2 - line.y, w])).toEqual([
     [6.75 * LANE_WIDTH + 0.625, 0, 4.5 * LANE_WIDTH - 1.25],
@@ -1854,11 +1854,11 @@ it('counts Air starts and action ends and leaves an unjudged Air-Hold end out of
   drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: true }, grid,
     { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
   const line = playheadBounds(model.columns[0], 0, 96, grid);
-  expect(fills.filter(fill => fill.color === '#dcffab').map(({ x, y, w, h }) => [x, y + h / 2, w]))
+  expect(fills.filter(fill => fill.color === '#dcffab' && fill.w !== 7).map(({ x, y, w, h }) => [x, y + h / 2, w]))
     .toEqual([[line.x + 0.5 * LANE_WIDTH + 1.25, line.y, 3 * LANE_WIDTH - 2.5],
       [line.x + 8.5 * LANE_WIDTH + 1.25, line.y, 3 * LANE_WIDTH - 2.5]]);
   expect(ctx.fillText.mock.calls.map(([label, x]) => [label, x < line.x + 8 * LANE_WIDTH]))
-    .toEqual(expect.arrayContaining([['×3', true], ['×2', false]]));
+    .toEqual(expect.arrayContaining([['3', true], ['2', false]]));
   expect(ctx.fillText).toHaveBeenCalledTimes(2);
 });
 
@@ -1880,6 +1880,7 @@ it('puts an outlined total inside a wide slide in a clear gap at fit height usin
     ...[208, 216, 224, 254].map(tick => `TAP\t0\t${tick}\t0\t16`),
   ].join('\n')), 1);
   const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
   const grid = overviewGrid(model);
   const area = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 0.5 };
   const line = playheadBounds(model.columns[0], 0, 0, grid);
@@ -1889,9 +1890,15 @@ it('puts an outlined total inside a wide slide in a clear gap at fit height usin
   expect(fonts).toEqual([`700 11px ${OVERVIEW_FONT_FAMILY}`]);
   expect(ctx.scale).toHaveBeenCalledWith(2, 2);
   expect(ctx.fillText).toHaveBeenCalledTimes(1);
-  const [text, x, y] = ctx.fillText.mock.calls[0];
-  expect(text).toBe('×5');
-  expect(x).toBeCloseTo((line.x + 8 * LANE_WIDTH) * area.scale);
+  const [text, x, y, width] = ctx.fillText.mock.calls[0];
+  expect(text).toBe('5');
+  expect(width).toBe(6);
+  const iconX = x - width / 2 - 3 - 7;
+  expect(iconX + 17 / 2).toBeCloseTo((line.x + 8 * LANE_WIDTH) * area.scale);
+  const icon = fills.filter(fill => fill.color === '#bdf5ff' && fill.w === 7);
+  expect(icon.map(({ x, y, h }) => [x, y, h])).toEqual([
+    [iconX, y - 3.5, 1], [iconX, y - 0.5, 1], [iconX, y + 2.5, 1],
+  ]);
   const tick = (line.y - y / area.scale) / TICK_HEIGHT;
   expect(tick).toBeGreaterThan(144);
   expect(tick).toBeLessThan(192);
@@ -1919,12 +1926,12 @@ it('prepares long-note totals only for a drawable tick layer and reuses them unt
   paint(true, 1);
   paint(true, 1);
   expect(prepare).toHaveBeenCalledTimes(1);
-  expect(ctx.fillText.mock.calls.map(([text]) => text)).toEqual(['×5', '×5']);
+  expect(ctx.fillText.mock.calls.map(([text]) => text)).toEqual(['5', '5']);
   model.setColumns(2);
   expect(prepare).toHaveBeenCalledTimes(1);
   paint(true, 1);
   expect(prepare).toHaveBeenCalledTimes(2);
-  expect(ctx.fillText.mock.lastCall?.[0]).toBe('×5');
+  expect(ctx.fillText.mock.lastCall?.[0]).toBe('5');
 });
 
 it('repositions the long-note total when a taller official note occupies its old position', () => {
@@ -1938,11 +1945,11 @@ it('repositions the long-note total when a taller official note occupies its old
   };
   const tail = playheadBounds(model.columns[0], 0, 240, grid);
   const [flatTotal, flatX, flatY] = paint();
-  expect(flatTotal).toBe('×5');
+  expect(flatTotal).toBe('5');
   expect(flatY).toBeLessThan(tail.y * 0.5);
   model.setSkin('official');
   const [officialTotal, officialX, officialY] = paint();
-  expect(officialTotal).toBe('×5');
+  expect(officialTotal).toBe('5');
   expect(officialX).toBeGreaterThan(flatX);
   expect(officialY).toBeGreaterThan(tail.y * 0.5);
 });
@@ -1959,7 +1966,7 @@ it('keeps a total in the body column when its hold ends just before a seam', () 
   expect(ctx.fillText).toHaveBeenCalledTimes(1);
   const [label, x, y] = ctx.fillText.mock.lastCall!;
   const bodyTop = playheadBounds(first, 0, first.endTick, grid);
-  expect(label).toBe('×5');
+  expect(label).toBe('5');
   expect(x).toBeGreaterThan(bodyTop.x);
   expect(x).toBeLessThan(bodyTop.x + FIELD_WIDTH);
   expect(y).toBeGreaterThan(bodyTop.y);
@@ -2053,13 +2060,14 @@ it('exports the enabled long-note ticks and totals after repacking columns for a
     getContext.mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
     await exportChartOverview(model, { ...NO_LAYERS, ticks: enabled }, meta, chartOverviewText('en'), new OverviewSprites());
     // A rung on a tile edge is painted in both tiles.
-    expect(new Set(fills.filter(fill => fill.color === '#ffdbb1').map(({ y }) => y)).size).toBe(enabled ? 3 : 0);
-    expect(tile.ctx.fillText.mock.calls.map(([label]) => label)).toEqual(enabled ? ['×5'] : []);
+    expect(new Set(fills.filter(fill => fill.color === '#ffdbb1' && fill.w !== 7).map(({ y }) => y)).size).toBe(enabled ? 3 : 0);
+    expect(tile.ctx.fillText.mock.calls.map(([label]) => label)).toEqual(enabled ? ['5'] : []);
+    expect(bitmap.ctx.fillText.mock.calls.some(([label]) => label === chartOverviewText('en').tickOnce)).toBe(enabled);
     expect(model.columns).toBe(viewColumns);
     if (enabled) paintView();
     expect(prepare).toHaveBeenCalledTimes(enabled ? 2 : 0);
   }
-  expect(viewport.ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['×5', '×5']);
+  expect(viewport.ctx.fillText.mock.calls.map(([label]) => label)).toEqual(['5', '5']);
 });
 
 it.each([
@@ -2089,6 +2097,36 @@ it.each([
     expect(swatches[i].y + swatches[i].h / 2).toBeCloseTo(y);
   }
 });
+
+it.each([{ locale: 'en', bars: 1 }, { locale: 'zh-CN', bars: 80 }, { locale: 'ja', bars: 1 }] as const)(
+  'exports the $locale tick legend below the PNG judge legend for $bars bars', async ({ locale, bars }) => {
+    const model = new OverviewModel(parseC2s(Array.from({ length: bars }, (_, bar) => `TAP\t${bar}\t48\t0\t4`).join('\n')), 1);
+    const bitmap = recordCanvas();
+    const tile = recordCanvas();
+    const fills = trackFills(bitmap.ctx);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
+    vi.stubGlobal('matchMedia', () => ({ matches: false }));
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(receive => receive(new Blob()));
+    const copy = chartOverviewText(locale);
+    const plan = planOverviewPng(model, undefined, false, true);
+    await exportChartOverview(model, { ...NO_LAYERS, judge: true, ticks: true }, new StudioStore().getState().activeChart, copy, new OverviewSprites());
+    const drawn = bitmap.ctx.fillText.mock.calls;
+    const once = drawn.find(([label]) => label === copy.tickOnce)!;
+    const count = drawn.find(([label]) => label === '12')!;
+    const total = drawn.find(([label]) => label === copy.tickTotalWithEnds)!;
+    const critical = drawn.find(([label]) => label === 'JC')!;
+    expect(once[2]).toBeGreaterThan(critical[2]);
+    expect(total[2]).toBeLessThan(plan.header);
+    expect(total[2]).toBe(count[2]);
+    expect(total[1] + total[3]).toBeLessThan(plan.grid.width);
+    const barsInk = fills.filter(fill => fill.color === '#bdf5ff');
+    expect(barsInk).toHaveLength(4);
+    expect(barsInk[0].y + barsInk[0].h / 2).toBeCloseTo(once[2]);
+    expect(barsInk[2].y + barsInk[2].h / 2).toBeCloseTo(total[2]);
+    expect(barsInk.slice(1).every(({ x, w, h }) => x === barsInk[1].x && w === barsInk[0].w && h === barsInk[0].h)).toBe(true);
+  },
+);
 
 it.each([1, 100])('exports a proportional title with an ellipsis and bounded metadata for %s bars', async (bars) => {
   const chart = parseC2s(Array.from({ length: bars }, (_, bar) => `TAP\t${bar}\t0\t4\t4`).join('\n'));
@@ -2153,7 +2191,8 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
       return () => {};
     },
   } as unknown as MuniPlayer;
-  const panel = new ChartOverview(player, new StudioStore(), () => true);
+  const store = new StudioStore();
+  const panel = new ChartOverview(player, store, () => true);
   panel.element.showModal = () => { panel.element.open = true; };
   panel.element.close = () => { panel.element.open = false; };
   const viewport = panel.element.querySelector('.overview-viewport')!;
@@ -2176,6 +2215,7 @@ function assetPanel(chartText: string, initialPack: GameAssetPack | null) {
     open: () => panel.open(origin),
     close: () => panel.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })),
     setPack: (next: GameAssetPack | null) => { pack = next; },
+    setLocale: (locale: StudioLocale) => store.setLocale(locale),
     setChart: (text: string) => { chart = parseC2s(text); refreshChart(); },
     paint: () => {
       field.ctx.drawImage.mockClear();
@@ -2425,9 +2465,12 @@ it('defaults the long-note layer off and refreshes the hovered total and spacing
   panel.open();
   panel.paint();
   const toggle = overviewButton(panel, '长条判定点');
+  const legend = panel.element.querySelector<HTMLElement>('.overview-tick-legend')!;
   expect(toggle.getAttribute('aria-pressed')).toBe('false');
-  expect(toggle.previousElementSibling?.textContent).toBe('物量密度');
-  expect(toggle.nextElementSibling?.textContent).toBe('判定区间');
+  expect(toggle.parentElement?.previousElementSibling?.textContent).toBe('物量密度');
+  expect(toggle.nextElementSibling).toBe(legend);
+  expect(toggle.parentElement?.nextElementSibling?.textContent).toBe('判定区间');
+  expect(legend.hidden).toBe(true);
   const { x, y } = noteScreenPosition(panel, text, 144, 5.5);
   mouseAt(panel.canvas, 'pointermove', x, y);
   const detail = panel.element.querySelector('[data-testid="overview-detail"]')!;
@@ -2436,11 +2479,19 @@ it('defaults the long-note layer off and refreshes the hovered total and spacing
   toggle.click();
   panel.paint();
   expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  expect(legend.hidden).toBe(false);
+  expect(legend.textContent).toBe('判定一次12整条判定总数');
+  expect(Array.from(legend.querySelectorAll('.overview-tick-bars'), bars => bars.children.length)).toEqual([1, 3]);
+  expect(legend.querySelector('[title]')?.getAttribute('title')).toContain('计分头尾');
   expect(detail.textContent).toContain('计分判定 5 次 · 间隔 250 ms');
+  panel.setLocale('en');
+  expect(legend.textContent).toBe('One judgement12Long-note total');
+  expect(detail.textContent).toContain('Scored judgements 5 · Spacing 250 ms');
   toggle.click();
   panel.paint();
   expect(toggle.getAttribute('aria-pressed')).toBe('false');
-  expect(detail.textContent).not.toContain('计分判定');
+  expect(legend.hidden).toBe(true);
+  expect(detail.textContent).not.toContain('Scored judgements');
   panel.close();
 });
 

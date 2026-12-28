@@ -9,7 +9,7 @@ import type { StudioStore } from '../store.js';
 import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
-  GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT,
+  GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
   drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
@@ -32,6 +32,19 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string)
   const element = document.createElement(tag);
   if (className) element.className = className;
   return element;
+}
+
+function tickLegendItem(label: HTMLElement, total: boolean): HTMLElement {
+  const item = node('span');
+  const symbol = node('span', 'overview-tick-symbol');
+  const bars = node('span', 'overview-tick-bars');
+  symbol.setAttribute('aria-hidden', 'true');
+  bars.append(node('i'));
+  if (total) bars.append(node('i'), node('i'));
+  symbol.append(bars);
+  if (total) symbol.append(TICK_LEGEND_TOTAL);
+  item.append(symbol, label);
+  return item;
 }
 
 function appendWindowRow(body: HTMLTableSectionElement, name: string, color: string, early: string, late: string): void {
@@ -80,6 +93,9 @@ export class ChartOverview {
   private readonly canvasOptions: CanvasRenderingContext2DSettings = { alpha: false };
   private readonly playhead = node('div', 'overview-playhead');
   private readonly detail = node('aside', 'overview-detail');
+  private readonly tickLegend = node('div', 'overview-tick-legend');
+  private readonly tickOnceLabel = node('span');
+  private readonly tickTotalLabel = node('span');
   private readonly legend = node('div', 'overview-judge-legend');
   private readonly judgeTools = node('div', 'overview-judge-tools');
   private readonly heavenSwatch = node('span');
@@ -232,6 +248,11 @@ export class ChartOverview {
     actions.append(this.zoomControls, columns, skin, transport);
 
     this.layerControls.setAttribute('role', 'group');
+    this.tickLegend.setAttribute('role', 'group');
+    this.tickLegend.id = 'overview-tick-legend';
+    this.tickLegend.hidden = true;
+    this.tickLegend.style.setProperty('--overview-tick-ink', TICK_LEGEND_INK);
+    this.tickLegend.append(tickLegendItem(this.tickOnceLabel, false), tickLegendItem(this.tickTotalLabel, true));
     this.legend.setAttribute('role', 'group');
     this.judgeTools.id = 'overview-judge-tools';
     this.heavenButton = this.button('heaven', () => this.store.setOverviewShowHeaven(!this.store.getState().overviewShowHeaven));
@@ -249,6 +270,8 @@ export class ChartOverview {
           if (this.layers.judge) this.updateRanges();
         }
         if (layer === 'ticks') {
+          this.tickLegend.hidden = !this.layers.ticks;
+          this.syncToolbarScroll();
           this.renderDetail();
           this.requestViewDraw();
           return;
@@ -258,7 +281,14 @@ export class ChartOverview {
       button.classList.add('overview-chip');
       button.setAttribute('aria-pressed', String(this.layers[layer]));
       if (layer === 'judge') button.setAttribute('aria-controls', this.judgeTools.id);
-      this.layerControls.append(button);
+      if (layer === 'ticks') {
+        const tickTools = node('div', 'overview-tick-tools');
+        button.setAttribute('aria-controls', this.tickLegend.id);
+        tickTools.append(button, this.tickLegend);
+        this.layerControls.append(tickTools);
+      } else {
+        this.layerControls.append(button);
+      }
     }
     for (let i = GRADES.length - 1; i >= 0; i--) {
       const item = GRADES[i] === 'heaven' ? this.heavenSwatch : node('span');
@@ -398,14 +428,19 @@ export class ChartOverview {
     this.canvas.setAttribute('aria-label', copy.canvas);
     this.zoomControls.setAttribute('aria-label', copy.zoom);
     this.layerControls.setAttribute('aria-label', copy.layers);
+    this.tickLegend.setAttribute('aria-label', copy.ticks);
+    this.tickOnceLabel.textContent = copy.tickOnce;
+    this.tickTotalLabel.textContent = copy.tickTotal;
+    this.tickTotalLabel.title = copy.tickTotalWithEnds;
     this.legend.setAttribute('aria-label', copy.judge);
     this.empty.textContent = copy.empty;
     for (const { button, key, iconOnly } of this.buttonCopy) {
       if (!iconOnly) button.textContent = copy[key];
-      button.title = key === 'ticks' ? copy.tickHelp : copy[key];
+      button.title = copy[key];
       button.setAttribute('aria-label', copy[key]);
     }
     this.syncExport();
+    this.syncToolbarScroll();
     this.renderDetail();
   }
 

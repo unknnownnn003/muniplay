@@ -1,7 +1,8 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
-  AIR_ACTION_BAR_HEIGHT, CRUSH_FRAME, LANE_WIDTH, MIN_TICK_LABEL_SCALE, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick,
-  firstIndex, isAirAction, isAirMark, nominalMarkHeight, ribbonWidth,
+  AIR_ACTION_BAR_HEIGHT, CRUSH_FRAME, LANE_WIDTH, MIN_TICK_LABEL_SCALE, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH,
+  TICK_HEIGHT, TICK_ICON_GAP, TICK_ICON_SIZE, TICK_TOTAL_DIGIT_WIDTH, arrowSpan, atMeasureEnd, atTick, firstIndex,
+  isAirAction, isAirMark, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon, type OverviewRung,
 } from './chart-overview-model.js';
 import {
@@ -454,7 +455,16 @@ function ribbonSide(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, from:
 const TICK_INK: Record<OverviewRibbon['kind'], string> = {
   HOLD: '#ffdbb1', SLIDE: '#bdf5ff', AIR_HOLD: '#dcffab', AIR_SLIDE: '#b8ffca',
 };
+export const TICK_LEGEND_INK = TICK_INK.SLIDE;
+export const TICK_LEGEND_TOTAL = '12';
 const TICK_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
+
+export function fillTickIcon(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, total: boolean): void {
+  const edge = size / TICK_ICON_SIZE;
+  if (total) ctx.fillRect(x, y - size / 2, size, edge);
+  ctx.fillRect(x, y - edge / 2, size, edge);
+  if (total) ctx.fillRect(x, y + size / 2 - edge, size, edge);
+}
 
 function tickInk(ribbon: OverviewRibbon): string {
   if (ribbon.color === 'PNK') return ribbon.kind === 'AIR_HOLD' ? '#ffd1e8' : '#efd5ff';
@@ -511,18 +521,21 @@ function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x:
   ctx.font = TICK_FONT;
   ctx.textAlign = 'center';
   ctx.strokeStyle = '#111824';
-  ctx.lineWidth = 2.6;
+  ctx.lineWidth = 2;
   ctx.lineJoin = 'round';
   for (let i = firstIndex(tickLabels, low, atTick); i < tickLabels.length; i++) {
     const label = tickLabels[i];
     if (label.resTick > high) break;
     if (scale < label.minScale) continue;
-    const px = (x + label.left * LANE_WIDTH + label.width / (2 * label.minScale)) * scale;
+    const left = (x + label.left * LANE_WIDTH + label.width / (2 * label.minScale)) * scale - label.width / 2;
     const py = tickY(base, label.resTick) * scale;
     const text = label.ribbon.judgements.text;
-    if (label.inside) ctx.strokeText(text, px, py, label.width - 4);
+    const numberWidth = text.length * TICK_TOTAL_DIGIT_WIDTH;
+    const px = left + TICK_ICON_SIZE + TICK_ICON_GAP + numberWidth / 2;
     ctx.fillStyle = tickInk(label.ribbon);
-    ctx.fillText(text, px, py, label.width - 4);
+    fillTickIcon(ctx, left, py, TICK_ICON_SIZE, true);
+    ctx.strokeText(text, px, py, numberWidth);
+    ctx.fillText(text, px, py, numberWidth);
   }
   ctx.restore();
 }

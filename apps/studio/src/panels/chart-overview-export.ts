@@ -1,7 +1,10 @@
 import type { ChartColumn, ChartLayout } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
-import { GRADE_LABELS, GRADES, INSET, TICK_HEIGHT, drawOverview, gradeFill, overviewGrid, type Layers, type OverviewGrid } from './chart-overview-draw.js';
+import {
+  GRADE_LABELS, GRADES, INSET, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
+  drawOverview, fillTickIcon, gradeFill, overviewGrid, type Layers, type OverviewGrid,
+} from './chart-overview-draw.js';
 import { OVERVIEW_FONT_FAMILY, layoutOverviewColumns, type OverviewColumnSpan, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
 
@@ -9,7 +12,11 @@ const TILE = 1024;
 const ASPECT = 1.88;
 const COMPACT_WIDTH = 760;
 const headerUnit = (width: number) => Math.max(11, width / 80);
-const headerHeight = (width: number) => Math.ceil(headerUnit(width) * (width < COMPACT_WIDTH ? 11 : 8.1));
+const headerRows = (compact: boolean) => compact ? 11 : 8.1;
+const headerHeight = (width: number, showTicks: boolean) => {
+  const compact = width < COMPACT_WIDTH;
+  return Math.ceil(headerUnit(width) * (headerRows(compact) + (showTicks ? (compact ? 2.5 : 1.3) : 0)));
+};
 
 export function fitOverviewBitmap(width: number, height: number, preferred: number, maxSide: number, maxPixels: number) {
   const scale = Math.min(preferred, maxSide / width, maxSide / height, Math.sqrt(maxPixels / (width * height)));
@@ -29,7 +36,7 @@ function packColumns(measures: ChartLayout['measures'], maxTicks: number): Chart
   return columns;
 }
 
-export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean) {
+export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean, showTicks = false) {
   // One row reads left to right without folding back, so the column height sets the shape of the image.
   const { measures } = model.layout;
   let columns: OverviewColumnSpan[] = [];
@@ -43,7 +50,7 @@ export function planOverviewPng(model: OverviewModel, memoryGb: number | undefin
     let filled = 0;
     for (const column of next) filled += (column.contextEnd - column.contextStart) * TICK_HEIGHT;
     const empty = 1 - filled / (next.length * (height - 2 * INSET));
-    const cost = Math.abs(Math.log(width / (height + headerHeight(width)) / ASPECT)) + empty;
+    const cost = Math.abs(Math.log(width / (height + headerHeight(width, showTicks)) / ASPECT)) + empty;
     if (cost < best - 1e-9) {
       best = cost;
       columns = next;
@@ -51,7 +58,7 @@ export function planOverviewPng(model: OverviewModel, memoryGb: number | undefin
     }
     if (next.length === 1) break;
   }
-  const header = headerHeight(grid.width);
+  const header = headerHeight(grid.width, showTicks);
   // PNG encoding can hold another full-size copy of the pixels.
   const maxPixels = !coarsePointer && memoryGb !== undefined && memoryGb >= 8 ? 32_000_000 : 12_000_000;
   const bitmap = fitOverviewBitmap(grid.width, grid.height + header, 2, 8192, maxPixels);
@@ -92,6 +99,33 @@ function drawGradeLegend(ctx: CanvasRenderingContext2D, showHeaven: boolean, rig
     ctx.strokeRect(left, y - swatch / 2, swatch, swatch);
     right = left - unit * 0.85;
   }
+}
+
+function drawTickLegend(ctx: CanvasRenderingContext2D, copy: ReturnType<typeof chartOverviewText>, left: number, right: number,
+  unit: number, compact: boolean): void {
+  const captionFont = `600 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
+  const size = unit * 0.65;
+  const gap = unit * 0.4;
+  let y = (headerRows(compact) + 0.35) * unit;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = TICK_LEGEND_INK;
+  fillTickIcon(ctx, left, y, size, false);
+  const captionX = left + size + gap;
+  ctx.font = captionFont;
+  ctx.fillStyle = '#a4b1c6';
+  ctx.fillText(copy.tickOnce, captionX, y);
+
+  const totalX = compact ? left : captionX + ctx.measureText(copy.tickOnce).width + unit * 1.4;
+  if (compact) y += unit * 1.25;
+  ctx.fillStyle = TICK_LEGEND_INK;
+  fillTickIcon(ctx, totalX, y, size, true);
+  const numberX = totalX + size + unit * 0.27;
+  ctx.font = `700 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
+  ctx.fillText(TICK_LEGEND_TOTAL, numberX, y);
+  const textX = numberX + ctx.measureText(TICK_LEGEND_TOTAL).width + gap;
+  ctx.font = captionFont;
+  ctx.fillStyle = '#a4b1c6';
+  ctx.fillText(copy.tickTotalWithEnds, textX, y, right - textX);
 }
 
 function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers,
@@ -138,6 +172,7 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
     ctx.fillText(count, right, unit * 4.2);
   }
   if (layers.judge) drawGradeLegend(ctx, model.showHeaven, right, unit * (compact ? 9.5 : 6.4), unit);
+  if (layers.ticks) drawTickLegend(ctx, copy, pad, right, unit, compact);
 }
 
 export function exportChartOverview(
@@ -148,7 +183,7 @@ export function exportChartOverview(
   sprites: OverviewSprites,
 ): Promise<Blob> {
   const { grid, bitmap, header, columns } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
-    window.matchMedia('(pointer: coarse)').matches);
+    window.matchMedia('(pointer: coarse)').matches, layers.ticks);
   const output = document.createElement('canvas');
   output.width = bitmap.width;
   output.height = bitmap.height;
