@@ -32,6 +32,8 @@ export interface OverviewMark extends LanePoint {
   readonly firstCrush?: boolean;
   /** The end of a Hold or Slide that carries an Air. The game draws it green and does not judge it. */
   readonly airTail?: boolean;
+  /** The head of an EX Hold or Slide. It looks like an ExTap but lies under single notes. */
+  readonly longHead?: boolean;
   height: number;
   above?: number;
   arrowLane?: number;
@@ -67,6 +69,9 @@ export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], 
 
 export const arrowSpan = (width: number) => Math.min(width * 0.92, 6);
 export const markCenter = (mark: OverviewMark) => mark.arrowLane ?? mark.lane + mark.width / 2;
+
+/** Back to front, as in the game's layer table (docs/SPECIFICATION.md). */
+const RIBBON_ORDER: readonly OverviewRibbon['kind'][] = ['HOLD', 'SLIDE', 'AIR_SLIDE', 'AIR_HOLD'];
 
 export function ribbonWidth(kind: OverviewRibbon['kind'], width: number): number {
   if (kind === 'AIR_HOLD' || kind === 'AIR_SLIDE') return width * 0.75;
@@ -292,7 +297,7 @@ export class OverviewModel {
     this.densityLabels = this.layout.measures.map(({ count }) => String(count));
     this.rhythmLabels = buildRhythmLabels(this.layout);
     for (const note of notes) this.notesById.set(note.id, note);
-    // These ends have no judge tick of their own. Added first, so a head at the same tick is drawn over them.
+    // These ends have no judge tick of their own.
     for (const { kind, airType, endResTick, endLane: lane, endWidth: width } of notes) {
       if ((kind !== 'HOLD' && kind !== 'SLIDE') || airType === 0) continue;
       this.marks.push({ resTick: this.axis.toPosition(endResTick), lane, width, tickIndex: -1, kind, style: 'tail', airTail: true, height: 0 });
@@ -333,10 +338,12 @@ export class OverviewModel {
         resTick: this.axis.toPosition(tick.resTick), lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction,
         color: crush ? note.airCrushColor : isAirMark(kind) ? note.airColor : undefined,
         firstCrush,
+        longHead: tick.category === 'HOLD_HEAD' || tick.category === 'SLIDE_HEAD',
         height: 0,
       });
     }
-    this.marks.sort((a, b) => a.resTick - b.resTick);
+    // Narrower notes lie on top at the same moment.
+    this.marks.sort((a, b) => a.resTick - b.resTick || b.width - a.width);
     fitArrowSpans(this.marks);
     fitMarks(this.marks, this.skin);
 
@@ -357,6 +364,7 @@ export class OverviewModel {
         this.ribbons.push({ kind: 'AIR_HOLD', points: [tail, { ...tail, resTick: this.axis.toPosition(note.airEndResTick) }], color: note.airColor });
       }
     }
+    this.ribbons.sort((a, b) => RIBBON_ORDER.indexOf(a.kind) - RIBBON_ORDER.indexOf(b.kind));
     this.setColumns(measuresPerColumn);
     for (const column of this.columns) {
       for (const mark of column.marks) {

@@ -97,10 +97,22 @@ function markWidth(mark: OverviewMark, pixelScaleX: number): number {
   return width - Math.min(1 / pixelScaleX, width / 4);
 }
 
+const AIR_LAYER = 10;
+const MARK_LAYERS = 13;
+/** The game's own alpha over the notes. The rest goes under them, so the band stands out without recolouring notes. */
+const AIR_BAND_OVER = 27 / 255;
+const AIR_BAND_UNDER = 0.17;
+const GROUND_RIBBONS = ['HOLD', 'SLIDE'] as const;
+
+/** Back to front, as in the game's layer table (docs/SPECIFICATION.md). Air ribbons go right before AIR_LAYER. */
 function markLayer(mark: OverviewMark): number {
-  if (mark.style === 'checkpoint' || mark.kind === 'AIR_CRUSH') return 0;
-  if (isAirMark(mark.kind)) return 3;
-  return mark.kind === 'SLIDE' || mark.kind === 'HOLD' ? 1 : 2;
+  const { kind, style } = mark;
+  if (isAirMark(kind)) return style === 'checkpoint' ? AIR_LAYER : style === 'arrow' ? AIR_LAYER + 1 : AIR_LAYER + 2;
+  if (style === 'checkpoint') return 0;
+  if (mark.airTail) return 3;
+  if (style === 'tail') return kind === 'HOLD' ? 1 : 2;
+  if (mark.longHead) return kind === 'EXTAP' ? 5 : 4;
+  return kind === 'TAP' ? 6 : kind === 'FLICK' ? 7 : kind === 'EXTAP' ? 8 : 9;
 }
 
 function snapPixel(value: number, pixelScale: number, pixelOffset: number): number {
@@ -168,6 +180,17 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
       }
     } else if (mark.style === 'checkpoint') {
       ctx.fillRect(x, top, width, height);
+    } else if (mark.kind === 'AIR_CRUSH' && height * pixelScale >= 3) {
+      // Crushes come in most of the ground notes' colours, so a hollow frame tells them apart.
+      const edge = Math.max(1 / pixelScale, height * 0.2);
+      const side = Math.min(edge * pixelScale / pixelScaleX, width / 4);
+      ctx.globalAlpha = 0.22;
+      ctx.fillRect(x + side, top + edge, width - 2 * side, height - 2 * edge);
+      ctx.globalAlpha = 1;
+      ctx.fillRect(x, top, width, edge);
+      ctx.fillRect(x, top + height - edge, width, edge);
+      ctx.fillRect(x, top + edge, side, height - 2 * edge);
+      ctx.fillRect(x + width - side, top + edge, side, height - 2 * edge);
     } else {
       const edgeX = 1 / pixelScaleX;
       const edgeY = 1 / pixelScale;
@@ -367,7 +390,7 @@ function ribbonSide(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, from:
 }
 
 function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
-  low: number, high: number, scale: number, sprites?: OverviewSprites): void {
+  low: number, high: number, scale: number, sprites?: OverviewSprites, underNotes = false): void {
   const { points, kind } = ribbon;
   if (points[0].resTick > high || points[points.length - 1].resTick < low) return;
   const from = Math.max(0, firstIndex(points, low, atTick) - 1);
@@ -390,10 +413,10 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
     ctx.drawImage(profile, x, tickY(base, last), FIELD_WIDTH, (last - first) * TICK_HEIGHT);
     ctx.restore();
   } else {
-    ctx.globalAlpha = air ? 0.26 : 0.48;
+    ctx.globalAlpha = !air ? 0.48 : underNotes ? AIR_BAND_UNDER : AIR_BAND_OVER;
     ctx.fill();
   }
-  if (kind === 'HOLD') return;
+  if (kind === 'HOLD' || underNotes) return;
   ctx.lineWidth = air ? 2.2 : Math.min(1, 0.75 / scale);
   ctx.beginPath();
   ctx.globalAlpha = air ? 1 : 0.45;
@@ -581,14 +604,25 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.beginPath();
       ctx.rect(x, top, FIELD_WIDTH, height);
       ctx.clip();
-      for (let j = 0; j < column.ribbons.length; j++) {
-        drawRibbon(ctx, column.ribbons[j], x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view.scale, sprites);
+      const from = Math.max(startTick, low);
+      const to = Math.min(endTick, high);
+      const { ribbons } = column;
+      for (const kind of GROUND_RIBBONS) {
+        for (let j = 0; j < ribbons.length; j++) {
+          if (ribbons[j].kind === kind) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
+        }
+        if (layers.judge) continue;
+        for (let j = 0; j < ribbons.length; j++) {
+          if (ribbons[j].kind === kind) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, view.scale);
+        }
       }
       if (layers.judge) {
-        drawRanges(ctx, model, column, x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view);
+        drawRanges(ctx, model, column, x, tickBase, from, to, view);
+        // The fills would hide where the long notes run. Ribbons are sorted, so Slide edges stay over Hold edges.
+        for (let j = 0; j < ribbons.length; j++) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, view.scale);
       }
-      for (let j = 0; j < column.ribbons.length; j++) {
-        drawRibbonEdges(ctx, column.ribbons[j], x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view.scale);
+      for (let j = 0; j < ribbons.length; j++) {
+        if (isAirMark(ribbons[j].kind)) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites, true);
       }
       ctx.restore();
       ctx.save();
@@ -596,15 +630,22 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.rect(x, top - OVERVIEW_MARK_REACH, FIELD_WIDTH, height + 2 * OVERVIEW_MARK_REACH);
       ctx.clip();
       const firstMark = firstIndex(column.marks, low, atTick);
-      for (let pass = 0; pass < 4; pass++) {
-        if (pass === 3 && layers.judge && model.showAir && model.ranges) {
-          // Air windows are narrow side strips, so they go over the ground notes but under their own arrows.
+      const airRibbons = ribbons.length > 0 && isAirMark(ribbons[ribbons.length - 1].kind);
+      const airWindows = layers.judge && model.showAir && !!model.ranges;
+      for (let pass = 0; pass < MARK_LAYERS; pass++) {
+        if (pass === AIR_LAYER && (airRibbons || airWindows)) {
           ctx.save();
           ctx.beginPath();
           ctx.rect(x, top, FIELD_WIDTH, height);
           ctx.clip();
-          drawRangeFrames(ctx, model, column, x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view, true,
-            view.focusedMark && model.rowsForMark(view.focusedMark) ? FOCUS_DIM : 1);
+          for (let j = 0; j < ribbons.length; j++) {
+            if (isAirMark(ribbons[j].kind)) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
+          }
+          if (airWindows) {
+            // Air windows are narrow side strips, so they go over the ground notes but under their own arrows.
+            drawRangeFrames(ctx, model, column, x, tickBase, from, to, view, true,
+              view.focusedMark && model.rowsForMark(view.focusedMark) ? FOCUS_DIM : 1);
+          }
           ctx.restore();
         }
         for (let j = firstMark; j < column.marks.length; j++) {

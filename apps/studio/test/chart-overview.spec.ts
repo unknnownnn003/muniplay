@@ -828,25 +828,25 @@ it('keeps official TAP, FLICK and ExTAP visible and separated across 1/32 and 1/
   expect(sprites.hasPendingHeights).toBe(false);
   const [tap, flick, ex] = model.marks.filter((mark) => mark.kind === 'TAP' || mark.kind === 'FLICK' || mark.kind === 'EXTAP');
   const crush = model.marks.find((mark) => mark.kind === 'AIR_CRUSH' && mark.resTick === tap.resTick)!;
-  const indices = [crush, tap, flick, ex].map(mark => {
+  const indices = [tap, flick, ex, crush].map(mark => {
     const sprite = sprites.get(mark)!;
     expect(official).toContain(sprite.surface);
     return ctx.drawImage.mock.calls.findIndex(([source]) => source === sprite.surface);
   });
   expect(indices[0]).toBeGreaterThanOrEqual(0);
   for (let i = 1; i < indices.length; i++) expect(indices[i]).toBeGreaterThan(indices[i - 1]);
-  for (const index of indices.slice(1)) {
+  for (const index of indices.slice(0, 3)) {
     const [, , sy, , sh, , y, , h] = ctx.drawImage.mock.calls[index];
     expect(sy).toBeGreaterThan(0);
     expect(sh).toBe(Math.floor(9 * scale));
     expect(h * scale).toBeCloseTo(sh);
     expect(y * scale + pixelOffsetY).toBeCloseTo(Math.round(y * scale + pixelOffsetY));
   }
-  for (let i = 2; i < indices.length; i++) {
+  for (let i = 1; i < 3; i++) {
     const [, , , , , , y, , height] = ctx.drawImage.mock.calls[indices[i]];
     expect(y + height).toBeLessThan(ctx.drawImage.mock.calls[indices[i - 1]][6]);
   }
-  const [, , , , , tapX, tapY, , tapH] = ctx.drawImage.mock.calls[indices[1]];
+  const [, , , , , tapX, tapY, , tapH] = ctx.drawImage.mock.calls[indices[0]];
   expect(hitOverview(model, tapX + 5, tapY + tapH - 0.01, grid, scale, scale, scale, pixelOffsetY, sprites)?.mark).toBe(tap);
   expect(hitOverview(model, tapX + 5, tapY + tapH + 0.01, grid, scale, scale, scale, pixelOffsetY, sprites)?.mark).not.toBe(tap);
 });
@@ -933,7 +933,7 @@ it.each([
     'TAP\t0\t48\t0\t4', `AHD\t0\t48\t0\t4\tTAP\t96\t${color}`,
     'TAP\t0\t48\t8\t4', `ASD\t0\t48\t8\t4\tTAP\t5\t96\t10\t4\t5\t${color}`,
   ].join('\n')), 1);
-  expect(model.ribbons.map(ribbon => [ribbon.kind, ribbon.color])).toEqual([['AIR_HOLD', color], ['AIR_SLIDE', color]]);
+  expect(model.ribbons.map(ribbon => [ribbon.kind, ribbon.color])).toEqual([['AIR_SLIDE', color], ['AIR_HOLD', color]]);
   const actions = model.marks.filter(mark => model.chart.judgeTicks[mark.tickIndex].category === 'AIR_ACTION');
   expect(actions.map(mark => [markColor(mark), overviewSpriteFamily(mark)]))
     .toEqual([['#ff01b4', 'ntt_ahact'], ['#ff01b4', 'ntt_ahact']]);
@@ -945,7 +945,8 @@ it.each([
   ctx.fill.mockImplementation(() => painted.push(ctx.fillStyle));
   ctx.stroke.mockImplementation(() => strokes.push(ctx.strokeStyle));
   drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
-  expect(painted.filter(ink => ink === band)).toHaveLength(2);
+  // Each band is painted once under the notes and once over them.
+  expect(painted.filter(ink => ink === band)).toHaveLength(4);
   expect(strokes.filter(ink => ink === lineColor)).toHaveLength(2);
   expect(painted.filter(ink => ink === '#ff01b4')).toHaveLength(2);
   expect(painted.filter(ink => ink === '#b0dcff')).toHaveLength(2);
@@ -971,8 +972,10 @@ it('omits decorative Crushes and renders a judged Crush only at its actual ticks
   expect(hitOverview(model, line.x + 10 * LANE_WIDTH, line.y, grid, 1)?.mark).toBe(model.marks[0]);
   expect(hitOverview(model, line.x + 10 * LANE_WIDTH, between.y, grid, 1)?.mark).toBeUndefined();
   const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
   drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
-  expect(ctx.fill).toHaveBeenCalledTimes(3);
+  // One frame of four sides and an inside for each tick.
+  expect(fills.filter(({ color }) => color === markColor(model.marks[0]))).toHaveLength(15);
   expect(ctx.stroke).not.toHaveBeenCalled();
 });
 
@@ -1049,6 +1052,47 @@ it.each([
   expect(right + inset).toBeCloseTo(line.x + 8 * LANE_WIDTH);
   const lastFill = fills.map(({ color }) => color).lastIndexOf(CRITICAL_FILL);
   expect(order).toBeGreaterThan(ctx.fillRect.mock.invocationCallOrder[lastFill]);
+});
+
+it('stacks notes in the layer order of the game', () => {
+  // The Air Slide comes first in the chart, and the notes after it used to cover it.
+  const model = new OverviewModel(parseC2s([
+    'TAP\t0\t0\t0\t4', 'ASD\t0\t0\t0\t4\tTAP\t5\t192\t0\t4\t5\tDEF',
+    'SLD\t0\t24\t0\t4\t96\t0\t4', 'HLD\t0\t24\t2\t4\t96',
+    'CHR\t0\t48\t0\t4\tUP', 'FLK\t0\t48\t0\t4\tL', 'TAP\t0\t48\t0\t4',
+  ].join('\n')), 1);
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const inks: string[] = [];
+  const log = () => inks.push(ctx.fillStyle);
+  ctx.fillRect.mockImplementation(log);
+  ctx.fill.mockImplementation(log);
+  ctx.stroke.mockImplementation(() => inks.push(`line ${ctx.strokeStyle}`));
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  const order = ['#ca834b', 'line #ffbe78', '#409dae', 'line #7fe3f5', NOTE_COLORS.HOLD, NOTE_COLORS.TAP, NOTE_COLORS.FLICK,
+    NOTE_COLORS.EXTAP, 'line #6dff0b', '#ff01b4'].map(ink => inks.lastIndexOf(ink));
+  expect(order).not.toContain(-1);
+  expect(order).toEqual([...order].sort((a, b) => a - b));
+});
+
+it('draws a Crush as a hollow frame and a Flick as a solid bar', () => {
+  const model = new OverviewModel(parseC2s([
+    'TAP\t0\t0\t12\t2', 'ALD\t0\t48\t0\t4\t48\t5.0\t96\t0\t4\t5.0\tDEF', 'FLK\t0\t48\t8\t4\tL',
+  ].join('\n')), 1);
+  const crush = model.marks.find(({ kind }) => kind === 'AIR_CRUSH')!;
+  const grid = overviewGrid(model);
+  const { ctx, canvasContext } = recordCanvas();
+  const fills = trackFills(ctx);
+  const bars: string[] = [];
+  ctx.fill.mockImplementation(() => bars.push(ctx.fillStyle));
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 2 });
+  const [inside, ...frame] = fills.filter(({ color }) => color === markColor(crush)).slice(0, 5);
+  expect(inside.alpha).toBeLessThan(0.3);
+  expect(frame.map(({ alpha }) => alpha)).toEqual([1, 1, 1, 1]);
+  const area = [inside, ...frame].reduce((sum, { w, h }) => sum + w * h, 0);
+  expect(area).toBeCloseTo(frame[0].w * crush.height);
+  expect(bars).toContain(NOTE_COLORS.FLICK);
+  expect(bars).not.toContain(markColor(crush));
 });
 
 it('marks only tightly sweeping slides as zigzags', () => {
