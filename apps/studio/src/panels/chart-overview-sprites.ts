@@ -2,7 +2,7 @@ import { copyCanvasImage, createSurface, getNoteAtlasRect, isSwappedAirColor, ty
 import {
   AIR_ARROW_HEIGHT, AIR_CHEVRON_RISE as CHEVRON_RISE, AIR_CHEVRON_THICKNESS as CHEVRON_THICKNESS,
   ARROW_TILT_X, ARROW_TILT_Y, CRUSH_FRAME, LANE_WIDTH, arcadeArrowBodySpan,
-  arrowDown, arrowMirrored, arrowTilted, nominalMarkHeight,
+  arrowDown, arrowMirrored, arrowTilted, isAirAction, nominalMarkHeight,
   type MarkKind, type OverviewMark, type OverviewRibbon,
 } from './chart-overview-model.js';
 import { atlasTextureReader, meshParts, projectArrow, type OverviewContext } from './chart-overview-mesh.js';
@@ -154,6 +154,7 @@ export interface OverviewSprite {
   readonly ctx: Context;
   readonly ink?: ImageData;
   readonly frame?: boolean;
+  readonly frameColor?: string;
   readyHeights: number;
   pendingHeights: number;
 }
@@ -161,6 +162,15 @@ export interface OverviewSprite {
 export function spriteSourceTop(sprite: OverviewSprite, height: number): number {
   // Reserve space so later frames can fill exact heights without creating canvases.
   return height === sprite.height ? 0 : sprite.height + (height - 1) * height / 2;
+}
+
+function airActionFrameColor(source: CanvasSurface, rect: SpriteRect): string | undefined {
+  const ctx = source.getContext('2d') as Context | null;
+  // Sample the magenta core below the textured highlight.
+  try {
+    const ink = ctx?.getImageData(rect.x + Math.floor(rect.w / 2), rect.y + Math.floor(rect.h * 0.56), 1, 1).data;
+    return ink && ink[3] >= 192 ? `rgb(${ink[0]}, ${ink[1]}, ${ink[2]})` : undefined;
+  } catch { return undefined; }
 }
 
 function bakeSprite(mark: OverviewMark, width: number, source: CanvasSurface, rect: SpriteRect): OverviewSprite | null {
@@ -174,7 +184,8 @@ function bakeSprite(mark: OverviewMark, width: number, source: CanvasSurface, re
   ctx.save();
   drawSlicedNote(ctx, source, rect, w, height);
   ctx.restore();
-  return { surface, ctx, height, readyHeights: 0, pendingHeights: 0 };
+  const frameColor = isAirAction(mark) ? airActionFrameColor(source, rect) : undefined;
+  return { surface, ctx, height, frameColor, readyHeights: 0, pendingHeights: 0 };
 }
 
 function bakeArrow(mark: OverviewMark, lanes: number, parts: NonNullable<ReturnType<typeof meshParts>>,
@@ -364,6 +375,10 @@ export class OverviewSprites {
 
   get(mark: OverviewMark): OverviewSprite | undefined {
     return mark.framesNote ? this.byFrame.get(mark) : this.byMark.get(mark);
+  }
+
+  airActionFrameColor(mark: OverviewMark): string | undefined {
+    return this.byMark.get(mark)?.frameColor;
   }
 
   sourceHeight(sprite: OverviewSprite, pixels: number, enqueue: boolean): number {

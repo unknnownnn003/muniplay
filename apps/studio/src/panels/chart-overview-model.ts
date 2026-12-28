@@ -14,7 +14,6 @@ export const AIR_ARROW_HEIGHT = 16;
 export const AIR_CHEVRON_RISE = 0.44;
 export const AIR_CHEVRON_THICKNESS = 1 - AIR_CHEVRON_RISE;
 export const OVERVIEW_MARK_REACH = 27;
-export const AIR_ACTION_BAR_HEIGHT = 4.5;
 const TICK_LABEL_HEIGHT = 13;
 export const TICK_ICON_SIZE = 7;
 export const TICK_ICON_GAP = 3;
@@ -50,13 +49,10 @@ export interface OverviewMark extends LanePoint {
   arrowShear?: number;
   arrowOffset?: number;
   darkEdge?: boolean;
-  /** A Crush over a ground note. Both share one spot here, though not in the game, so the Crush only frames the note. */
+  /** A hollow air mark that shares its spot with a ground note. */
   framesNote?: boolean;
   longJudgements?: LongJudgements;
   hasRung?: boolean;
-  /** Vertical offset of the slim bar used where the full bar would cover a ground note. */
-  airActionOffset?: number;
-  airActionBehind?: boolean;
 }
 
 interface LongJudgements {
@@ -277,80 +273,64 @@ function fitArrowSpans(marks: readonly OverviewMark[], skin: OverviewNoteSkin): 
 /** Room for the frame above and below the note inside it. */
 export const CRUSH_FRAME = 1.5;
 
-function fitCrush(marks: readonly OverviewMark[], index: number): void {
-  const crush = marks[index];
-  crush.framesNote = false;
-  let height = crush.height;
-  for (const step of [-1, 1]) {
-    for (let i = index + step; i >= 0 && i < marks.length; i += step) {
-      const note = marks[i];
-      const gap = Math.abs(note.resTick - crush.resTick) * TICK_HEIGHT;
-      if (gap >= OFFICIAL_HEIGHT) break;
-      if (isAirMark(note.kind) || note.style === 'checkpoint' || gap >= (note.height + crush.height) / 2 ||
-        note.lane >= crush.lane + crush.width || crush.lane >= note.lane + note.width) continue;
-      crush.framesNote = true;
-      if (gap < TICK_HEIGHT) height = Math.max(height, note.height + 2 * CRUSH_FRAME);
-    }
-  }
-  crush.height = height;
-}
-
 export function isAirAction(mark: OverviewMark): boolean {
   return (mark.kind === 'AIR_HOLD' || mark.kind === 'AIR_SLIDE') && (mark.style === 'head' || mark.style === 'tail');
 }
 
-const AIR_ACTION_OFFSETS = [-5, -6, -7, -8, -9, -10, 5, 6, 7, 8, 9, 10];
+function fitFrame(marks: readonly OverviewMark[], index: number, action = false): void {
+  const bar = marks[index];
+  bar.framesNote = false;
+  let height = bar.height;
+  let groundHeight = 0;
+  let innerFrame = 0;
+  for (let i = firstIndex(marks, bar.resTick - OFFICIAL_HEIGHT / TICK_HEIGHT, atTick); i < marks.length; i++) {
+    const note = marks[i];
+    const gap = Math.abs(note.resTick - bar.resTick) * TICK_HEIGHT;
+    if (note.resTick > bar.resTick && gap >= OFFICIAL_HEIGHT) break;
+    if (note.lane >= bar.lane + bar.width || bar.lane >= note.lane + note.width) continue;
+    if (action && gap === 0 && note.kind === 'AIR_CRUSH' && note.framesNote) innerFrame = Math.max(innerFrame, note.height);
+    if (isAirMark(note.kind) || note.style === 'checkpoint' || gap >= (note.height + bar.height) / 2) continue;
+    bar.framesNote = true;
+    if (gap < TICK_HEIGHT) groundHeight = Math.max(groundHeight, note.height);
+  }
+  if (groundHeight) height = action ? groundHeight + 2 * CRUSH_FRAME : Math.max(height, groundHeight + 2 * CRUSH_FRAME);
+  if (innerFrame) {
+    bar.framesNote = true;
+    height = Math.max(height, innerFrame + 4 * CRUSH_FRAME);
+  }
+  if (action && bar.framesNote) height = Math.max(height, 3 * CRUSH_FRAME);
+  bar.height = height;
+}
 
-function fitAirActions(marks: readonly OverviewMark[]): void {
+function frameActionChords(marks: readonly OverviewMark[]): void {
   const chord: OverviewMark[] = [];
-  const costs = new Float64Array(AIR_ACTION_OFFSETS.length);
-  // Leave room for pixel snapping and the minimum device-pixel height.
-  const clearance = AIR_ACTION_BAR_HEIGHT / 2 + 1.25;
-  const reach = OVERVIEW_MARK_REACH + 10 + clearance;
   for (let i = 0; i < marks.length; i++) {
-    const action = marks[i];
-    if (!isAirAction(action)) continue;
-    const tick = action.resTick;
+    if (!isAirAction(marks[i])) continue;
+    const tick = marks[i].resTick;
     chord.length = 0;
-    do {
-      const mark = marks[i++];
-      if (isAirAction(mark)) chord.push(mark);
-    } while (marks[i]?.resTick === tick);
-    i--;
-
-    costs.fill(0);
-    let coversGround = false;
-    for (let j = firstIndex(marks, tick - reach / TICK_HEIGHT, atTick); j < marks.length; j++) {
-      const mark = marks[j];
-      const gap = (mark.resTick - tick) * TICK_HEIGHT;
-      if (gap > reach) break;
-      if (mark.height <= 0 || mark.style === 'checkpoint' || (gap === 0 && isAirAction(mark))) continue;
-      const ground = !isAirMark(mark.kind);
-      const center = markCenter(mark);
-      const width = mark.style === 'arrow' ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width;
-      const height = mark.airActionOffset === undefined ? mark.height : AIR_ACTION_BAR_HEIGHT;
-      let shared = 0;
-      for (const bar of chord) {
-        const overlap = Math.min(bar.lane + bar.width, center + width / 2) - Math.max(bar.lane, center - width / 2);
-        if (overlap <= 0) continue;
-        shared = Math.max(shared, overlap);
-        if (ground && Math.abs(gap) < (bar.height + height) / 2 - 1e-7) coversGround = true;
-      }
-      if (!shared) continue;
-      const y = gap + (mark.airActionOffset ?? mark.above ?? 0);
-      const half = height / 2;
-      for (let k = 0; k < AIR_ACTION_OFFSETS.length; k++) {
-        const offset = AIR_ACTION_OFFSETS[k];
-        const overlap = Math.min(y + half, offset + clearance) - Math.max(y - half, offset - clearance);
-        if (overlap > 0) costs[k] += overlap * shared;
-      }
+    for (; marks[i]?.resTick === tick; i++) {
+      if (!isAirAction(marks[i])) continue;
+      fitFrame(marks, i, true);
+      chord.push(marks[i]);
     }
-    if (!coversGround) continue;
-    let best = 0;
-    for (let k = 1; k < costs.length && costs[best] > 0; k++) if (costs[k] < costs[best]) best = k;
-    for (const bar of chord) {
-      bar.airActionOffset = AIR_ACTION_OFFSETS[best];
-      bar.airActionBehind = costs[best] > 0;
+    i--;
+    chord.sort((a, b) => a.lane - b.lane);
+    for (let first = 0; first < chord.length;) {
+      let end = first;
+      let right = chord[first].lane;
+      let framedHeight = 0;
+      do {
+        const bar = chord[end++];
+        right = Math.max(right, bar.lane + bar.width);
+        if (bar.framesNote) framedHeight = Math.max(framedHeight, bar.height);
+      } while (end < chord.length && chord[end].lane <= right);
+      if (framedHeight) {
+        for (let j = first; j < end; j++) {
+          chord[j].height = framedHeight;
+          chord[j].framesNote = true;
+        }
+      }
+      first = end;
     }
   }
 }
@@ -359,10 +339,6 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
   for (const mark of marks) {
     mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
     if (mark.style === 'arrow') mark.above = undefined;
-    if (mark.airActionOffset !== undefined) {
-      mark.airActionOffset = undefined;
-      mark.airActionBehind = undefined;
-    }
   }
   fitArrowSpans(marks, skin);
   for (let i = 0; i < marks.length; i++) {
@@ -381,7 +357,7 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
     }
   }
 
-  for (let i = 0; i < marks.length; i++) if (marks[i].kind === 'AIR_CRUSH') fitCrush(marks, i);
+  for (let i = 0; i < marks.length; i++) if (marks[i].kind === 'AIR_CRUSH') fitFrame(marks, i);
 
   for (const arrow of marks) {
     if (arrow.style !== 'arrow') continue;
@@ -428,7 +404,7 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
     arrow.arrowShear = Math.sign(shear) * finalShear;
     arrow.arrowWidth = span - Math.abs(shear) + finalShear;
   }
-  fitAirActions(marks);
+  frameActionChords(marks);
 }
 
 function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
@@ -613,9 +589,8 @@ function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], inde
     const halfWidth = (arrow ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width) / 2;
     const center = markCenter(mark);
     if (left >= center + halfWidth + 0.15 || right <= center - halfWidth - 0.15) continue;
-    const tick = mark.resTick + (mark.airActionOffset ?? mark.above ?? 0) / TICK_HEIGHT;
-    // Allow for device-pixel snapping and the minimum height of a shifted bar.
-    const height = mark.airActionOffset === undefined ? mark.height + 1 / minScale : 6;
+    const tick = mark.resTick + (mark.above ?? 0) / TICK_HEIGHT;
+    const height = mark.height + 1 / minScale;
     const half = height / (2 * TICK_HEIGHT);
     if (low < tick + half && high > tick - half) return false;
   }

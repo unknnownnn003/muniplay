@@ -249,10 +249,11 @@ it.each(['flat', 'official'] as const)('shades whole marks by column ownership w
       expect(yDest + h).toBeGreaterThan(y);
       const mark = xDest < x + 4 * LANE_WIDTH ? tap : action;
       expect(surface).toBe(sprites.get(mark)?.surface);
+      if (mark === action) expect(yDest + h / 2).toBeCloseTo(y);
       paint.push(mark === tap ? 'tap' : 'action');
     });
     drawOverview(canvasContext, model, NO_LAYERS, grid,
-      { left: x, right: x + FIELD_WIDTH, top: y - 13, bottom: y + 13, scale: 2 }, sprites);
+      { left: x, right: x + FIELD_WIDTH, top: y - 13, bottom: y + 13, scale: 2, pixelOffsetY: 0.37 }, sprites);
 
     expect(paint.filter(part => part !== 'air ribbon' && part !== 'frame edge')).toEqual(i === 0
       ? ['tap', 'action', 'field wash', 'arrow'] : ['arrow', 'field wash', 'tap', 'action']);
@@ -1328,128 +1329,74 @@ it.each([
   expect(ctx.moveTo).toHaveBeenCalledWith(line.x + 10 * LANE_WIDTH, line.y);
 });
 
-it.each(['flat', 'official'] as const)('keeps a Crush, two ground notes and an Air-Action selectable in the %s skin', (skin) => {
+it.each(['flat', 'official'] as const)('draws and picks a thin Air-Action frame around a Crush and ground note in the %s skin', (skin) => {
   const model = new OverviewModel(parseC2s([
     'TAP\t0\t24\t0\t8', 'AHD\t0\t24\t0\t8\tTAP\t72\tDEF',
-    'TAP\t0\t96\t0\t4', 'CHR\t0\t96\t4\t4\tCE', 'ALD\t0\t96\t0\t8\t38400\t5.0\t1\t0\t8\t1.0\tRED',
-    'TAP\t0\t96\t12\t4', 'ASD\t0\t96\t12\t4\tTAP\t5\t96\t12\t4\t5\tDEF',
+    'CHR\t0\t96\t0\t8\tCE', 'ALD\t0\t96\t0\t8\t38400\t5.0\t1\t0\t8\t1.0\tRED',
   ].join('\n')), 1);
   model.setSkin(skin);
   const action = model.marks.find(mark => mark.kind === 'AIR_HOLD' && mark.style === 'tail')!;
-  const untouched = model.marks.find(mark => mark.kind === 'AIR_SLIDE' && mark.style === 'tail')!;
   const crush = model.marks.find(mark => mark.kind === 'AIR_CRUSH')!;
-  const tap = model.marks.find(mark => mark.kind === 'TAP' && mark.resTick === 96 && mark.lane === 0)!;
-  const ex = model.marks.find(mark => mark.kind === 'EXTAP')!;
+  const note = model.marks.find(mark => mark.kind === 'EXTAP')!;
   const sprites = new OverviewSprites();
+  const magenta = skin === 'official' ? 'rgb(241, 9, 160)' : NOTE_COLORS.AIR_HOLD;
   if (skin === 'official') {
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(recordCanvas().canvasContext);
+    const baked = recordCanvas();
+    Object.assign(baked.ctx, { getImageData: () => ({ data: new Uint8ClampedArray([241, 9, 160, 255]) }) });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(baked.canvasContext);
     const pack = testPack('/pack');
-    const rect = pack.notesAtlas.rects.ntt_tap_04;
-    Object.assign(pack.notesAtlas.rects, { ntt_extap_04: rect, ntt_ahact_04: rect, ntt_ahact_08: rect });
+    pack.notesAtlas.rects.ntt_ahact_08 = pack.notesAtlas.rects.ntt_tap_04;
     sprites.prepare(model.marks, pack, atlasCanvas());
-    expect(sprites.get(action)).toBeDefined();
   }
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 96, grid);
-  for (const scale of [0.36, 2]) {
+  for (const [scale, pixelScale] of [[0.45, 0.45], [2, 4]]) {
     const { ctx, canvasContext } = recordCanvas();
     const fills = trackFills(ctx);
-    const texturedBar = skin === 'official' && scale === 2;
-    const bakedBar = { alpha: 0, x: 0, y: 0, w: 0, h: 0 };
-    ctx.drawImage.mockImplementation((source, _sx, _sy, _sw, _sh, x, y, w, h) => {
-      if (source === sprites.get(action)?.surface) Object.assign(bakedBar, { alpha: ctx.globalAlpha, x, y, w, h });
-    });
-    drawOverview(canvasContext, model, NO_LAYERS, grid,
-      { left: 0, right: grid.width, top: 0, bottom: grid.height, scale }, sprites);
-    const bars = fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD && fill.x < line.x + 8 * LANE_WIDTH);
-    expect(bars).toHaveLength(texturedBar ? 0 : 1);
-    const bar = texturedBar ? bakedBar : bars[0];
-    const frame = fills.filter(fill => fill.color === NOTE_COLORS.AIR_CRUSH);
-    expect(frame).toHaveLength(4);
-    expect(bar.alpha).toBe(1);
-    expect(bar.x + bar.w / 2).toBeCloseTo(line.x + 4 * LANE_WIDTH);
-    expect(bar.w).toBeCloseTo(8 * LANE_WIDTH - 1 / scale);
-    if (scale < 1) expect(bar.h * scale).toBeCloseTo(2, 8);
-    expect(bar.y).toBeGreaterThan(frame[1].y + frame[1].h);
-    const pick = (x: number, y: number, touch = false) =>
-      hitOverview(model, line.x + x * LANE_WIDTH, y, grid, scale, scale, scale, 0, sprites, touch);
-    expect(pick(2, line.y)?.mark).toBe(tap);
-    expect(pick(6, line.y, true)?.mark).toBe(ex);
-    expect(pick(4, frame[0].y + frame[0].h / 2)?.mark).toBe(crush);
-    expect(pick(4, bar.y + bar.h / 2, true)).toEqual({ resTick: 96, mark: action });
-    const at = playheadBounds(model.columns[0], 0, untouched.resTick, grid);
-    expect(pick(14, at.y)?.mark).toBe(untouched);
-    if (skin === 'official' && scale === 2) {
-      expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(tap)?.surface)).toBe(true);
-      expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(ex)?.surface)).toBe(true);
-      expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(untouched)?.surface)).toBe(true);
-      expect(ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(action)?.surface)).toBe(true);
-      expect(bar.h).toBe(4.5);
-    }
+    const pixelOffsetY = 0.37;
+    const view = { left: 0, right: grid.width, top: 0, bottom: grid.height, scale, pixelScale, pixelOffsetY };
+    drawOverview(canvasContext, model, NO_LAYERS, grid, view, sprites);
+    const air = fills.filter(fill => fill.color === magenta);
+    const purple = fills.filter(fill => fill.color === NOTE_COLORS.AIR_CRUSH);
+    expect(air).toHaveLength(4);
+    expect(purple).toHaveLength(4);
+    const [top, bottom] = air;
+    // Exactly on its own time, give or take the snap to device pixels.
+    expect(Math.abs((top.y + bottom.y + bottom.h) / 2 - line.y) * pixelScale).toBeLessThan(0.5 + 1e-6);
+    expect(top.h * scale).toBeCloseTo(scale < 0.8 ? 1 : 1.5);
+    expect(top.y + top.h).toBeLessThan(purple[0].y);
+    expect(bottom.y).toBeGreaterThan(purple[1].y + purple[1].h);
+    const pick = (y: number, touch = false) =>
+      hitOverview(model, line.x + 4 * LANE_WIDTH, y, grid, scale, pixelScale, pixelScale, pixelOffsetY, sprites, touch);
+    expect(pick(top.y + top.h / 2)).toEqual({ resTick: 96, mark: action });
+    expect(pick(purple[0].y + purple[0].h / 2)?.mark).toBe(crush);
+    expect(pick(line.y, true)?.mark).toBe(note);
+    expect(ctx.drawImage).not.toHaveBeenCalled();
   }
 });
 
-it('keeps a near Air-Action at the same fitted height when columns are repacked', () => {
-  const model = new OverviewModel(parseC2s([
-    'TAP\t0\t288\t4\t4', 'AHD\t0\t288\t4\t4\tTAP\t94\tDEF', 'TAP\t1\t0\t4\t4',
-  ].join('\n')), 1);
-  const action = model.marks.find(mark => mark.kind === 'AIR_HOLD' && mark.style === 'tail')!;
-  const tap = model.marks.at(-1)!;
-  const pick = (tick: number, offset = 0) => {
-    const grid = overviewGrid(model);
-    const at = playheadBounds(model.columns[0], 0, tick, grid);
-    return hitOverview(model, at.x + 6 * LANE_WIDTH, at.y - offset, grid, 1)?.mark;
-  };
-  const offset = action.airActionOffset!;
-  expect(offset).toBeLessThan(0);
-  expect(pick(action.resTick, offset)).toBe(action);
-  model.setColumns(2);
-  expect(pick(tap.resTick)).toBe(tap);
-  expect(pick(action.resTick, offset)).toBe(action);
-  model.setColumns(1);
-  expect(pick(action.resTick, offset)).toBe(action);
-});
-
-it.each([4, 8])('aligns Air-Actions above their chord when the lower side is blocked (%s lanes)', (width) => {
-  const model = new OverviewModel(parseC2s([
-    `TAP\t0\t24\t0\t${width}`, `AHD\t0\t24\t0\t${width}\tTAP\t72\tDEF`,
-    'TAP\t0\t24\t4\t4', 'AHD\t0\t24\t4\t4\tTAP\t72\tDEF',
-    'TAP\t0\t90\t0\t4', 'TAP\t0\t96\t0\t4', 'CHR\t0\t96\t4\t4\tCE',
-  ].join('\n')), 1);
-  const grid = overviewGrid(model);
-  const line = playheadBounds(model.columns[0], 0, 96, grid);
-  const { ctx, canvasContext } = recordCanvas();
-  const fills = trackFills(ctx);
-  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
-  const bars = fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD);
-  expect(bars).toHaveLength(2);
-  expect(bars[0].y).toBe(bars[1].y);
-  const center = bars[0].y + bars[0].h / 2;
-  expect(center).toBeLessThan(line.y - 3.5);
-  expect(line.y - center).toBeLessThanOrEqual(10);
-});
-
-it('puts the Air-Action behind neighboring ground notes when neither side has a clear slot', () => {
+it('frames adjacent Air-Actions together and picks the empty one through its center', () => {
   const model = new OverviewModel(parseC2s([
     'TAP\t0\t24\t0\t4', 'AHD\t0\t24\t0\t4\tTAP\t72\tDEF',
-    'TAP\t0\t90\t0\t4', 'CHR\t0\t96\t0\t4\tCE', 'TAP\t0\t102\t0\t4',
+    'TAP\t0\t24\t4\t4', 'AHD\t0\t24\t4\t4\tTAP\t72\tDEF',
+    'TAP\t0\t24\t12\t4', 'AHD\t0\t24\t12\t4\tTAP\t72\tDEF', 'TAP\t0\t96\t0\t4', 'CHR\t0\t99\t0\t4\tCE',
   ].join('\n')), 1);
+  const actions = model.marks.filter(mark => mark.kind === 'AIR_HOLD' && mark.style === 'tail');
+  expect(actions.map(mark => mark.framesNote)).toEqual([true, true, false]);
   const grid = overviewGrid(model);
   const line = playheadBounds(model.columns[0], 0, 96, grid);
   const { ctx, canvasContext } = recordCanvas();
   const fills = trackFills(ctx);
-  const ground: number[] = [];
-  ctx.fill.mockImplementation(() => {
-    if (ctx.fillStyle === NOTE_COLORS.EXTAP) ground.push(ctx.fill.mock.invocationCallOrder.at(-1)!);
-  });
-  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
-  const barIndex = fills.findIndex(fill => fill.color === NOTE_COLORS.AIR_HOLD);
-  const bar = fills[barIndex];
-  expect(ground[0]).toBeGreaterThan(ctx.fillRect.mock.invocationCallOrder[barIndex]);
-  expect(Math.abs(bar.y + bar.h / 2 - line.y)).toBeLessThanOrEqual(10);
-  const x = line.x + 2 * LANE_WIDTH;
-  expect(hitOverview(model, x, line.y + 4.5, grid, 1)?.mark?.kind).toBe('AIR_HOLD');
-  expect(hitOverview(model, x, line.y + 3, grid, 1)?.mark?.kind).toBe('EXTAP');
+  drawOverview(canvasContext, model, NO_LAYERS, grid, { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 0.5 });
+  const frames = fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD);
+  expect(frames).toHaveLength(8);
+  expect(frames[0].y).toBe(frames[4].y);
+  expect(frames[1].y).toBe(frames[5].y);
+  const pick = (lane: number, y: number) => hitOverview(model, line.x + lane * LANE_WIDTH, y, grid, 0.5)?.mark;
+  expect(pick(6, line.y)).toBe(actions[1]);
+  expect(pick(2, line.y)?.kind).toBe('TAP');
+  expect(pick(2, frames[0].y + 0.25)?.kind).toBe('EXTAP');
+  expect(pick(14, line.y)).toBe(actions[2]);
 });
 
 it('omits decorative Crushes and renders a judged Crush only at its actual ticks', () => {
@@ -2107,7 +2054,7 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
   expect(await exportChartOverview(model, layers, meta, copy, sprites)).toBe(png);
   expect(flat).toHaveBeenCalledWith(NOTE_COLORS.TAP);
   expect(tile.ctx.drawImage).not.toHaveBeenCalled();
-  expect(fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD && fill.alpha === 1)).toHaveLength(1);
+  expect(fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD && fill.alpha === 1)).toHaveLength(4);
 
   sprites.prepare(model.marks, testPack('/pack'), atlasCanvas());
   model.setSkin('official');
@@ -2115,7 +2062,7 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
   getContext.mockReturnValueOnce(bitmap.canvasContext).mockReturnValueOnce(tile.canvasContext);
   expect(await exportChartOverview(model, layers, meta, copy, sprites)).toBe(png);
   expect(tile.ctx.drawImage.mock.calls.some(([source]) => source === sprites.get(model.marks[0])?.surface)).toBe(true);
-  expect(fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD && fill.alpha === 1)).toHaveLength(1);
+  expect(fills.filter(fill => fill.color === NOTE_COLORS.AIR_HOLD && fill.alpha === 1)).toHaveLength(4);
   expect(fills.some(fill => fill.color === HEAVEN_INK)).toBe(false);
   expect(fills.some(fill => fill.color === CRITICAL_FILL && fill.w === 4 * LANE_WIDTH)).toBe(true);
   expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(false);
