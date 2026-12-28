@@ -1,6 +1,6 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
-  LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, overviewFont, ribbonWidth,
+  LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewMark, type OverviewModel, type OverviewRibbon,
 } from './chart-overview-model.js';
 import {
@@ -8,7 +8,7 @@ import {
 } from './chart-overview-sprites.js';
 import { GRADES, GRADE_LABELS, isAirRange, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
 
-export { GRADES, GRADE_LABELS, TICK_HEIGHT, overviewFont };
+export { GRADES, GRADE_LABELS, TICK_HEIGHT };
 
 export const COLUMN_WIDTH = 240;
 export const FIELD_LEFT = 43;
@@ -25,6 +25,7 @@ const RANGE_INK = Object.fromEntries(Object.entries(JUDGE_GRADE_COLORS).map(([gr
 const RANGE_FILL: Record<keyof typeof JUDGE_GRADE_COLORS, string> = {
   miss: '#4c5668', attack: '#2c6345', justice: '#985020', critical: '#97711f', heaven: '#77505f', mine: '#803f48',
 };
+const FOCUS_DIM = 0.72;
 const FIELD_INK = '#1b2637';
 const MEASURE_LINE = '#657b96';
 const BAR_NUMBER_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
@@ -58,11 +59,10 @@ export interface DrawArea {
   pixelOffsetY?: number;
   queueSpriteHeights?: boolean;
   focusedMark?: OverviewMark;
-  font?: string;
 }
 
-export function overviewGrid(model: OverviewModel, aspect?: number,
-  headerHeight: number | ((width: number) => number) = 0, balanceRows = false): OverviewGrid {
+/** Lays the columns out in one row, or in as many rows as best fill the given aspect ratio. */
+export function overviewGrid(model: { readonly columns: readonly ChartColumnTicks[] }, aspect?: number): OverviewGrid {
   let longest = 0;
   for (const column of model.columns) longest = Math.max(longest, column.endTick - column.startTick);
   const rowHeight = longest * TICK_HEIGHT + INSET * 2;
@@ -70,11 +70,10 @@ export function overviewGrid(model: OverviewModel, aspect?: number,
   let best: OverviewGrid = { columnsPerRow: count, rows: 1, rowHeight, width: count * COLUMN_WIDTH + INSET * 2, height: rowHeight };
   if (aspect === undefined) return best;
   const distance = (width: number, height: number, slots: number) => {
-    const header = typeof headerHeight === 'function' ? headerHeight(width) : headerHeight;
     const empty = Math.ceil(count / slots) - count / slots;
     // A nearly empty last row is more costly than a small aspect mismatch.
-    const penalty = balanceRows ? 0.18 * empty + 0.8 * Math.max(0, empty - 0.8) : 0;
-    return Math.abs(Math.log(width / (height + header) / aspect)) + penalty;
+    const penalty = 0.18 * empty + 0.8 * Math.max(0, empty - 0.8);
+    return Math.abs(Math.log(width / height / aspect)) + penalty;
   };
   let error = distance(best.width, best.height, count);
   for (let columnsPerRow = count - 1; columnsPerRow >= 1; columnsPerRow--) {
@@ -289,66 +288,6 @@ function drawGroundFill(ctx: CanvasRenderingContext2D, range: OverviewRange, kin
   }
 }
 
-function labelOverlapsMark(column: OverviewColumn, centerX: number, halfWidth: number, centerTick: number,
-  halfHeight: number, pixelScaleX: number): boolean {
-  const margin = (halfHeight + OVERVIEW_MARK_REACH) / TICK_HEIGHT;
-  const marks = column.marks;
-  for (let i = firstIndex(marks, centerTick - margin, atTick); i < marks.length; i++) {
-    const mark = marks[i];
-    if (mark.resTick > centerTick + margin) break;
-    if (mark.height <= 0) continue;
-    const dy = (centerTick - mark.resTick) * TICK_HEIGHT - (mark.above ?? 0);
-    if (Math.abs(dy) < mark.height / 2 + halfHeight &&
-      Math.abs(markCenter(mark) * LANE_WIDTH - centerX) < markWidth(mark, pixelScaleX) / 2 + halfWidth) return true;
-  }
-  return false;
-}
-
-function drawRangeLabels(ctx: CanvasRenderingContext2D, range: OverviewRange, columns: readonly OverviewColumn[],
-  column: OverviewColumn, x: number, base: number, low: number, high: number, view: DrawArea): void {
-  const pixelScaleX = view.pixelScaleX ?? view.pixelScale ?? view.scale;
-  const halfHeight = 6 / view.scale;
-  const minSpan = 2 * halfHeight / TICK_HEIGHT;
-  let placed = 0;
-  for (let i = 0; i < range.labels.length; i++) {
-    const { early, late, name } = range.labels[i];
-    if ((placed & name.bit) || late - early < minSpan) continue;
-    const halfWidth = (name.width / 2 + 1) / view.scale;
-    let bestColumn = -1;
-    let bestX = 0;
-    let bestTick = 0;
-    let bestWidth = 0;
-    for (let j = 0; j < range.fills.length; j++) {
-      const fill = range.fills[j];
-      const start = Math.max(early, fill.early);
-      const end = Math.min(late, fill.late);
-      const width = (fill.right - fill.left) * LANE_WIDTH * view.scale - 6;
-      if (end - start < minSpan || width < name.width || width <= bestWidth) continue;
-      const centerX = (fill.left + fill.right) * LANE_WIDTH / 2;
-      // Check later columns first, so a split band still gets only one label.
-      for (let k = range.endColumn - 1; k >= range.firstColumn; k--) {
-        const candidate = columns[k];
-        const from = Math.max(start, candidate.startTick);
-        const to = Math.min(end, candidate.endTick);
-        if (to - from < minSpan) continue;
-        const centerTick = (to + from) / 2;
-        if (labelOverlapsMark(candidate, centerX, halfWidth, centerTick, halfHeight, pixelScaleX)) continue;
-        bestColumn = k;
-        bestWidth = width;
-        bestX = centerX;
-        bestTick = centerTick;
-        break;
-      }
-    }
-    if (bestColumn >= 0) {
-      placed |= name.bit;
-      if (columns[bestColumn] === column && low <= bestTick && bestTick < high) {
-        ctx.fillText(name.text, x + bestX, tickY(base, bestTick));
-      }
-    }
-  }
-}
-
 function drawRangeFrames(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn,
   x: number, base: number, low: number, high: number, view: DrawArea, air: boolean, dim: number): void {
   const ranges = model.ranges!;
@@ -374,7 +313,7 @@ function drawRanges(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
   const focus = view.focusedMark;
   const selected = focus && model.rowsForMark(focus);
   const selectedTick = focus?.tickIndex;
-  const dim = selected ? 0.72 : 1;
+  const dim = selected ? FOCUS_DIM : 1;
   if (selected) {
     ctx.save();
     ctx.beginPath();
@@ -388,7 +327,6 @@ function drawRanges(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
     }
     ctx.clip('evenodd');
   }
-  drawRangeFrames(ctx, model, column, x, base, low, high, view, true, dim);
   for (let i = 0; i < column.ranges.length; i++) {
     const range = column.ranges[i];
     if (range.fills.length && (!selected || ranges.tickIndex[range.row] !== selectedTick)) {
@@ -396,20 +334,8 @@ function drawRanges(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
     }
   }
   drawRangeFrames(ctx, model, column, x, base, low, high, view, false, dim);
-  ctx.globalAlpha = dim;
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#ded9d0';
-  for (let i = 0; i < column.ranges.length; i++) {
-    const range = column.ranges[i];
-    const start = range.row * JUDGE_RANGE_BOUNDS;
-    // A name in every small box is noise, so wait until the windows are the main subject.
-    if (view.scale >= range.labelScale && fillStrength(range, view) > 0.95 && ticks[start] < high && ticks[start + JUDGE_RANGE_BOUNDS - 1] > low &&
-      (!selected || ranges.tickIndex[range.row] !== selectedTick)) {
-      drawRangeLabels(ctx, range, model.columns, column, x, base, low, high, view);
-    }
-  }
-  if (selected) ctx.restore();
   if (selected) {
+    ctx.restore();
     for (let i = 0; i < selected.length; i++) {
       const row = selected[i];
       drawRange(ctx, ticks, row * JUDGE_RANGE_BOUNDS, ranges.kind[row], model.showHeaven,
@@ -568,7 +494,6 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
   const pixelScaleX = view.pixelScaleX ?? pixelScale;
   const pixelOffsetY = view.pixelOffsetY ?? 0;
   const queueSpriteHeights = view.queueSpriteHeights ?? false;
-  const rangeFont = layers.judge ? view.font ?? overviewFont(view.scale) : '';
   ctx.textBaseline = 'middle';
 
   const firstRow = Math.max(0, Math.floor(view.top / grid.rowHeight));
@@ -634,7 +559,6 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         drawRibbon(ctx, column.ribbons[j], x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view.scale, sprites);
       }
       if (layers.judge) {
-        ctx.font = rangeFont;
         drawRanges(ctx, model, column, x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view);
       }
       ctx.restore();
@@ -644,6 +568,16 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.clip();
       const firstMark = firstIndex(column.marks, low, atTick);
       for (let pass = 0; pass < 4; pass++) {
+        if (pass === 3 && layers.judge && model.ranges) {
+          // Air windows are narrow side strips, so they go over the ground notes but under their own arrows.
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x, top, FIELD_WIDTH, height);
+          ctx.clip();
+          drawRangeFrames(ctx, model, column, x, tickBase, Math.max(startTick, low), Math.min(endTick, high), view, true,
+            view.focusedMark && model.rowsForMark(view.focusedMark) ? FOCUS_DIM : 1);
+          ctx.restore();
+        }
         for (let j = firstMark; j < column.marks.length; j++) {
           const mark = column.marks[j];
           if (mark.resTick > high) break;
@@ -760,4 +694,8 @@ export function playheadBounds(column: ChartColumnAtTick, index: number, tick: n
 
 interface ChartColumnAtTick {
   readonly startTick: number;
+}
+
+interface ChartColumnTicks extends ChartColumnAtTick {
+  readonly endTick: number;
 }

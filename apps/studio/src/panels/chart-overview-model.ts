@@ -4,7 +4,7 @@ import {
   type PlayOptions,
 } from '@muniplay/core';
 import type { OverviewNoteSkin } from '../store.js';
-import { isAirRange, layoutGroundFills, rangeBands, type OverviewRange, type RangeText } from './chart-overview-ranges.js';
+import { isAirRange, layoutGroundFills, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
 export const TICK_HEIGHT = 1.5;
@@ -13,8 +13,6 @@ export const AIR_ARROW_HEIGHT = 16;
 export const OVERVIEW_MARK_REACH = 27;
 // Keep the canvas stack in sync with --font-ui in tokens.css.
 export const OVERVIEW_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Noto Sans SC', 'Segoe UI', system-ui, -apple-system, sans-serif";
-export const overviewFont = (scale: number) => `${11 / scale}px ${OVERVIEW_FONT_FAMILY}`;
-const MEASURE_FONT = overviewFont(1);
 const OFFICIAL_HEIGHT = 9;
 
 interface LanePoint {
@@ -282,9 +280,9 @@ export class OverviewModel {
   readonly ribbons: OverviewRibbon[] = [];
   private readonly rangesForTick = new Map<number, number[]>();
   private readonly drawableRanges: OverviewRange[] = [];
-  private pendingRangeText: RangeText[] = [];
   private options: Pick<PlayOptions, 'judgePreset' | 'offsetB'> | null = null;
   columns: OverviewColumn[] = [];
+  measuresPerColumn = 0;
   ranges: JudgeRangeTable | null = null;
   rangeTicks = new Float64Array(0);
   /** Heaven scores the same as Critical, so it is drawn as Critical unless asked for. */
@@ -379,6 +377,7 @@ export class OverviewModel {
   }
 
   setColumns(measuresPerColumn: number): void {
+    this.measuresPerColumn = measuresPerColumn;
     this.columns = layoutChartColumns(this.layout, measuresPerColumn).map((column) => ({
       ...column, marks: [], ribbons: [], soflan: [], ranges: [], tempoLabels: [],
     }));
@@ -425,23 +424,6 @@ export class OverviewModel {
     return this.rangesForTick.get(mark.tickIndex);
   }
 
-  measureRangeLabels(ctx: CanvasRenderingContext2D): void {
-    if (!this.pendingRangeText.length) return;
-    const font = ctx.font;
-    ctx.font = MEASURE_FONT;
-    for (const text of this.pendingRangeText) text.width = ctx.measureText(text.text).width;
-    ctx.font = font;
-    this.pendingRangeText.length = 0;
-    for (const range of this.drawableRanges) {
-      let scale = Infinity;
-      for (const label of range.labels) {
-        scale = Math.min(scale, Math.max(12 / ((label.late - label.early) * TICK_HEIGHT),
-          (label.name.width + 6) / (range.width * LANE_WIDTH)));
-      }
-      range.labelScale = scale;
-    }
-  }
-
   private layoutRanges(table: JudgeRangeTable): void {
     this.drawableRanges.length = 0;
     const groups = new Map<string, OverviewRange[]>();
@@ -468,7 +450,7 @@ export class OverviewModel {
       const span = chartTickAtMs(this.chart, target + latest) - chartTickAtMs(this.chart, target + earliest);
       const range: OverviewRange = {
         row, lane: table.lane[row], width: table.width[row], gap, span,
-        fills: [], labels: [], labelScale: Infinity, firstColumn: 0, endColumn: 0,
+        fills: [],
       };
       if (!air) {
         this.drawableRanges.push(range);
@@ -497,8 +479,7 @@ export class OverviewModel {
       this.drawableRanges.push(merged);
     }
     this.drawableRanges.sort((a, b) => a.row - b.row);
-    this.pendingRangeText = layoutGroundFills(this.chart, table, this.rangeTicks, this.drawableRanges,
-      (OFFICIAL_HEIGHT / 2 + 1) / TICK_HEIGHT, this.showHeaven);
+    layoutGroundFills(this.chart, table, this.rangeTicks, this.drawableRanges, this.showHeaven);
   }
 
   private indexRanges(): void {
@@ -506,14 +487,7 @@ export class OverviewModel {
     const ticks = this.rangeTicks;
     for (const range of this.drawableRanges) {
       const i = range.row * JUDGE_RANGE_BOUNDS;
-      const end = ticks[i + JUDGE_RANGE_BOUNDS - 1];
-      const first = findChartColumn(this.columns, ticks[i]);
-      let column = first;
-      for (; column < this.columns.length && this.columns[column].startTick < end; column++) {
-        this.columns[column].ranges.push(range);
-      }
-      range.firstColumn = first;
-      range.endColumn = column;
+      this.indexSpan(ticks[i], ticks[i + JUDGE_RANGE_BOUNDS - 1], (column) => column.ranges.push(range));
     }
   }
 

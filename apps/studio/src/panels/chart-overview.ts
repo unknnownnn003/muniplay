@@ -10,7 +10,7 @@ import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
   GRADE_LABELS, GRADES, INSET, LAYERS, TICK_HEIGHT,
-  drawOverview, gradeInk, hitOverview, overviewFont, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
+  drawOverview, gradeInk, hitOverview, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
@@ -95,7 +95,7 @@ export class ChartOverview {
   private readonly layers = { ...DEFAULT_LAYERS };
   private readonly sprites = new OverviewSprites();
   private readonly drawArea: DrawArea = {
-    left: 0, right: 0, top: 0, bottom: 0, scale: 1, font: overviewFont(1), queueSpriteHeights: true,
+    left: 0, right: 0, top: 0, bottom: 0, scale: 1, queueSpriteHeights: true,
   };
   private readonly playheadArea = { x: 0, y: 0, width: 0 };
   private spritePack: GameAssetPack | null = null;
@@ -511,10 +511,6 @@ export class ChartOverview {
 
   private updateRanges(): void {
     this.model?.setRanges(this.player.getPlayOptions(), this.store.getState().overviewShowHeaven);
-    if (this.layers.judge && this.model) {
-      const ctx = this.canvas.getContext('2d', this.canvasOptions);
-      if (ctx) this.model.measureRangeLabels(ctx);
-    }
   }
 
   private syncPlayerOptions(): void {
@@ -542,7 +538,7 @@ export class ChartOverview {
 
   private updateGrid(): void {
     this.grid = this.model
-      ? overviewGrid(this.model, this.layoutMode === 'whole' ? this.width / this.height : undefined, 0, true)
+      ? overviewGrid(this.model, this.layoutMode === 'whole' ? this.width / this.height : undefined)
       : EMPTY_GRID;
   }
 
@@ -636,10 +632,7 @@ export class ChartOverview {
       area.right = (this.width - this.x) / this.scale;
       area.top = -this.y / this.scale;
       area.bottom = (this.height - this.y) / this.scale;
-      if (area.scale !== this.scale) {
-        area.scale = this.scale;
-        area.font = overviewFont(this.scale);
-      }
+      area.scale = this.scale;
       const pixelScale = ry * this.scale;
       if (area.pixelScale !== pixelScale) this.sprites.clearPendingHeights();
       area.pixelScale = pixelScale;

@@ -1,10 +1,12 @@
+import { layoutChartColumns } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
-import { GRADE_LABELS, GRADES, drawOverview, gradeInk, overviewFont, overviewGrid, type Layers } from './chart-overview-draw.js';
+import { GRADE_LABELS, GRADES, drawOverview, gradeInk, overviewGrid, type Layers } from './chart-overview-draw.js';
 import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
 
 const TILE = 1024;
+const ASPECT = 1.88;
 const COMPACT_WIDTH = 760;
 const headerUnit = (width: number) => Math.max(11, width / 80);
 const headerHeight = (width: number) => Math.ceil(headerUnit(width) * (width < COMPACT_WIDTH ? 11 : 8.1));
@@ -15,12 +17,22 @@ export function fitOverviewBitmap(width: number, height: number, preferred: numb
 }
 
 export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean) {
-  const grid = overviewGrid(model, 1.88, headerHeight, true);
+  // One row reads left to right without folding back, so the column height sets the shape of the image.
+  let measuresPerColumn = 1;
+  let grid = overviewGrid({ columns: layoutChartColumns(model.layout, 1) });
+  const distance = ({ width, height }: typeof grid) => Math.abs(Math.log(width / (height + headerHeight(width)) / ASPECT));
+  for (let count = 2; count <= model.layout.measures.length; count++) {
+    const next = overviewGrid({ columns: layoutChartColumns(model.layout, count) });
+    if (distance(next) < distance(grid)) {
+      grid = next;
+      measuresPerColumn = count;
+    }
+  }
   const header = headerHeight(grid.width);
   // PNG encoding can hold another full-size copy of the pixels.
   const maxPixels = !coarsePointer && memoryGb !== undefined && memoryGb >= 8 ? 32_000_000 : 12_000_000;
   const bitmap = fitOverviewBitmap(grid.width, grid.height + header, 2, 8192, maxPixels);
-  return { grid, bitmap, header };
+  return { grid, bitmap, header, measuresPerColumn };
 }
 
 function drawFittedText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, width: number): void {
@@ -109,7 +121,7 @@ export function exportChartOverview(
   copy: ReturnType<typeof chartOverviewText>,
   sprites: OverviewSprites,
 ): Promise<Blob> {
-  const { grid, bitmap, header } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+  const { grid, bitmap, header, measuresPerColumn } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
     window.matchMedia('(pointer: coarse)').matches);
   const output = document.createElement('canvas');
   output.width = bitmap.width;
@@ -119,25 +131,29 @@ export function exportChartOverview(
   tile.width = tile.height = TILE;
   const paint = tile.getContext('2d', { alpha: false });
   if (!ctx || !paint) return Promise.reject(new Error('Canvas unavailable'));
-  if (layers.judge) model.measureRangeLabels(paint);
   const { scale } = bitmap;
-  const font = overviewFont(scale);
   const chartTop = Math.min(bitmap.height, Math.ceil(header * scale));
-  for (let y = chartTop; y < bitmap.height; y += TILE) {
-    for (let x = 0; x < bitmap.width; x += TILE) {
-      const w = Math.min(TILE, bitmap.width - x);
-      const h = Math.min(TILE, bitmap.height - y);
-      paint.setTransform(1, 0, 0, 1, 0, 0);
-      paint.fillStyle = '#0b0f17';
-      paint.fillRect(0, 0, w, h);
-      paint.setTransform(scale, 0, 0, scale, -x, chartTop - y);
-      drawOverview(paint, model, layers, grid, {
-        left: x / scale, right: (x + w) / scale,
-        top: (y - chartTop) / scale, bottom: (y + h - chartTop) / scale,
-        scale, font,
-      }, sprites);
-      ctx.drawImage(tile, 0, 0, w, h, x, y, w, h);
+  const viewColumns = model.measuresPerColumn;
+  model.setColumns(measuresPerColumn);
+  try {
+    for (let y = chartTop; y < bitmap.height; y += TILE) {
+      for (let x = 0; x < bitmap.width; x += TILE) {
+        const w = Math.min(TILE, bitmap.width - x);
+        const h = Math.min(TILE, bitmap.height - y);
+        paint.setTransform(1, 0, 0, 1, 0, 0);
+        paint.fillStyle = '#0b0f17';
+        paint.fillRect(0, 0, w, h);
+        paint.setTransform(scale, 0, 0, scale, -x, chartTop - y);
+        drawOverview(paint, model, layers, grid, {
+          left: x / scale, right: (x + w) / scale,
+          top: (y - chartTop) / scale, bottom: (y + h - chartTop) / scale,
+          scale,
+        }, sprites);
+        ctx.drawImage(tile, 0, 0, w, h, x, y, w, h);
+      }
     }
+  } finally {
+    model.setColumns(viewColumns);
   }
   tile.width = tile.height = 1;
   ctx.scale(scale, scale);

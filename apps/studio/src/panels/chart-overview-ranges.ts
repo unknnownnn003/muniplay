@@ -27,18 +27,6 @@ export interface RangeRect {
   readonly late: number;
 }
 
-export interface RangeText {
-  readonly text: string;
-  readonly bit: number;
-  width: number;
-}
-
-interface RangeLabel {
-  readonly early: number;
-  readonly late: number;
-  readonly name: RangeText;
-}
-
 export interface OverviewRange {
   readonly row: number;
   readonly lane: number;
@@ -47,10 +35,6 @@ export interface OverviewRange {
   /** Height in ticks of an uncut ground window here, so neighbouring frames brighten together. */
   readonly span: number;
   fills: RangeRect[];
-  labels: RangeLabel[];
-  labelScale: number;
-  firstColumn: number;
-  endColumn: number;
 }
 
 export const isAirRange = (kind: number) => kind === JudgeRangeKind.AIR || kind === JudgeRangeKind.AIR_CRUSH;
@@ -75,16 +59,7 @@ function subtract(rects: RangeRect[], left: number, right: number, early: number
 }
 
 export function layoutGroundFills(chart: ChartData, table: JudgeRangeTable, ticks: Float64Array,
-  ranges: readonly OverviewRange[], notePadding: number, showHeaven = false): RangeText[] {
-  const texts = new Map<RangeGrade, RangeText>();
-  const intern = (grade: RangeGrade) => {
-    let entry = texts.get(grade);
-    if (!entry) {
-      const i = grade === 'mine' ? GRADES.length : GRADES.indexOf(grade);
-      texts.set(grade, entry = { text: GRADE_LABELS[i] ?? 'MINE', bit: 1 << i, width: NaN });
-    }
-    return entry;
-  };
+  ranges: readonly OverviewRange[], showHeaven = false): void {
   const ordered: { range: OverviewRange; rect: RangeRect; time: number }[] = [];
   for (const range of ranges) {
     const { row, lane, width } = range;
@@ -95,17 +70,6 @@ export function layoutGroundFills(chart: ChartData, table: JudgeRangeTable, tick
     if (rect.left >= rect.right || rect.early >= rect.late) continue;
     range.fills.push(rect);
     ordered.push({ range, rect, time: table.targetMs[row] });
-    const noteTick = chart.judgeTicks[table.tickIndex[row]].resTick;
-    // Try later bands first, including when the note splits a band's centre.
-    for (let i = bands.length - 1; i >= 0; i--) {
-      const { grade, from, to } = bands[i];
-      const early = ticks[start + from];
-      const late = ticks[start + to];
-      const lateStart = Math.max(early, noteTick + notePadding);
-      const earlyEnd = Math.min(late, noteTick - notePadding);
-      if (lateStart < late) range.labels.push({ early: lateStart, late, name: intern(grade) });
-      if (early < earlyEnd) range.labels.push({ early, late: earlyEnd, name: intern(grade) });
-    }
   }
 
   ordered.sort((a, b) => a.rect.early - b.rect.early);
@@ -136,5 +100,4 @@ export function layoutGroundFills(chart: ChartData, table: JudgeRangeTable, tick
     active.length = kept;
     active.push(entry);
   }
-  return Array.from(texts.values());
 }
