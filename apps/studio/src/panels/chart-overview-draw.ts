@@ -511,6 +511,7 @@ const TICK_INK: Record<OverviewRibbon['kind'], string> = {
 };
 const IDLE_PARTS = [false, true] as const;
 const IDLE_OPACITY = 0.22;
+const IDLE_HATCH = { HOLD: '#ffb061', SLIDE: '#7fe3f5' } as const;
 export const TICK_LEGEND_INK = TICK_INK.SLIDE;
 export const TICK_LEGEND_TOTAL = '12';
 const TICK_FONT = `700 11px ${OVERVIEW_FONT_FAMILY}`;
@@ -665,7 +666,37 @@ function drawRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: nu
   ctx.stroke();
 }
 
-/** Fades the end of a ground long note that nothing judges, so the full-strength part is the part to hold. */
+/** Diagonal lines fixed to the chart, so they stay still while panning and join up across export tiles. */
+function hatchRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
+  low: number, high: number, scale: number): void {
+  const { points } = ribbon;
+  const from = Math.max(0, firstIndex(points, low, atTick) - 1);
+  const to = Math.min(points.length - 1, firstIndex(points, high, atTick));
+  if (to <= from) return;
+  ctx.beginPath();
+  ribbonSide(ctx, ribbon, from, to, -0.5, x, base, true);
+  ribbonSide(ctx, ribbon, to, from, 0.5, x, base, false);
+  ctx.closePath();
+  ctx.clip();
+  const step = 6 / scale;
+  const top = tickY(base, high);
+  const bottom = tickY(base, low);
+  const right = x + FIELD_WIDTH;
+  ctx.beginPath();
+  for (let sum = Math.ceil((x + top) / step) * step; sum < right + bottom; sum += step) {
+    ctx.moveTo(sum - bottom, bottom);
+    ctx.lineTo(sum - top, top);
+  }
+  ctx.globalAlpha = 0.62;
+  ctx.strokeStyle = IDLE_HATCH[ribbon.kind as 'HOLD' | 'SLIDE'];
+  ctx.lineWidth = 1.5 / scale;
+  ctx.stroke();
+}
+
+/**
+ * Hatches the end of a ground long note that nothing judges. Fading alone would look like the dimmed
+ * neighbouring bars at the ends of a column.
+ */
 function drawJudgedRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, x: number, base: number,
   low: number, high: number, scale: number, sprites?: OverviewSprites): void {
   const { idleFrom, points } = ribbon;
@@ -683,6 +714,7 @@ function drawJudgedRibbon(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon,
     ctx.rect(x, idle ? top : split, FIELD_WIDTH, idle ? split - top : bottom - split);
     ctx.clip();
     drawRibbon(ctx, ribbon, x, base, low, high, scale, sprites, false, idle ? IDLE_OPACITY : 1);
+    if (idle) hatchRibbon(ctx, ribbon, x, base, Math.max(low, idleFrom), Math.min(high, points[points.length - 1].resTick), scale);
     ctx.restore();
   }
 }

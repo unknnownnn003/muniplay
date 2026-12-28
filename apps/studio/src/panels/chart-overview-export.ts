@@ -150,6 +150,15 @@ function drawTickLegend(ctx: CanvasRenderingContext2D, copy: ReturnType<typeof c
   ctx.fillStyle = '#409dae';
   ctx.globalAlpha = 0.2;
   ctx.fillRect(idleX, y - size * 0.6, size, size * 1.2);
+  ctx.globalAlpha = 0.8;
+  ctx.strokeStyle = '#7fe3f5';
+  ctx.lineWidth = edge;
+  ctx.beginPath();
+  for (const offset of [0, 0.4]) {
+    ctx.moveTo(idleX, y + size * (0.4 - offset));
+    ctx.lineTo(idleX + size, y - size * (offset + 0.2));
+  }
+  ctx.stroke();
   ctx.globalAlpha = 1;
   ctx.fillStyle = '#7fe3f5';
   ctx.fillRect(idleX, y - size * 0.6, edge, size * 1.2);

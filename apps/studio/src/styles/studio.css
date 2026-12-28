@@ -2954,7 +2954,7 @@ select {
   height: 11px;
   border: solid #7fe3f5;
   border-width: 0 1px;
-  background: rgb(64 157 174 / 16%);
+  background: repeating-linear-gradient(135deg, rgb(127 227 245 / 75%) 0 1px, rgb(64 157 174 / 20%) 1px 4px);
 }
 
 .overview-tick-bars {

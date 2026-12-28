@@ -2228,7 +2228,7 @@ it('exports the flat or official skin with the judge frames unhighlighted', asyn
   expect(fills.some(fill => fill.alpha === FOCUS_ALPHA)).toBe(false);
 });
 
-it('fades the unjudged end of a Hold or Slide with an AIR tail only while the long-note ticks are shown', () => {
+it('hatches the unjudged end of a Hold or Slide with an AIR tail only while the long-note ticks are shown', () => {
   const model = new OverviewModel(parseC2s([
     'BPM\t0\t0\t120', 'HLD\t0\t0\t0\t4\t192', 'AIR\t0\t192\t0\t4\tHLD\tDEF', 'HLD\t0\t0\t4\t4\t192',
     'SLD\t0\t0\t8\t4\t24\t8\t4', 'AIR\t0\t24\t8\t4\tSLD\tDEF',
@@ -2249,12 +2249,15 @@ it('fades the unjudged end of a Hold or Slide with an AIR tail only while the lo
     const { ctx, canvasContext } = recordCanvas();
     const bodies: number[] = [];
     ctx.fill.mockImplementation(() => { if (ctx.fillStyle === '#ca834b') bodies.push(ctx.globalAlpha); });
+    const hatches: string[] = [];
+    ctx.stroke.mockImplementation(() => { if (ctx.lineWidth === 1.5) hatches.push(ctx.strokeStyle); });
     drawOverview(canvasContext, model, { ...NO_LAYERS, ticks: ticksShown }, grid,
       { left: 0, right: grid.width, top: 0, bottom: grid.height, scale: 1 });
     expect(bodies).toHaveLength(ticksShown ? 3 : 2);
     expect(bodies.filter(alpha => alpha < 0.2)).toHaveLength(ticksShown ? 1 : 0);
     const splits = ctx.rect.mock.calls.filter(([, y]) => Math.abs(y - line.y) < 1e-6);
     expect(splits).toHaveLength(ticksShown ? 1 : 0);
+    expect(hatches).toEqual(ticksShown ? ['#ffb061', '#7fe3f5'] : []);
   }
 });
 
