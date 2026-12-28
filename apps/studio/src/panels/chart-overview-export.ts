@@ -2,10 +2,11 @@ import type { ChartColumn, ChartLayout } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { ActiveChartMetadata } from '../store.js';
 import {
-  GRADE_LABELS, GRADES, INSET, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
+  COLUMN_WIDTH, GRADE_LABELS, GRADES, INSET, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
   drawOverview, fillTickIcon, gradeFill, overviewGrid, type Layers, type OverviewGrid,
 } from './chart-overview-draw.js';
-import { OVERVIEW_FONT_FAMILY, layoutOverviewColumns, type OverviewColumnSpan, type OverviewModel } from './chart-overview-model.js';
+import { MAX_COLUMNS, layoutOverviewColumns, type OverviewColumnSpan } from './chart-overview-columns.js';
+import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './chart-overview-model.js';
 import type { OverviewSprites } from './chart-overview-sprites.js';
 
 const TILE = 1024;
@@ -13,9 +14,10 @@ const ASPECT = 1.88;
 const COMPACT_WIDTH = 760;
 const headerUnit = (width: number) => Math.max(11, width / 80);
 const headerRows = (compact: boolean) => compact ? 11 : 8.1;
+const tickLegendRows = (compact: boolean, showTicks: boolean) => showTicks ? (compact ? 2.5 : 1.3) : 0;
 const headerHeight = (width: number, showTicks: boolean) => {
   const compact = width < COMPACT_WIDTH;
-  return Math.ceil(headerUnit(width) * (headerRows(compact) + (showTicks ? (compact ? 2.5 : 1.3) : 0)));
+  return Math.ceil(headerUnit(width) * (headerRows(compact) + tickLegendRows(compact, showTicks)));
 };
 
 export function fitOverviewBitmap(width: number, height: number, preferred: number, maxSide: number, maxPixels: number) {
@@ -36,15 +38,15 @@ function packColumns(measures: ChartLayout['measures'], maxTicks: number): Chart
   return columns;
 }
 
-export function planOverviewPng(model: OverviewModel, memoryGb: number | undefined, coarsePointer: boolean, showTicks = false) {
+export function planOverviewPng(model: Pick<OverviewModel, 'layout' | 'columnLayout'>, memoryGb: number | undefined,
+  coarsePointer: boolean, showTicks = false) {
   // One row reads left to right without folding back, so the column height sets the shape of the image.
   const { measures } = model.layout;
   let columns: OverviewColumnSpan[] = [];
   let grid!: OverviewGrid;
   let best = Infinity;
   // Bars change length with the tempo and meter, so weigh the space left above short columns along with the shape.
-  for (let budget = Math.min(...measures.map(({ startTick, endTick }) => endTick - startTick)); ; budget *= 1.01) {
-    const next = layoutOverviewColumns(packColumns(measures, budget), measures);
+  const consider = (next: OverviewColumnSpan[]) => {
     const nextGrid = overviewGrid({ columns: next });
     const { width, height } = nextGrid;
     let filled = 0;
@@ -56,7 +58,18 @@ export function planOverviewPng(model: OverviewModel, memoryGb: number | undefin
       columns = next;
       grid = nextGrid;
     }
+  };
+  let budget = Infinity;
+  for (const { startTick, endTick } of measures) budget = Math.min(budget, endTick - startTick);
+  budget = Math.max(budget, model.layout.endTick / MAX_COLUMNS);
+  for (;; budget *= 1.01) {
+    const next = packColumns(measures, budget);
+    consider(layoutOverviewColumns(next, measures));
     if (next.length === 1) break;
+  }
+  if (model.columnLayout.adaptive) {
+    const maxColumns = Math.min(MAX_COLUMNS, Math.ceil(2 * Math.sqrt(model.layout.endTick * TICK_HEIGHT * ASPECT / COLUMN_WIDTH)));
+    for (let count = 1; count <= maxColumns; count++) consider(model.columnLayout.forCount(count));
   }
   const header = headerHeight(grid.width, showTicks);
   // PNG encoding can hold another full-size copy of the pixels.
@@ -134,6 +147,15 @@ function drawTickLegend(ctx: CanvasRenderingContext2D, copy: ReturnType<typeof c
   ctx.fillStyle = '#409dae';
   ctx.globalAlpha = 0.2;
   ctx.fillRect(idleX, y - size * 0.6, size, size * 1.2);
+  ctx.globalAlpha = 0.8;
+  ctx.strokeStyle = '#7fe3f5';
+  ctx.lineWidth = edge;
+  ctx.beginPath();
+  for (const offset of [0, 0.4]) {
+    ctx.moveTo(idleX, y + size * (0.4 - offset));
+    ctx.lineTo(idleX + size, y - size * (offset + 0.2));
+  }
+  ctx.stroke();
   ctx.globalAlpha = 1;
   ctx.fillStyle = '#7fe3f5';
   ctx.fillRect(idleX, y - size * 0.6, edge, size * 1.2);

@@ -10,6 +10,7 @@ export class OverviewAxis {
   private readonly positions: number[] = [];
   /** Position units per tick, from each entry to the next. */
   private readonly rates: number[] = [];
+  private readonly positionPerMs: number;
 
   constructor(private readonly chart: ChartData) {
     const bpms = chart.bpmTable.filter(({ bpm }) => bpm > 0);
@@ -20,6 +21,7 @@ export class OverviewAxis {
     });
     let main = bpms[0]?.bpm ?? 1;
     for (const [bpm, length] of lengths) if (length > (lengths.get(main) ?? 0)) main = bpm;
+    this.positionPerMs = main * chart.header.resolution / 240_000;
     let position = bpms.length ? bpms[0].resTick * (main / bpms[0].bpm) : 0;
     for (let i = 0; i < bpms.length; i++) {
       const rate = main / bpms[i].bpm;
@@ -56,11 +58,18 @@ export class OverviewAxis {
   }
 
   atMs(ms: number): number {
-    return this.toPosition(chartTickAtMs(this.chart, ms));
+    // Player times are rounded, so a seek to a note must not land just before it and in the previous column.
+    const tick = chartTickAtMs(this.chart, ms);
+    const whole = Math.round(tick);
+    return this.toPosition(Math.abs(tick - whole) < 0.02 ? whole : tick);
   }
 
   toMs(position: number): number {
     return resTickToMsec(this.chart.bpmTable, this.toTick(position), this.chart.header.resolution);
+  }
+
+  distanceAtMs(duration: number): number {
+    return duration * this.positionPerMs;
   }
 
   place(layout: ChartLayout): ChartLayout {

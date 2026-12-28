@@ -18,6 +18,8 @@ export const NOTE_COLORS: Record<MarkKind, string> = {
 };
 
 const AIR_TAIL_COLOR = '#25c26b';
+/** Ends and joints are not pressed, so they stay behind the notes that are. */
+const END_COLORS: Partial<Record<MarkKind, string>> = { HOLD: '#bd7416', SLIDE: '#2c5bbd' };
 
 export const airRibbonColor = (color: string | undefined) => color === 'PNK' ? '#e14ebd' : '#8fe01c';
 export const airLineColor = (color: string | undefined) => color === 'PNK' ? '#dd4eba' : '#6dff0b';
@@ -62,7 +64,7 @@ export function markColor(mark: OverviewMark): string {
   if (mark.style === 'checkpoint' && (mark.kind === 'AIR_HOLD' || mark.kind === 'AIR_SLIDE')) {
     return airLineColor(mark.color);
   }
-  return NOTE_COLORS[mark.kind];
+  return (mark.style === 'tail' && END_COLORS[mark.kind]) || NOTE_COLORS[mark.kind];
 }
 
 export function overviewSpriteFamily(mark: OverviewMark): string | null {
@@ -185,7 +187,11 @@ function bakeSprite(mark: OverviewMark, width: number, source: CanvasSurface, re
   drawSlicedNote(ctx, source, rect, w, height);
   ctx.restore();
   const frameColor = isAirAction(mark) ? airActionFrameColor(source, rect) : undefined;
-  return { surface, ctx, height, frameColor, readyHeights: 0, pendingHeights: 0 };
+  let ink: ImageData | undefined;
+  if (mark.kind === 'MINE') {
+    try { ink = ctx.getImageData(0, 0, w, height); } catch { /* Texture can still be drawn. */ }
+  }
+  return { surface, ctx, height, frameColor, ink, readyHeights: 0, pendingHeights: 0 };
 }
 
 function bakeArrow(mark: OverviewMark, lanes: number, parts: NonNullable<ReturnType<typeof meshParts>>,

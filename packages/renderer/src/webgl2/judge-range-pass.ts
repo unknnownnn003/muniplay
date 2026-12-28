@@ -152,9 +152,9 @@ export class JudgeRangePass {
   }
 
   draw(state: RenderFrameState, visualFrame: number, speed: number, zMin: number,
-    viewProj: Float32Array, height: number, outputHeight: number): number {
+    noteZMax: number, arcadeNotes: boolean, viewProj: Float32Array, height: number, outputHeight: number): number {
     const geometry = this.geometry;
-    geometry.collect(state, visualFrame, speed, zMin);
+    geometry.collect(state, visualFrame, speed, zMin, noteZMax, arcadeNotes);
     if (!geometry.count) return 0;
     const gl = this.gl;
     gl.useProgram(this.program);

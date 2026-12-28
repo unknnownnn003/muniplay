@@ -1,11 +1,17 @@
 import {
-  JUDGE_RANGE_BOUNDS, SPACE, JudgeRangeKind, buildChartLayout, buildJudgeRanges, findChartColumn, formatNoteFraction, layoutChartColumns,
-  type AirDirection, type ChartColumn, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
+  JUDGE_RANGE_BOUNDS, SPACE, JudgeRangeKind, buildChartLayout, buildJudgeRanges, findChartColumn,
+  type AirDirection, type BpmChange, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
   type PlayOptions,
 } from '@muniplay/core';
 import type { OverviewNoteSkin } from '../store.js';
 import { OverviewAxis } from './chart-overview-axis.js';
+import { BeatScale, overviewBpmSegments } from './chart-overview-bpm.js';
+import { OverviewColumnLayout, type OverviewColumnSpan } from './chart-overview-columns.js';
 import { isAirRange, layoutAirTracks, layoutGroundFills, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
+import { buildOverviewGroups, type GroupZone, type OverviewGroups } from './chart-overview-groups.js';
+import { OverviewRhythm } from './chart-overview-rhythm.js';
+
+export type { OverviewColumnSpan } from './chart-overview-columns.js';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
 export const TICK_HEIGHT = 1.5;
@@ -35,12 +41,16 @@ interface LanePoint {
 export interface OverviewMark extends LanePoint {
   readonly kind: MarkKind;
   readonly tickIndex: number;
+  /** Only for ends without a judge tick. */
+  readonly timelineId?: number;
   readonly direction?: AirDirection;
   readonly style: 'head' | 'arrow' | 'checkpoint' | 'tail';
   readonly color?: string;
   readonly firstCrush?: boolean;
   /** The end of a Hold or Slide that carries an Air. The game draws it green and does not judge it. */
   readonly airTail?: boolean;
+  /** A visible joint inside a Slide. It only bends the path; the hand stays down. */
+  readonly relay?: boolean;
   /** The head of an EX Hold or Slide. It looks like an ExTap but lies under single notes. */
   readonly longHead?: boolean;
   height: number;
@@ -52,16 +62,23 @@ export interface OverviewMark extends LanePoint {
   /** A hollow air mark that shares its spot with a ground note. */
   framesNote?: boolean;
   longJudgements?: LongJudgements;
-  hasRung?: boolean;
+  rung?: OverviewRung;
 }
 
 interface LongJudgements {
+  readonly note: NoteData;
+  readonly scored: readonly OverviewMark[];
+  readonly startPosition: number;
+  readonly endPosition: number;
   readonly count: number;
   readonly text: string;
+  readonly onlyStart: boolean;
+  readonly startTick: number;
+  readonly endTick: number;
   readonly minGap: number;
   readonly maxGap: number;
-  /** Time before the end of a Hold or Slide that nothing judges. An AIR on the tail ends the body early. */
-  readonly idleMs: number;
+  readonly idleTicks: number;
+  readonly tail?: OverviewMark;
 }
 
 export interface OverviewRung extends LanePoint {
@@ -99,7 +116,13 @@ export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], 
   if (style === 'checkpoint') return 1.6;
   if (style === 'arrow') return AIR_ARROW_HEIGHT;
   if (kind === 'AIR_CRUSH') return skin === 'official' ? 7 : 5;
+  if (kind === 'MINE') return OFFICIAL_HEIGHT;
   return skin === 'official' ? OFFICIAL_HEIGHT : 7;
+}
+
+/** The notes to press. In the game these have a white line inside, unlike the ends and joints of long notes. */
+export function isPressed({ kind, style }: OverviewMark): boolean {
+  return style === 'head' && (kind === 'TAP' || kind === 'EXTAP' || kind === 'FLICK' || kind === 'HOLD' || kind === 'SLIDE');
 }
 
 export const arrowSpan = (width: number) => Math.min(width * 0.92, 6);
@@ -124,31 +147,15 @@ export function arcadeArrowBodySpan(width: number): number {
 /** Back to front, as in the game's layer table (docs/SPECIFICATION.md). */
 const RIBBON_ORDER: readonly OverviewRibbon['kind'][] = ['HOLD', 'SLIDE', 'AIR_SLIDE', 'AIR_HOLD'];
 
-export function ribbonWidth(kind: OverviewRibbon['kind'], width: number): number {
+export function ribbonWidth(kind: MarkKind, width: number): number {
   if (kind === 'AIR_HOLD' || kind === 'AIR_SLIDE') return width * 0.75;
   return width;
-}
-
-export interface OverviewColumnSpan extends ChartColumn {
-  readonly contextStart: number;
-  readonly contextEnd: number;
-}
-
-export function layoutOverviewColumns(columns: readonly ChartColumn[], measures: ChartLayout['measures']): OverviewColumnSpan[] {
-  let longest = 0;
-  for (const column of columns) longest = Math.max(longest, column.endTick - column.startTick);
-  const context = Math.min(48, longest * 0.08);
-  return columns.map((column) => ({
-    ...column,
-    contextStart: Math.max(column.startTick - context, measures[column.firstMeasure - 1]?.startTick ?? column.startTick),
-    contextEnd: Math.min(column.endTick + context, measures[column.endMeasure]?.endTick ?? column.endTick),
-  }));
 }
 
 export interface OverviewColumn extends OverviewColumnSpan {
   readonly marks: OverviewMark[];
   readonly ribbons: OverviewRibbon[];
-  readonly soflan: number[];
+  readonly zones: readonly GroupZone[];
   readonly ranges: OverviewRange[];
   readonly tempoLabels: TempoLabel[];
   readonly tickLabels: TickLabel[];
@@ -168,13 +175,6 @@ interface TempoLabel {
   readonly measure: number;
   readonly text: string;
   readonly compact: string;
-}
-
-interface RhythmLabel {
-  readonly text: string;
-  readonly minWidth: number;
-  readonly previousChange: number;
-  nextChange: number;
 }
 
 export function firstIndex<T>(items: ArrayLike<T>, value: number, key: (item: T) => number): number {
@@ -411,18 +411,16 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
   frameActionChords(marks);
 }
 
-function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
-  let bpmIndex = firstIndex(layout.bpms, column.startTick, atTick);
-  let speedIndex = 0;
-  let measureIndex = column.firstMeasure;
-  while (measureIndex < column.endMeasure || bpmIndex < layout.bpms.length || speedIndex < column.soflan.length) {
-    const bpm = layout.bpms[bpmIndex];
-    const speed = layout.soflan[column.soflan[speedIndex]];
+function setTempoLabels(column: OverviewColumn, layout: ChartLayout, bpms: readonly BpmChange[],
+  showBar: readonly boolean[]): void {
+  let bpmIndex = firstIndex(bpms, column.startTick, atTick);
+  let measureIndex = column.firstMeasure + Number(!!column.continuation);
+  while (measureIndex < column.endMeasure || bpmIndex < bpms.length) {
+    const bpm = bpms[bpmIndex];
     const bar = layout.measures[measureIndex];
     const bpmTick = bpm?.resTick ?? Infinity;
-    const speedTick = speed ? Math.max(column.startTick, speed.startTick) : Infinity;
     const meterTick = measureIndex < column.endMeasure ? bar.startTick : Infinity;
-    const resTick = Math.min(bpmTick, speedTick, meterTick);
+    const resTick = Math.min(bpmTick, meterTick);
     if (resTick >= column.endTick) break;
     const parts: string[] = [];
     let compact = '';
@@ -434,39 +432,16 @@ function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
     let meter = '';
     if (meterTick === resTick) {
       const prev = layout.measures[measureIndex - 1];
-      if (!prev || prev.numerator !== bar.numerator || prev.denominator !== bar.denominator) {
+      if (showBar[measureIndex] && (!prev || prev.numerator !== bar.numerator || prev.denominator !== bar.denominator)) {
         meter = `${bar.numerator}/${bar.denominator}`;
       }
       measureIndex++;
-    }
-    if (speedTick === resTick) {
-      parts.push(`×${+speed.speedRate.toFixed(3)}`);
-      speedIndex++;
     }
     if (meter) parts.push(meter);
     if (parts.length) column.tempoLabels.push({
       resTick, measure: measureIndex - 1, text: parts.join(' · '), compact: compact || parts[0],
     });
   }
-}
-
-function buildRhythmLabels(layout: ChartLayout): RhythmLabel[] {
-  let previousChange = -1;
-  let previousText = '';
-  const labels = layout.moments.map(({ next }, i): RhythmLabel => {
-    const text = next ? formatNoteFraction(next) : '';
-    const label = { text, minWidth: text.length * 4 - 1, previousChange, nextChange: layout.moments.length };
-    if (next && text !== previousText) previousChange = i;
-    previousText = text;
-    return label;
-  });
-  let nextChange = labels.length;
-  for (let i = labels.length - 1; i >= 0; i--) {
-    const label = labels[i];
-    label.nextChange = nextChange;
-    if (label.text && label.text !== labels[i - 1]?.text) nextChange = i;
-  }
-  return labels;
 }
 
 function ribbonPointAt(points: readonly LanePoint[], resTick: number): LanePoint {
@@ -478,35 +453,47 @@ function ribbonPointAt(points: readonly LanePoint[], resTick: number): LanePoint
   return { resTick, lane: a.lane + (b.lane - a.lane) * u, width: a.width + (b.width - a.width) * u };
 }
 
-function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[], marks: readonly OverviewMark[],
-  chart: ChartData, color?: string, endMsec?: number): OverviewRibbon {
-  const scored = marks.filter(mark => chart.judgeTicks[mark.tickIndex]?.countsInTotal);
+function summarizeLong(note: NoteData, marks: readonly OverviewMark[], scored: readonly OverviewMark[],
+  chart: ChartData, axis: OverviewAxis, startPosition: number, endPosition: number): LongJudgements {
   let minGap = Infinity;
   let maxGap = 0;
+  for (let i = 1; i < scored.length; i++) {
+    const gap = chart.judgeTicks[scored[i].tickIndex].resTick - chart.judgeTicks[scored[i - 1].tickIndex].resTick;
+    minGap = Math.min(minGap, gap);
+    maxGap = Math.max(maxGap, gap);
+  }
+  const last = scored[scored.length - 1];
+  const endTick = axis.toTick(endPosition);
+  const idleTicks = last ? Math.max(0, endTick - chart.judgeTicks[last.tickIndex].resTick) : 0;
+  const onlyStart = scored.length === 1 && last.resTick === startPosition;
+  const judgements = { note, scored, startPosition, endPosition, count: scored.length, text: String(scored.length),
+    onlyStart, startTick: axis.toTick(startPosition), endTick, minGap, maxGap, idleTicks,
+    tail: marks.find(mark => mark.style === 'tail') };
+  for (const mark of marks) mark.longJudgements = judgements;
+  return judgements;
+}
+
+function buildRibbon(note: NoteData, kind: OverviewRibbon['kind'], points: readonly LanePoint[], marks: readonly OverviewMark[],
+  chart: ChartData, axis: OverviewAxis, color?: string): OverviewRibbon {
+  const scored = marks.filter(mark => chart.judgeTicks[mark.tickIndex]?.countsInTotal);
   const rungs: OverviewRung[] = [];
   for (let i = 0; i < scored.length; i++) {
     const mark = scored[i];
     const prev = scored[i - 1];
     const next = scored[i + 1];
-    if (prev) {
-      const gap = chart.judgeTicks[mark.tickIndex].msec - chart.judgeTicks[prev.tickIndex].msec;
-      minGap = Math.min(minGap, gap);
-      maxGap = Math.max(maxGap, gap);
-    }
     if (mark.style !== 'checkpoint') continue;
     // The judge samples in chart ticks. The visible ribbon interpolates in time.
     const { lane, width } = ribbonPointAt(points, mark.resTick);
     const span = ribbonWidth(kind, width);
     const gap = Math.min(mark.resTick - (prev?.resTick ?? -Infinity), (next?.resTick ?? Infinity) - mark.resTick);
-    mark.hasRung = true;
-    rungs.push({ mark, resTick: mark.resTick, lane: lane + (width - span) / 2, width: span,
-      maxHeight: Math.min(8, Math.max(0.25, 0.28 * gap * TICK_HEIGHT)) });
+    mark.rung = { mark, resTick: mark.resTick, lane: lane + (width - span) / 2, width: span,
+      maxHeight: Math.min(8, Math.max(0.25, 0.28 * gap * TICK_HEIGHT)) };
+    rungs.push(mark.rung);
   }
   const last = scored[scored.length - 1];
-  const idleFrom = endMsec !== undefined && last && last.resTick < points[points.length - 1].resTick ? last.resTick : undefined;
-  const idleMs = idleFrom === undefined ? 0 : endMsec! - chart.judgeTicks[last.tickIndex].msec;
-  const judgements = { count: scored.length, text: String(scored.length), minGap, maxGap, idleMs };
-  for (const mark of marks) mark.longJudgements = judgements;
+  const end = points[points.length - 1].resTick;
+  const idleFrom = (kind === 'HOLD' || kind === 'SLIDE') && last && last.resTick < end ? last.resTick : undefined;
+  const judgements = summarizeLong(note, marks, scored, chart, axis, points[0].resTick, end);
   return { kind, points, judgements, rungs, idleFrom, color, zigzag: kind === 'SLIDE' && isZigzag(points) };
 }
 
@@ -591,7 +578,7 @@ function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], inde
   const markReach = OVERVIEW_MARK_REACH / TICK_HEIGHT;
   for (let i = firstIndex(marks, low - markReach, atTick); i < marks.length && marks[i].resTick <= high + markReach; i++) {
     const mark = marks[i];
-    if (mark.hasRung || mark.height <= 0) continue;
+    if (mark.rung || mark.height <= 0) continue;
     const arrow = mark.style === 'arrow';
     const halfWidth = (arrow ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width) / 2;
     const center = markCenter(mark);
@@ -645,6 +632,7 @@ function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn
 
 export class OverviewModel {
   readonly axis: OverviewAxis;
+  readonly groups: OverviewGroups;
   /** The layout in the chart's own ticks, index for index the same as `layout`. */
   readonly source: ChartLayout;
   readonly layout: ChartLayout;
@@ -652,7 +640,9 @@ export class OverviewModel {
   readonly marks: OverviewMark[] = [];
   readonly measureLabels: readonly string[];
   readonly densityLabels: readonly string[];
-  readonly rhythmLabels: readonly RhythmLabel[];
+  readonly rhythm: OverviewRhythm;
+  readonly columnLayout: OverviewColumnLayout;
+  readonly overviewBpms: readonly BpmChange[];
   readonly ribbons: OverviewRibbon[] = [];
   private readonly rangesForTick = new Map<number, number[]>();
   private readonly drawableRanges: OverviewRange[] = [];
@@ -671,21 +661,34 @@ export class OverviewModel {
   constructor(readonly chart: ChartData, measuresPerColumn: number) {
     const { notes, judgeTicks } = chart;
     this.axis = new OverviewAxis(chart);
+    this.groups = buildOverviewGroups(chart, this.axis);
     this.source = buildChartLayout(chart);
     this.layout = this.axis.place(this.source);
     this.measureLabels = this.layout.measures.map(({ number }) => String(number));
     this.densityLabels = this.layout.measures.map(({ count }) => String(count));
-    this.rhythmLabels = buildRhythmLabels(this.layout);
+    this.rhythm = new OverviewRhythm(this.layout, this.axis, new BeatScale(chart), chart.header.resolution);
+    this.columnLayout = new OverviewColumnLayout(this.axis, this.source, this.layout, chart.header.resolution);
+    this.overviewBpms = overviewBpmSegments(this.source.bpms, chart.header.resolution)
+      .map(bpm => ({ ...bpm, resTick: this.axis.toPosition(bpm.resTick) }));
     for (const note of notes) this.notesById.set(note.id, note);
     const groundMarks = new Map<number, OverviewMark[]>();
     const airMarks = new Map<number, OverviewMark[]>();
     // These ends have no judge tick of their own.
-    for (const { id, kind, airType, endResTick, endLane: lane, endWidth: width } of notes) {
+    for (const { id, kind, airType, endResTick, endTimelineId, endLane: lane, endWidth: width } of notes) {
       if ((kind !== 'HOLD' && kind !== 'SLIDE') || airType === 0) continue;
       const mark: OverviewMark = { resTick: this.axis.toPosition(endResTick), lane, width, tickIndex: -1, kind,
-        style: 'tail', airTail: true, height: 0 };
+        style: 'tail', airTail: true, height: 0, timelineId: endTimelineId };
       this.marks.push(mark);
       groundMarks.set(id, [mark]);
+    }
+    const relays = new Map<number, OverviewMark[]>();
+    for (const { id, slideNodes = [] } of notes) {
+      const joints = slideNodes.slice(1, -1).filter(({ isRelay }) => isRelay).map(({ resTick, lane, width, timelineId }): OverviewMark => ({
+        resTick: this.axis.toPosition(resTick), lane, width, tickIndex: -1, kind: 'SLIDE', style: 'tail', relay: true, height: 0, timelineId,
+      }));
+      if (!joints.length) continue;
+      relays.set(id, joints);
+      for (const joint of joints) this.marks.push(joint);
     }
     const startedCrushes = new Set<number>();
     const arrows = new Map<number, OverviewMark>();
@@ -731,7 +734,7 @@ export class OverviewModel {
       this.marks.push(mark);
       if (style === 'arrow') arrows.set(note.id, mark);
       const group = kind === 'AIR_HOLD' || kind === 'AIR_SLIDE' ? airMarks
-        : mark.longHead || kind === 'HOLD' || kind === 'SLIDE' ? groundMarks : undefined;
+        : crush || mark.longHead || kind === 'HOLD' || kind === 'SLIDE' ? groundMarks : undefined;
       if (group) {
         const existing = group.get(note.id);
         if (existing) existing.push(mark);
@@ -746,7 +749,12 @@ export class OverviewModel {
     const place = ({ resTick, lane, width }: LanePoint): LanePoint => ({ resTick: this.axis.toPosition(resTick), lane, width });
     for (const note of notes) {
       const tail = place({ resTick: note.endResTick, lane: note.endLane, width: note.endWidth });
-      if (note.kind === 'HOLD') this.ribbons.push(buildRibbon('HOLD', [place(note), tail], groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec));
+      const ground = groundMarks.get(note.id) ?? [];
+      if (note.kind === 'AIR_CRUSH') {
+        summarizeLong(note, ground, ground.filter(mark => judgeTicks[mark.tickIndex].countsInTotal), chart, this.axis,
+          this.axis.toPosition(note.resTick), tail.resTick);
+      }
+      if (note.kind === 'HOLD') this.ribbons.push(buildRibbon(note, 'HOLD', [place(note), tail], ground, chart, this.axis));
       // SUS curve controls are already sampled into canonical slide nodes.
       if (note.slideNodes) {
         const points = note.slideNodes.map(place);
@@ -765,16 +773,17 @@ export class OverviewModel {
           }
           start = end;
         }
-        this.ribbons.push({ ...buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec),
-          textureV, hideGuide: note.slideMode === 1 });
+        const ribbon = buildRibbon(note, 'SLIDE', points, ground, chart, this.axis);
+        this.ribbons.push({ ...ribbon, textureV, hideGuide: note.slideMode === 1 });
+        for (const relay of relays.get(note.id) ?? []) relay.longJudgements = ribbon.judgements;
       }
       if (note.airSlideNodes) {
-        this.ribbons.push({ ...buildRibbon('AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, note.airColor),
+        this.ribbons.push({ ...buildRibbon(note, 'AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, this.axis, note.airColor),
           arrow: arrows.get(note.id) });
       }
       if (note.airType === 5 && note.airEndResTick !== undefined) {
         const end = { ...tail, resTick: this.axis.toPosition(note.airEndResTick) };
-        this.ribbons.push({ ...buildRibbon('AIR_HOLD', [tail, end], airMarks.get(note.id) ?? [], chart, note.airColor),
+        this.ribbons.push({ ...buildRibbon(note, 'AIR_HOLD', [tail, end], airMarks.get(note.id) ?? [], chart, this.axis, note.airColor),
           arrow: arrows.get(note.id) });
       }
     }
@@ -819,7 +828,7 @@ export class OverviewModel {
 
   setColumns(measuresPerColumn: number): void {
     this.measuresPerColumn = measuresPerColumn;
-    this.useColumns(layoutOverviewColumns(layoutChartColumns(this.layout, measuresPerColumn), this.layout.measures));
+    this.useColumns(this.columnLayout.forMeasures(measuresPerColumn));
   }
 
   useColumns(columns: readonly OverviewColumnSpan[]): void {
@@ -830,18 +839,15 @@ export class OverviewModel {
         if (mark.resTick > column.contextEnd) break;
         marks.push(mark);
       }
-      return { ...column, marks, ribbons: [], soflan: [], ranges: [], tempoLabels: [], tickLabels: [] };
+      const zones = this.groups.zones.filter(({ start, end }) => start < column.endTick && end > column.startTick);
+      return { ...column, marks, ribbons: [], zones, ranges: [], tempoLabels: [], tickLabels: [] };
     });
     for (const ribbon of this.ribbons) {
       const { points } = ribbon;
       if (points.length < 2) continue;
       this.indexSpan(points[0].resTick, points[points.length - 1].resTick, (column) => column.ribbons.push(ribbon));
     }
-    this.layout.soflan.forEach((interval, i) => {
-      for (let j = findChartColumn(this.columns, interval.startTick);
-        j < this.columns.length && this.columns[j].startTick < interval.endTick; j++) this.columns[j].soflan.push(i);
-    });
-    for (const column of this.columns) setTempoLabels(column, this.layout);
+    for (const column of this.columns) setTempoLabels(column, this.layout, this.overviewBpms, this.columnLayout.showBar);
     this.indexRanges();
   }
 

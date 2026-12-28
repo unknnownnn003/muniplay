@@ -201,9 +201,10 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     this.judgeRangeGeometry.configure(table ? this.chart : null, table, config);
   }
 
-  private drawJudgeRanges(state: RenderFrameState, visualFrame: number, speed: number, zMin: number): number {
+  private drawJudgeRanges(state: RenderFrameState, visualFrame: number, speed: number, zMin: number,
+    noteZMax: number): number {
     const batch = this.judgeRangeGeometry;
-    batch.collect(state, visualFrame, speed, zMin);
+    batch.collect(state, visualFrame, speed, zMin, noteZMax);
     if (!batch.count) return 0;
     const ctx = this.ctx;
     const data = batch.data;
@@ -217,9 +218,9 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       const air = data[i + 6] === JudgeBandPart.AIR;
       const alpha = data[i + 7];
       const edges = data[i + 8];
-      const a = this.proj(x0, y, z0, this.p0);
-      const b = this.proj(x1, y, z0, this.p1);
       if (edges & JudgeBandEdge.COLLAPSED) {
+        const a = this.proj(data[i + 9], y, z0, this.p0);
+        const b = this.proj(data[i + 10], y, z0, this.p1);
         if (a.w <= 0) continue;
         ctx.globalAlpha = alpha;
         ctx.fillStyle = css;
@@ -227,6 +228,8 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
         calls++;
         continue;
       }
+      const a = this.proj(x0, y, z0, this.p0);
+      const b = this.proj(x1, y, z0, this.p1);
       const c = this.proj(x0, y, z1, this.p2);
       const d = this.proj(x1, y, z1, this.p3);
       if (a.w <= 0 || c.w <= 0 || a.y === c.y) continue;
@@ -598,8 +601,10 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
       rgbStr(palette.deckBase, fieldColorTint, 0.94),
     );
     drawCalls += 2;
+    const isAutoplay = state.snapshot.mode === 'autoplay';
+    const singleNoteZMax = SPACE.Z_JUDGE + (isAutoplay ? 2 : 14);
     drawCalls += this.drawJudgeRanges(state, visualFrame, speedValue,
-      wallEnabled ? Math.max(SPACE.VISIBILITY_Z_MIN, wallZ) : SPACE.VISIBILITY_Z_MIN);
+      wallEnabled ? Math.max(SPACE.VISIBILITY_Z_MIN, wallZ) : SPACE.VISIBILITY_Z_MIN, singleNoteZMax);
 
     // GuideLine dividers (OFF / 2 / 4 / 8 / 16)
     const divs = opts.guideLineDivision;
@@ -737,8 +742,6 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     this.groundRibbonBatcher.reset();
     this.airRibbonBatcher.reset();
     const zClipMin = wallEnabled ? Math.max(SPACE.RIBBON_CLIP_Z_MIN, wallZ) : SPACE.RIBBON_CLIP_Z_MIN;
-    const isAutoplay = state.snapshot.mode === 'autoplay';
-    const singleNoteZMax = isAutoplay ? SPACE.Z_JUDGE + 2.0 : SPACE.Z_JUDGE + 14.0;
 
     const chart = this.chart;
     if (chart) {

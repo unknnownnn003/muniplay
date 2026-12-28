@@ -50,7 +50,7 @@ it('toggles and filters the overlay from the options drawer and restores the sav
   toggle.click();
   expect(flick.closest('[hidden]')).toBeNull();
   expect(flick.parentElement!.children).toHaveLength(2);
-  expect(panel.element.querySelector('.judge-range-hint')!.textContent).toBe('颜色和判定文字一致，打在哪段就出什么判定。');
+  expect(panel.element.querySelector('.judge-range-hint')!.textContent).toBe('轨道上看得见、还没判定的音符都会显示判定区间，颜色对应判定等级。');
   expect(Array.from(panel.element.querySelectorAll<HTMLElement>('.judge-range-scale'), scale => scale.dataset.kind))
     .toEqual(['ground', 'flick', 'air', 'mine']);
   flick.click();
