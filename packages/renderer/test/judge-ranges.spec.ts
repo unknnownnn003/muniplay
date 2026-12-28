@@ -495,6 +495,34 @@ it('hides the arcade autoplay range when its note body disappears before an offs
   expect(draw(1990)).toBeGreaterThan(0);
 });
 
+it('keeps Canvas2D autoplay ranges until the visible note reaches its draw limit', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\n' + tap);
+  const sim = new SimulationEngine(chart, { mode: 'autoplay', playOptions: { offsetB: 2 } });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const ctx = new Proxy({}, { get: () => () => {} });
+  const canvas = { width: 1280, height: 720, getContext: () => ctx } as unknown as HTMLCanvasElement;
+  const renderer = new Canvas2DFallbackRenderer({ canvas, quality: 'minimal' });
+  renderer.resize(1280, 720, 1);
+  renderer.setChart(chart);
+  const at = (ms: number, visible: boolean) => {
+    sim.seek(ms / MS_PER_FRAME);
+    expect(sim.isJudgeRangePending(table.tickIndex[0])).toBe(true);
+    const state = frame(sim, ms);
+    renderer.setJudgeRanges(null, DEFAULT_JUDGE_RANGE_CONFIG);
+    renderer.render(state);
+    const baseline = renderer.getTelemetry().drawCalls;
+    expect(renderer.getTelemetry().activeNotes).toBe(visible ? 1 : 0);
+    renderer.setJudgeRanges(table, enabled);
+    renderer.render(state);
+    const extra = renderer.getTelemetry().drawCalls - baseline;
+    if (visible) expect(extra).toBeGreaterThan(0);
+    else expect(extra).toBe(0);
+  };
+  at(2001, true);
+  at(2015, false);
+  renderer.dispose();
+});
+
 it('shows each timestamp in a dense Air run and removes only the judged member', () => {
   const lanes = [4, 7, 10, 13, 1];
   const chart = parseC2s('BPM\t0\t0\t120\n' + lanes.map((lane, i) =>
@@ -672,6 +700,49 @@ it('shows multiple moving Crush windows and clears resolved bars on autoplay see
   expect(forRow(after, first)).toHaveLength(0);
   expect(caps(forRow(after, next))).toHaveLength(2);
   expect(at(beforeTime)).toEqual(before);
+});
+
+it('anchors a Crush window to its interpolated bar across a BPM change and expires on the judge clock', () => {
+  const chart = parseC2s('BPM\t0\t0\t60\nBPM\t1\t192\t240\nALD\t1\t0\t4\t2\t24\t5.0\t384\t4\t2\t5.0\tCYN' +
+    '\nALD\t1\t192\t6\t2\t24\t5.0\t24\t6\t2\t5.0\tCYN');
+  const sim = new SimulationEngine(chart, { mode: 'play', playOptions: { speed: 'SONIC' } });
+  const table = buildJudgeRanges(chart, sim.getOptions());
+  const row = table.targetMs.indexOf(6000);
+  expect(row).toBeGreaterThan(0);
+  const [head, tail] = chart.notes[0].airCrushNodes!;
+  const tick = chart.judgeTicks[table.tickIndex[row]];
+  const visualTarget = head.msec + (tail.msec - head.msec) *
+    (tick.resTick - head.resTick) / (tail.resTick - head.resTick);
+  expect(visualTarget).toBe(5250);
+  const batch = new JudgeRangeGeometry();
+  batch.configure(chart, table, enabled);
+  const at = (ms: number) => collect(batch, {
+    ...frame(sim, ms), judgeRangeState: { isJudgeRangePending: i => i === table.tickIndex[row] },
+  });
+
+  const nearEdge = table.targetMs[row] + table.bounds[(row + 1) * JUDGE_RANGE_BOUNDS - 1];
+  const farEdge = table.targetMs[row] + table.bounds[row * JUDGE_RANGE_BOUNDS];
+  const now = 5215;
+  const z = (ms: number, speed: number) => calcPosZ(
+    getEffectiveDeltaFrame(chart, head.timelineId, getPlayFrame(now / MS_PER_FRAME, sim.getOptions()) * MS_PER_FRAME, ms),
+    speed);
+  expect(z(visualTarget, 60)).toBeGreaterThan(SPACE.VISIBILITY_Z_MIN);
+  expect(z(farEdge, 60)).toBeLessThan(SPACE.VISIBILITY_Z_MIN);
+  const sonic = at(now);
+  expect(sonic).toHaveLength(1);
+  expect(sonic[0].slice(2, 4)).toEqual([SPACE.VISIBILITY_Z_MIN, SPACE.RIBBON_CLIP_Z_MAX]);
+
+  sim.updateOptions({ speed: 1 });
+  const shift = z(visualTarget, 0.8) - z(table.targetMs[row], 0.8);
+  expect(caps(at(now))).toEqual([nearEdge, farEdge].map(ms => Math.fround(z(ms, 0.8) + shift)));
+  const both = collect(batch, {
+    ...frame(sim, now), judgeRangeState: { isJudgeRangePending: i => chart.judgeTicks[i].msec === tick.msec },
+  });
+  expect(both.map(b => b.slice(0, 2))).toEqual([
+    [calcPosXEdge(6), calcPosXEdge(8)], [calcPosXEdge(4), calcPosXEdge(6)],
+  ]);
+  expect(at(nearEdge - 5).length).toBeGreaterThan(0);
+  expect(at(nearEdge + 1)).toHaveLength(0);
 });
 
 it('merges matching Crush lanes at their own height and preserves disjoint and stacked lanes', () => {

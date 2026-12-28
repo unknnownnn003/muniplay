@@ -47,7 +47,7 @@ export const AIR_STRIP_MAX_WORLD = SPACE.LANE_WIDTH * (2 / 9);
 const GROUND_RANGE_Y = 0.015;
 const MAX_BANDS = 16384;
 const OCCLUSION_BLOCK_SIZE = 16;
-const OCCLUSION_BOX_FLOATS = 6;
+const OCCLUSION_BOX_FLOATS = 4;
 const AIR_MIN_DEPTH_OPACITY = 0.32;
 const BANDS_OUTSIDE_IN = [0, 8, 1, 7, 2, 6, 3, 5, 4];
 
@@ -77,10 +77,17 @@ export class JudgeRangeGeometry {
   count = 0;
   // Grow ground from the front and air from the back, so air draws far to near over ground.
   private readonly partCounts = new Int32Array(2);
-  private readonly occlusionBoxes = [
-    new Float32Array(MAX_BANDS / OCCLUSION_BLOCK_SIZE * OCCLUSION_BOX_FLOATS),
-    new Float32Array(MAX_BANDS / OCCLUSION_BLOCK_SIZE * OCCLUSION_BOX_FLOATS),
-  ];
+  private readonly occlusionBoxes = new Float32Array(MAX_BANDS * OCCLUSION_BOX_FLOATS);
+  private readonly blockFirst = new Int32Array(MAX_BANDS);
+  private readonly blockLast = new Int32Array(MAX_BANDS);
+  private readonly blockNext = new Int32Array(MAX_BANDS);
+  private readonly blockSize = new Uint8Array(MAX_BANDS);
+  private readonly bandNext = new Int32Array(MAX_BANDS);
+  private bucketFirst = new Int32Array(0);
+  private bucketLast = new Int32Array(0);
+  private tickBucket = new Int32Array(0);
+  private bucket = 0;
+  private usedBlocks = 0;
   private occlusionEnd = 0;
   private rangeMinZ = Infinity;
   private rangeMaxZ = -Infinity;
@@ -175,8 +182,10 @@ export class JudgeRangeGeometry {
     this.tickVisualMs = new Float64Array(count);
     this.tickHeights = new Float32Array(count);
     this.tickLaneGroup = new Int32Array(count);
+    this.tickBucket = new Int32Array(count);
     this.visualLeadMs = 0;
     const groups = new Map<number, number>();
+    const heights = new Map<number, number>();
     for (let i = 0; chart && i < count; i++) {
       const tick = chart.judgeTicks[i];
       const note = chart.notes[tick.noteId];
@@ -206,7 +215,16 @@ export class JudgeRangeGeometry {
       }
       this.tickTimelines[i] = tl;
       this.tickVisualMs[i] = ms;
-      this.tickHeights[i] = bandHeight(tick, note);
+      const y = Math.fround(bandHeight(tick, note));
+      this.tickHeights[i] = y;
+      if (tick.category === 'AIR' || tick.category === 'AIR_ACTION' || tick.category === 'AIR_CRUSH_TICK') {
+        let bucket = heights.get(y);
+        if (bucket === undefined) {
+          bucket = heights.size + 1;
+          heights.set(y, bucket);
+        }
+        this.tickBucket[i] = bucket;
+      }
       this.visualLeadMs = Math.max(this.visualLeadMs, tick.msec - ms);
       let laneGroup = groups.get(tl);
       if (laneGroup === undefined) {
@@ -215,6 +233,8 @@ export class JudgeRangeGeometry {
       }
       this.tickLaneGroup[i] = laneGroup;
     }
+    this.bucketFirst = new Int32Array(heights.size + 1);
+    this.bucketLast = new Int32Array(heights.size + 1);
     const lanes = groups.size * SPACE.LANE_COUNT;
     this.laneOwner = new Int32Array(lanes);
     this.laneOpened = new Uint8Array(lanes);
@@ -249,6 +269,8 @@ export class JudgeRangeGeometry {
     const end = upperBound(table.targetMs, visualMs + reach + this.lostMs + this.visualLeadMs + 1);
     const start = upperBound(table.targetMs, playMs - this.lateMs - 1);
     if (start >= end) return;
+    this.usedBlocks = 0;
+    this.bucketFirst.fill(-1);
     this.updateVisibleRows(chart, table, state, start, end, playMs, visualFrame, visualMs, speed, zMin, noteZMax,
       useDcm, arcadeNotes);
 
@@ -269,6 +291,7 @@ export class JudgeRangeGeometry {
       const row = rows[0];
       this.siftRows(0, --count, rows[count]);
       const tick = table.tickIndex[row];
+      this.bucket = this.tickBucket[tick];
       if (isAir(table.kind[row])) {
         this.occlusionEnd = partCounts[JudgeBandPart.AIR];
         const distance = this.rowPriority[row];
@@ -347,7 +370,14 @@ export class JudgeRangeGeometry {
     const target = table.targetMs[i];
     const bounds = table.bounds;
     const base = i * JUDGE_RANGE_BOUNDS;
-    const tl = this.tickTimelines[table.tickIndex[i]];
+    const tick = table.tickIndex[i];
+    const tl = this.tickTimelines[tick];
+    // Keep the projected window shape and translate it to the interpolated Crush bar.
+    const visualTarget = this.tickVisualMs[tick];
+    const shiftZ = kind === JudgeRangeKind.AIR_CRUSH && visualTarget !== target
+      ? this.projectZ(chart, tl, visualFrame, visualMs, visualTarget, speed, useDcm) -
+        this.projectZ(chart, tl, visualFrame, visualMs, target, speed, useDcm)
+      : 0;
     const startMs = target + bounds[base];
     const endMs = target + bounds[base + JUDGE_RANGE_BOUNDS - 1];
     if (x1 <= x0 || startMs >= endMs) return;
@@ -360,8 +390,11 @@ export class JudgeRangeGeometry {
     const part = air ? JudgeBandPart.AIR : JudgeBandPart.GROUND;
     this.rangeMinZ = Infinity;
     this.rangeMaxZ = -Infinity;
-    for (let b = 0; b < (mine ? 1 : BANDS_OUTSIDE_IN.length); b++) {
-      const band = BANDS_OUTSIDE_IN[b];
+    const onlyHeaven = kind === JudgeRangeKind.AIR_CRUSH &&
+      bounds[base] === bounds[base + 4] && bounds[base + 5] === bounds[base + JUDGE_RANGE_BOUNDS - 1];
+    const bandCount = mine || onlyHeaven ? 1 : BANDS_OUTSIDE_IN.length;
+    for (let b = 0; b < bandCount; b++) {
+      const band = onlyHeaven ? 4 : BANDS_OUTSIDE_IN[b];
       const color = mine ? MINE_COLOR : Math.min(band, 8 - band);
       const start = mine ? startMs : target + bounds[base + band];
       const to = mine ? endMs : target + bounds[base + band + 1];
@@ -393,13 +426,13 @@ export class JudgeRangeGeometry {
             const stop = Math.min(high, split);
             if (stop < a) continue;
             const rate = getDcmMultiplier(chart, visualFrame, (a + stop) * 0.5, true, true);
-            this.pushBand(x0, x1, y, color, a, stop, rate, speed, zMin, part, opacity, sides,
+            this.pushBand(x0, x1, y, color, a, stop, rate, speed, zMin, part, opacity, sides, shiftZ,
               a === df ? fromEdge : a === nextDf ? toEdge : 0,
               stop === nextDf ? toEdge : stop === df ? fromEdge : 0);
             a = stop;
           } while (a < high && this.count < MAX_BANDS);
         } else {
-          this.pushBand(x0, x1, y, color, df, nextDf, 1, speed, zMin, part, opacity, sides, fromEdge, toEdge);
+          this.pushBand(x0, x1, y, color, df, nextDf, 1, speed, zMin, part, opacity, sides, shiftZ, fromEdge, toEdge);
         }
         df = nextDf;
         from = next;
@@ -415,7 +448,8 @@ export class JudgeRangeGeometry {
           data[prev + 10] === x0 && data[prev + 2] === z && data[prev + 5] === color &&
           data[prev + 7] === Math.fround(opacity)) {
         data[prev + 1] = data[prev + 10] = x1;
-        this.includeInOcclusionBox(part, previous, prev);
+        const box = this.bucketLast[this.bucket] * OCCLUSION_BOX_FLOATS;
+        this.occlusionBoxes[box + 1] = Math.max(this.occlusionBoxes[box + 1], data[prev + 10]);
       } else {
         this.writeBand(x0, x1, y, color, z, z, part, opacity, JudgeBandEdge.COLLAPSED);
       }
@@ -427,7 +461,7 @@ export class JudgeRangeGeometry {
     speed: number, zMin: number, noteZMax: number, useDcm: boolean, arcadeNotes: boolean): void {
     const { config, laneOwner, laneRank, laneOpened, rowLaneMask, rowVisible } = this;
     const pending = state.judgeRangeState;
-    const autoplay = arcadeNotes && state.snapshot.mode === 'autoplay';
+    const autoplay = state.snapshot.mode === 'autoplay';
     rowLaneMask.fill(0, start, end);
     rowVisible.fill(0, Math.max(0, start - 1), Math.min(table.count, end + 1));
     laneRank.fill(-2147483648);
@@ -444,16 +478,18 @@ export class JudgeRangeGeometry {
       if (isPending === false || (isPending === undefined && this.isJudged(state, tick.id))) continue;
 
       const ms = this.tickVisualMs[tickIndex];
-      if (autoplay && visualMs >= ms) continue;
+      if (autoplay && arcadeNotes && visualMs >= ms) continue;
       const note = chart.notes[tick.noteId];
       const pinned = !arcadeNotes && kind === JudgeRangeKind.GROUND && (note.noteType === 1 || note.noteType === 2) &&
         visualMs >= note.msec && visualMs <= note.endMsec;
       const z = pinned ? SPACE.Z_JUDGE : this.projectZ(chart, this.tickTimelines[tickIndex], visualFrame,
         visualMs, ms, speed, useDcm);
-      // A passed note can still be hit late, so only an upcoming one is hidden along with its body.
-      if (z < zMin || (z > noteZMax && visualMs < ms)) continue;
+      // Manual play can still accept late inputs after the body leaves the track.
+      if (z < zMin || (z > noteZMax && (autoplay || visualMs < ms))) continue;
       const target = table.targetMs[row];
-      const rank = Math.trunc(judgeTargetFrame(target));
+      const sharesLanes = kind === JudgeRangeKind.GROUND || kind === JudgeRangeKind.FLICK;
+      const rank = sharesLanes ? Math.trunc(judgeTargetFrame(target)) : 0;
+      const priority = Math.abs(z - SPACE.Z_JUDGE);
       const group = this.tickLaneGroup[tickIndex];
       for (let j = row; j < i; j++) {
         const base = j * JUDGE_RANGE_BOUNDS;
@@ -461,8 +497,8 @@ export class JudgeRangeGeometry {
         const close = target + table.bounds[base + JUDGE_RANGE_BOUNDS - 1];
         if (open >= close || playMs >= close) continue;
         rowVisible[j] = 1;
-        this.rowPriority[j] = Math.abs(z - SPACE.Z_JUDGE);
-        if (kind !== JudgeRangeKind.GROUND && kind !== JudgeRangeKind.FLICK) continue;
+        this.rowPriority[j] = priority;
+        if (!sharesLanes) continue;
         // Equal-rank heads share lanes only when projected on the same timeline.
         const opened = playMs >= open;
         for (let lane = this.firstLane[j]; lane < this.endLane[j]; lane++) {
@@ -507,7 +543,8 @@ export class JudgeRangeGeometry {
     const tickA = table.tickIndex[a];
     const tickB = table.tickIndex[b];
     const order = table.kind[a] - table.kind[b] || this.tickTimelines[tickA] - this.tickTimelines[tickB] ||
-      this.tickHeights[tickA] - this.tickHeights[tickB];
+      this.tickHeights[tickA] - this.tickHeights[tickB] ||
+      (table.kind[a] === JudgeRangeKind.AIR_CRUSH ? this.tickVisualMs[tickA] - this.tickVisualMs[tickB] : 0);
     if (order) return order;
     for (let k = 0; k < JUDGE_RANGE_BOUNDS; k++) {
       const difference = table.bounds[a * JUDGE_RANGE_BOUNDS + k] - table.bounds[b * JUDGE_RANGE_BOUNDS + k];
@@ -532,9 +569,9 @@ export class JudgeRangeGeometry {
 
   private pushBand(x0: number, x1: number, y: number, color: number, a: number, b: number,
     rate: number, speed: number, zMin: number, part: number, alpha: number,
-    sides: number, aEdge: number, bEdge: number): void {
-    const za = calcPosZ(a, speed, rate);
-    const zb = calcPosZ(b, speed, rate);
+    sides: number, shiftZ: number, aEdge: number, bEdge: number): void {
+    const za = Math.fround(calcPosZ(a, speed, rate) + shiftZ);
+    const zb = Math.fround(calcPosZ(b, speed, rate) + shiftZ);
     const reversed = za > zb;
     const z0 = Math.min(za, zb);
     const z1 = Math.max(za, zb);
@@ -577,42 +614,55 @@ export class JudgeRangeGeometry {
   }
 
   private includeInOcclusionBox(part: number, index: number, at: number): void {
-    const data = this.data;
-    const boxes = this.occlusionBoxes[part];
-    const box = Math.floor(index / OCCLUSION_BLOCK_SIZE) * OCCLUSION_BOX_FLOATS;
-    const x0 = data[at + 9], x1 = data[at + 10], z0 = data[at + 11], z1 = data[at + 12], y = data[at + 4];
-    if (index % OCCLUSION_BLOCK_SIZE === 0) {
+    const { bucket, bucketFirst, bucketLast, blockSize, blockFirst, blockLast, blockNext, bandNext, data } = this;
+    const boxes = this.occlusionBoxes;
+    let block = bucketLast[bucket];
+    const x0 = data[at + 9], x1 = data[at + 10], z0 = data[at + 11], z1 = data[at + 12];
+    if (bucketFirst[bucket] < 0 || blockSize[block] === OCCLUSION_BLOCK_SIZE) {
+      const next = this.usedBlocks++;
+      if (bucketFirst[bucket] < 0) bucketFirst[bucket] = next;
+      else blockNext[block] = next;
+      block = bucketLast[bucket] = next;
+      blockFirst[block] = index;
+      blockSize[block] = 0;
+      blockNext[block] = -1;
+      const box = block * OCCLUSION_BOX_FLOATS;
       boxes[box] = x0;
       boxes[box + 1] = x1;
       boxes[box + 2] = z0;
       boxes[box + 3] = z1;
-      boxes[box + 4] = boxes[box + 5] = y;
     } else {
+      bandNext[this.bandOffset(part, blockLast[block]) / JUDGE_BAND_FLOATS] = index;
+      const box = block * OCCLUSION_BOX_FLOATS;
       boxes[box] = Math.min(boxes[box], x0);
       boxes[box + 1] = Math.max(boxes[box + 1], x1);
       boxes[box + 2] = Math.min(boxes[box + 2], z0);
       boxes[box + 3] = Math.max(boxes[box + 3], z1);
-      boxes[box + 4] = Math.min(boxes[box + 4], y);
-      boxes[box + 5] = Math.max(boxes[box + 5], y);
     }
+    blockLast[block] = index;
+    blockSize[block]++;
+    bandNext[at / JUDGE_BAND_FLOATS] = -1;
   }
 
   private clipBehind(part: number, first: number, source: number): void {
-    const { data, partCounts, occlusionEnd } = this;
-    const boxes = this.occlusionBoxes[part];
+    const { data, partCounts, occlusionEnd, blockFirst, blockNext, bandNext, occlusionBoxes: boxes } = this;
     const sx0 = data[source], sx1 = data[source + 1], sz0 = data[source + 2], sz1 = data[source + 3];
-    const y = data[source + 4];
     const collapsed = sz0 === sz1;
-    for (let block = 0; block < occlusionEnd && partCounts[part] > first; block += OCCLUSION_BLOCK_SIZE) {
-      const box = block / OCCLUSION_BLOCK_SIZE * OCCLUSION_BOX_FLOATS;
-      if (sx1 <= boxes[box] || sx0 >= boxes[box + 1] || sz1 < boxes[box + 2] || sz0 > boxes[box + 3] ||
-          y < boxes[box + 4] || y > boxes[box + 5]) continue;
-      const end = Math.min(occlusionEnd, block + OCCLUSION_BLOCK_SIZE);
-      for (let i = block; i < end && partCounts[part] > first; i++) {
+    // Exact-height buckets avoid scanning other bars while keeping occluders in paint order.
+    for (let block = this.bucketFirst[this.bucket]; block >= 0 && blockFirst[block] < occlusionEnd &&
+        partCounts[part] > first; block = blockNext[block]) {
+      const box = block * OCCLUSION_BOX_FLOATS;
+      if (sx1 <= boxes[box] || sx0 >= boxes[box + 1] || sz1 < boxes[box + 2] || sz0 > boxes[box + 3]) continue;
+      for (let i = blockFirst[block]; i >= 0 && i < occlusionEnd && partCounts[part] > first;) {
         const front = this.bandOffset(part, i);
-        if (y !== data[front + 4]) continue;
+        i = bandNext[front / JUDGE_BAND_FLOATS];
         const fx0 = data[front + 9], fx1 = data[front + 10], fz0 = data[front + 11], fz1 = data[front + 12];
         if (sx1 <= fx0 || sx0 >= fx1 || (collapsed ? sz0 !== fz0 || fz0 !== fz1 : sz1 <= fz0 || sz0 >= fz1)) continue;
+        if (sx0 >= fx0 && sx1 <= fx1 && sz0 >= fz0 && sz1 <= fz1) {
+          this.count -= partCounts[part] - first;
+          partCounts[part] = first;
+          return;
+        }
         for (let j = partCounts[part] - 1; j >= first; j--) {
           const at = this.bandOffset(part, j);
           const x0 = data[at + 9], x1 = data[at + 10], z0 = data[at + 11], z1 = data[at + 12];
@@ -620,7 +670,7 @@ export class JudgeRangeGeometry {
           const far = Math.max(z0, fz0), near = Math.min(z1, fz1);
           if (left >= right || (!collapsed && far >= near)) continue;
           const last = this.bandOffset(part, --partCounts[part]);
-          data.copyWithin(at, last, last + JUDGE_BAND_FLOATS);
+          if (at !== last) data.copyWithin(at, last, last + JUDGE_BAND_FLOATS);
           this.count--;
           this.appendClip(part, at, x0, left, z0, z1, collapsed);
           this.appendClip(part, at, right, x1, z0, z1, collapsed);
@@ -638,7 +688,7 @@ export class JudgeRangeGeometry {
     if (x0 >= x1 || (!collapsed && z0 >= z1) || this.count >= MAX_BANDS) return;
     const at = this.bandOffset(part, this.partCounts[part]++);
     this.count++;
-    this.data.copyWithin(at, source, source + 9);
+    if (at !== source) this.data.copyWithin(at, source, source + 9);
     this.writeClip(at, x0, x1, z0, z1);
   }
 
