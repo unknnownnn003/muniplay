@@ -2772,6 +2772,22 @@ select {
   min-width: 0;
 }
 
+.overview-heading-labels {
+  flex: 1;
+}
+
+.overview-jacket {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+}
+
+.overview-jacket[hidden] {
+  display: none;
+}
+
 .overview-heading h2 {
   margin: 0;
   color: var(--ink-secondary);
@@ -2840,6 +2856,7 @@ select {
 .overview-controls,
 .overview-layers,
 .overview-judge-tools,
+.overview-tick-tools,
 .overview-control-group {
   display: flex;
   align-items: center;
@@ -2863,16 +2880,19 @@ select {
 
 .overview-control-group,
 .overview-layers,
+.overview-tick-tools,
 .overview-judge-tools {
   gap: var(--space-1);
 }
 
 .overview-judge-tools[hidden],
-.overview-judge-legend[hidden] {
+.overview-judge-legend[hidden],
+.overview-tick-legend[hidden] {
   display: none;
 }
 
-.overview-judge-legend {
+.overview-judge-legend,
+.overview-tick-legend {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2886,6 +2906,40 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+}
+
+.overview-tick-legend > span,
+.overview-tick-symbol {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.overview-tick-symbol {
+  color: var(--overview-tick-ink);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.overview-idle-swatch {
+  box-sizing: border-box;
+  width: 9px;
+  height: 11px;
+  border: solid #7fe3f5;
+  border-width: 0 1px;
+  background: rgb(64 157 174 / 16%);
+}
+
+.overview-tick-bars {
+  display: grid;
+  gap: 2px;
+}
+
+.overview-tick-bars i {
+  width: 7px;
+  height: 1px;
+  background: currentColor;
 }
 
 .overview-judge-legend i {

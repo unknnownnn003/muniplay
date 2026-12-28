@@ -4,20 +4,21 @@ import {
 import type { MuniPlayer } from '@muniplay/player';
 import { copyCanvasImage, loadCanvasImage, type CanvasSurface, type GameAssetPack } from '@muniplay/renderer';
 import { chartOverviewText } from '../i18n/index.js';
-import { resolveGameAssetUrl } from '../official-charts.js';
+import { loadJacketImage, resolveGameAssetUrl } from '../official-charts.js';
 import type { StudioStore } from '../store.js';
 import { createButton } from '../ui/primitives.js';
 import { saveFile } from '../ui/save-file.js';
 import {
-  GRADE_LABELS, GRADES, INSET, LAYERS, TICK_HEIGHT,
-  drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds, type DrawArea, type OverviewGrid,
+  GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
+  drawOverview, gradeFill, gradeInk, hitOverview, overviewColumnHeight, overviewGrid, playheadBounds, prioritizeOverviewRibbonBakes,
+  type DrawArea, type OverviewGrid,
 } from './chart-overview-draw.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewModel, atMeasureEnd, atTick, firstIndex, type OverviewMark } from './chart-overview-model.js';
 import { OverviewSprites, markColor } from './chart-overview-sprites.js';
 
-const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, judge: false, density: false };
-const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, width: 1, height: 1 };
+const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, density: false, ticks: false, judge: false };
+const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
 const compact = (value: number, decimals = 2) => String(+value.toFixed(decimals));
 const signedMs = (value: number) => `${value < 0 ? '−' : value > 0 ? '+' : ''}${compact(Math.abs(value), 1)}`;
@@ -32,6 +33,19 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string)
   const element = document.createElement(tag);
   if (className) element.className = className;
   return element;
+}
+
+function tickLegendItem(label: HTMLElement, total: boolean): HTMLElement {
+  const item = node('span');
+  const symbol = node('span', 'overview-tick-symbol');
+  const bars = node('span', 'overview-tick-bars');
+  symbol.setAttribute('aria-hidden', 'true');
+  bars.append(node('i'));
+  if (total) bars.append(node('i'), node('i'));
+  symbol.append(bars);
+  if (total) symbol.append(TICK_LEGEND_TOTAL);
+  item.append(symbol, label);
+  return item;
 }
 
 function appendWindowRow(body: HTMLTableSectionElement, name: string, color: string, early: string, late: string): void {
@@ -80,6 +94,10 @@ export class ChartOverview {
   private readonly canvasOptions: CanvasRenderingContext2DSettings = { alpha: false };
   private readonly playhead = node('div', 'overview-playhead');
   private readonly detail = node('aside', 'overview-detail');
+  private readonly tickLegend = node('div', 'overview-tick-legend');
+  private readonly tickOnceLabel = node('span');
+  private readonly tickTotalLabel = node('span');
+  private readonly tickIdleLabel = node('span');
   private readonly legend = node('div', 'overview-judge-legend');
   private readonly judgeTools = node('div', 'overview-judge-tools');
   private readonly heavenSwatch = node('span');
@@ -88,6 +106,7 @@ export class ChartOverview {
   private readonly toolbarContent = node('div', 'overview-toolbar-content');
   private readonly empty = node('p', 'overview-empty');
   private readonly status = node('span', 'overview-status');
+  private readonly jacket = node('img', 'overview-jacket');
   private readonly song = node('span', 'overview-song');
   private readonly difficulty = node('span', 'overview-difficulty');
   private readonly title = node('h2');
@@ -99,6 +118,9 @@ export class ChartOverview {
   };
   private readonly playheadArea = { x: 0, y: 0, width: 0 };
   private spritePack: GameAssetPack | null = null;
+  private ribbonAbort: AbortController | null = null;
+  private ribbonLoad: Promise<void> | null = null;
+  private readonly ribbonAttempts = new Set<string>();
   private atlasLoad: Promise<void> | null = null;
   private atlasAbort: AbortController | null = null;
   private readonly pointers = new Map<number, PointerEvent>();
@@ -171,7 +193,11 @@ export class ChartOverview {
     this.close = this.button('close', () => this.dismiss(), icon('M4 4l8 8m0-8-8 8'));
     this.close.classList.add('overview-icon', 'overview-close');
     headerActions.append(this.exportButton, this.close);
-    heading.append(labels, headerActions);
+    this.jacket.alt = '';
+    this.jacket.hidden = true;
+    this.jacket.addEventListener('load', () => { this.jacket.hidden = false; });
+    this.jacket.addEventListener('error', () => { this.jacket.hidden = true; });
+    heading.append(this.jacket, labels, headerActions);
 
     const actions = node('div', 'overview-controls');
     this.zoomControls.setAttribute('role', 'group');
@@ -230,6 +256,15 @@ export class ChartOverview {
     actions.append(this.zoomControls, columns, skin, transport);
 
     this.layerControls.setAttribute('role', 'group');
+    this.tickLegend.setAttribute('role', 'group');
+    this.tickLegend.id = 'overview-tick-legend';
+    this.tickLegend.hidden = true;
+    this.tickLegend.style.setProperty('--overview-tick-ink', TICK_LEGEND_INK);
+    const idleItem = node('span');
+    const idleSwatch = node('i', 'overview-idle-swatch');
+    idleSwatch.setAttribute('aria-hidden', 'true');
+    idleItem.append(idleSwatch, this.tickIdleLabel);
+    this.tickLegend.append(tickLegendItem(this.tickOnceLabel, false), tickLegendItem(this.tickTotalLabel, true), idleItem);
     this.legend.setAttribute('role', 'group');
     this.judgeTools.id = 'overview-judge-tools';
     this.heavenButton = this.button('heaven', () => this.store.setOverviewShowHeaven(!this.store.getState().overviewShowHeaven));
@@ -238,7 +273,7 @@ export class ChartOverview {
     this.airButton.classList.add('overview-chip');
     this.judgeTools.append(this.airButton, this.heavenButton, this.legend);
     this.judgeTools.hidden = this.legend.hidden = true;
-    for (const layer of [...LAYERS.filter((layer) => layer !== 'judge'), 'judge'] as const) {
+    for (const layer of LAYERS) {
       const button = this.button(layer, () => {
         this.layers[layer] = !this.layers[layer];
         button.setAttribute('aria-pressed', String(this.layers[layer]));
@@ -246,12 +281,26 @@ export class ChartOverview {
           this.judgeTools.hidden = this.legend.hidden = !this.layers.judge;
           if (this.layers.judge) this.updateRanges();
         }
+        if (layer === 'ticks') {
+          this.tickLegend.hidden = !this.layers.ticks;
+          this.syncToolbarScroll();
+          this.renderDetail();
+          this.requestViewDraw();
+          return;
+        }
         this.requestDraw();
       });
       button.classList.add('overview-chip');
       button.setAttribute('aria-pressed', String(this.layers[layer]));
       if (layer === 'judge') button.setAttribute('aria-controls', this.judgeTools.id);
-      this.layerControls.append(button);
+      if (layer === 'ticks') {
+        const tickTools = node('div', 'overview-tick-tools');
+        button.setAttribute('aria-controls', this.tickLegend.id);
+        tickTools.append(button, this.tickLegend);
+        this.layerControls.append(tickTools);
+      } else {
+        this.layerControls.append(button);
+      }
     }
     for (let i = GRADES.length - 1; i >= 0; i--) {
       const item = GRADES[i] === 'heaven' ? this.heavenSwatch : node('span');
@@ -361,6 +410,7 @@ export class ChartOverview {
     this.model = null;
     this.cancelExport();
     this.cancelAtlasLoad();
+    this.cancelRibbonLoad();
     this.spritePack = null;
     this.sprites.clear();
     this.detail.replaceChildren();
@@ -380,6 +430,7 @@ export class ChartOverview {
     const copy = this.copy = chartOverviewText(state.locale);
     this.title.textContent = copy.title;
     const meta = state.activeChart;
+    this.showJacket(meta.jacketUrl ?? null);
     this.song.textContent = this.song.title = meta.title;
     this.difficulty.textContent = `${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`.trim();
     this.difficulty.dataset.diff = String(meta.difficulty);
@@ -390,6 +441,12 @@ export class ChartOverview {
     this.canvas.setAttribute('aria-label', copy.canvas);
     this.zoomControls.setAttribute('aria-label', copy.zoom);
     this.layerControls.setAttribute('aria-label', copy.layers);
+    this.tickLegend.setAttribute('aria-label', copy.ticks);
+    this.tickOnceLabel.textContent = copy.tickOnce;
+    this.tickTotalLabel.textContent = copy.tickTotal;
+    this.tickTotalLabel.title = copy.tickTotalWithEnds;
+    this.tickIdleLabel.textContent = copy.tickIdle;
+    this.tickIdleLabel.title = copy.tickIdleHint;
     this.legend.setAttribute('aria-label', copy.judge);
     this.empty.textContent = copy.empty;
     for (const { button, key, iconOnly } of this.buttonCopy) {
@@ -398,6 +455,7 @@ export class ChartOverview {
       button.setAttribute('aria-label', copy[key]);
     }
     this.syncExport();
+    this.syncToolbarScroll();
     this.renderDetail();
   }
 
@@ -430,6 +488,7 @@ export class ChartOverview {
 
   private refreshChart(): void {
     this.cancelExport();
+    this.cancelRibbonRequests();
     const chart = this.player.getChart();
     if (!this.columnsOverridden) {
       this.measuresPerColumn = this.viewport.clientHeight < 480 ? 1 : 2;
@@ -456,6 +515,58 @@ export class ChartOverview {
     this.atlasLoad = null;
   }
 
+  private cancelRibbonRequests(): void {
+    this.ribbonAbort?.abort();
+    this.ribbonAbort = this.ribbonLoad = null;
+    this.ribbonAttempts.clear();
+  }
+
+  private cancelRibbonLoad(): void {
+    this.cancelRibbonRequests();
+    this.sprites.ribbonSkin.clear();
+  }
+
+  private syncRibbonTextures(pack: GameAssetPack): void {
+    const model = this.model;
+    if (!model || this.ribbonLoad) return;
+    const skin = this.sprites.ribbonSkin;
+    skin.prepare(model.ribbons);
+    const missing = skin.missing(pack, model.ribbons).filter(({ name }) => !this.ribbonAttempts.has(name));
+    if (!missing.length) return;
+    const waiting = missing.filter((layer) => {
+      this.ribbonAttempts.add(layer.name);
+      const image = pack.ribbonImages?.[layer.layerIndex];
+      const surface = image && copyCanvasImage(image);
+      if (!surface) return !!layer.file;
+      skin.accept(layer, surface);
+      surface.width = surface.height = 1;
+      return false;
+    });
+    if (waiting.length !== missing.length) {
+      this.requestViewDraw();
+    }
+    if (!waiting.length) return;
+    const abort = this.ribbonAbort = new AbortController();
+    const reads = waiting.map((layer) =>
+      loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, layer.file), abort.signal).catch(() => null).then((image) => {
+        const active = abort === this.ribbonAbort && pack === this.player.getAssetPack();
+        const surface = image && ('getContext' in image ? image : active ? copyCanvasImage(image) : null);
+        if (image && 'close' in image) image.close();
+        if (active && surface) {
+          skin.accept(layer, surface);
+          this.requestViewDraw();
+        }
+        if (surface) surface.width = surface.height = 1;
+      }));
+    this.ribbonLoad = Promise.all(reads).then(() => {
+      if (abort !== this.ribbonAbort) return;
+      this.ribbonAbort = this.ribbonLoad = null;
+      if (pack !== this.player.getAssetPack()) {
+        this.syncSpritePack();
+      }
+    });
+  }
+
   private prepareSprites(pack: GameAssetPack, atlas: CanvasSurface | null): boolean {
     try {
       if (!this.model) return true;
@@ -468,21 +579,34 @@ export class ChartOverview {
     }
   }
 
+  private showJacket(url: string | null): void {
+    if (this.jacket.getAttribute('src') === url) return;
+    this.jacket.hidden = true;
+    if (url) this.jacket.src = url;
+    else this.jacket.removeAttribute('src');
+  }
+
   private syncSpritePack(refresh = false): void {
     const pack = this.player.getAssetPack();
     if (!refresh && pack === this.spritePack) return;
-    if (pack !== this.spritePack) this.cancelAtlasLoad();
+    if (pack !== this.spritePack) {
+      this.cancelAtlasLoad();
+      this.cancelRibbonLoad();
+      this.sprites.usePack(pack);
+    }
     this.spritePack = pack;
     const skin = pack ? this.store.getState().overviewNoteSkin : 'flat';
     this.skinSelect.disabled = !pack;
     this.skinSelect.value = skin;
     if (!pack || !this.model || skin === 'flat') {
       this.cancelAtlasLoad();
+      this.cancelRibbonLoad();
       this.sprites.clearNotes();
       this.model?.setSkin('flat');
       this.requestViewDraw();
       return;
     }
+    this.syncRibbonTextures(pack);
     if (this.prepareSprites(pack, null)) {
       this.cancelAtlasLoad();
       return;
@@ -501,7 +625,7 @@ export class ChartOverview {
     this.atlasAbort = abort;
     this.atlasLoad = loadCanvasImage(resolveGameAssetUrl(pack.baseUrl, path), abort.signal)
       .catch(() => null).then((image) => {
-        const surface = image && 'getContext' in image ? image : null;
+        const surface = image && ('getContext' in image ? image : copyCanvasImage(image));
         if (image && 'close' in image) image.close();
         if (abort !== this.atlasAbort || pack !== this.player.getAssetPack()) {
           if (surface) surface.width = surface.height = 1;
@@ -552,7 +676,7 @@ export class ChartOverview {
   private fitScale(): number {
     const heightScale = this.height / this.grid.height;
     const resolution = this.model?.chart.header.resolution;
-    const readingHeight = resolution ? this.measuresPerColumn * resolution * TICK_HEIGHT + 2 * INSET : this.grid.height;
+    const readingHeight = resolution ? this.measuresPerColumn * resolution * TICK_HEIGHT + this.grid.rowPadding : this.grid.height;
     return this.layoutMode === 'height'
       ? this.height / Math.min(readingHeight, this.grid.height)
       : Math.min(this.width / this.grid.width, heightScale);
@@ -568,7 +692,7 @@ export class ChartOverview {
       this.centerAt(tick);
       const columns = this.model?.columns;
       const column = columns?.[findChartColumn(columns, tick)];
-      if (column && ((column.endTick - column.startTick) * TICK_HEIGHT + 2 * INSET) * this.scale <= this.height + 1) {
+      if (column && overviewColumnHeight(column, this.grid) * this.scale <= this.height + 1) {
         this.y = this.height - this.grid.height * this.scale;
       }
     }
@@ -619,6 +743,13 @@ export class ChartOverview {
 
   private readonly drawFrame = (): void => {
     this.frame = 0;
+    const skin = this.sprites.ribbonSkin;
+    if (skin.hasPending && this.model) {
+      prioritizeOverviewRibbonBakes(skin, this.model.columns, this.grid,
+        -this.x / this.scale, -this.y / this.scale, (this.width - this.x) / this.scale, (this.height - this.y) / this.scale);
+      skin.bakePending();
+      if (skin.hasPending) this.requestDraw();
+    }
     this.draw();
   };
 
@@ -705,7 +836,7 @@ export class ChartOverview {
     if (!this.model || !this.width || !this.height) return null;
     const ry = this.canvas.height / this.height;
     return hitOverview(this.model, (x - this.x) / this.scale, (y - this.y) / this.scale, this.grid, this.scale,
-      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch);
+      this.scale * ry, this.scale * this.canvas.width / this.width, this.y * ry, this.sprites, touch, this.layers.ticks);
   }
 
   private clearHover(): void {
@@ -740,7 +871,8 @@ export class ChartOverview {
     const tick = mark?.tickIndex ?? -1;
     this.inspected = mark;
     if (mark && previous && tick < 0 && previousTick < 0 && mark.resTick === previous.resTick &&
-      mark.lane === previous.lane && mark.width === previous.width && mark.kind === previous.kind && mark.color === previous.color) {
+      mark.lane === previous.lane && mark.width === previous.width && mark.kind === previous.kind && mark.color === previous.color &&
+      mark.longJudgements === previous.longJudgements) {
       if ((mark === this.pinned) !== (previous === this.pinned)) this.detail.dataset.pinned = String(mark === this.pinned);
       return;
     }
@@ -784,6 +916,15 @@ export class ChartOverview {
       `${copy.lane.replace('{lane}', compact(mark.lane + 1)).replace('{width}', compact(mark.width))} · BPM ${compact(getBpmAtMsec(chart.bpmTable, ms))}`,
       copy.intervals.replace('{prev}', interval(prevTick)).replace('{next}', interval(nextTick)),
     ];
+    const long = mark.longJudgements;
+    if (this.layers.ticks && long) {
+      const min = Math.round(long.minGap);
+      const max = Math.round(long.maxGap);
+      const gap = min === max ? String(min) : `${min}–${max}`;
+      const summary = copy.longTickCount.replace('{count}', String(long.count));
+      lines.push(long.count >= 2 ? `${summary} · ${copy.longTickGap.replace('{gap}', gap)}` : summary);
+      if (long.idleMs > 0) lines.push(copy.longTickIdle.replace('{ms}', String(Math.round(long.idleMs))));
+    }
     info.append(type);
     for (const text of lines) {
       const line = node('div');
@@ -935,12 +1076,24 @@ export class ChartOverview {
       this.syncSpritePack();
       // A stalled download must not block the export. The drawn notes are ready by then.
       const deadline = performance.now() + ATLAS_EXPORT_WAIT_MS;
-      while (this.atlasLoad && performance.now() < deadline) {
-        await waitForExportAtlas(this.atlasLoad, deadline - performance.now(), signal);
+      let jacket: HTMLImageElement | null = null;
+      const url = meta.jacketUrl;
+      // An imported song's address is revoked when the chart changes, so it must not stay in the cache.
+      const art = url ? loadJacketImage(url, !url.startsWith('blob:')).then((image) => { jacket = image; }) : null;
+      for (;;) {
+        // A pack can arrive while the art is baked, which starts the downloads again.
+        const load = performance.now() < deadline ? this.atlasLoad ?? this.ribbonLoad : null;
+        if (load) await waitForExportAtlas(load, deadline - performance.now(), signal);
+        else if (this.sprites.ribbonSkin.hasPending) {
+          this.requestDraw();
+          await waitForExportFrame(signal);
+        } else break;
         if (signal.aborted) return;
         this.syncSpritePack();
       }
-      const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites);
+      if (art) await waitForExportAtlas(art, Math.max(0, deadline - performance.now()), signal);
+      if (signal.aborted) return;
+      const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites, jacket);
       if (signal.aborted) return;
       await saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob);
     } catch {

@@ -1,5 +1,5 @@
 import {
-  JUDGE_RANGE_BOUNDS, JudgeRangeKind, buildChartLayout, buildJudgeRanges, findChartColumn, formatNoteFraction, layoutChartColumns,
+  JUDGE_RANGE_BOUNDS, SPACE, JudgeRangeKind, buildChartLayout, buildJudgeRanges, findChartColumn, formatNoteFraction, layoutChartColumns,
   type AirDirection, type ChartColumn, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
   type PlayOptions,
 } from '@muniplay/core';
@@ -11,7 +11,16 @@ export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'A
 export const TICK_HEIGHT = 1.5;
 export const LANE_WIDTH = 9;
 export const AIR_ARROW_HEIGHT = 16;
+export const AIR_CHEVRON_RISE = 0.44;
+export const AIR_CHEVRON_THICKNESS = 1 - AIR_CHEVRON_RISE;
 export const OVERVIEW_MARK_REACH = 27;
+const TICK_LABEL_HEIGHT = 13;
+export const TICK_ICON_SIZE = 7;
+export const TICK_ICON_GAP = 3;
+export const TICK_TOTAL_DIGIT_WIDTH = 6;
+const TICK_TOTAL_END_PAD = 1;
+export const MIN_TICK_LABEL_SCALE = 0.5;
+const TICK_LABEL_SCALES = [MIN_TICK_LABEL_SCALE, 0.6, 0.7, 0.8, 1, 1.25, 1.6];
 // Keep the canvas stack in sync with --font-ui in tokens.css.
 export const OVERVIEW_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Noto Sans SC', 'Segoe UI', system-ui, -apple-system, sans-serif";
 const OFFICIAL_HEIGHT = 9;
@@ -26,7 +35,7 @@ interface LanePoint {
 export interface OverviewMark extends LanePoint {
   readonly kind: MarkKind;
   readonly tickIndex: number;
-  readonly direction?: AirDirection | 'L' | 'R';
+  readonly direction?: AirDirection;
   readonly style: 'head' | 'arrow' | 'checkpoint' | 'tail';
   readonly color?: string;
   readonly firstCrush?: boolean;
@@ -36,17 +45,41 @@ export interface OverviewMark extends LanePoint {
   readonly longHead?: boolean;
   height: number;
   above?: number;
-  arrowLane?: number;
   arrowWidth?: number;
+  arrowShear?: number;
+  arrowOffset?: number;
   darkEdge?: boolean;
-  /** A Crush over a ground note. Both share one spot here, though not in the game, so the Crush only frames the note. */
+  /** A hollow air mark that shares its spot with a ground note. */
   framesNote?: boolean;
+  longJudgements?: LongJudgements;
+  hasRung?: boolean;
+}
+
+interface LongJudgements {
+  readonly count: number;
+  readonly text: string;
+  readonly minGap: number;
+  readonly maxGap: number;
+  /** Time before the end of a Hold or Slide that nothing judges. An AIR on the tail ends the body early. */
+  readonly idleMs: number;
+}
+
+export interface OverviewRung extends LanePoint {
+  readonly mark: OverviewMark;
+  readonly maxHeight: number;
 }
 
 export interface OverviewRibbon {
   readonly kind: 'HOLD' | 'SLIDE' | 'AIR_HOLD' | 'AIR_SLIDE';
   readonly points: readonly LanePoint[];
+  readonly judgements: LongJudgements;
+  readonly rungs: readonly OverviewRung[];
+  /** Last judged position of a Hold or Slide whose tail is not judged. */
+  readonly idleFrom?: number;
   readonly color?: string;
+  readonly textureV?: Float64Array;
+  readonly hideGuide?: boolean;
+  readonly arrow?: OverviewMark;
   /** Sweeps back and forth so tightly that full-strength edges would merge into a bright block. */
   readonly zigzag?: boolean;
 }
@@ -70,7 +103,23 @@ export function nominalMarkHeight(kind: MarkKind, style: OverviewMark['style'], 
 }
 
 export const arrowSpan = (width: number) => Math.min(width * 0.92, 6);
-export const markCenter = (mark: OverviewMark) => mark.arrowLane ?? mark.lane + mark.width / 2;
+export const markAnchor = (mark: OverviewMark) => mark.lane + mark.width / 2 + (mark.arrowOffset ?? 0);
+export const markCenter = (mark: OverviewMark) => markAnchor(mark) + (mark.arrowShear ?? 0) / 2;
+
+const ARROW_BASE_LANES = [1, 2, 3, 4, 6, 6, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16];
+const ARROW_HALF_X = [1.3, 2, 3.8, 5.5, 8.3, 8.3, 12, 12, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3, 27.3];
+export const ARROW_TILT_X = 10.4;
+export const ARROW_TILT_Y = 15.495;
+
+export const arrowDown = ({ direction }: OverviewMark) => direction === 'ADW' || direction === 'ADL' || direction === 'ADR';
+export const arrowMirrored = ({ direction }: OverviewMark) => direction === 'AUL' || direction === 'ADR';
+export const arrowTilted = ({ direction }: OverviewMark) =>
+  direction === 'AUL' || direction === 'AUR' || direction === 'ADL' || direction === 'ADR';
+
+export function arcadeArrowBodySpan(width: number): number {
+  const i = Math.max(0, Math.min(15, Math.round(width) - 1));
+  return 2 * ARROW_HALF_X[i] / SPACE.LANE_WIDTH * width / ARROW_BASE_LANES[i];
+}
 
 /** Back to front, as in the game's layer table (docs/SPECIFICATION.md). */
 const RIBBON_ORDER: readonly OverviewRibbon['kind'][] = ['HOLD', 'SLIDE', 'AIR_SLIDE', 'AIR_HOLD'];
@@ -80,12 +129,38 @@ export function ribbonWidth(kind: OverviewRibbon['kind'], width: number): number
   return width;
 }
 
-export interface OverviewColumn extends ChartColumn {
+export interface OverviewColumnSpan extends ChartColumn {
+  readonly contextStart: number;
+  readonly contextEnd: number;
+}
+
+export function layoutOverviewColumns(columns: readonly ChartColumn[], measures: ChartLayout['measures']): OverviewColumnSpan[] {
+  let longest = 0;
+  for (const column of columns) longest = Math.max(longest, column.endTick - column.startTick);
+  const context = Math.min(48, longest * 0.08);
+  return columns.map((column) => ({
+    ...column,
+    contextStart: Math.max(column.startTick - context, measures[column.firstMeasure - 1]?.startTick ?? column.startTick),
+    contextEnd: Math.min(column.endTick + context, measures[column.endMeasure]?.endTick ?? column.endTick),
+  }));
+}
+
+export interface OverviewColumn extends OverviewColumnSpan {
   readonly marks: OverviewMark[];
   readonly ribbons: OverviewRibbon[];
   readonly soflan: number[];
   readonly ranges: OverviewRange[];
   readonly tempoLabels: TempoLabel[];
+  readonly tickLabels: TickLabel[];
+}
+
+interface TickLabel {
+  readonly ribbon: OverviewRibbon;
+  readonly resTick: number;
+  readonly left: number;
+  readonly width: number;
+  readonly minScale: number;
+  readonly inside: boolean;
 }
 
 interface TempoLabel {
@@ -115,35 +190,86 @@ export function firstIndex<T>(items: ArrayLike<T>, value: number, key: (item: T)
 
 export const atTick = (item: { resTick: number }) => item.resTick;
 export const atMeasureEnd = (item: { endTick: number }) => item.endTick;
+const atContextEnd = (column: OverviewColumnSpan) => column.contextEnd;
 
-function fitArrowSpans(marks: readonly OverviewMark[]): void {
+function arrowShiftAt(mark: OverviewMark, y: number): number {
+  const bottom = (mark.above ?? mark.height / 2) - mark.height / 2;
+  return mark.arrowShear! * (y - bottom) / mark.height;
+}
+
+function fitArrowSpans(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void {
   const chord: OverviewMark[] = [];
   for (let i = 0; i < marks.length;) {
     const tick = marks[i].resTick;
     chord.length = 0;
     do {
-      if (marks[i].style === 'arrow') chord.push(marks[i]);
+      const mark = marks[i];
+      if (mark.style === 'arrow') {
+        mark.arrowOffset = undefined;
+        const center = mark.lane + mark.width / 2;
+        const tilted = arrowTilted(mark);
+        const span = tilted || skin === 'official' ? arcadeArrowBodySpan(mark.width) : arrowSpan(mark.width);
+        let shift = tilted ? mark.height * ARROW_TILT_X / (ARROW_TILT_Y * LANE_WIDTH) : 0;
+        const mirror = arrowMirrored(mark);
+        if (center > 0 && center < 16) {
+          shift = Math.min(shift, Math.max(0, (mirror ? center : 16 - center) - span / 2));
+        }
+        mark.arrowShear = mirror ? -shift : shift;
+        mark.arrowWidth = span + shift;
+        if (mark.height > 0) chord.push(mark);
+      }
       i++;
     } while (i < marks.length && marks[i].resTick === tick);
     if (chord.length < 2) continue;
-    chord.sort((a, b) => markCenter(a) - markCenter(b));
-    let left = -Infinity;
+    chord.sort((a, b) => markAnchor(a) - markAnchor(b) || Number(arrowMirrored(b)) - Number(arrowMirrored(a)));
+    let left = 0;
     for (let from = 0; from < chord.length;) {
-      const center = markCenter(chord[from]);
-      let width = arrowSpan(chord[from].width);
+      const center = markAnchor(chord[from]);
       let to = from + 1;
-      while (to < chord.length && markCenter(chord[to]) === center) width = Math.min(width, arrowSpan(chord[to++].width));
-      const right = to < chord.length ? (center + markCenter(chord[to])) / 2 : Infinity;
-      const lo = Math.max(center - width / 2, left);
-      const hi = Math.min(center + width / 2, right);
-      const slot = Math.max(0, hi - lo) / (to - from);
-      const inset = slot < width - 1e-7 ? 0.94 : 1;
-      for (let j = from; j < to; j++) {
-        chord[j].arrowLane = lo + (j - from + 0.5) * slot;
-        chord[j].arrowWidth = slot * inset;
+      let widest = 0;
+      while (to < chord.length && markAnchor(chord[to]) === center) to++;
+      if (to > from + 1) {
+        for (let j = from; j < to; j++) widest = Math.max(widest, chord[j].arrowWidth! - Math.abs(chord[j].arrowShear!));
+        const right = to < chord.length ? (center + markAnchor(chord[to])) / 2 : 16;
+        const lo = Math.max(left, center - widest / 2);
+        const hi = Math.min(right, center + widest / 2);
+        const slot = Math.max(0, hi - lo) / (to - from);
+        for (let j = from; j < to; j++) {
+          const mark = chord[j];
+          const shear = Math.sign(mark.arrowShear!) * Math.min(Math.abs(mark.arrowShear!), slot * 0.27);
+          mark.arrowOffset = lo + (j - from + 0.5) * slot - center - shear / 2;
+          mark.arrowWidth = Math.min(slot * 0.94, mark.arrowWidth! - Math.abs(mark.arrowShear!) + Math.abs(shear));
+          mark.arrowShear = shear;
+        }
       }
-      left = right;
+      left = to < chord.length ? (center + markAnchor(chord[to])) / 2 : 16;
       from = to;
+    }
+    for (let j = 1; j < chord.length; j++) {
+      const a = chord[j - 1];
+      const b = chord[j];
+      const gap = markAnchor(b) - markAnchor(a);
+      if (gap <= 0) continue;
+      const aY = a.above ?? a.height / 2;
+      const bY = b.above ?? b.height / 2;
+      const low = Math.max(aY - a.height / 2, bY - b.height / 2);
+      const high = Math.min(aY + a.height / 2, bY + b.height / 2);
+      if (high <= low) continue;
+      const aBody = a.arrowWidth! - Math.abs(a.arrowShear!);
+      const bBody = b.arrowWidth! - Math.abs(b.arrowShear!);
+      const closing = Math.max(arrowShiftAt(a, low) - arrowShiftAt(b, low), arrowShiftAt(a, high) - arrowShiftAt(b, high));
+      const half = (aBody + bBody) / 2;
+      if (half + closing <= gap) continue;
+      // Inward shears alone can cross in tight chords. Keep enough room for both arrowheads.
+      const sweep = gap - Math.min(gap * 0.5, half * 0.3);
+      const shearFit = closing > sweep ? sweep / closing : 1;
+      const available = 1.92 * (gap - closing * shearFit);
+      const aWidth = Math.min(aBody, Math.max(available / 2, available - bBody));
+      const bWidth = Math.min(bBody, available - aWidth);
+      a.arrowShear! *= shearFit;
+      b.arrowShear! *= shearFit;
+      a.arrowWidth = aWidth + Math.abs(a.arrowShear!);
+      b.arrowWidth = bWidth + Math.abs(b.arrowShear!);
     }
   }
 }
@@ -151,26 +277,74 @@ function fitArrowSpans(marks: readonly OverviewMark[]): void {
 /** Room for the frame above and below the note inside it. */
 export const CRUSH_FRAME = 1.5;
 
-function fitCrush(marks: readonly OverviewMark[], index: number): void {
-  const crush = marks[index];
-  crush.framesNote = false;
-  let height = crush.height;
-  for (const step of [-1, 1]) {
-    for (let i = index + step; i >= 0 && i < marks.length; i += step) {
-      const note = marks[i];
-      const gap = Math.abs(note.resTick - crush.resTick) * TICK_HEIGHT;
-      if (gap >= OFFICIAL_HEIGHT) break;
-      if (isAirMark(note.kind) || note.style === 'checkpoint' || gap >= (note.height + crush.height) / 2 ||
-        note.lane >= crush.lane + crush.width || crush.lane >= note.lane + note.width) continue;
-      crush.framesNote = true;
-      if (gap < TICK_HEIGHT) height = Math.max(height, note.height + 2 * CRUSH_FRAME);
+export function isAirAction(mark: OverviewMark): boolean {
+  return (mark.kind === 'AIR_HOLD' || mark.kind === 'AIR_SLIDE') && (mark.style === 'head' || mark.style === 'tail');
+}
+
+function fitFrame(marks: readonly OverviewMark[], index: number, action = false): void {
+  const bar = marks[index];
+  bar.framesNote = false;
+  let height = bar.height;
+  let groundHeight = 0;
+  let innerFrame = 0;
+  for (let i = firstIndex(marks, bar.resTick - OFFICIAL_HEIGHT / TICK_HEIGHT, atTick); i < marks.length; i++) {
+    const note = marks[i];
+    const gap = Math.abs(note.resTick - bar.resTick) * TICK_HEIGHT;
+    if (note.resTick > bar.resTick && gap >= OFFICIAL_HEIGHT) break;
+    if (note.lane >= bar.lane + bar.width || bar.lane >= note.lane + note.width) continue;
+    if (action && gap === 0 && note.kind === 'AIR_CRUSH' && note.framesNote) innerFrame = Math.max(innerFrame, note.height);
+    if (isAirMark(note.kind) || note.style === 'checkpoint' || gap >= (note.height + bar.height) / 2) continue;
+    bar.framesNote = true;
+    if (gap < TICK_HEIGHT) groundHeight = Math.max(groundHeight, note.height);
+  }
+  if (groundHeight) height = action ? groundHeight + 2 * CRUSH_FRAME : Math.max(height, groundHeight + 2 * CRUSH_FRAME);
+  if (innerFrame) {
+    bar.framesNote = true;
+    height = Math.max(height, innerFrame + 4 * CRUSH_FRAME);
+  }
+  if (action && bar.framesNote) height = Math.max(height, 3 * CRUSH_FRAME);
+  bar.height = height;
+}
+
+function frameActionChords(marks: readonly OverviewMark[]): void {
+  const chord: OverviewMark[] = [];
+  for (let i = 0; i < marks.length; i++) {
+    if (!isAirAction(marks[i])) continue;
+    const tick = marks[i].resTick;
+    chord.length = 0;
+    for (; marks[i]?.resTick === tick; i++) {
+      if (!isAirAction(marks[i])) continue;
+      fitFrame(marks, i, true);
+      chord.push(marks[i]);
+    }
+    i--;
+    chord.sort((a, b) => a.lane - b.lane);
+    for (let first = 0; first < chord.length;) {
+      let end = first;
+      let right = chord[first].lane;
+      let framedHeight = 0;
+      do {
+        const bar = chord[end++];
+        right = Math.max(right, bar.lane + bar.width);
+        if (bar.framesNote) framedHeight = Math.max(framedHeight, bar.height);
+      } while (end < chord.length && chord[end].lane <= right);
+      if (framedHeight) {
+        for (let j = first; j < end; j++) {
+          chord[j].height = framedHeight;
+          chord[j].framesNote = true;
+        }
+      }
+      first = end;
     }
   }
-  crush.height = height;
 }
 
 function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void {
-  for (const mark of marks) mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
+  for (const mark of marks) {
+    mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
+    if (mark.style === 'arrow') mark.above = undefined;
+  }
+  fitArrowSpans(marks, skin);
   for (let i = 0; i < marks.length; i++) {
     const a = marks[i];
     if (a.style === 'checkpoint' || a.style === 'arrow') continue;
@@ -187,7 +361,7 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
     }
   }
 
-  for (let i = 0; i < marks.length; i++) if (marks[i].kind === 'AIR_CRUSH') fitCrush(marks, i);
+  for (let i = 0; i < marks.length; i++) if (marks[i].kind === 'AIR_CRUSH') fitFrame(marks, i);
 
   for (const arrow of marks) {
     if (arrow.style !== 'arrow') continue;
@@ -228,7 +402,13 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
     const gap = Math.min(0.5, space / 8);
     arrow.height = Math.min(AIR_ARROW_HEIGHT, space - 2 * gap);
     arrow.above = start + gap + arrow.height / 2;
+    // Keep the chord's fitted footprint inside the bounds used to check later notes.
+    const shear = arrow.arrowShear ?? 0;
+    const finalShear = Math.min(Math.abs(shear), arrow.height * ARROW_TILT_X / (ARROW_TILT_Y * LANE_WIDTH));
+    arrow.arrowShear = Math.sign(shear) * finalShear;
+    arrow.arrowWidth = span - Math.abs(shear) + finalShear;
   }
+  frameActionChords(marks);
 }
 
 function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
@@ -289,6 +469,180 @@ function buildRhythmLabels(layout: ChartLayout): RhythmLabel[] {
   return labels;
 }
 
+function ribbonPointAt(points: readonly LanePoint[], resTick: number): LanePoint {
+  const i = firstIndex(points, resTick, atTick);
+  const b = points[i];
+  const a = points[i - 1];
+  if (!a || !b || b.resTick === a.resTick) return b ?? a;
+  const u = (resTick - a.resTick) / (b.resTick - a.resTick);
+  return { resTick, lane: a.lane + (b.lane - a.lane) * u, width: a.width + (b.width - a.width) * u };
+}
+
+function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[], marks: readonly OverviewMark[],
+  chart: ChartData, color?: string, endMsec?: number): OverviewRibbon {
+  const scored = marks.filter(mark => chart.judgeTicks[mark.tickIndex]?.countsInTotal);
+  let minGap = Infinity;
+  let maxGap = 0;
+  const rungs: OverviewRung[] = [];
+  for (let i = 0; i < scored.length; i++) {
+    const mark = scored[i];
+    const prev = scored[i - 1];
+    const next = scored[i + 1];
+    if (prev) {
+      const gap = chart.judgeTicks[mark.tickIndex].msec - chart.judgeTicks[prev.tickIndex].msec;
+      minGap = Math.min(minGap, gap);
+      maxGap = Math.max(maxGap, gap);
+    }
+    if (mark.style !== 'checkpoint') continue;
+    // The judge samples in chart ticks. The visible ribbon interpolates in time.
+    const { lane, width } = ribbonPointAt(points, mark.resTick);
+    const span = ribbonWidth(kind, width);
+    const gap = Math.min(mark.resTick - (prev?.resTick ?? -Infinity), (next?.resTick ?? Infinity) - mark.resTick);
+    mark.hasRung = true;
+    rungs.push({ mark, resTick: mark.resTick, lane: lane + (width - span) / 2, width: span,
+      maxHeight: Math.min(8, Math.max(0.25, 0.28 * gap * TICK_HEIGHT)) });
+  }
+  const last = scored[scored.length - 1];
+  const idleFrom = endMsec !== undefined && last && last.resTick < points[points.length - 1].resTick ? last.resTick : undefined;
+  const idleMs = idleFrom === undefined ? 0 : endMsec! - chart.judgeTicks[last.tickIndex].msec;
+  const judgements = { count: scored.length, text: String(scored.length), minGap, maxGap, idleMs };
+  for (const mark of marks) mark.longJudgements = judgements;
+  return { kind, points, judgements, rungs, idleFrom, color, zigzag: kind === 'SLIDE' && isZigzag(points) };
+}
+
+function ribbonBounds(ribbon: OverviewRibbon, low: number, high: number) {
+  const { points, kind } = ribbon;
+  let left = Infinity;
+  let right = -Infinity;
+  let innerLeft = -Infinity;
+  let innerRight = Infinity;
+  if (points[0].resTick <= high && points[points.length - 1].resTick >= low) {
+    const from = firstIndex(points, low, atTick);
+    const to = firstIndex(points, high, atTick);
+    for (let i = from - 1; i <= to; i++) {
+      const point = i < from ? ribbonPointAt(points, low) : i === to ? ribbonPointAt(points, high) : points[i];
+      const inset = (point.width - ribbonWidth(kind, point.width)) / 2;
+      left = Math.min(left, point.lane + inset);
+      right = Math.max(right, point.lane + point.width - inset);
+      innerLeft = Math.max(innerLeft, point.lane + inset);
+      innerRight = Math.min(innerRight, point.lane + point.width - inset);
+    }
+  }
+  return { left, right, innerLeft, innerRight };
+}
+
+function tickLabelHalfHeight(scale: number): number {
+  return TICK_LABEL_HEIGHT / (2 * scale * TICK_HEIGHT);
+}
+
+const tickLabelBucket = (position: number) => Math.floor(position / 96);
+
+function indexTickLabelRibbons(ribbons: readonly OverviewRibbon[]) {
+  const buckets = new Map<number, OverviewRibbon[]>();
+  const long: OverviewRibbon[] = [];
+  for (const ribbon of ribbons) {
+    const { points } = ribbon;
+    if (points.length < 2) continue;
+    const from = tickLabelBucket(points[0].resTick);
+    const to = tickLabelBucket(points[points.length - 1].resTick);
+    // Bound index size for ribbons spanning an unusually long stretch of the chart.
+    if (to - from > 64) {
+      long.push(ribbon);
+      continue;
+    }
+    for (let i = from; i <= to; i++) {
+      const bucket = buckets.get(i);
+      if (bucket) bucket.push(ribbon);
+      else buckets.set(i, [ribbon]);
+    }
+  }
+  return { buckets, long };
+}
+
+function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], index: ReturnType<typeof indexTickLabelRibbons>): boolean {
+  const { ribbon, resTick, left, width, inside, minScale } = label;
+  const right = left + width / minScale / LANE_WIDTH;
+  if (left < 0.15 || right > 15.85) return false;
+  const halfHeight = tickLabelHalfHeight(minScale);
+  const low = resTick - halfHeight;
+  const high = resTick + halfHeight;
+  const column = columns[findChartColumn(columns, resTick)];
+  const { points } = ribbon;
+  if (low <= column.startTick || high >= column.endTick ||
+    points[0].resTick >= column.endTick || points[points.length - 1].resTick <= column.startTick) return false;
+  const { tickLabels, marks } = column;
+  const reach = tickLabelHalfHeight(MIN_TICK_LABEL_SCALE);
+  for (let i = firstIndex(tickLabels, low - reach, atTick); i < tickLabels.length; i++) {
+    const other = tickLabels[i];
+    if (other.resTick >= high + reach) break;
+    if (Math.abs(other.resTick - resTick) < halfHeight + tickLabelHalfHeight(other.minScale) &&
+      left < other.left + other.width / other.minScale / LANE_WIDTH && right > other.left) return false;
+  }
+  const blocks = (other: OverviewRibbon) => {
+    if (inside && other === ribbon) return false;
+    if (other.points[0].resTick > high || other.points[other.points.length - 1].resTick < low) return false;
+    const span = ribbonBounds(other, low, high);
+    return left < span.right + 0.15 && right > span.left - 0.15;
+  };
+  if (index.long.some(blocks)) return false;
+  for (let i = tickLabelBucket(low); i <= tickLabelBucket(high); i++) {
+    if (index.buckets.get(i)?.some(blocks)) return false;
+  }
+  const markReach = OVERVIEW_MARK_REACH / TICK_HEIGHT;
+  for (let i = firstIndex(marks, low - markReach, atTick); i < marks.length && marks[i].resTick <= high + markReach; i++) {
+    const mark = marks[i];
+    if (mark.hasRung || mark.height <= 0) continue;
+    const arrow = mark.style === 'arrow';
+    const halfWidth = (arrow ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width) / 2;
+    const center = markCenter(mark);
+    if (left >= center + halfWidth + 0.15 || right <= center - halfWidth - 0.15) continue;
+    const tick = mark.resTick + (mark.above ?? 0) / TICK_HEIGHT;
+    const height = mark.height + 1 / minScale;
+    const half = height / (2 * TICK_HEIGHT);
+    if (low < tick + half && high > tick - half) return false;
+  }
+  tickLabels.splice(firstIndex(tickLabels, resTick, atTick), 0, label);
+  return true;
+}
+
+function placeTickLabel(ribbon: OverviewRibbon, columns: readonly OverviewColumn[], index: ReturnType<typeof indexTickLabelRibbons>): void {
+  const { points, judgements, rungs } = ribbon;
+  if (!rungs.length) return;
+  const start = points[0].resTick;
+  const tail = points[points.length - 1];
+  const width = TICK_ICON_SIZE + TICK_ICON_GAP + judgements.text.length * TICK_TOTAL_DIGIT_WIDTH + TICK_TOTAL_END_PAD;
+  let widest = 0;
+  for (const point of points) widest = Math.max(widest, ribbonWidth(ribbon.kind, point.width));
+  for (const minScale of TICK_LABEL_SCALES) {
+    const span = width / minScale / LANE_WIDTH;
+    const halfHeight = tickLabelHalfHeight(minScale);
+    for (const offset of [halfHeight + 7 / TICK_HEIGHT, -halfHeight, -24, -48]) {
+      const resTick = tail.resTick + offset;
+      if (resTick < start) continue;
+      const bounds = offset > 0 ? { left: tail.lane, right: tail.lane + tail.width }
+        : ribbonBounds(ribbon, resTick - halfHeight, resTick + halfHeight);
+      const candidates = offset > 0 ? [bounds.right - span, bounds.left] : [bounds.right + 0.25, bounds.left - span - 0.25];
+      for (const left of candidates) {
+        if (tryTickLabel({ ribbon, resTick, left, width, minScale, inside: false }, columns, index)) return;
+      }
+    }
+    if (span + 0.3 > widest) continue;
+    // Reserve half of the largest rung on either side of the label.
+    const gapPadding = halfHeight + 4 / TICK_HEIGHT;
+    for (let i = rungs.length; i >= 0; i--) {
+      const low = (rungs[i - 1]?.resTick ?? start) + gapPadding;
+      const high = (rungs[i]?.resTick ?? tail.resTick) - gapPadding;
+      if (high < low) continue;
+      for (const resTick of [(low + high) / 2, high, low]) {
+        const { innerLeft, innerRight } = ribbonBounds(ribbon, resTick - halfHeight, resTick + halfHeight);
+        if (innerRight - innerLeft < span + 0.3) continue;
+        const left = (innerLeft + innerRight - span) / 2;
+        if (tryTickLabel({ ribbon, resTick, left, width, minScale, inside: true }, columns, index)) return;
+      }
+    }
+  }
+}
+
 export class OverviewModel {
   readonly axis: OverviewAxis;
   /** The layout in the chart's own ticks, index for index the same as `layout`. */
@@ -302,6 +656,7 @@ export class OverviewModel {
   readonly ribbons: OverviewRibbon[] = [];
   private readonly rangesForTick = new Map<number, number[]>();
   private readonly drawableRanges: OverviewRange[] = [];
+  private tickLabelLayouts = new WeakSet<OverviewColumn[]>();
   private options: Pick<PlayOptions, 'judgePreset' | 'offsetB'> | null = null;
   columns: OverviewColumn[] = [];
   measuresPerColumn = 0;
@@ -322,12 +677,18 @@ export class OverviewModel {
     this.densityLabels = this.layout.measures.map(({ count }) => String(count));
     this.rhythmLabels = buildRhythmLabels(this.layout);
     for (const note of notes) this.notesById.set(note.id, note);
+    const groundMarks = new Map<number, OverviewMark[]>();
+    const airMarks = new Map<number, OverviewMark[]>();
     // These ends have no judge tick of their own.
-    for (const { kind, airType, endResTick, endLane: lane, endWidth: width } of notes) {
+    for (const { id, kind, airType, endResTick, endLane: lane, endWidth: width } of notes) {
       if ((kind !== 'HOLD' && kind !== 'SLIDE') || airType === 0) continue;
-      this.marks.push({ resTick: this.axis.toPosition(endResTick), lane, width, tickIndex: -1, kind, style: 'tail', airTail: true, height: 0 });
+      const mark: OverviewMark = { resTick: this.axis.toPosition(endResTick), lane, width, tickIndex: -1, kind,
+        style: 'tail', airTail: true, height: 0 };
+      this.marks.push(mark);
+      groundMarks.set(id, [mark]);
     }
     const startedCrushes = new Set<number>();
+    const arrows = new Map<number, OverviewMark>();
     for (let i = 0; i < judgeTicks.length; i++) {
       const tick = judgeTicks[i];
       const note = this.notesById.get(tick.noteId);
@@ -353,50 +714,78 @@ export class OverviewModel {
         case 'AIR_HOLD_TICK': kind = 'AIR_HOLD'; style = 'checkpoint'; break;
         case 'AIR_SLIDE_TICK': kind = 'AIR_SLIDE'; style = 'checkpoint'; break;
         case 'AIR_CRUSH_TICK': kind = 'AIR_CRUSH'; break;
-        case 'FLICK': kind = 'FLICK'; direction = note.flickDirection; break;
+        case 'FLICK': kind = 'FLICK'; break;
         default: kind = tick.category;
       }
       const crush = kind === 'AIR_CRUSH';
       const firstCrush = crush && !startedCrushes.has(note.id);
       if (firstCrush) startedCrushes.add(note.id);
-      this.marks.push({
+      const mark: OverviewMark = {
         resTick: this.axis.toPosition(tick.resTick), lane: tick.lane, width: tick.width, tickIndex: i, kind, style, direction,
         // A Crush's own colour code only colours its line, which the overview leaves out. Its bars are always purple.
         color: !crush && isAirMark(kind) ? note.airColor : undefined,
         firstCrush,
         longHead: tick.category === 'HOLD_HEAD' || tick.category === 'SLIDE_HEAD',
         height: 0,
-      });
+      };
+      this.marks.push(mark);
+      if (style === 'arrow') arrows.set(note.id, mark);
+      const group = kind === 'AIR_HOLD' || kind === 'AIR_SLIDE' ? airMarks
+        : mark.longHead || kind === 'HOLD' || kind === 'SLIDE' ? groundMarks : undefined;
+      if (group) {
+        const existing = group.get(note.id);
+        if (existing) existing.push(mark);
+        else group.set(note.id, [mark]);
+      }
     }
     // Narrower notes lie on top at the same moment.
     this.marks.sort((a, b) => a.resTick - b.resTick || b.width - a.width);
-    fitArrowSpans(this.marks);
     fitMarks(this.marks, this.skin);
 
     // Lanes move linearly in time, so a segment stays straight on this axis across tempo changes.
     const place = ({ resTick, lane, width }: LanePoint): LanePoint => ({ resTick: this.axis.toPosition(resTick), lane, width });
     for (const note of notes) {
       const tail = place({ resTick: note.endResTick, lane: note.endLane, width: note.endWidth });
-      if (note.kind === 'HOLD') this.ribbons.push({ kind: 'HOLD', points: [place(note), tail] });
+      if (note.kind === 'HOLD') this.ribbons.push(buildRibbon('HOLD', [place(note), tail], groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec));
       // SUS curve controls are already sampled into canonical slide nodes.
       if (note.slideNodes) {
         const points = note.slideNodes.map(place);
-        this.ribbons.push({ kind: 'SLIDE', points, zigzag: isZigzag(points) });
+        // Each relay closes one UV span. Silent curve samples keep the surrounding span's phase.
+        const textureV = new Float64Array((points.length - 1) * 2);
+        for (let start = 0; start < points.length - 1;) {
+          let end = start + 1;
+          while (end < points.length - 1 && !note.slideNodes[end].isRelay) end++;
+          const first = points[start].resTick;
+          const duration = points[end].resTick - first;
+          if (duration > 0) {
+            for (let i = start; i < end; i++) {
+              textureV[i * 2] = (points[i].resTick - first) / duration;
+              textureV[i * 2 + 1] = (points[i + 1].resTick - first) / duration;
+            }
+          }
+          start = end;
+        }
+        this.ribbons.push({ ...buildRibbon('SLIDE', points, groundMarks.get(note.id) ?? [], chart, undefined, note.endMsec),
+          textureV, hideGuide: note.slideMode === 1 });
       }
       if (note.airSlideNodes) {
-        this.ribbons.push({ kind: 'AIR_SLIDE', points: note.airSlideNodes.map(place), color: note.airColor });
+        this.ribbons.push({ ...buildRibbon('AIR_SLIDE', note.airSlideNodes.map(place), airMarks.get(note.id) ?? [], chart, note.airColor),
+          arrow: arrows.get(note.id) });
       }
       if (note.airType === 5 && note.airEndResTick !== undefined) {
-        this.ribbons.push({ kind: 'AIR_HOLD', points: [tail, { ...tail, resTick: this.axis.toPosition(note.airEndResTick) }], color: note.airColor });
+        const end = { ...tail, resTick: this.axis.toPosition(note.airEndResTick) };
+        this.ribbons.push({ ...buildRibbon('AIR_HOLD', [tail, end], airMarks.get(note.id) ?? [], chart, note.airColor),
+          arrow: arrows.get(note.id) });
       }
     }
     this.ribbons.sort((a, b) => RIBBON_ORDER.indexOf(a.kind) - RIBBON_ORDER.indexOf(b.kind));
     this.setColumns(measuresPerColumn);
     for (const column of this.columns) {
       for (const mark of column.marks) {
-        if (mark.kind !== 'TAP') continue;
+        if (mark.kind !== 'TAP' || mark.resTick < column.startTick || mark.resTick >= column.endTick) continue;
         mark.darkEdge = column.ribbons.some(({ kind, points }) => {
           if (kind !== 'HOLD' && kind !== 'SLIDE') return false;
+          if (points[points.length - 1].resTick <= column.startTick) return false;
           if (mark.resTick < points[0].resTick || mark.resTick > points[points.length - 1].resTick) return false;
           const i = firstIndex(points, mark.resTick, atTick);
           const b = points[i];
@@ -414,25 +803,44 @@ export class OverviewModel {
     if (this.skin === skin) return;
     this.skin = skin;
     fitMarks(this.marks, skin);
+    this.tickLabelLayouts = new WeakSet();
+  }
+
+  get tickLabelsReady(): boolean {
+    return this.tickLabelLayouts.has(this.columns);
+  }
+
+  prepareTickLabels(): void {
+    const index = indexTickLabelRibbons(this.ribbons);
+    for (const column of this.columns) column.tickLabels.length = 0;
+    for (const ribbon of this.ribbons) placeTickLabel(ribbon, this.columns, index);
+    this.tickLabelLayouts.add(this.columns);
   }
 
   setColumns(measuresPerColumn: number): void {
     this.measuresPerColumn = measuresPerColumn;
-    this.useColumns(layoutChartColumns(this.layout, measuresPerColumn));
+    this.useColumns(layoutOverviewColumns(layoutChartColumns(this.layout, measuresPerColumn), this.layout.measures));
   }
 
-  useColumns(columns: readonly ChartColumn[]): void {
-    this.columns = columns.map((column) => ({
-      ...column, marks: [], ribbons: [], soflan: [], ranges: [], tempoLabels: [],
-    }));
-    for (const mark of this.marks) this.columns[findChartColumn(this.columns, mark.resTick)].marks.push(mark);
+  useColumns(columns: readonly OverviewColumnSpan[]): void {
+    this.columns = columns.map((column) => {
+      const marks: OverviewMark[] = [];
+      for (let i = firstIndex(this.marks, column.contextStart, atTick); i < this.marks.length; i++) {
+        const mark = this.marks[i];
+        if (mark.resTick > column.contextEnd) break;
+        marks.push(mark);
+      }
+      return { ...column, marks, ribbons: [], soflan: [], ranges: [], tempoLabels: [], tickLabels: [] };
+    });
     for (const ribbon of this.ribbons) {
       const { points } = ribbon;
       if (points.length < 2) continue;
       this.indexSpan(points[0].resTick, points[points.length - 1].resTick, (column) => column.ribbons.push(ribbon));
     }
-    this.layout.soflan.forEach((interval, i) =>
-      this.indexSpan(interval.startTick, interval.endTick, (column) => column.soflan.push(i)));
+    this.layout.soflan.forEach((interval, i) => {
+      for (let j = findChartColumn(this.columns, interval.startTick);
+        j < this.columns.length && this.columns[j].startTick < interval.endTick; j++) this.columns[j].soflan.push(i);
+    });
     for (const column of this.columns) setTempoLabels(column, this.layout);
     this.indexRanges();
   }
@@ -537,8 +945,10 @@ export class OverviewModel {
   }
 
   private indexSpan(start: number, end: number, add: (column: OverviewColumn) => void): void {
-    for (let i = findChartColumn(this.columns, start); i < this.columns.length && this.columns[i].startTick < end; i++) {
-      add(this.columns[i]);
+    for (let i = firstIndex(this.columns, start, atContextEnd); i < this.columns.length; i++) {
+      const column = this.columns[i];
+      if (column.contextStart >= end) break;
+      if (column.contextEnd > start) add(column);
     }
   }
 }
