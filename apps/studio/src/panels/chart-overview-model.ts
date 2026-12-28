@@ -12,6 +12,7 @@ export const TICK_HEIGHT = 1.5;
 export const LANE_WIDTH = 9;
 export const AIR_ARROW_HEIGHT = 16;
 export const OVERVIEW_MARK_REACH = 27;
+export const AIR_ACTION_BAR_HEIGHT = 4.5;
 const TICK_LABEL_HEIGHT = 13;
 const TICK_LABEL_SCALES = [0.5, 0.6, 0.7, 0.8, 1, 1.25, 1.6];
 // Keep the canvas stack in sync with --font-ui in tokens.css.
@@ -45,6 +46,9 @@ export interface OverviewMark extends LanePoint {
   framesNote?: boolean;
   longJudgements?: LongJudgements;
   hasRung?: boolean;
+  /** Vertical offset of the slim bar used where the full bar would cover a ground note. */
+  airActionOffset?: number;
+  airActionBehind?: boolean;
 }
 
 interface LongJudgements {
@@ -216,8 +220,74 @@ function fitCrush(marks: readonly OverviewMark[], index: number): void {
   crush.height = height;
 }
 
+export function isAirAction(mark: OverviewMark): boolean {
+  return (mark.kind === 'AIR_HOLD' || mark.kind === 'AIR_SLIDE') && (mark.style === 'head' || mark.style === 'tail');
+}
+
+const AIR_ACTION_OFFSETS = [-5, -6, -7, -8, -9, -10, 5, 6, 7, 8, 9, 10];
+
+function fitAirActions(marks: readonly OverviewMark[]): void {
+  const chord: OverviewMark[] = [];
+  const costs = new Float64Array(AIR_ACTION_OFFSETS.length);
+  // Leave room for pixel snapping and the minimum device-pixel height.
+  const clearance = AIR_ACTION_BAR_HEIGHT / 2 + 1.25;
+  const reach = OVERVIEW_MARK_REACH + 10 + clearance;
+  for (let i = 0; i < marks.length; i++) {
+    const action = marks[i];
+    if (!isAirAction(action)) continue;
+    const tick = action.resTick;
+    chord.length = 0;
+    do {
+      const mark = marks[i++];
+      if (isAirAction(mark)) chord.push(mark);
+    } while (marks[i]?.resTick === tick);
+    i--;
+
+    costs.fill(0);
+    let coversGround = false;
+    for (let j = firstIndex(marks, tick - reach / TICK_HEIGHT, atTick); j < marks.length; j++) {
+      const mark = marks[j];
+      const gap = (mark.resTick - tick) * TICK_HEIGHT;
+      if (gap > reach) break;
+      if (mark.height <= 0 || mark.style === 'checkpoint' || (gap === 0 && isAirAction(mark))) continue;
+      const ground = !isAirMark(mark.kind);
+      const center = markCenter(mark);
+      const width = mark.style === 'arrow' ? mark.arrowWidth ?? arrowSpan(mark.width) : mark.width;
+      const height = mark.airActionOffset === undefined ? mark.height : AIR_ACTION_BAR_HEIGHT;
+      let shared = 0;
+      for (const bar of chord) {
+        const overlap = Math.min(bar.lane + bar.width, center + width / 2) - Math.max(bar.lane, center - width / 2);
+        if (overlap <= 0) continue;
+        shared = Math.max(shared, overlap);
+        if (ground && Math.abs(gap) < (bar.height + height) / 2 - 1e-7) coversGround = true;
+      }
+      if (!shared) continue;
+      const y = gap + (mark.airActionOffset ?? mark.above ?? 0);
+      const half = height / 2;
+      for (let k = 0; k < AIR_ACTION_OFFSETS.length; k++) {
+        const offset = AIR_ACTION_OFFSETS[k];
+        const overlap = Math.min(y + half, offset + clearance) - Math.max(y - half, offset - clearance);
+        if (overlap > 0) costs[k] += overlap * shared;
+      }
+    }
+    if (!coversGround) continue;
+    let best = 0;
+    for (let k = 1; k < costs.length && costs[best] > 0; k++) if (costs[k] < costs[best]) best = k;
+    for (const bar of chord) {
+      bar.airActionOffset = AIR_ACTION_OFFSETS[best];
+      bar.airActionBehind = costs[best] > 0;
+    }
+  }
+}
+
 function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void {
-  for (const mark of marks) mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
+  for (const mark of marks) {
+    mark.height = nominalMarkHeight(mark.kind, mark.style, skin);
+    if (mark.airActionOffset !== undefined) {
+      mark.airActionOffset = undefined;
+      mark.airActionBehind = undefined;
+    }
+  }
   for (let i = 0; i < marks.length; i++) {
     const a = marks[i];
     if (a.style === 'checkpoint' || a.style === 'arrow') continue;
@@ -276,6 +346,7 @@ function fitMarks(marks: readonly OverviewMark[], skin: OverviewNoteSkin): void 
     arrow.height = Math.min(AIR_ARROW_HEIGHT, space - 2 * gap);
     arrow.above = start + gap + arrow.height / 2;
   }
+  fitAirActions(marks);
 }
 
 function setTempoLabels(column: OverviewColumn, layout: ChartLayout): void {
@@ -424,8 +495,9 @@ function tryTickLabel(label: TickLabel, columns: readonly OverviewColumn[], mark
     const center = markCenter(mark);
     if (left >= center + halfWidth + 0.15 || right <= center - halfWidth - 0.15) continue;
     // Reserve space for either skin, including the arrow above its parent.
-    const top = mark.resTick + (arrow ? OVERVIEW_MARK_REACH : 6) / TICK_HEIGHT;
-    const bottom = mark.resTick - (arrow ? 0 : 6) / TICK_HEIGHT;
+    const tick = mark.resTick + (mark.airActionOffset ?? 0) / TICK_HEIGHT;
+    const top = tick + (arrow ? OVERVIEW_MARK_REACH : 6) / TICK_HEIGHT;
+    const bottom = tick - (arrow ? 0 : 6) / TICK_HEIGHT;
     if (low < top && high > bottom) return false;
   }
   column.tickLabels.push(label);

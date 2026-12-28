@@ -1,6 +1,7 @@
 import { JUDGE_GRADE_COLORS, JUDGE_RANGE_BOUNDS, JudgeRangeKind } from '@muniplay/core';
 import {
-  CRUSH_FRAME, LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick, firstIndex, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
+  AIR_ACTION_BAR_HEIGHT, CRUSH_FRAME, LANE_WIDTH, OVERVIEW_FONT_FAMILY, OVERVIEW_MARK_REACH, TICK_HEIGHT, arrowSpan, atMeasureEnd, atTick,
+  firstIndex, isAirAction, isAirMark, markCenter, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon, type OverviewRung,
 } from './chart-overview-model.js';
 import {
@@ -138,6 +139,7 @@ const GROUND_RIBBONS = ['HOLD', 'SLIDE'] as const;
 /** Back to front, as in the game's layer table (docs/SPECIFICATION.md). Air ribbons go right before AIR_LAYER. */
 function markLayer(mark: OverviewMark): number {
   const { kind, style } = mark;
+  if (mark.airActionBehind) return 0;
   if (isAirMark(kind)) return style === 'checkpoint' ? AIR_LAYER : style === 'arrow' ? AIR_LAYER + 1 : AIR_LAYER + 2;
   if (style === 'checkpoint') return 0;
   if (mark.airTail) return 3;
@@ -151,6 +153,7 @@ function snapPixel(value: number, pixelScale: number, pixelOffset: number): numb
 }
 
 function markHeight(mark: OverviewMark, pixels: number, pixelScale: number, textured: boolean): number {
+  if (mark.airActionOffset !== undefined) return Math.max(AIR_ACTION_BAR_HEIGHT, Math.min(6, 2 / pixelScale));
   return textured ? pixels / pixelScale : mark.framesNote ? mark.height : Math.min(mark.height, nominalMarkHeight(mark.kind, mark.style, 'flat'));
 }
 
@@ -161,6 +164,10 @@ function markTop(center: number, height: number, pixelScale: number, pixelOffset
 
 function barRadius(width: number, height: number, pixelScale: number): number {
   return height * pixelScale > 1.2 ? Math.min(width * 0.2, height * 0.34) : 0;
+}
+
+function crushFrameEdge(height: number, pixelScale: number): number {
+  return Math.min(height / 3, Math.max(1 / pixelScale, CRUSH_FRAME * 0.8));
 }
 
 function fillBar(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, radius: number): void {
@@ -182,11 +189,18 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
   pixelScale: number, pixelScaleX: number, pixelOffsetY: number, queueSpriteHeights: boolean, sprites?: OverviewSprites): void {
   if (mark.height <= 0) return;
   const arrow = mark.style === 'arrow';
-  const action = !arrow && mark.style !== 'checkpoint' && (mark.kind === 'AIR_HOLD' || mark.kind === 'AIR_SLIDE');
+  const action = isAirAction(mark);
   const width = markWidth(mark, pixelScaleX);
   if (width <= 0) return;
   const x = left + LANE_WIDTH * markCenter(mark) - width / 2;
-  const center = y - (mark.above ?? 0);
+  const center = y - (mark.airActionOffset ?? mark.above ?? 0);
+  if (mark.airActionOffset !== undefined) {
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = markColor(mark);
+    const height = markHeight(mark, 0, pixelScale, false);
+    ctx.fillRect(x, center - height / 2, width, height);
+    return;
+  }
   const pixels = Math.floor(mark.height * pixelScale + 1e-8);
   const sprite = pixels >= 2 && !mark.framesNote ? sprites?.get(mark) : undefined;
   const height = markHeight(mark, pixels, pixelScale, !!sprite);
@@ -213,7 +227,7 @@ function drawMark(ctx: CanvasRenderingContext2D, mark: OverviewMark, left: numbe
       ctx.fillRect(x, top, width, height);
     } else if (mark.kind === 'AIR_CRUSH' && (mark.framesNote || height * pixelScale >= 3)) {
       // Hollow, to tell it from a Mine and to show the notes under it.
-      const edge = mark.framesNote ? Math.min(height / 3, Math.max(1 / pixelScale, CRUSH_FRAME * 0.8))
+      const edge = mark.framesNote ? crushFrameEdge(height, pixelScale)
         : Math.max(1 / pixelScale, height * 0.2);
       const side = Math.min(edge * pixelScale / pixelScaleX, width / 4);
       if (!mark.framesNote) {
@@ -884,9 +898,10 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     if (mark.resTick > high) break;
     if (mark.height <= 0 || (ticks && mark.hasRung)) continue;
     const pixels = Math.floor(mark.height * pixelScale + 1e-8);
-    const sprite = pixels >= 2 && !mark.framesNote ? sprites?.get(mark) : undefined;
+    const shifted = mark.airActionOffset !== undefined;
+    const sprite = pixels >= 2 && !mark.framesNote && !shifted ? sprites?.get(mark) : undefined;
     const height = markHeight(mark, pixels, pixelScale, !!sprite);
-    const top = markTop(tickY(base, mark.resTick) - (mark.above ?? 0), height, pixelScale, pixelOffsetY, !!sprite);
+    const top = markTop(tickY(base, mark.resTick) - (mark.airActionOffset ?? mark.above ?? 0), height, pixelScale, pixelOffsetY, !!sprite);
     if (top >= inkBottom || top + height <= inkTop) continue;
     const dy = y - top - height / 2;
     const delta = Math.abs(dy);
@@ -896,7 +911,12 @@ export function hitOverview(model: OverviewModel, x: number, y: number, grid: Ov
     const arrow = mark.style === 'arrow';
     const touchWidth = arrow || mark.style === 'checkpoint' ? width : mark.width * LANE_WIDTH;
     if (Math.abs(dx) > (touch ? touchWidth : width) / 2 || delta > height / 2 + slop) continue;
-    const radius = !sprite && !arrow && mark.style !== 'checkpoint' ? barRadius(width, height, pixelScale) : 0;
+    if (mark.framesNote) {
+      const edge = crushFrameEdge(height, pixelScale);
+      const side = Math.min(edge * pixelScale / pixelScaleX, width / 4);
+      if (Math.abs(dx) <= width / 2 && delta <= height / 2 && Math.abs(dx) < width / 2 - side && delta < height / 2 - edge) continue;
+    }
+    const radius = !shifted && !mark.framesNote && !sprite && !arrow && mark.style !== 'checkpoint' ? barRadius(width, height, pixelScale) : 0;
     const cornerX = Math.max(0, Math.abs(dx) - width / 2 + radius);
     const cornerY = Math.max(0, delta - height / 2 + radius);
     const ink = arrow
