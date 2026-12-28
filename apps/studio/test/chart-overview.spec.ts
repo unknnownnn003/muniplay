@@ -2693,6 +2693,7 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   expect(parseFloat(fill.style.width)).toBeCloseTo(100 * 3.333333 / 16);
   const summary = detail.querySelector('.overview-detail-long');
   moveTo(120, 8);
+  panel.paint();
   expect(detail.querySelector('.overview-detail-position')?.textContent).toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍');
   expect(detail.querySelector('.overview-detail-lanes')?.textContent).toBe('7–9 轨 · 3 格宽');
   expect(detail.querySelector('.overview-detail-long')).toBe(summary);
@@ -2701,6 +2702,7 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   overviewButton(panel, '长条判定点').click();
   panel.paint();
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('中途判定点');
+  expect(detail.querySelector('.overview-detail-gaps')).not.toBeNull();
   const checkpoint = noteOutline(panel);
   const center = noteScreenPosition(panel, text, 96, 7);
   expect(checkpoint.x).toBeCloseTo(center.x);
@@ -2710,6 +2712,62 @@ it('labels a fractional slide span, a scored checkpoint and the unjudged AIR tai
   moveTo(192, 9);
   expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('终点不判定');
   expect(detail.querySelector('table')).toBeNull();
+  panel.close();
+});
+
+it('coalesces slide body placement without remeasuring the card between pointer moves', () => {
+  const text = 'BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t192\t8\t4';
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  const width = vi.fn(() => 300);
+  const height = vi.fn(() => 116);
+  Object.defineProperties(detail, { offsetWidth: { get: width }, offsetHeight: { get: height } });
+  const move = (tick: number) => {
+    const { x, y } = noteScreenPosition(panel, text, tick, 6 + (tick - 48) * 4 / 192);
+    mouseAt(panel.canvas, 'pointermove', x, y);
+  };
+  move(108);
+  panel.paint();
+  expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('长条中段');
+  const paint = vi.spyOn(detail.style, 'setProperty');
+  const previousY = detail.style.getPropertyValue('--overview-detail-y');
+  width.mockClear();
+  height.mockClear();
+  move(120);
+  move(128);
+  move(132);
+  expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(previousY);
+  panel.paint();
+  expect(paint.mock.calls.filter(([key]) => key === '--overview-detail-y')).toHaveLength(1);
+  expect(paint.mock.calls.some(([key]) => key === '--overview-detail-height')).toBe(false);
+  expect(width).not.toHaveBeenCalled();
+  expect(height).not.toHaveBeenCalled();
+  expect(noteOutline(panel).y).toBeCloseTo(noteScreenPosition(panel, text, 132, 8).y);
+  panel.setLocale('en');
+  panel.paint();
+  expect(width).toHaveBeenCalledTimes(1);
+  expect(height).toHaveBeenCalledTimes(1);
+  panel.close();
+});
+
+it('describes a tutorial stop that suppresses the end of a normal hold without mentioning an AIR tail', () => {
+  const text = 'BPM\t0\t0\t120\nTUTORIAL\t1\nSFL\t0\t97\t144\t0\nHLD\t0\t0\t4\t4\t192';
+  const model = new OverviewModel(parseC2s(text), 2);
+  expect(model.chart.notes[0].airType).toBe(0);
+  expect(model.chart.judgeTicks.map(tick => tick.resTick)).toEqual([0, 48, 96]);
+  expect(model.ribbons[0].judgements.idleTicks).toBe(96);
+  const panel = assetPanel(text, null);
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 0, 6);
+  mouseAt(panel.canvas, 'pointermove', x, y);
+  const detail = panel.element.querySelector('.overview-detail-long')!;
+  expect(detail.textContent).toContain('最后 1 拍不判定');
+  expect(detail.textContent).not.toContain('AIR');
+  expect(panel.element.querySelector('.overview-idle-swatch')?.nextElementSibling?.getAttribute('title'))
+    .toBe('长条仍在延伸，但这段不再判定');
   panel.close();
 });
 
@@ -2869,6 +2927,8 @@ it('retargets a stationary hover after wheel panning and keeps a pinned card ava
   panel.paint();
   const { x, y, sx } = noteScreenPosition(panel, chartText, 48, 6);
   const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  Object.defineProperties(detail, { offsetWidth: { value: 300 }, offsetHeight: { value: 183 } });
+  const cardX = () => parseFloat(detail.style.getPropertyValue('--overview-detail-x'));
   const wheel = (deltaX: number) => panel.canvas.dispatchEvent(new WheelEvent('wheel', { deltaX, clientX: x, clientY: y }));
   overviewButton(panel, '判定区间').click();
   mouseAt(panel.canvas, 'pointermove', x, y);
@@ -2903,6 +2963,7 @@ it('retargets a stationary hover after wheel panning and keeps a pinned card ava
   expect(action.hidden).toBe(false);
   expect(action.textContent).toBe('跳到此处');
   const pinnedOutline = noteOutline(panel);
+  const initialCardX = cardX();
   expect(pinnedOutline.element.hasAttribute('data-pinned')).toBe(true);
   expect(detail.querySelector<HTMLElement>('.overview-detail-body')?.tabIndex).toBe(0);
   wheel(-COLUMN_WIDTH * sx);
@@ -2912,12 +2973,47 @@ it('retargets a stationary hover after wheel panning and keeps a pinned card ava
   expect(detail.querySelector('table')).toBe(sameDetail);
   expect(detail.querySelector('strong')?.textContent).toBe('FLICK');
   expect(noteOutline(panel).x).toBeCloseTo(pinnedOutline.x + COLUMN_WIDTH * sx);
+  const moved = noteOutline(panel);
+  expect(initialCardX).toBeLessThan(moved.x);
+  expect(initialCardX + 300).toBeGreaterThan(moved.x);
+  expect(cardX()).toBeGreaterThan(moved.x + moved.width / 2);
+  const visibleCardX = cardX();
+  const visibleCardY = detail.style.getPropertyValue('--overview-detail-y');
   overviewButton(panel, '跟随播放').click();
   panel.snapshot(parseC2s(chartText).judgeTicks[2].msec);
   panel.paint();
   expect(pinnedOutline.element.hidden).toBe(true);
+  expect(cardX()).toBe(visibleCardX);
+  expect(detail.style.getPropertyValue('--overview-detail-y')).toBe(visibleCardY);
   action.click();
   expect(panel.seek).toHaveBeenCalledExactlyOnceWith(parseC2s(chartText).judgeTicks[1].msec);
+  panel.close();
+});
+
+it('keeps the pinned card on its current side while that side has room', () => {
+  const text = 'TAP\t0\t0\t0\t4\nTAP\t10\t48\t4\t4\nTAP\t40\t0\t0\t4';
+  const panel = assetPanel(text, null, { width: 800 });
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, text, 10 * 384 + 48, 6, 5);
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  Object.defineProperties(detail, { offsetWidth: { value: 300 }, offsetHeight: { value: 140 } });
+  const cardX = () => parseFloat(detail.style.getPropertyValue('--overview-detail-x'));
+  const pan = (deltaX: number) => {
+    panel.canvas.dispatchEvent(new WheelEvent('wheel', { deltaX }));
+    panel.paint();
+  };
+  mouseAt(panel.canvas, 'pointerdown', x, y);
+  mouseAt(panel.canvas, 'pointerup', x, y);
+  expect(detail.dataset.pinned).toBe('true');
+  expect(cardX() + 300).toBeLessThan(noteOutline(panel).x);
+  pan(180);
+  expect(noteOutline(panel).x + noteOutline(panel).width / 2 + 316).toBeLessThan(800);
+  expect(cardX() + 300).toBeLessThan(noteOutline(panel).x);
+  pan(190);
+  expect(cardX()).toBeGreaterThan(noteOutline(panel).x);
+  pan(-190);
+  expect(cardX()).toBeGreaterThan(noteOutline(panel).x);
   panel.close();
 });
 
@@ -2960,6 +3056,32 @@ it.each([{ width: 390, height: 552 }, { width: 900, height: 290 }])(
     panel.close();
   },
 );
+
+it.each([
+  ['HOLD', 'HLD\t0\t48\t4\t4\t192', 6],
+  ['AIR HOLD', 'TAP\t0\t48\t4\t4\nAHD\t0\t48\t4\t4\tTAP\t192\tDEF', 6],
+  ['AIR SLIDE', 'TAP\t0\t48\t4\t4\nASD\t0\t48\t4\t4\tTAP\t5\t192\t8\t4\t5\tDEF', 7.67],
+] as const)('pins the full %s span on touch and seeks to the tapped point', (type, notes, lane) => {
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  const chart = `BPM\t0\t0\t120\n${notes}`;
+  const panel = assetPanel(chart, null, { width: 390 });
+  panel.open();
+  panel.paint();
+  const { x, y } = noteScreenPosition(panel, chart, 128, lane);
+  mouseAt(panel.canvas, 'pointerdown', x, y, 'touch');
+  mouseAt(panel.canvas, 'pointerup', x, y, 'touch');
+  const detail = panel.element.querySelector<HTMLElement>('.overview-detail')!;
+  expect(detail.dataset.pinned).toBe('true');
+  expect(detail.querySelector('strong')?.textContent).toBe(type);
+  expect(detail.querySelector('.overview-detail-role')?.textContent).toBe('长条中段');
+  expect(detail.querySelector('.overview-detail-position')?.textContent)
+    .toBe('第 0 小节 · 第 1 拍 + 1/2 → 第 0 小节 · 第 3 拍 + 1/2');
+  expect(detail.querySelector('.overview-detail-gaps')).toBeNull();
+  detail.querySelector('button')!.click();
+  expect(panel.seek).toHaveBeenCalledOnce();
+  expect(panel.seek.mock.calls[0][0]).toBeCloseTo(2000 / 3);
+  panel.close();
+});
 
 it('pins the center note with Enter, announces it and lets Escape close the overview', () => {
   const chart = 'BPM\t0\t0\t120\nTAP\t0\t192\t6\t4';

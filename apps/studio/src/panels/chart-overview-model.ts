@@ -64,6 +64,7 @@ interface LongJudgements {
   readonly minGap: number;
   readonly maxGap: number;
   readonly idleTicks: number;
+  readonly airTail: boolean;
 }
 
 export interface OverviewRung extends LanePoint {
@@ -511,7 +512,8 @@ function buildRibbon(kind: OverviewRibbon['kind'], points: readonly LanePoint[],
   const idleFrom = (kind === 'HOLD' || kind === 'SLIDE') && last && last.resTick < end ? last.resTick : undefined;
   const idleTicks = idleFrom === undefined ? 0 : endTick - chart.judgeTicks[last.tickIndex].resTick;
   const onlyStart = scored.length === 1 && last.resTick === points[0].resTick && (last.style === 'head' || last.style === 'arrow');
-  const judgements = { count: scored.length, text: String(scored.length), onlyStart, startTick, endTick, minGap, maxGap, idleTicks };
+  const judgements = { count: scored.length, text: String(scored.length), onlyStart, startTick, endTick, minGap, maxGap,
+    idleTicks, airTail: marks.some(mark => mark.airTail) };
   for (const mark of marks) mark.longJudgements = judgements;
   return { kind, points, judgements, rungs, idleFrom, color, zigzag: kind === 'SLIDE' && isZigzag(points) };
 }

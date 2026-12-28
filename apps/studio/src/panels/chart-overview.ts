@@ -22,6 +22,7 @@ const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
 const DETAIL_GAP = 8;
+const DETAIL_SIDE_MARGIN = 12;
 type OverviewCopy = ReturnType<typeof chartOverviewText>;
 type CopyKey = keyof OverviewCopy;
 let nextSettingsHistoryId = 0;
@@ -115,6 +116,13 @@ export class ChartOverview {
   private detailColumnIndex = 0;
   private detailX = NaN;
   private detailY = NaN;
+  private detailSide?: 'left' | 'right' | 'above' | 'below';
+  private detailWidth = 0;
+  private detailHeight = 0;
+  private detailHeightLimit = Infinity;
+  private detailSizeDirty = true;
+  private detailLocationDirty = false;
+  private detailFrame = 0;
   private updateDetailLocation?: (mark: OverviewMark) => string;
   private dockInset = 0;
   private compactDetail = false;
@@ -452,7 +460,11 @@ export class ChartOverview {
     const checkPack = window.setInterval(() => this.syncSpritePack(), 500);
     // Web fonts load on first use, so text already on the canvas may use a fallback.
     const fonts = document.fonts as FontFaceSet | undefined;
-    const redraw = () => this.requestDraw();
+    const redraw = () => {
+      this.detailSizeDirty = true;
+      this.requestDetailPosition();
+      this.requestDraw();
+    };
     fonts?.addEventListener('loadingdone', redraw);
     this.releases.push(
       () => this.compact?.removeEventListener?.('change', this.syncSettingsLayout),
@@ -822,6 +834,7 @@ export class ChartOverview {
     this.width = this.viewport.clientWidth;
     this.height = this.viewport.clientHeight;
     if (!this.width || !this.height || !this.element.open) return;
+    this.detailSizeDirty = true;
     const compactDetail = this.compact?.matches ?? false;
     if (this.compactDetail !== compactDetail) {
       this.compactDetail = compactDetail;
@@ -929,7 +942,10 @@ export class ChartOverview {
   }
 
   private requestViewDraw(): void {
-    if (this.pinned) this.updateNoteOutline();
+    if (this.pinned) {
+      if (this.compactDetail) this.updateNoteOutline();
+      else this.requestDetailPosition();
+    }
     else if (!Number.isNaN(this.mouseX)) this.updateHover(false, true);
     this.requestDraw();
   }
@@ -1065,28 +1081,31 @@ export class ChartOverview {
     if (mark && mark === previous && movedAnchor) this.positionDetail();
   }
 
-  private inspect(mark: OverviewMark | undefined, redraw = true): void {
+  private inspect(mark: OverviewMark | undefined, redraw = true): boolean {
     const previous = this.inspected;
-    if (mark === previous) return;
+    if (mark === previous) return false;
     const previousTick = previous?.tickIndex ?? -1;
     const tick = mark?.tickIndex ?? -1;
     this.inspected = mark;
     if (mark && previous && tick < 0 && previousTick < 0 && mark.style === 'checkpoint' && previous.style === 'checkpoint' &&
       mark.longJudgements === previous.longJudgements && this.updateDetailLocation) {
-      if (mark.resTick !== previous.resTick || mark.lane !== previous.lane || mark.width !== previous.width) {
-        this.detailPosition.textContent = this.updateDetailLocation(mark);
-      }
-      this.positionDetail();
-      return;
+      this.detailLocationDirty ||= mark.resTick !== previous.resTick || mark.lane !== previous.lane || mark.width !== previous.width;
+      this.requestDetailPosition();
+      return false;
     }
     if (tick >= 0) this.updateRanges();
     if (redraw && this.layers.judge && previousTick !== tick) this.requestDraw();
+    this.detailSide = undefined;
     this.renderDetail();
+    return true;
   }
 
   private renderDetail(): void {
     const model = this.model;
     const mark = this.inspected;
+    this.detailSizeDirty = true;
+    this.detailLocationDirty = false;
+    this.cancelDetailPosition();
     this.detail.hidden = !mark;
     if (!model || !mark) {
       this.updateDetailLocation = undefined;
@@ -1114,7 +1133,11 @@ export class ChartOverview {
   private syncDetailPin(): void {
     this.detail.dataset.pinned = String(!!this.pinned);
     this.noteOutline.toggleAttribute('data-pinned', !!this.pinned);
-    this.detailSeek.hidden = !this.pinned;
+    const hideSeek = !this.pinned;
+    if (this.detailSeek.hidden !== hideSeek) {
+      this.detailSeek.hidden = hideSeek;
+      this.detailSizeDirty = true;
+    }
     this.detailBody.tabIndex = this.pinned ? 0 : -1;
   }
 
@@ -1167,15 +1190,60 @@ export class ChartOverview {
     if (this.detailScrollHint.textContent !== copy) this.detailScrollHint.textContent = copy;
   };
 
-  private positionDetail(): void {
-    this.updateNoteOutline();
-    const { left, right, top, bottom } = this.detailBounds;
-    const hint = this.detailScrollHint;
-    hint.hidden = !this.compactDetail || !this.pinned ||
-      this.detailBody.scrollHeight <= this.detailBody.clientHeight + hint.offsetHeight + 1;
-    if (!hint.hidden) this.updateDetailScrollCue();
+  private requestDetailPosition(): void {
+    if (this.inspected && this.element.open && !this.detailFrame) {
+      this.detailFrame = requestAnimationFrame(this.positionDetailFrame);
+    }
+  }
+
+  private readonly positionDetailFrame = (): void => {
+    this.detailFrame = 0;
+    this.positionDetail();
+  };
+
+  private cancelDetailPosition(): void {
+    if (this.detailFrame) cancelAnimationFrame(this.detailFrame);
+    this.detailFrame = 0;
+  }
+
+  private limitDetailHeight(height: number): void {
+    if (height === this.detailHeightLimit) return;
+    this.detailHeightLimit = height;
+    if (height === Infinity) this.detail.style.removeProperty('--overview-detail-height');
+    else this.detail.style.setProperty('--overview-detail-height', `${height}px`);
+  }
+
+  private measureDetail(): void {
+    this.detailSizeDirty = false;
     if (this.compactDetail) {
+      const hint = this.detailScrollHint;
+      hint.hidden = !this.pinned || this.detailBody.scrollHeight <= this.detailBody.clientHeight + hint.offsetHeight + 1;
+      if (!hint.hidden) this.updateDetailScrollCue();
       this.dockInset = this.detail.offsetHeight + 2 * DETAIL_GAP;
+    } else {
+      this.detailScrollHint.hidden = true;
+      this.limitDetailHeight(Infinity);
+      this.detailWidth = this.detail.offsetWidth;
+      this.detailHeight = this.detail.offsetHeight;
+    }
+  }
+
+  private positionDetail(): void {
+    this.cancelDetailPosition();
+    const mark = this.inspected;
+    if (!mark) return;
+    if (this.detailLocationDirty && this.updateDetailLocation) {
+      this.detailLocationDirty = false;
+      const text = this.updateDetailLocation(mark);
+      if (text !== this.detailPosition.textContent) this.detailPosition.textContent = text;
+      if (this.compactDetail) this.detailSizeDirty = true;
+    }
+    this.updateNoteOutline();
+    const keepPosition = this.pinned && this.noteOutline.hidden && Number.isFinite(this.detailX);
+    if (keepPosition && !this.compactDetail && !this.detailSizeDirty) return;
+    if (this.detailSizeDirty) this.measureDetail();
+    const { left, right, top, bottom } = this.detailBounds;
+    if (this.compactDetail) {
       const room = this.height - this.dockInset;
       if (bottom > room && top < this.height) {
         this.y -= bottom - room;
@@ -1185,22 +1253,41 @@ export class ChartOverview {
       }
       return;
     }
-    const w = this.detail.offsetWidth;
-    const fitsRight = this.width - right >= w + 2 * DETAIL_GAP;
-    const fitsLeft = left >= w + 2 * DETAIL_GAP;
+    if (keepPosition) {
+      this.placeDetailAt(this.detailX, this.detailY, this.detailHeight);
+      return;
+    }
+    const w = this.detailWidth;
+    const naturalHeight = this.detailHeight;
+    const rightRoom = this.width - right - 2 * DETAIL_GAP;
+    const leftRoom = left - 2 * DETAIL_GAP;
     const above = top - 2 * DETAIL_GAP;
     const below = this.height - bottom - 2 * DETAIL_GAP;
-    if (fitsRight || fitsLeft) this.detail.style.removeProperty('--overview-detail-height');
-    else this.detail.style.setProperty('--overview-detail-height', `${Math.max(0, Math.floor(Math.max(above, below)))}px`);
-    const h = this.detail.offsetHeight;
-    let x = fitsRight ? right + DETAIL_GAP : left - w - DETAIL_GAP;
-    let y = (top + bottom - h) / 2;
-    if (!fitsRight && !fitsLeft) {
-      x = (left + right - w) / 2;
-      y = below >= h ? bottom + DETAIL_GAP : top - h - DETAIL_GAP;
+    let side = this.detailSide;
+    if (!(side === 'right' && rightRoom >= w) && !(side === 'left' && leftRoom >= w)) {
+      // Give up a working vertical position only when there is room to spare beside the note.
+      const margin = (side === 'above' || side === 'below') && Math.max(above, below) >= naturalHeight ? DETAIL_SIDE_MARGIN : 0;
+      if (rightRoom >= w + margin) side = 'right';
+      else if (leftRoom >= w + margin) side = 'left';
+      else {
+        const stayAbove = side === 'above' && above > 0 && above + DETAIL_SIDE_MARGIN >= Math.min(naturalHeight, below);
+        const stayBelow = side === 'below' && below > 0 && below + DETAIL_SIDE_MARGIN >= Math.min(naturalHeight, above);
+        if (!stayAbove && !stayBelow) side = below >= Math.min(naturalHeight, above) ? 'below' : 'above';
+      }
     }
-    x = Math.round(Math.max(DETAIL_GAP, Math.min(this.width - w - DETAIL_GAP, x)));
-    y = Math.round(Math.max(DETAIL_GAP, Math.min(this.height - h - DETAIL_GAP, y)));
+    this.detailSide = side;
+    const room = side === 'above' ? above : side === 'below' ? below : Infinity;
+    const limit = Math.max(0, Math.floor(room));
+    this.limitDetailHeight(limit < naturalHeight ? limit : Infinity);
+    const h = Math.min(limit, naturalHeight);
+    const x = side === 'right' ? right + DETAIL_GAP : side === 'left' ? left - w - DETAIL_GAP : (left + right - w) / 2;
+    const y = side === 'below' ? bottom + DETAIL_GAP : side === 'above' ? top - h - DETAIL_GAP : (top + bottom - h) / 2;
+    this.placeDetailAt(x, y, h);
+  }
+
+  private placeDetailAt(left: number, top: number, height: number): void {
+    const x = Math.round(Math.max(DETAIL_GAP, Math.min(this.width - this.detailWidth - DETAIL_GAP, left)));
+    const y = Math.round(Math.max(DETAIL_GAP, Math.min(this.height - height - DETAIL_GAP, top)));
     if (this.detailX !== x) {
       this.detailX = x;
       this.detail.style.setProperty('--overview-detail-x', `${x}px`);
@@ -1230,10 +1317,11 @@ export class ChartOverview {
       this.constrain();
       this.requestDraw();
     }
-    this.inspect(this.pinned);
-    this.syncDetailPin();
+    if (!this.inspect(this.pinned)) {
+      this.syncDetailPin();
+      if (this.pinned) this.positionDetail();
+    }
     if (this.pinned) {
-      this.positionDetail();
       this.detailStatus.textContent = [this.detailType.textContent, this.detailRole.textContent, this.detailPosition.textContent].filter(Boolean).join(' · ');
     } else {
       this.detailStatus.textContent = '';
@@ -1542,7 +1630,8 @@ export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: O
     }
     if (long.idleTicks > 0 && !long.onlyStart) {
       const idle = document.createElement('div');
-      idle.textContent = copy.longTickIdle.replace('{duration}', detailDuration(model, long.endTick - long.idleTicks, long.endTick, copy));
+      const idleText = long.airTail ? copy.longTickIdleAir : copy.longTickIdle;
+      idle.textContent = idleText.replace('{duration}', detailDuration(model, long.endTick - long.idleTicks, long.endTick, copy));
       summary.append(idle);
     }
     content.push(summary);
