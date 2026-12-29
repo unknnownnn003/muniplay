@@ -92,6 +92,40 @@ describe('SLIDE route judgement', () => {
     expect(result.slide[1].toMs).toBeCloseTo(250.5 * MS_PER_FRAME);
   });
 
+  it('carries the gap of a HOLD that the route leaves before its previous checkpoint', () => {
+    const chart = parseC2s(HEADER.replace('240', '360') +
+      'SLD\t2\t0\t4\t1\t96\t7\t1\tSLD\nHLD\t2\t0\t4\t1\t88');
+    const noteId = slideId(chart);
+    const route: SlideRoute = [{ rows: 3, points: [
+      { ms: 239.4375 * MS_PER_FRAME, lane: 4, width: 2, toNext: 'hold' },
+      { ms: 260 * MS_PER_FRAME, lane: 4, width: 2, toNext: 'slide' },
+      { ms: 262.9375 * MS_PER_FRAME, lane: 5, width: 2, toNext: 'hold' },
+      { ms: 271.625 * MS_PER_FRAME, lane: 5, width: 2, toNext: 'hold' },
+    ] }];
+    const judge = createSlideJudge(chart);
+    const verdict = judge.judge(noteId, route, { maxAttempts: 1 });
+    const tail = chart.judgeTicks.filter(tick => tick.category === 'HOLD_TICK').at(-1)!;
+    expect(verdict.allJhv).toBe(true);
+    expect(verdict.nearby.find(tick => tick.tickIndex === tail.id)).toMatchObject({ grade: JHV });
+    expect(verdict.nearby).toEqual(judge.judge(noteId, route, { maxAttempts: 1, fullReplay: true }).nearby);
+    const helper = verdict.helpers.map(press => hand(press.fromMs / MS_PER_FRAME, press.toMs / MS_PER_FRAME,
+      press.lane, press.width, press.rows));
+    for (const [stride, phase] of [[0.5, 0], [1, 0], [1, 0.5]]) {
+      const engine = new SimulationEngine(chart, { mode: 'play', recordReplay: false });
+      let previous = 0;
+      let tailGrade: JudgeGrade | undefined;
+      for (let frame = -120 + phase; frame < 280; frame += stride) {
+        const ms = frame * MS_PER_FRAME;
+        const rows = sampleSlideRouteMask(route, ms) | sampleSlideRouteMask(helper, ms);
+        const events = engine.step(frame, { frame,
+          touch: { groundMask: rows >>> 0, lanesMask: columns(rows), pressMask: columns(rows & ~previous) }, air: {} }).judgeEvents;
+        for (const event of events) if (event.tickId === tail.id) tailGrade = event.grade;
+        previous = rows;
+      }
+      expect(tailGrade).toBe(JHV);
+    }
+  });
+
   it('reports a taken edge without ruling out a different route', () => {
     const extra = 'TAP\t1\t383\t4\t1';
     const result = judge(extra, [hand(238, 272)]);

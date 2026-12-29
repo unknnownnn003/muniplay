@@ -1,4 +1,5 @@
 import { computeFlickCentroid, evaluateTapWindow, type GradeEvaluation } from '../simulation/judge.js';
+import { judgeTargetFrame } from '../simulation/arbiter.js';
 import type { SimulationEngine } from '../simulation/engine.js';
 import { getPlayFrame } from '../options.js';
 import { JudgeGrade, type FrameInputEvent } from '../types.js';
@@ -48,6 +49,8 @@ export interface SlideScene {
   helperEnd: number;
   warm: boolean;
   before: (half: number) => number;
+  keepWatches: readonly GroundNote[];
+  keepByTick: Int32Array;
 }
 
 export interface SlideInput {
@@ -61,6 +64,7 @@ export interface SlideTrace {
   press: Int32Array;
   side: Int8Array;
   phase: number;
+  carriedKeep?: Uint8Array;
 }
 
 function inputSample(): FrameInputEvent {
@@ -79,12 +83,15 @@ function traceStorage(size: number, phase: number): SlideTrace {
     side: new Int8Array(size), press: new Int32Array(size), phase };
 }
 
-function record(trace: SlideTrace, engine: SimulationEngine, input: FrameInputEvent, map?: Int32Array): void {
+function record(trace: SlideTrace, engine: SimulationEngine, input: FrameInputEvent, map?: Int32Array,
+  watch?: ReturnType<typeof watchKeeps>, hand = 0): void {
   const events = engine.step(input.frame, input).judgeEvents;
+  watch?.sample(input.frame, input.touch.groundMask ?? 0, hand);
   for (let i = 0; i < events.length; i++) {
     const event = events[i];
     const index = map ? map[event.tickId] : event.tickId;
     if (index < 0) continue;
+    if (watch?.atCheckpoint(index)) trace.carriedKeep![index] = 1;
     trace.grade[index] = event.grade;
     trace.frame[index] = Math.round(event.frame * 2);
     trace.side[index] = event.timingSide === 'FAST' ? -1 : event.timingSide === 'LATE' ? 1 : 0;
@@ -92,6 +99,83 @@ function record(trace: SlideTrace, engine: SimulationEngine, input: FrameInputEv
       ? Math.round(2 * (engine.getJudgeRangeFlickTapFrame(event.tickId) ?? event.frame))
       : trace.frame[index];
   }
+}
+
+interface GroundKeepState {
+  readonly armedRows: Uint32Array;
+  readonly groundKeep: { readonly gap: Float32Array; readonly consumed: Uint32Array };
+  readonly keepStepCounter: number;
+}
+
+function watchKeeps(scene: SlideScene, engine: SimulationEngine) {
+  // Observe the completed engine step, including hidden checkpoint consumption.
+  const state = engine as unknown as GroundKeepState;
+  const bodies = scene.keepWatches;
+  const ids = bodies.map(body => scene.fullEngine ? body.note.id : scene.notes.indexOf(body));
+  const lastInput = bodies.map(body => judgeTargetFrame(body.note.endMsec) + 1);
+  const until = bodies.map(body => (body.settleBy?.[body.settleBy.length - 1] ?? body.to) + 2);
+  const dependent = new Uint8Array(bodies.length);
+  const interval = new Uint8Array(bodies.length);
+  const helperArmed = new Uint32Array(bodies.length);
+  const helperSince = new Float64Array(bodies.length).fill(Infinity);
+  const previousGap = new Uint8Array(bodies.length).fill(1);
+  const checkpoint = new Uint8Array(bodies.length);
+  const tolerance = scene.context.preset.KEEP.KEEP_JHV;
+  let carryUntil = -Infinity;
+  const packed = (mask: number) => rowKeys(mask) | (rowKeys(mask >>> 1) << 16);
+  const rowsFor = (keys: number) => keys | (keys << 16);
+  return {
+    sample(frame: number, raw: number, hand: number): void {
+      carryUntil = -Infinity;
+      checkpoint.fill(0);
+      const play = getPlayFrame(frame, scene.context.options);
+      const judge = f(play - scene.context.offset);
+      const lanes = groundKeys(hand);
+      const main = packed(hand);
+      const rows = packed(raw);
+      const other = rows & ~main;
+      for (let k = 0; k < bodies.length; k++) {
+        const body = bodies[k];
+        if (frame < body.from || frame >= until[k] ||
+            (!dependent[k] && !interval[k] && !(lanes & body.keys))) continue;
+        const id = ids[k];
+        if (judge <= lastInput[k]) {
+          const armed = state.armedRows[id];
+          const trigger = rowsFor(areaAt(body.trigger, play, body.keys));
+          const area = (body.area || frame >= body.start) ? rowsFor(areaAt(body.area, play, body.keys)) : 0;
+          const accepted = armed & rows & area;
+          const held = accepted !== 0;
+          const fromRoute = (accepted & main) !== 0 && !(accepted & ~main);
+          const blocked = !accepted && (main & trigger & ~armed) !== 0;
+          helperArmed[k] = (helperArmed[k] | ~other) & trigger;
+          if (!fromRoute && (accepted & other & helperArmed[k])) helperSince[k] = Math.min(helperSince[k], frame);
+          else helperSince[k] = Infinity;
+          if (fromRoute || blocked) {
+            dependent[k] = interval[k] = 1;
+          } else if (accepted && previousGap[k]) {
+            // A separately acquired contact closes the gap, but the peak still scores at this checkpoint.
+            dependent[k] = 0;
+          }
+          if (dependent[k] && !held) interval[k] = 1;
+          previousGap[k] = held ? 0 : 1;
+        }
+        if (state.groundKeep.consumed[id] === state.keepStepCounter) {
+          const gap = state.groundKeep.gap[id] > 0;
+          checkpoint[k] = interval[k] || (dependent[k] && !gap) ? 1 : 0;
+          interval[k] = dependent[k] && gap ? 1 : 0;
+          // Sustained helper contact with its own free-sample arming ends a successful handoff.
+          if (!gap && frame - helperSince[k] >= tolerance) dependent[k] = 0;
+        }
+        if (dependent[k] || interval[k]) carryUntil = Math.max(carryUntil, until[k]);
+      }
+    },
+    atCheckpoint(index: number): boolean {
+      return checkpoint[scene.keepByTick[index]] === 1;
+    },
+    get through(): number {
+      return Math.ceil(carryUntil * 2);
+    },
+  };
 }
 
 export function replaySlideInput(scene: SlideScene, helper: SlideInput, phase: number, through: number, includeRoute = true): SlideTrace {
@@ -112,12 +196,14 @@ export function replaySlideInput(scene: SlideScene, helper: SlideInput, phase: n
   const input = inputSample();
   let previous = includeRoute ? scene.before(half - stride) : 0;
   if (previous) engine.seedHeldLanes(groundKeys(previous), previous);
-  for (; half <= through; half += stride) {
+  const watch = includeRoute && scene.keepWatches.length ? watchKeeps(scene, engine) : undefined;
+  if (watch) trace.carriedKeep = new Uint8Array(scene.ticks.length);
+  for (; half <= Math.max(through, watch?.through ?? -Infinity); half += stride) {
     const i = half - scene.first;
     const hand = includeRoute ? (i < 0 ? scene.before(half) : fixed[i]) : 0;
     const raw = hand | helper.rows[i];
     setInput(input, half, raw, previous);
-    record(trace, engine, input, map);
+    record(trace, engine, input, map, watch, hand ?? 0);
     previous = raw;
   }
   return trace;

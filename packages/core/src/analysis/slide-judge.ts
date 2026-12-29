@@ -416,6 +416,8 @@ function evaluate(scene: SlideScene, primary: number[], attempts: number) {
   }
   let guardPass = false;
   let retry = 2;
+  let keepRetry = true;
+  const handoffLimit = scene.first + scene.fixed.length - 1;
   let guarded: readonly number[] = [];
   let pose = 0;
   for (let attempt = 0; attempt < attempts; attempt++, pose++) {
@@ -431,12 +433,31 @@ function evaluate(scene: SlideScene, primary: number[], attempts: number) {
       through = Math.max(through, Math.ceil((Math.max(tick.to, deadline) + 2) * 2));
     }
     const traces = [
-      !planned || scene.fullEngine || through > scene.helperEnd ? replaySlideInput(scene, input, 0, through) : planned.trace,
+      !planned || scene.fullEngine || scene.keepWatches.length || through > scene.helperEnd
+        ? replaySlideInput(scene, input, 0, through) : planned.trace,
       replaySlideInput(scene, input, 1, through),
       replaySlideInput(scene, input, 2, through),
     ];
     const indices = primary.filter(i => scene.ticks[i].tick.noteId === scene.target.note.id ||
       traces.some(trace => trace.grade[i] < 0 || trace.frame[i] >= starts[trace.phase]));
+    let needsKeep = false;
+    if (scene.keepWatches.length) {
+      for (let i = 0; i < scene.ticks.length; i++) {
+        if (scene.keepByTick[i] < 0 || firstPass.has(i) ||
+            !traces.some(trace => trace.carriedKeep?.[i])) continue;
+        indices.push(i);
+        const tick = scene.ticks[i];
+        const handoff = Math.ceil(tick.to * 2);
+        if (keepRetry && gradeOf(worstTrace(traces, i), i) < scene.gradeTarget && !scene.helperTicks[i] &&
+            handoff <= handoffLimit) {
+          scene.helperEnd = Math.max(scene.helperEnd, handoff);
+          scene.helperTicks[i] = 1;
+          scene.helperNotes.add(tick.tick.noteId);
+          needsKeep = true;
+        }
+      }
+      indices.sort((a, b) => a - b);
+    }
     const external = touched.filter(i => !firstPass.has(i) && helperInterferes(scene, i, input, traces));
     let value = 0;
     for (const i of indices) {
@@ -463,6 +484,10 @@ function evaluate(scene: SlideScene, primary: number[], attempts: number) {
       guardPass = false;
       attempts++;
       retry--;
+    } else if (needsKeep && keepRetry) {
+      keepRetry = false;
+      attempts++;
+      pose--;
     } else if (retry && external.length) {
       guarded = external;
       for (const i of guarded) scene.protectedHeads[i] = 1;
@@ -536,22 +561,36 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
       relevant.push(target);
       relevant.sort((a, b) => a.note.id - b.note.id);
     }
-    const ticks = relevant.flatMap(n => n.ticks.filter(t => n === target || (t.to >= from - PRE_ROLL && t.from <= to + PRE_ROLL)))
-      .sort((a, b) => a.index - b.index);
     // A helper may touch a later window. Keep the input horizon fixed and leave room for its judgements.
     const influenceEnd = to + context.preset.KEEP.KEEP_JHV + 3;
+    const inputTo = to;
     for (const note of relevant) {
       let last = -Infinity;
       for (const tick of note.ticks) if (tick.from <= influenceEnd) last = Math.max(last, tick.to);
       to = Math.max(to, last + 2, keepDeadline(note, last) + 2);
     }
     const size = Math.ceil(to * 2) - first + 1;
+    const fixed = sampleRoute(route, first, size);
+    const keepWatches = relevant.filter(note => {
+      if (note === target || !note.checkpoints?.length || !(note.keys & bounds.keys)) return false;
+      const begin = Math.max(0, Math.floor(note.from * 2) - first);
+      const end = Math.min(size - 1, Math.ceil(note.to * 2) - first);
+      for (let i = begin; i <= end; i++) {
+        if ((groundKeys(fixed[i]) & note.keys) &&
+            (areaAt(note.trigger, getPlayFrame((first + i) / 2, context.options), note.keys) & groundKeys(fixed[i]))) return true;
+      }
+      return false;
+    });
+    const watchByNote = new Map(keepWatches.map((body, i) => [body.note.id, i]));
+    const ticks = relevant.flatMap(n => n.ticks.filter(t => n === target ||
+      (t.to >= from - PRE_ROLL && (t.from <= inputTo + PRE_ROLL || (watchByNote.has(n.note.id) && isKeep(t))))))
+      .sort((a, b) => a.index - b.index);
+    const keepByTick = Int32Array.from(ticks, t => isKeep(t) ? watchByNote.get(t.tick.noteId) ?? -1 : -1);
     if (!cached || !sameTicks(cached.ticks, ticks)) cached = { ticks, engine: context.makeEngine(relevant, ticks) };
     if (opts?.fullReplay && !fullEngine) {
       fullEngine = new SimulationEngine(context.chart,
         { mode: 'play', recordReplay: false, playOptions: context.options });
     }
-    const fixed = sampleRoute(route, first, size);
     const warm = relevant.some(note => note.checkpoints && note.start < from && note.end >= from);
     const helperNotes = new Set<number>();
     const helperTicks = new Uint8Array(ticks.length);
@@ -561,7 +600,7 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
       ? 0 : sampleSlideRouteMask(route, half * HALF_MS);
     const scene: SlideScene = { context, engine: cached.engine, fullEngine: opts?.fullReplay ? fullEngine : undefined,
       first, fixed, notes: relevant, ticks, target, helperNotes, helperTicks, primaryTicks, protectedHeads, warm, before, helperEnd,
-      gradeTarget: opts?.target ?? JHV };
+      gradeTarget: opts?.target ?? JHV, keepWatches, keepByTick };
     const indices = reportedTicks(scene);
     for (const index of indices) {
       helperNotes.add(ticks[index].tick.noteId);
