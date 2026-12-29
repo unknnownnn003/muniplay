@@ -4,8 +4,8 @@ import { judgeTargetFrame, selectHeadWindow } from '../simulation/arbiter.js';
 import { getExpandedFlickBounds } from '../simulation/judge.js';
 import { JudgeGrade, type ChartData, type NoteData } from '../types.js';
 import { createSlideJudge, type SlideJudge } from './slide-judge.js';
-import { allowSlideRoom, describeSlidePlanSteps, liftSlideContact, shiftSlideBody, slidePlanDistance, slidePlanSteps, slidePoseAt, smoothSlideMotion, type SlidePlanStep } from './slide-plan-gestures.js';
-import { followSlideCorridor, holdSlideGrip, passesSlideBody, SLIDE_SAMPLE_MS, slideKeyMask, slidePlanTicks,
+import { allowSlideRoom, describeSlidePlanSteps, liftSlideContact, shiftSlideBody, shiftSlideLanding, slidePlanDistance, slidePlanSteps, slidePoseAt, smoothSlideMotion, type SlidePlanStep } from './slide-plan-gestures.js';
+import { followSlideCorridor, holdSlideGrip, missedSlideCheckpoints, passesSlideBody, SLIDE_SAMPLE_MS, slideKeyMask, slidePlanTicks,
   slideSearchTiming, staticSlideGrips, stationarySlideContact, traceSlideNodes } from './slide-plan-search.js';
 import type { SlideContact, SlideRoute, SlideRows, SlideTickResult, SlideVerdict } from './slide-route.js';
 
@@ -14,6 +14,7 @@ export type { SlidePlanStep } from './slide-plan-gestures.js';
 export interface SlidePlan {
   readonly status: 'ready' | 'partial' | 'impossible' | 'unresolved';
   readonly route: SlideRoute;
+  /** An unverified fallback route has no verdict. */
   readonly verdict: SlideVerdict | null;
   /** Whole keys that can be added throughout each contact. */
   readonly spare: readonly { left: number; right: number }[];
@@ -43,9 +44,9 @@ interface JudgedCandidate extends Candidate {
 }
 
 const MAX_CHECKS = 43;
-const SEARCH_MS = 225;
-const MAX_PLAN_SAMPLES = 4096;
-const SPARE_MS = 285;
+const LONG_SLIDE_SAMPLES = 2400;
+const REPLAY_WORK = 280_000;
+const SPARE_WORK = 16_000;
 const MIN_REPAIR_WINDOW_MS = 2 * SLIDE_SAMPLE_MS;
 
 const defaultJudges = new WeakMap<ChartData, ReturnType<typeof createSlideJudge>>();
@@ -67,11 +68,17 @@ interface GroundRange {
   keys: number;
 }
 
-const releaseRanges = new WeakMap<ChartData, { preset: PlayOptions['judgePreset']; ranges: readonly GroundRange[] }>();
+interface GroundRanges {
+  readonly preset: PlayOptions['judgePreset'];
+  readonly ranges: readonly GroundRange[];
+  readonly latestEnds: Float64Array;
+}
 
-function groundRanges(chart: ChartData, play: PlayOptions): readonly GroundRange[] {
+const releaseRanges = new WeakMap<ChartData, GroundRanges>();
+
+function groundRanges(chart: ChartData, play: PlayOptions): GroundRanges {
   const cached = releaseRanges.get(chart);
-  if (cached?.preset === play.judgePreset) return cached.ranges;
+  if (cached?.preset === play.judgePreset) return cached;
   const preset = JUDGE_TIMING_PRESETS[play.judgePreset];
   const byNote = new Map<number, GroundRange>();
   for (const tick of chart.judgeTicks) {
@@ -101,8 +108,12 @@ function groundRanges(chart: ChartData, play: PlayOptions): readonly GroundRange
       keys: slideKeyMask(Math.floor(left), Math.ceil(right)) });
   }
   const ranges = [...byNote.values()].sort((a, b) => a.start - b.start);
-  releaseRanges.set(chart, { preset: play.judgePreset, ranges });
-  return ranges;
+  const latestEnds = new Float64Array(ranges.length);
+  let end = -Infinity;
+  for (let i = 0; i < ranges.length; i++) latestEnds[i] = end = Math.max(end, ranges[i].end);
+  const result = { preset: play.judgePreset, ranges, latestEnds };
+  releaseRanges.set(chart, result);
+  return result;
 }
 
 function stationaryReleaseIsIndependent(
@@ -117,15 +128,23 @@ function stationaryReleaseIsIndependent(
   const to = release - shift + 2;
   const keys = slideKeyMask(lane, lane + width);
   // The variants differ only in samples after the last selected checkpoint.
-  for (const range of groundRanges(chart, play)) {
-    if (range.start > to) break;
+  const { ranges, latestEnds } = groundRanges(chart, play);
+  let lo = 0;
+  let hi = ranges.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (ranges[mid].start <= to) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let i = lo - 1; i >= 0 && latestEnds[i] >= from; i--) {
+    const range = ranges[i];
     if (range.noteId !== noteId && range.end >= from && (range.keys & keys)) return false;
   }
   return true;
 }
 
-function empty(status: 'impossible' | 'unresolved'): SlidePlan {
-  return { status, route: [], verdict: null, spare: [], steps: [], distance: 0, tight: true };
+function impossible(): SlidePlan {
+  return { status: 'impossible', route: [], verdict: null, spare: [], steps: [], distance: 0, tight: true };
 }
 
 function candidate(route: SlideRoute): Candidate {
@@ -138,18 +157,34 @@ function compare(a: Candidate, b: Candidate): number {
   return a.distance - b.distance || a.moves - b.moves || a.width - b.width;
 }
 
-function complete(verdict: SlideVerdict): boolean {
-  return verdict.allJhv && ownHeaven(verdict) && verdict.nearby.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN);
-}
-
-function ownHeaven(verdict: SlideVerdict): boolean {
-  return verdict.slide.length !== 0 && verdict.slide.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN);
-}
-
 function nearbyLoss(verdict: SlideVerdict): number {
   let loss = 0;
   for (const tick of verdict.nearby) loss += JudgeGrade.JUSTICE_HEAVEN - tick.grade;
   return loss;
+}
+
+function compareGrades(a: JudgedCandidate, b: JudgedCandidate): number {
+  const missed = (v: SlideVerdict) => v.slide.filter(tick => tick.grade < JudgeGrade.JUSTICE_HEAVEN).length;
+  const loss = (v: SlideVerdict) => v.slide.reduce((total, tick) => total + JudgeGrade.JUSTICE_HEAVEN - tick.grade, 0);
+  return b.verdict.slide.length - a.verdict.slide.length || missed(a.verdict) - missed(b.verdict) ||
+    loss(a.verdict) - loss(b.verdict) || nearbyLoss(a.verdict) - nearbyLoss(b.verdict) || compare(a, b);
+}
+
+function replaySize(chart: ChartData, note: NoteData, samples: number): number {
+  const ticks = chart.judgeTicks;
+  const first = (ms: number) => {
+    let lo = 0;
+    let hi = ticks.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (ticks[mid].msec < ms) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const margin = 40 * MS_PER_FRAME;
+  const localTicks = first(note.endMsec + margin) - first(note.msec - margin);
+  return (samples + 80) * Math.max(8, localTicks);
 }
 
 function withRows(route: SlideRoute, rows: SlideRows): SlideRoute {
@@ -253,52 +288,58 @@ function repairPoses(note: NoteData, chart: ChartData, picked: JudgedCandidate):
 /** Finds and replays a one-hand ground route for the selected SLIDE. */
 export function buildSlidePlan(chart: ChartData, noteId: number, options: SlidePlanOptions = {}): SlidePlan {
   const note = chart.notes[noteId];
-  if (note?.noteType !== 2 || !note.slideNodes || note.slideNodes.length < 2) return empty('impossible');
+  if (note?.noteType !== 2 || !note.slideNodes || note.slideNodes.length < 2) return impossible();
   const ticks = slidePlanTicks(chart, note);
-  if (ticks[0]?.category !== 'SLIDE_HEAD' || !slideKeyMask(ticks[0].lane, ticks[0].lane + ticks[0].width)) return empty('impossible');
+  if (ticks[0]?.category !== 'SLIDE_HEAD') return impossible();
 
-  if (note.endMsec - note.msec >= MAX_PLAN_SAMPLES * SLIDE_SAMPLE_MS) return empty('unresolved');
-
-  const startedAt = Date.now();
   const play = normalizePlayOptions({ ...options.playOptions, mirror: false });
   const judge = judgeFor(chart, options);
   const width = Number.isFinite(options.maxWidth) ? Math.max(1, Math.min(5, Math.floor(options.maxWidth!))) : 5;
-  const timing = slideSearchTiming(note, ticks, chart.header.difficulty, play);
+  const originalTiming = slideSearchTiming(note, ticks, chart.header.difficulty, play);
+  const headMask = originalTiming.headMask || originalTiming.area.find(Boolean);
+  if (!headMask) return impossible();
+  const timing = originalTiming.headMask ? originalTiming : { ...originalTiming, headMask };
+  const long = timing.end >= LONG_SLIDE_SAMPLES;
+  const replayWork = replaySize(chart, note, timing.end);
+  const workLimit = long ? Math.max(replayWork, 4_000_000) : Math.max(REPLAY_WORK, replayWork * 7);
   const center = note.slideNodes.reduce((sum, node) => sum + node.lane + node.width / 2, 0) / note.slideNodes.length;
-  const attempted = new Set<string>();
+  const attempted = new Map<string, number>();
   const seeds: JudgedCandidate[] = [];
   let count = 0;
-  let longestReplay = 0;
-  let capped = false;
+  let work = 0;
+  let emptyReplays = 0;
+  let headRepairs = 0;
   let winner: JudgedCandidate | undefined;
   let partial: JudgedCandidate | undefined;
+  let staticWitness: Candidate | undefined;
+  const complete = (verdict: SlideVerdict) => verdict.allJhv && verdict.slide.length === ticks.length &&
+    verdict.slide.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN) &&
+    verdict.nearby.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN);
   const robust = () => winner !== undefined && !winner.tight;
-  const available = () => !capped && count < MAX_CHECKS && Date.now() - startedAt + longestReplay < SEARCH_MS;
+  const available = () => emptyReplays < 3 && count < (long ? 4 : MAX_CHECKS) && work + replayWork <= workLimit;
 
   function replay(route: SlideRoute, maxAttempts = 1): SlideVerdict {
-    const start = Date.now();
+    const attempts = Math.max(1, Math.min(maxAttempts, Math.floor((workLimit - work) / replayWork)));
     count++;
-    const verdict = judge.judge(noteId, route, { maxAttempts });
-    longestReplay = Math.max(longestReplay, Date.now() - start);
+    work += replayWork * attempts;
+    const verdict = judge.judge(noteId, route, { maxAttempts: attempts });
+    emptyReplays = verdict.slide.length ? 0 : emptyReplays + 1;
     return verdict;
   }
 
-  function check(item: Candidate): JudgedCandidate | undefined {
+  function check(item: Candidate, maxAttempts = 1): JudgedCandidate | undefined {
     if (!available()) return undefined;
     const key = item.route.map(({ rows, points }) =>
       rows + '/' + points.map(p => [p.ms, p.lane, p.width, p.toNext].join(',')).join(';')).join('/');
-    if (attempted.has(key)) return undefined;
-    attempted.add(key);
-    const verdict = replay(item.route);
-    if (seeds.length && verdict.nearby.length === 0 && verdict.slide.length === ticks.length &&
-        verdict.slide.every(result => result.grade === JudgeGrade.GUILTY && result.cause === 'other')) {
-      capped = seeds[0].verdict.nearby.length === 0 &&
-        seeds[0].verdict.slide.every(result => result.grade === JudgeGrade.GUILTY && result.cause === 'other');
-    }
+    const attempts = Math.min(maxAttempts, Math.floor((workLimit - work) / replayWork));
+    if ((attempted.get(key) ?? 0) >= attempts) return undefined;
+    attempted.set(key, attempts);
+    const verdict = replay(item.route, attempts);
     if (!complete(verdict)) return { ...item, verdict, tight: true };
     if (stationaryReleaseIsIndependent(chart, noteId, item.route, play, (timing.first + timing.end) / 2)) {
       return { ...item, verdict, tight: false };
     }
+    if (long) return { ...item, verdict, tight: true };
     const early = shiftSlideBody(item.route, -MS_PER_FRAME);
     const late = shiftSlideBody(item.route, MS_PER_FRAME);
     const tight = !early || !late || !available() || !complete(replay(early)) ||
@@ -306,43 +347,57 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
     return { ...item, verdict, tight };
   }
 
-  function consider(item: Candidate, screenBody = true): void {
-    if (winner && !winner.tight && compare(item, winner) >= 0) return;
-    if (screenBody && !passesSlideBody(timing, item.route)) return;
-    const judged = check(item);
-    if (!judged) return;
+  function retain(judged: JudgedCandidate): void {
     if (complete(judged.verdict)) {
       if (!winner || Number(judged.tight) < Number(winner.tight) ||
           judged.tight === winner.tight && compare(judged, winner) < 0) winner = judged;
       return;
     }
+    if (!judged.verdict.slide.length) return;
     seeds.push(judged);
-    if (!ownHeaven(judged.verdict) || !judged.verdict.nearby.some(tick => tick.grade < JudgeGrade.JUSTICE_HEAVEN)) return;
-    if (!partial || nearbyLoss(judged.verdict) < nearbyLoss(partial.verdict) ||
-        nearbyLoss(judged.verdict) === nearbyLoss(partial.verdict) && compare(judged, partial) < 0) partial = judged;
+    if (!partial || compareGrades(judged, partial) < 0) partial = judged;
   }
 
-  function finish(picked: JudgedCandidate, status: 'ready' | 'partial'): SlidePlan {
+  function consider(item: Candidate, screenBody = true): void {
+    if (winner && !winner.tight && compare(item, winner) >= 0) return;
+    if (screenBody && !passesSlideBody(timing, item.route)) return;
+    const judged = check(item);
+    if (!judged) return;
+    retain(judged);
+    if (winner || long || headRepairs >= 6 || !available()) return;
+    const [head, ...body] = judged.verdict.slide;
+    if (head?.category !== 'SLIDE_HEAD' || head.grade === JudgeGrade.JUSTICE_HEAVEN ||
+        !body.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN)) return;
+    const later = shiftSlideLanding(item.route, SLIDE_SAMPLE_MS);
+    if (later) {
+      headRepairs++;
+      const repaired = check(candidate(later), 5);
+      if (repaired) retain(repaired);
+    }
+  }
+
+  function finish(picked: Candidate, status: 'ready' | 'partial', verdict: SlideVerdict | null, tight = true): SlidePlan {
     let probes = 0;
-    const spareDeadline = Date.now() + 10;
+    const limit = long ? 0 : Math.max(1, Math.min(6, Math.floor(SPARE_WORK / replayWork)));
     const spare = status === 'ready' ? spareKeys(picked.route, route => {
-      const now = Date.now();
-      if (probes >= 6 || now + longestReplay >= startedAt + SPARE_MS || probes > 0 && now + longestReplay >= spareDeadline) return false;
+      if (probes >= limit) return false;
       probes++;
       return complete(replay(route));
     }) : picked.route.map(() => ({ left: 0, right: 0 }));
-    return { status, route: picked.route, verdict: picked.verdict, spare, steps: describeSlidePlanSteps(picked.route),
-      distance: picked.distance, tight: picked.tight };
+    return { status, route: picked.route, verdict, spare, steps: describeSlidePlanSteps(picked.route),
+      distance: picked.distance, tight };
   }
 
   const stationary = timing.starts.map(press => ({ press, canHold: stationarySlideContact(timing, press) }));
   staticGrips: for (let w = 1; w <= width && available(); w++) {
     for (const grip of staticSlideGrips(timing, w, center)) {
       for (const { press, canHold } of stationary) {
-        if (count >= 12 || count > 3 && Date.now() - startedAt + longestReplay >= 42) break staticGrips;
+        if (!available() || count >= (long ? 4 : 12)) break staticGrips;
         if (!canHold(slideKeyMask(grip.left, grip.right))) continue;
-        consider({ route: holdSlideGrip(timing, press, grip), distance: 0, moves: 0, width: w }, false);
-        if (winner && !winner.tight) return finish(winner, 'ready');
+        const hold = { route: holdSlideGrip(timing, press, grip), distance: 0, moves: 0, width: w };
+        staticWitness ??= hold;
+        consider(hold, false);
+        if (winner && !winner.tight) return finish(winner, 'ready', winner.verdict, false);
       }
     }
   }
@@ -350,7 +405,7 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   const moving: Candidate[] = [];
   const fallback: Candidate[] = [];
   function propose(route: SlideRoute | undefined): void {
-    if (!route || !available()) return;
+    if (!route) return;
     const item = candidate(route);
     if (passesSlideBody(timing, route)) {
       moving.push(item);
@@ -369,12 +424,13 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
         (restrictions.priorFree[h + 1] ?? 0) | (restrictions.priorFree[h + 2] ?? 0);
     }
   }
-  for (const press of timing.starts.slice(0, 2)) {
-    for (let w = width; w >= 1 && available(); w--) {
+  const needRoute = () => available() || !staticWitness && !partial && !winner && moving.length === 0;
+  for (const press of timing.starts.slice(0, long ? 1 : 2)) {
+    for (let w = width; w >= 1 && needRoute(); w--) {
       propose(followSlideCorridor(timing, press, w, center, 0.12));
       propose(followSlideCorridor(timing, press, w, center, 0.40, forbidden, 2, restrictions));
       const starts = staticSlideGrips(timing, w, center);
-      for (const grip of starts.slice(0, 3)) propose(traceSlideNodes(timing, note, press, w, grip.left, 0));
+      for (const grip of starts.slice(0, long ? 1 : 3)) propose(traceSlideNodes(timing, note, press, w, grip.left, 0));
     }
   }
   const movingLimit = count + 12;
@@ -385,9 +441,8 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   }
   if (!robust() && available()) {
     const repairs = new Set<SlideRoute>();
-    const order = (a: JudgedCandidate, b: JudgedCandidate) =>
-      Number(ownHeaven(b.verdict)) - Number(ownHeaven(a.verdict)) || nearbyLoss(a.verdict) - nearbyLoss(b.verdict) || compare(a, b);
-    for (const seed of seeds.sort(order).slice(0, 5)) {
+    seeds.sort(compareGrades);
+    for (const seed of seeds.slice(0, long ? 1 : 5)) {
       for (const route of repairPoses(note, chart, seed)) repairs.add(route);
     }
     const repairLimit = count + 8;
@@ -397,27 +452,53 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
       if (robust()) break;
     }
     if (!robust()) {
-      for (const item of fallback.sort(compare).slice(0, 4)) {
+      for (const item of fallback.sort(compare).slice(0, long ? 2 : 4)) {
         if (!available()) break;
         consider(item, false);
       }
     }
     if (!winner) {
-      for (const seed of seeds.sort(order).slice(0, 4)) {
+      for (const seed of seeds.sort(compareGrades).slice(0, long ? 1 : 3)) {
+        const head = seed.verdict.slide[0];
+        if (head?.category !== 'SLIDE_HEAD' || head.grade === JudgeGrade.JUSTICE_HEAVEN) continue;
+        for (const shift of [-1, 2, -2]) {
+          if (!available() || winner) break;
+          const route = shiftSlideLanding(seed.route, shift * SLIDE_SAMPLE_MS);
+          if (route) consider(candidate(route), false);
+        }
+      }
+    }
+    if (!winner) {
+      for (const seed of seeds.sort(compareGrades).slice(0, long ? 1 : 4)) {
         if (!available()) break;
         for (const rows of [1, 2] as const) consider({ ...seed, route: withRows(seed.route, rows) }, false);
         if (robust()) break;
       }
     }
   }
-  if (winner) return finish(winner, 'ready');
-  if (partial) {
-    if (available()) {
-      const verdict = replay(partial.route, 5);
-      if (complete(verdict)) return finish({ ...partial, verdict }, 'ready');
-      if (ownHeaven(verdict) && nearbyLoss(verdict) < nearbyLoss(partial.verdict)) return finish({ ...partial, verdict }, 'partial');
-    }
-    return finish(partial, 'partial');
+  if (winner) return finish(winner, 'ready', winner.verdict, winner.tight);
+  if (partial && !long && available()) {
+    const verdict = replay(partial.route, 5);
+    if (complete(verdict)) return finish(partial, 'ready', verdict);
+    const retry = { ...partial, verdict };
+    if (verdict.slide.length && compareGrades(retry, partial) < 0) partial = retry;
   }
-  return empty('unresolved');
+  if (partial) return finish(partial, 'partial', partial.verdict);
+
+  const witness = staticWitness ?? moving[0];
+  if (witness) return finish(witness, 'partial', null);
+  let estimate: Candidate | undefined;
+  let fewestMisses = Infinity;
+  for (const item of fallback.sort(compare)) {
+    const missed = missedSlideCheckpoints(timing, item.route, fewestMisses);
+    if (missed < fewestMisses) {
+      estimate = item;
+      fewestMisses = missed;
+    }
+  }
+  const grip = staticSlideGrips(timing, width, center)[0];
+  const route = estimate ?? candidate(traceSlideNodes(timing, note, timing.starts[0], width, grip.left, 0));
+  const verdict = count === 0 ? replay(route.route) : null;
+  if (verdict && complete(verdict)) return finish(route, 'ready', verdict);
+  return finish(route, 'partial', verdict?.slide.length ? verdict : null);
 }

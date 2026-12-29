@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { buildSlidePlan, JudgeGrade, MS_PER_FRAME, parseC2s, transformChartMirror, type SlidePlan } from '@muniplay/core';
+import { describe, expect, it, vi } from 'vitest';
+import { buildSlidePlan, JudgeGrade, MS_PER_FRAME, parseC2s, SimulationEngine, transformChartMirror, type FrameInputEvent, type SlidePlan } from '@muniplay/core';
 import { createSlideJudge, sampleSlideRouteMask } from '../src/analysis/slide-judge.js';
 import type { SlideRoute } from '../src/analysis/slide-route.js';
 
@@ -106,6 +106,67 @@ describe('slide plan', () => {
     const release = contact.points[contact.points.length - 1].ms;
     expect(release).toBeLessThan(note.endMsec - 5 * MS_PER_FRAME);
     expect(sampleSlideRouteMask(plan.route, release)).toBe(0);
+  });
+
+  it('retimes the landing of a short SLIDE in a run and keeps the result independent of the clock', () => {
+    const chart = chartOf(
+      'BPM\t0\t0\t190',
+      'SLD\t2\t0\t1\t4\t48\t12\t4\tSLD',
+      'SLD\t2\t48\t0\t4\t48\t12\t4\tSLD',
+      'SLD\t2\t96\t0\t4\t48\t12\t4\tSLD',
+      'SLD\t2\t144\t0\t4\t48\t12\t4\tSLD',
+    );
+    const id = chart.notes[2].id;
+    const judge = createSlideJudge(chart);
+    const expected = buildSlidePlan(chart, id, { judge });
+    expectReady(expected);
+    expect(judge.judge(id, expected.route, { fullReplay: true }).allJhv).toBe(true);
+
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now += 10_000);
+    let actual: SlidePlan;
+    try {
+      actual = buildSlidePlan(chart, id, { judge: createSlideJudge(chart) });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(actual).toEqual(expected);
+  });
+
+  it('returns the verified body as partial when the head predates the judgement clock', () => {
+    const chart = chartOf('SLD\t0\t-96\t4\t1\t192\t4\t1\tSLD');
+    const id = chart.notes[0].id;
+    const plan = buildSlidePlan(chart, id);
+    expect(plan.status).toBe('partial');
+    expect(plan.route).not.toHaveLength(0);
+    expect(plan.verdict?.slide[0]).toMatchObject({
+      category: 'SLIDE_HEAD', grade: JudgeGrade.GUILTY, unavoidable: true,
+    });
+    expect(plan.verdict?.slide.slice(1)).not.toHaveLength(0);
+    expect(plan.verdict?.slide.slice(1).every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN)).toBe(true);
+  });
+
+  it('joins a long SLIDE across search segments without dropping contact', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t4\t8192\t12\t4\tSLD');
+    const note = chart.notes[0];
+    const plan = buildSlidePlan(chart, note.id);
+    expect(['ready', 'partial']).toContain(plan.status);
+    expect(plan.route).toHaveLength(1);
+    expect(plan.steps.some(step => step.kind === 'slide')).toBe(true);
+    for (const [hz, phase] of [[120, 0], [60, 0], [60, 0.5]] as const) {
+      const engine = new SimulationEngine(chart, { mode: 'play', recordReplay: false, playOptions: { inputRateHz: hz } });
+      const input: FrameInputEvent = { frame: 0, touch: { lanesMask: 0, groundMask: 0, pressMask: 0 }, air: {} };
+      const grades: JudgeGrade[] = [];
+      for (let frame = phase; frame < note.endMsec / MS_PER_FRAME + 10; frame += 60 / hz) {
+        input.frame = frame;
+        const raw = sampleSlideRouteMask(plan.route, frame * MS_PER_FRAME);
+        input.touch.groundMask = raw;
+        input.touch.lanesMask = 0;
+        for (let lane = 0; lane < 16; lane++) if (raw & (3 << (lane * 2))) input.touch.lanesMask |= 1 << lane;
+        for (const event of engine.step(frame, input).judgeEvents) grades.push(event.grade);
+      }
+      expect(grades).toEqual(chart.judgeTicks.map(() => JudgeGrade.JUSTICE_HEAVEN));
+    }
   });
 
   it('reports a SLIDE head with no key on the field as impossible', () => {

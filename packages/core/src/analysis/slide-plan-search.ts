@@ -98,8 +98,9 @@ export function slideSearchTiming(
     if (heaven[i] && heaven[i - 1]) starts.push(i - 1);
   }
   const headCenter = f32(target + offset) * 2 + mediaOffset * 2 - first;
+  if (!starts.length) starts.push(Math.round(headCenter - 0.5));
   starts.sort((a, b) => Math.abs(a + 0.5 - headCenter) - Math.abs(b + 0.5 - headCenter));
-  let last = Math.ceil(headCenter) + 1;
+  let last = Math.max(Math.ceil(headCenter), ...starts) + 1;
   const grids = [1, 2, 2].map((stride, grid) => {
     const due = new Uint8Array(size);
     let checkpoint = 0;
@@ -144,9 +145,14 @@ export function sampleSlidePlanKeys(route: SlideRoute, ms: number): number {
 }
 
 export function passesSlideBody(timing: SlideSearchTiming, route: SlideRoute): boolean {
+  return missedSlideCheckpoints(timing, route, 1) === 0;
+}
+
+export function missedSlideCheckpoints(timing: SlideSearchTiming, route: SlideRoute, stopAt = Infinity): number {
   const { area, trigger, body, grids, end, limit, lower, first } = timing;
   const masks = new Uint16Array(end + 1);
   for (let i = 0; i <= end; i++) masks[i] = sampleSlidePlanKeys(route, (first + i) * SLIDE_SAMPLE_MS);
+  let missed = 0;
   for (let g = 0; g < grids.length; g++) {
     const stride = g ? 2 : 1;
     let armed = 0;
@@ -165,12 +171,12 @@ export function passesSlideBody(timing: SlideSearchTiming, route: SlideRoute): b
         peak = Math.max(peak, gap);
       }
       if (grids[g][i]) {
-        if (grids[g][i] === 2 && (!seen || peak > limit)) return false;
+        if (grids[g][i] === 2 && (!seen || peak > limit) && ++missed >= stopAt) return missed;
         peak = gap;
       }
     }
   }
-  return true;
+  return missed;
 }
 
 function point(timing: SlideSearchTiming, index: number, left: number, width: number, toNext: SlideContactPoint['toNext']): SlideContactPoint {
@@ -200,44 +206,52 @@ export function followSlideCorridor(
 ): SlideRoute | undefined {
   const { area, end, headMask, release } = timing;
   const count = 17 - width;
-  const stops = new Int32Array((end + 1) * count);
+  const segmentSize = 512;
+  const lookahead = 32 + anticipation;
+  const stops = new Int32Array(Math.min(end + 1 - press, segmentSize + lookahead) * count);
   const masks = new Uint16Array(count);
-  for (let left = 0; left < count; left++) {
-    const mask = masks[left] = slideKeyMask(left, left + width);
-    let stop = end + 1;
-    for (let i = end; i >= press; i--) {
-      if (!(mask & area[i]) || (mask & (forbidden?.[i] ?? 0))) stop = i;
-      stops[i * count + left] = stop;
-    }
-  }
+  for (let k = 0; k < count; k++) masks[k] = slideKeyMask(k, k + width);
   const points: SlideContactPoint[] = [];
   let left = -1;
   let settledAt = press - 0.125;
-  for (let i = press; i <= end; i++) {
-    const row = i * count;
-    const allowed = i === press ? headMask : area[i];
-    const noRise = restrictions?.noRise[timing.first + i - restrictions.firstSample] ?? 0;
-    if (left >= 0 && ((stops[row + left] - anticipation > i) || !allowed && !(masks[left] & (forbidden?.[i] ?? 0)))) continue;
-    let next = left;
-    let score = -Infinity;
+  for (let first = press; first <= end; first += segmentSize) {
+    const nextSegment = Math.min(end + 1, first + segmentSize);
+    const lookUntil = Math.min(end + 1, nextSegment + lookahead);
     for (let k = 0; k < count; k++) {
-      if (!(masks[k] & allowed) || (masks[k] & (forbidden?.[i] ?? 0)) || (masks[k] & ~(masks[left] ?? 0) & noRise)) continue;
-      const stable = Math.min(32, Math.max(0, stops[row + k] - i));
-      const effort = left < 0 ? Math.abs(k + width / 2 - center) : Math.abs(left - k);
-      const value = stable * reachWeight - effort + (k === left ? 0.01 : 0);
-      if (value > score) { next = k; score = value; }
+      const mask = masks[k];
+      let stop = lookUntil;
+      for (let i = lookUntil - 1; i >= first; i--) {
+        if (!(mask & area[i]) || (mask & (forbidden?.[i] ?? 0))) stop = i;
+        stops[(i - first) * count + k] = stop;
+      }
     }
-    if (next < 0) return undefined;
-    if (next === left) continue;
-    if (left >= 0) {
-      const distance = Math.abs(next - left);
-      const depart = Math.max(settledAt, i - Math.max(6, Math.min(16, 2 * distance)));
-      if (depart > settledAt) points.push(point(timing, depart, left, width, 'slide'));
-      else points[points.length - 1] = { ...points[points.length - 1], toNext: 'slide' };
-      settledAt = i - 0.125;
+    // Keep the grip and the in-progress gesture at each seam.
+    for (let i = first; i < nextSegment; i++) {
+      const row = (i - first) * count;
+      const allowed = i === press ? headMask : area[i];
+      const noRise = restrictions?.noRise[timing.first + i - restrictions.firstSample] ?? 0;
+      if (left >= 0 && ((stops[row + left] - anticipation > i) || !allowed && !(masks[left] & (forbidden?.[i] ?? 0)))) continue;
+      let next = left;
+      let score = -Infinity;
+      for (let k = 0; k < count; k++) {
+        if (!(masks[k] & allowed) || (masks[k] & (forbidden?.[i] ?? 0)) || (masks[k] & ~(masks[left] ?? 0) & noRise)) continue;
+        const stable = Math.min(32, Math.max(0, stops[row + k] - i));
+        const effort = left < 0 ? Math.abs(k + width / 2 - center) : Math.abs(left - k);
+        const value = stable * reachWeight - effort + (k === left ? 0.01 : 0);
+        if (value > score) { next = k; score = value; }
+      }
+      if (next < 0) return undefined;
+      if (next === left) continue;
+      if (left >= 0) {
+        const distance = Math.abs(next - left);
+        const depart = Math.max(settledAt, i - Math.max(6, Math.min(16, 2 * distance)));
+        if (depart > settledAt) points.push(point(timing, depart, left, width, 'slide'));
+        else points[points.length - 1] = { ...points[points.length - 1], toNext: 'slide' };
+        settledAt = i - 0.125;
+      }
+      left = next;
+      points.push(point(timing, settledAt, left, width, 'hold'));
     }
-    left = next;
-    points.push(point(timing, settledAt, left, width, 'hold'));
   }
   points.push(point(timing, release, left, width, 'hold'));
   return [{ rows: 3, points }];

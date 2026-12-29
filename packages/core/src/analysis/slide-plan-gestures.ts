@@ -76,6 +76,14 @@ export function slidePlanSteps(route: SlideRoute): SlidePlanStep[] {
   return steps;
 }
 
+export function shiftSlideLanding(route: SlideRoute, shift: number): SlideRoute | null {
+  const [first, ...remaining] = route;
+  const [start, ...points] = first.points;
+  const ms = start.ms + shift;
+  if (ms >= points[0].ms) return null;
+  return [{ rows: first.rows, points: [{ ...start, ms }, ...points] }, ...remaining];
+}
+
 export function shiftSlideBody(route: SlideRoute, shift: number): SlideRoute | null {
   const first = route[0].points;
   if (first[1].ms + shift <= first[0].ms) return null;
