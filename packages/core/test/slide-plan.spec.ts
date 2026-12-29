@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildSlidePlan, JudgeGrade, MS_PER_FRAME, normalizePlayOptions, parseC2s, SimulationEngine, transformChartMirror, type FrameInputEvent, type SlidePlan } from '@muniplay/core';
 import { createSlideJudge, sampleSlideRouteMask } from '../src/analysis/slide-judge.js';
 import { createSlideSoloReplay } from '../src/analysis/slide-plan-alone.js';
+import { nearbySlideHeads, slideClearance } from '../src/analysis/slide-plan-clearance.js';
 import { slidePlanTicks, slideSearchTiming } from '../src/analysis/slide-plan-search.js';
 import type { SlideRoute } from '../src/analysis/slide-route.js';
 
@@ -286,6 +287,68 @@ describe('slide plan', () => {
     const played = alone.judge(note.id, justice.route);
     expect(played.slide).toHaveLength(heaven.verdict!.slide.length);
     expect(played.slide.every(tick => tick.grade >= JudgeGrade.JUSTICE)).toBe(true);
+  });
+
+  it('finishes a wide detour before a row of TAPs even when it costs over six extra keys', () => {
+    const chart = chartOf(
+      'SLD\t1\t0\t0\t1\t96\t0\t16\tSLD',
+      'SLD\t1\t96\t0\t16\t48\t4\t12\tSLD',
+      'SLD\t1\t144\t4\t12\t96\t4\t12\tSLD',
+      'SLD\t1\t240\t4\t12\t48\t0\t16\tSLD',
+      'SLD\t1\t288\t0\t16\t96\t0\t1\tSLD',
+      ...Array.from({ length: 6 }, (_, i) => `TAP\t1\t192\t${i * 2}\t2`),
+    );
+    const note = chart.notes.find(n => n.noteType === 2)!;
+    const plan = buildSlidePlan(chart, note.id, { maxWidth: 1 });
+    expectReady(plan);
+    expect(plan.distance).toBeGreaterThan(11);
+    const tap = chart.judgeTicks.find(t => t.category === 'TAP')!;
+    const occupied = sampleSlideRouteMask(plan.route, tap.msec);
+    expect(occupied >>> 24).not.toBe(0);
+    for (let i = -12; i <= 12; i++) {
+      expect(sampleSlideRouteMask(plan.route, tap.msec + i * MS_PER_FRAME / 2)).toBe(occupied);
+    }
+    expect(plan.tight).toBe(false);
+  });
+
+  it('marks the route tight if the only keep key cannot stay free for a TAP', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t384\t4\t1\tSLD', 'TAP\t1\t192\t4\t1');
+    const plan = buildSlidePlan(chart, chart.notes[0].id, { maxWidth: 1 });
+    expectReady(plan);
+    expect(plan.distance).toBe(0);
+    expect(plan.tight).toBe(true);
+  });
+
+  it('counts a coverage change even when two adjacent TAP keys stay free throughout', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t3\t96\t5\t3\tSLD', 'TAP\t1\t48\t1\t4');
+    const note = chart.notes.find(n => n.noteType === 2)!;
+    const tap = chart.judgeTicks.find(t => t.category === 'TAP')!;
+    const route: SlideRoute = [{ rows: 3, points: [
+      { ms: note.msec - MS_PER_FRAME / 2, lane: 4, width: 3, toNext: 'hold' },
+      { ms: tap.msec - MS_PER_FRAME, lane: 4, width: 3, toNext: 'slide' },
+      { ms: tap.msec + MS_PER_FRAME, lane: 5, width: 3, toNext: 'hold' },
+      { ms: note.endMsec + MS_PER_FRAME * 3, lane: 5, width: 3, toNext: 'hold' },
+    ] }];
+    expect(sampleSlideRouteMask(route, tap.msec - MS_PER_FRAME) & (3 << 8)).not.toBe(0);
+    expect(sampleSlideRouteMask(route, tap.msec + MS_PER_FRAME) & (3 << 8)).toBe(0);
+    expect(createSlideJudge(chart).judge(note.id, route).allJhv).toBe(true);
+    expect(slideClearance(route, nearbySlideHeads(chart, note, normalizePlayOptions())))
+      .toMatchObject({ jc: 0, outer: 0, movingJC: 1, movingOuter: 1 });
+  });
+
+  it.each([352, 368])('holds its coverage steady for a TAP at tick %s even with enough keys free', tick => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t384\t5\t1\tSLD', `TAP\t1\t${tick}\t1\t4`);
+    const note = chart.notes.find(n => n.noteType === 2)!;
+    const tap = chart.judgeTicks.find(t => t.category === 'TAP')!;
+    const plan = buildSlidePlan(chart, note.id, { maxWidth: 1 });
+    expectReady(plan);
+    expect(plan.distance).toBe(1);
+    expect(plan.tight).toBe(false);
+    const keys = 0x3fc;
+    const atTap = sampleSlideRouteMask(plan.route, tap.msec) & keys;
+    for (let i = -12; i <= 12; i++) {
+      expect(sampleSlideRouteMask(plan.route, tap.msec + i * MS_PER_FRAME / 2) & keys).toBe(atTap);
+    }
   });
 
   it('reports a SLIDE head with no key on the field as impossible', () => {

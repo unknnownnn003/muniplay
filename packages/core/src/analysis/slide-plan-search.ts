@@ -153,7 +153,19 @@ export function passesSlideBody(timing: SlideSearchTiming, route: SlideRoute): b
 export function missedSlideCheckpoints(timing: SlideSearchTiming, route: SlideRoute, stopAt = Infinity): number {
   const { area, trigger, body, grids, end, limit, lower, first } = timing;
   const masks = new Uint16Array(end + 1);
-  for (let i = 0; i <= end; i++) masks[i] = sampleSlidePlanKeys(route, (first + i) * SLIDE_SAMPLE_MS);
+  for (const { points } of route) {
+    const start = points[0].ms, release = points[points.length - 1].ms;
+    let point = 0;
+    for (let i = Math.max(0, Math.floor(start / SLIDE_SAMPLE_MS) - first); i <= end; i++) {
+      const ms = (first + i) * SLIDE_SAMPLE_MS;
+      if (ms < start) continue;
+      if (ms >= release) break;
+      while (points[point + 1].ms <= ms) point++;
+      const a = points[point], b = points[point + 1];
+      const p = a.toNext === 'slide' ? (ms - a.ms) / (b.ms - a.ms) : 0;
+      masks[i] |= slideKeyMask(a.lane + (b.lane - a.lane) * p, a.lane + a.width + (b.lane + b.width - a.lane - a.width) * p);
+    }
+  }
   let missed = 0;
   for (let g = 0; g < grids.length; g++) {
     const stride = g ? 2 : 1;
