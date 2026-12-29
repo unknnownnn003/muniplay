@@ -45,7 +45,7 @@ export class OverviewSlideService {
     const hover = this.hover;
     this.requestPlan(noteId, JudgeGrade.JUSTICE_HEAVEN, 40, hover, plan => {
       receive(plan);
-      if (plan && plan.distance > 0 && receiveJustice && this.hover === hover) this.requestPlan(noteId, JudgeGrade.JUSTICE, 40, hover, receiveJustice);
+      if (plan && (plan.distance > 0 || plan.status === 'partial') && receiveJustice && this.hover === hover) this.requestPlan(noteId, JudgeGrade.JUSTICE, 40, hover, receiveJustice);
     });
   }
 
@@ -69,8 +69,9 @@ export class OverviewSlideService {
     }, delay);
   }
 
-  judge(noteId: number, route: SlideRoute, receive: (verdict?: SlideVerdict) => void): void {
-    this.send({ kind: 'judge', id: ++this.sequence, noteId, route }, reply => {
+  judge(noteId: number, route: SlideRoute, receive: (verdict?: SlideVerdict) => void,
+    target: SlidePlanTarget = JudgeGrade.JUSTICE_HEAVEN): void {
+    this.send({ kind: 'judge', id: ++this.sequence, noteId, route, target }, reply => {
       receive(reply?.kind === 'judge' ? reply.verdict : undefined);
     });
   }

@@ -29,7 +29,9 @@ export function slideInstructions(steps: readonly SlidePlanStep[], copy: Copy): 
       action.kind === 'lift' ? copy.slideLiftTo :
       action.fromLane === action.toLane && action.fromWidth !== action.toWidth ? copy.slideResizeTo :
       index === 0 ? copy.slideFrom : copy.slideTo;
-    return { text: wording.replace('{keys}', to).replace('{from}', from).replace('{to}', to), ms: action.fromMs, toMs: action.toMs };
+    const text = wording.replace('{keys}', to).replace('{from}', from).replace('{to}', to);
+    const row = action.rows === 3 ? '' : copy.slideRowOnly.replace('{row}', action.rows === 2 ? copy.slideUpper : copy.slideLower);
+    return { text: text + row, ms: action.fromMs, toMs: action.toMs };
   });
 }
 

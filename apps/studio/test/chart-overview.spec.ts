@@ -3031,6 +3031,8 @@ it('summarizes a still hold, merges travel across a brief pause and keeps a lift
     return slideInstructions(steps, copy).map(step => step.text);
   };
   expect(describe([['hold', 5, 5, 250, 2, 2]])).toEqual(['压住 6–7 不动']);
+  expect(slideInstructions([{ kind: 'hold', fromMs: 0, toMs: 250, fromLane: 5, toLane: 5, fromWidth: 2, toWidth: 2, rows: 2 }], copy)[0].text)
+    .toBe('压住 6–7 不动（只压上排）');
   expect(describe([['slide', 12, 8, 100, 2, 2], ['hold', 8, 8, 20, 2, 2], ['slide', 8, 1, 90, 2, 2]]))
     .toEqual(['从 13–14 滑到 2–3']);
   expect(describe([['hold', 0, 0, 77, 1, 1], ['lift', 0, 8, 17, 1, 2], ['hold', 8, 8, 383, 2, 2]]))
@@ -3479,7 +3481,7 @@ it('offers a shorter JUSTICE route on the pinned card and uses it as the editor 
   const button = (name: string) => [...editor.element.querySelectorAll('button')].find(button => button.textContent === name)!;
   button('JUSTICE').click();
   expect(button('JUSTICE').getAttribute('aria-pressed')).toBe('true');
-  expect(judge.mock.calls).toHaveLength(1);
+  expect(judge.mock.calls.map(call => (call as unknown[])[3])).toEqual([JudgeGrade.JUSTICE_HEAVEN, JudgeGrade.JUSTICE]);
   button('恢复推荐').click();
   expect(judge.mock.lastCall?.[1]).toEqual(alternative.route);
   expect(editor.element.querySelector('.overview-slide-editor-route')?.textContent).toBe('推荐打法');

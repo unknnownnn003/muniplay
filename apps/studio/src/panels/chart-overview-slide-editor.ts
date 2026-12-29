@@ -527,7 +527,7 @@ export class OverviewSlideEditor {
     this.releaseTimes.sort((a, b) => a - b);
     this.updateTargets();
     this.selectionChanged();
-    this.distance.textContent = this.distanceText(this.history.value);
+    this.requestJudge();
   }
 
   private draw(): void {
@@ -829,7 +829,7 @@ export class OverviewSlideEditor {
       this.judging = false;
       if (this.state === state && this.revision.current(next.version)) this.showVerdict(verdict);
       this.flush();
-    });
+    }, this.target);
   }
 
   private distanceText(hands: Hands): string {
