@@ -3,6 +3,7 @@ import type { PlayOptions } from '../options.js';
 import { getPlayFrame } from '../options.js';
 import { SimulationEngine } from '../simulation/engine.js';
 import type { GradeEvaluation } from '../simulation/judge.js';
+import { helperInterferes } from './slide-judge-effects.js';
 import { JudgeGrade, type ChartData } from '../types.js';
 import { areaAt, isKeep, keepDeadline, keySpan, prepareSlideContext, precedingKeep, PRE_ROLL, type GroundNote, type GroundTick } from './slide-judge-context.js';
 import {
@@ -19,6 +20,8 @@ export interface SlideJudgeOptions {
   readonly fullReplay?: boolean;
   /** Number of shared helper streams to try, from 1 through 5. */
   readonly maxAttempts?: number;
+  /** Minimum grade the helper searches for on affected notes. allJhv still reports Heaven only. */
+  readonly target?: JudgeGrade;
 }
 
 export interface SlideJudgeConstraints {
@@ -41,6 +44,7 @@ const MAX_WORK = 720_000;
 const JHV = JudgeGrade.JUSTICE_HEAVEN;
 const f = Math.fround;
 const EMPTY: SlideVerdict = { slide: [], nearby: [], helpers: [], allJhv: false };
+const NO_HELPERS: SlideInput = { rows: new Uint32Array(), owner: new Int32Array() };
 
 function sampleContactMask(contact: SlideRoute[number], ms: number): number {
   const { points, rows } = contact;
@@ -112,58 +116,77 @@ function sameTicks(a: GroundTick[], b: GroundTick[]): boolean {
   return a.length === b.length && a.every((tick, i) => tick === b[i]);
 }
 
-function helpsRoute(scene: SlideScene, tick: GroundTick, body: GroundNote): boolean {
-  const lead = isKeep(tick) ? scene.context.preset.KEEP.KEEP_JHV : 0;
-  const begin = Math.max(0, Math.floor((tick.from - lead) * 2) - scene.first - 2);
-  const end = Math.min(scene.fixed.length - 1, Math.ceil(tick.to * 2) - scene.first + 1);
-  const { options } = scene.context;
+function touchStart(scene: SlideScene, tick: GroundTick, body: GroundNote): number {
+  // Before the first keep checkpoint, touching the trigger band can affect later holds.
+  if (tick.firstKeep) return body.from;
+  // Cover the press and sweep phases, including a sensor held at the preceding sample.
+  if (tick.flick) {
+    return Math.floor((tick.target + scene.context.media + scene.context.offset + tick.window!.FAST_MIS) * 2) / 2 - 0.5;
+  }
+  return tick.from;
+}
+
+function touchesTick(scene: SlideScene, tick: GroundTick, body: GroundNote, from: number, to: number,
+  helpers?: Uint32Array): boolean {
+  const { context, first, fixed } = scene;
+  const keep = isKeep(tick);
+  const begin = Math.max(0, Math.ceil(from * 2) - first);
+  const end = Math.min(fixed.length - 1, Math.ceil(to * 2) - first);
   const keys = tick.flick ? keySpan(tick.flick.left, tick.flick.right) : tick.keys;
   for (let i = begin; i <= end; i++) {
-    const sample = groundKeys(scene.fixed[i] | (scene.fixed[i - 1] ?? 0) | (scene.fixed[i - 2] ?? 0));
+    const held = fixed[i] | (helpers?.[i] ?? 0);
+    const prior = tick.window
+      ? (fixed[i - 1] ?? 0) | (fixed[i - 2] ?? 0) | (helpers?.[i - 1] ?? 0) | (helpers?.[i - 2] ?? 0)
+      : 0;
+    const sample = groundKeys(held | prior);
     if (!sample) continue;
-    if (!isKeep(tick)) {
-      if (keys & sample) return true;
-    } else {
-      const play = getPlayFrame((scene.first + i) / 2, options);
+    if (!keep && !(keys & sample)) continue;
+    const play = getPlayFrame((first + i) / 2, context.options);
+    if (keep) {
       if (areaAt(body.trigger, play, body.keys) & sample) return true;
-    }
+    } else if (!tick.window || tick.flick || (candidateMask(context, tick, f(play - tick.target)) & sample)) return true;
   }
   return false;
 }
 
-function reportedTicks(scene: SlideScene): number[] {
+function reportedTicks(scene: SlideScene, helpers?: Uint32Array): number[] {
   const bodyById = scene.context.notes;
   const direct: number[] = [];
-  const kept = new Uint8Array(scene.ticks.length);
   let earliest = Infinity;
   let latest = -Infinity;
   for (let i = 0; i < scene.fixed.length; i++) {
-    if (!scene.fixed[i]) continue;
+    if (!(scene.fixed[i] | (helpers?.[i] ?? 0))) continue;
     earliest = Math.min(earliest, (scene.first + i) / 2);
     latest = (scene.first + i) / 2 + 1;
   }
   for (let i = 0; i < scene.ticks.length; i++) {
     const tick = scene.ticks[i];
+    const body = bodyById.get(tick.tick.noteId)!;
+    const from = touchStart(scene, tick, body);
+    const to = tick.to + (tick.flick || isKeep(tick) ? 0.5 : 0);
     if (tick.tick.noteId === scene.target.note.id ||
-        (tick.from <= latest && tick.to >= earliest && helpsRoute(scene, tick, bodyById.get(tick.tick.noteId)!))) {
-      kept[i] = 1;
+        (from <= latest && Math.ceil(to * 2) >= earliest * 2 && touchesTick(scene, tick, body, from, to, helpers))) {
       direct.push(i);
     }
   }
-  // An earlier head can take an edge that the route or helpers would otherwise provide.
-  for (let j = 0; j < direct.length; j++) {
-    const selected = scene.ticks[direct[j]];
+  return direct;
+}
+
+function addPriorityDuties(scene: SlideScene, primary: readonly number[]): void {
+  const pending = [...primary];
+  for (let j = 0; j < pending.length; j++) {
+    const selected = scene.ticks[pending[j]];
     if (!selected.window || selected.flick) continue;
-    for (let i = direct[j] - 1; i >= 0; i--) {
+    for (let i = pending[j] - 1; i >= 0; i--) {
       const other = scene.ticks[i];
       if (other.target < selected.from - scene.context.media - scene.context.offset - PRE_ROLL) break;
-      if (kept[i] || !other.window || Math.trunc(other.target) >= Math.trunc(selected.target) ||
+      if (scene.helperTicks[i] || !other.window || Math.trunc(other.target) >= Math.trunc(selected.target) ||
           !(other.keys & selected.keys) || other.from >= selected.to || other.to <= selected.from || other.to < scene.first / 2) continue;
-      kept[i] = 1;
-      direct.push(i);
+      scene.helperTicks[i] = 1;
+      scene.helperNotes.add(other.tick.noteId);
+      pending.push(i);
     }
   }
-  return direct.sort((a, b) => a - b);
 }
 
 function activeHelpers(scene: SlideScene, input: SlideInput): SlideHelperPress[] {
@@ -256,6 +279,7 @@ function diagnose(scene: SlideScene, index: number, trace: SlideTrace, helper: S
   const fixedAt = (half: number) => half < first ? scene.before(half) : fixed[half - first] ?? 0;
   const merged = (half: number) => fixedAt(half) | (helper.rows[half - first] ?? 0);
   const scratch: GradeEvaluation = { grade: JudgeGrade.GUILTY, timingSide: 'NONE' };
+  if (own && g.tick.category === 'SLIDE_HEAD' && !g.keys) return { cause: 'head-missing' };
   if (trace.grade[index] < 0) return { cause: 'other' };
 
   if (g.tick.category === 'MINE') {
@@ -353,36 +377,113 @@ function diagnose(scene: SlideScene, index: number, trace: SlideTrace, helper: S
   return { cause: 'other' };
 }
 
-function evaluate(scene: SlideScene, indices: number[], fixed: Uint32Array, baseline: boolean, attempts: number) {
-  let bestValue = -Infinity;
-  let bestInput: SlideInput | undefined;
-  let bestTraces: SlideTrace[] = [];
-  const bestGrades = new Uint8Array(scene.ticks.length);
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    const planned = planSlideInput(scene, fixed, baseline, attempt);
-    const traces = [
-      scene.fullEngine ? replaySlideInput(scene, fixed, planned.input, 0) : planned.trace,
-      replaySlideInput(scene, fixed, planned.input, 1),
-      replaySlideInput(scene, fixed, planned.input, 2),
-    ];
-    let value = 0;
-    let all = true;
-    for (const index of indices) {
-      const grade = gradeOf(worstTrace(traces, index), index);
-      bestGrades[index] = Math.max(bestGrades[index], grade);
-      if (grade < JHV) all = false;
-      value += grade + (grade === JHV ? 8 : 0);
-    }
-    if (value > bestValue) {
-      bestValue = value;
-      bestInput = planned.input;
-      bestTraces = traces;
-    }
-    if (all) break;
+function hasNoHeavenSample(context: SlideScene['context'], tick: GroundTick): boolean {
+  if (!tick.window || tick.flick) return false;
+  if (Math.trunc(tick.target) < 0) return true;
+  // Even with every sensor free and priority ignored, each 60 Hz phase needs a JHV sample.
+  const scratch: GradeEvaluation = { grade: JudgeGrade.GUILTY, timingSide: 'NONE' };
+  let phases = 0;
+  for (let h = Math.floor(tick.from * 2) - 1; h <= Math.ceil(tick.to * 2) + 1; h++) {
+    const elapsed = f(getPlayFrame(h / 2, context.options) - tick.target);
+    if (candidateMask(context, tick, elapsed) && tapIsHeaven(context, tick, elapsed, scratch)) phases |= 1 << (h & 1);
+    if (phases === 3) return false;
   }
-  return { input: bestInput!, traces: bestTraces, bestGrades };
+  return true;
 }
 
+function sameInput(a: Uint32Array, b: Uint32Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function evaluate(scene: SlideScene, primary: number[], attempts: number) {
+  let bestValue = Infinity;
+  let bestInput: SlideInput | undefined;
+  let bestTraces: SlideTrace[] = [];
+  let bestIndices = primary;
+  let bestExternal: number[] = [];
+  let bestThrough = scene.helperEnd;
+  const firstPass = new Set(primary);
+  const tried: Uint32Array[] = [];
+  const starts = [Infinity, Infinity, Infinity];
+  for (let i = 0; i < scene.fixed.length; i++) {
+    if (!scene.fixed[i]) continue;
+    const half = scene.first + i;
+    starts[0] = Math.min(starts[0], half);
+    starts[(half & 1) + 1] = Math.min(starts[(half & 1) + 1], half);
+    if (starts.every(Number.isFinite)) break;
+  }
+  let guardPass = false;
+  let retry = 2;
+  let guarded: readonly number[] = [];
+  let pose = 0;
+  for (let attempt = 0; attempt < attempts; attempt++, pose++) {
+    const planned = scene.helperNotes.size > 1 ? planSlideInput(scene, pose) : undefined;
+    const input = planned?.input ?? NO_HELPERS;
+    if (tried.some(rows => sameInput(rows, input.rows))) continue;
+    tried.push(input.rows);
+    const touched = planned?.extendsContact ? reportedTicks(scene, input.rows) : primary;
+    let through = scene.first + 2;
+    for (const index of touched) {
+      const tick = scene.ticks[index];
+      const deadline = isKeep(tick) ? keepDeadline(scene.context.notes.get(tick.tick.noteId)!, tick.to) : -Infinity;
+      through = Math.max(through, Math.ceil((Math.max(tick.to, deadline) + 2) * 2));
+    }
+    const traces = [
+      !planned || scene.fullEngine || through > scene.helperEnd ? replaySlideInput(scene, input, 0, through) : planned.trace,
+      replaySlideInput(scene, input, 1, through),
+      replaySlideInput(scene, input, 2, through),
+    ];
+    const indices = primary.filter(i => scene.ticks[i].tick.noteId === scene.target.note.id ||
+      traces.some(trace => trace.grade[i] < 0 || trace.frame[i] >= starts[trace.phase]));
+    const external = touched.filter(i => !firstPass.has(i) && helperInterferes(scene, i, input, traces));
+    let value = 0;
+    for (const i of indices) {
+      const grade = gradeOf(worstTrace(traces, i), i);
+      if (grade < JHV) value += (JHV - grade) * (grade < scene.gradeTarget ? 16 : 1);
+    }
+    const rank = value * (scene.ticks.length + 1) + external.length;
+    if (rank < bestValue) {
+      bestValue = rank;
+      bestInput = input;
+      bestTraces = traces;
+      bestIndices = indices;
+      bestExternal = external;
+      bestThrough = through;
+    }
+    if (rank === 0) break;
+    if (retry && guardPass) {
+      // If avoidance cost a required hit, try explicitly completing the outside note.
+      for (const i of guarded) {
+        scene.protectedHeads[i] = 0;
+        scene.helperTicks[i] = 1;
+        scene.helperNotes.add(scene.ticks[i].tick.noteId);
+      }
+      guardPass = false;
+      attempts++;
+      retry--;
+    } else if (retry && external.length) {
+      guarded = external;
+      for (const i of guarded) scene.protectedHeads[i] = 1;
+      guardPass = true;
+      attempts++;
+      retry--;
+    }
+
+  }
+
+  if (bestExternal.length) {
+    // Keep the same helper stream and remove only the selected hand.
+    const without = bestTraces.map(trace => replaySlideInput(scene, bestInput!, trace.phase, bestThrough, false));
+    for (const i of bestExternal) {
+      if (!helperInterferes(scene, i, bestInput!, without, false)) bestIndices.push(i);
+    }
+    bestIndices.sort((a, b) => a - b);
+  }
+  const allJhv = bestIndices.every(i => gradeOf(worstTrace(bestTraces, i), i) === JHV);
+  return { input: bestInput!, traces: bestTraces, indices: bestIndices, allJhv };
+}
 /** Pass mirror=false when the chart is already in display coordinates. */
 export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOptions>): SlideJudge {
   const context = prepareSlideContext(chart, playOptions);
@@ -429,10 +530,22 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
       to = Math.max(to, last + 2, keepDeadline(note, last) + 2);
     }
     const first = Math.floor(from * 2);
-    const size = Math.ceil(to * 2) - first + 1;
+    const helperEnd = Math.ceil(to * 2);
     const relevant = context.query(from - PRE_ROLL, to + PRE_ROLL);
-    const ticks = relevant.flatMap(n => n.ticks.filter(t => t.to >= from - PRE_ROLL && t.from <= to + PRE_ROLL))
+    if (!relevant.includes(target)) {
+      relevant.push(target);
+      relevant.sort((a, b) => a.note.id - b.note.id);
+    }
+    const ticks = relevant.flatMap(n => n.ticks.filter(t => n === target || (t.to >= from - PRE_ROLL && t.from <= to + PRE_ROLL)))
       .sort((a, b) => a.index - b.index);
+    // A helper may touch a later window. Keep the input horizon fixed and leave room for its judgements.
+    const influenceEnd = to + context.preset.KEEP.KEEP_JHV + 3;
+    for (const note of relevant) {
+      let last = -Infinity;
+      for (const tick of note.ticks) if (tick.from <= influenceEnd) last = Math.max(last, tick.to);
+      to = Math.max(to, last + 2, keepDeadline(note, last) + 2);
+    }
+    const size = Math.ceil(to * 2) - first + 1;
     if (!cached || !sameTicks(cached.ticks, ticks)) cached = { ticks, engine: context.makeEngine(relevant, ticks) };
     if (opts?.fullReplay && !fullEngine) {
       fullEngine = new SimulationEngine(context.chart,
@@ -441,32 +554,39 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
     const fixed = sampleRoute(route, first, size);
     const warm = relevant.some(note => note.checkpoints && note.start < from && note.end >= from);
     const helperNotes = new Set<number>();
+    const helperTicks = new Uint8Array(ticks.length);
+    const primaryTicks = new Uint8Array(ticks.length);
+    const protectedHeads = new Uint8Array(ticks.length);
     const before = (half: number) => half / 2 < bounds.from || half / 2 >= bounds.to
       ? 0 : sampleSlideRouteMask(route, half * HALF_MS);
     const scene: SlideScene = { context, engine: cached.engine, fullEngine: opts?.fullReplay ? fullEngine : undefined,
-      first, fixed, notes: relevant, ticks, target, helperNotes, warm, before };
+      first, fixed, notes: relevant, ticks, target, helperNotes, helperTicks, primaryTicks, protectedHeads, warm, before, helperEnd,
+      gradeTarget: opts?.target ?? JHV };
     const indices = reportedTicks(scene);
-    for (const index of indices) helperNotes.add(ticks[index].tick.noteId);
-    const requested = opts?.maxAttempts ?? 5;
+    for (const index of indices) {
+      helperNotes.add(ticks[index].tick.noteId);
+      helperTicks[index] = 1;
+      primaryTicks[index] = 1;
+    }
+    addPriorityDuties(scene, indices);
+    const defaultAttempts = indices.some(i => ticks[i].flick !== undefined) ? 5 : 2;
+    const requested = opts?.maxAttempts ?? defaultAttempts;
     const work = Math.max(1, size * ticks.length);
     const attempts = Math.max(1, Math.min(5, Number.isFinite(requested) ? Math.floor(requested) : 5,
       Math.floor(MAX_WORK / work)));
-    const chosen = evaluate(scene, indices, fixed, false, helperNotes.size === 1 ? 1 : attempts);
-    const fail = indices.some(i => gradeOf(worstTrace(chosen.traces, i), i) !== JHV);
-    const baseline = fail ? evaluate(scene, indices, new Uint32Array(size), true, Math.min(attempts, 3)) : null;
+    const chosen = evaluate(scene, indices, helperNotes.size === 1 ? 1 : attempts);
     const slide: SlideTickResult[] = [];
     const nearby: SlideTickResult[] = [];
     const keep = [new Map<number, KeepEvidence>(), new Map<number, KeepEvidence>(), new Map<number, KeepEvidence>()];
-    for (const i of indices) {
+    for (const i of chosen.indices) {
       const t = ticks[i];
       const trace = worstTrace(chosen.traces, i);
       const grade = gradeOf(trace, i);
       const diagnosis = grade === JHV ? null : diagnose(scene, i, trace, chosen.input, keep[trace.phase]);
-      const unavoidable = grade !== JHV && trace.grade[i] >= 0 && baseline !== null &&
-        baseline.traces.every(run => run.grade[i] >= 0) && baseline.bestGrades[i] === grade;
+      const unavoidable = grade !== JHV && hasNoHeavenSample(context, t);
       (t.tick.noteId === noteId ? slide : nearby).push(resultFor(t, grade, diagnosis, unavoidable));
     }
-    return { slide, nearby, helpers: activeHelpers(scene, chosen.input), allJhv: !fail && slide.length > 0 };
+    return { slide, nearby, helpers: activeHelpers(scene, chosen.input), allJhv: chosen.allJhv && slide.length > 0 };
   }
 
   function constraints(noteId: number): SlideJudgeConstraints {

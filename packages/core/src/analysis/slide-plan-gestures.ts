@@ -1,5 +1,5 @@
 import { SLIDE_SAMPLE_MS } from './slide-plan-search.js';
-import type { SlideContactPoint, SlideRoute, SlideRows } from './slide-route.js';
+import { slideContactKeyMask, type SlideContactPoint, type SlideRoute, type SlideRows } from './slide-route.js';
 
 const edgeDistance = (left: number, right: number, nextLeft: number, nextRight: number) =>
   Math.max(Math.abs(left - nextLeft), Math.abs(right - nextRight));
@@ -173,9 +173,10 @@ export function describeSlidePlanSteps(route: SlideRoute): SlidePlanStep[] {
   return slidePlanSteps(route.map(({ rows, points }) => ({
     rows,
     points: points.map(p => {
-      const lane = Math.round(p.lane + 1e-9);
-      const right = Math.round(p.lane + p.width + 1e-9);
-      return { ...p, lane, width: right - lane };
+      const keys = slideContactKeyMask(p.lane, p.width);
+      if (!keys) return { ...p, width: 0 };
+      const lane = 31 - Math.clz32(keys & -keys);
+      return { ...p, lane, width: 32 - Math.clz32(keys) - lane };
     }),
   })));
 }

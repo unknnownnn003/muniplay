@@ -41,7 +41,7 @@ export interface SlideTickResult {
   /** Worst grade over the tested sampling grids. */
   readonly grade: JudgeGrade;
   readonly cause: SlideMissCause | null;
-  /** This grade is also the best found without the route, so the route is not to blame. */
+  /** A timing grid has no possible JHV press, even with free sensors and priority ignored. */
   readonly unavoidable: boolean;
   /** For a gap or a wrong press: when it happened. */
   readonly fromMs?: number;
@@ -61,15 +61,16 @@ export interface SlideHelperPress {
 export interface SlideVerdict {
   /** The selected SLIDE's head and ground checkpoints, in time order. */
   readonly slide: readonly SlideTickResult[];
-  /** Every other ground judgement the route can influence, in time order. */
+  /** Ground judgements the selected route can affect, in time order. */
   readonly nearby: readonly SlideTickResult[];
   readonly helpers: readonly SlideHelperPress[];
   readonly allJhv: boolean;
 }
 
-/** Quantizes both contact edges to the nearest key boundary, clipped to the controller. */
+/** Quantizes contact edges to key boundaries, including the touched key at a half-key tie. */
 export function slideContactKeyMask(lane: number, width: number): number {
-  const left = Math.max(0, Math.min(16, Math.round(lane + 1e-9)));
+  if (!(width > 0)) return 0;
+  const left = Math.max(0, Math.min(16, Math.round(lane - 1e-9)));
   const right = Math.max(0, Math.min(16, Math.round(lane + width + 1e-9)));
   return right > left ? (1 << right) - (1 << left) : 0;
 }

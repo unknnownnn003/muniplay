@@ -254,9 +254,11 @@ function repairPoses(note: NoteData, chart: ChartData, picked: JudgedCandidate):
     const begin = Math.min(miss.ms - MIN_REPAIR_WINDOW_MS, miss.fromMs ?? miss.ms);
     const end = Math.max(miss.ms + MIN_REPAIR_WINDOW_MS, miss.toMs ?? miss.ms);
     const hand = slidePoseAt(points, Math.max(points[0].ms, miss.ms));
-    const left = Math.round(hand.lane);
-    const right = Math.round(hand.lane + hand.width);
-    const width = Math.max(1, right - left);
+    const keys = slideKeyMask(hand.lane, hand.lane + hand.width);
+    if (!keys) continue;
+    const left = 31 - Math.clz32(keys & -keys);
+    const right = 32 - Math.clz32(keys);
+    const width = right - left;
     const leftOf = Math.min(right - 1, target.right - 1);
     const rightOf = Math.max(left + 1, target.left + 1);
     const grips = [

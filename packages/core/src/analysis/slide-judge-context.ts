@@ -16,6 +16,7 @@ export interface GroundTick {
   to: number;
   keys: number;
   window: TapJudgeWindow | null;
+  firstKeep: boolean;
   flick?: ExpandedFlickBounds;
 }
 
@@ -97,6 +98,7 @@ export function prepareSlideContext(baseChart: ChartData, playOptions?: Partial<
     const keys = keySpan(tick.lane, tick.lane + tick.width);
     const window = selectHeadWindow(tick, chart.header.difficulty, preset);
     const flick = tick.category === 'FLICK' ? getExpandedFlickBounds(preset, tick.lane, tick.width) : undefined;
+    let firstKeep = false;
     let from = center;
     let to = center + 1;
     if (window) {
@@ -112,12 +114,13 @@ export function prepareSlideContext(baseChart: ChartData, playOptions?: Partial<
       to = center + preset.MINE.OFFSET + preset.MINE.OUT + 1;
     } else {
       const prior = body.ticks[body.ticks.length - 1];
+      firstKeep = prior === undefined || !isKeep(prior);
       from = prior ? Math.fround(prior.target + offset) + media : body.start;
     }
     body.from = Math.min(body.from, from);
     body.to = Math.max(body.to, to);
     body.keys |= flick ? keySpan(flick.left, flick.right) : keys;
-    body.ticks.push({ tick, index, target, from, to, keys, window, flick });
+    body.ticks.push({ tick, index, target, from, to, keys, window, firstKeep, flick });
   }
   for (const note of notes.values()) {
     firstFrame = Math.min(firstFrame, note.from);

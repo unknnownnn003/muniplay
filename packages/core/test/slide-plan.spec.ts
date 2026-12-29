@@ -58,16 +58,22 @@ describe('slide plan', () => {
     expect(blocked.nearby.find(tick => tick.noteId === tap.noteId)?.grade).toBeLessThan(JudgeGrade.JUSTICE_HEAVEN);
   });
 
-  it('uses one row when the neighboring TAP needs the same key', () => {
+  it('can leave one row free for the neighboring TAP on a stationary strip', () => {
     const chart = chartOf('SLD\t1\t0\t4\t1\t96\t4\t1\tSLD', 'TAP\t1\t48\t4\t1');
     const note = chart.notes.find(n => n.noteType === 2)!;
     const tap = chart.judgeTicks.find(tick => tick.category === 'TAP')!;
     const judge = createSlideJudge(chart);
     const plan = buildSlidePlan(chart, note.id, { judge });
     expectReady(plan);
-    expect(plan.route[0].rows).not.toBe(3);
     expect(plan.verdict?.nearby).toMatchObject([{ noteId: tap.noteId, grade: JudgeGrade.JUSTICE_HEAVEN }]);
-    expect(judge.judge(note.id, plan.route.map(contact => ({ ...contact, rows: 3 }))).allJhv).toBe(false);
+    const points = [
+      { ms: note.msec - MS_PER_FRAME / 2, lane: note.lane, width: 1, toNext: 'hold' as const },
+      { ms: note.endMsec + MS_PER_FRAME, lane: note.lane, width: 0, toNext: 'hold' as const },
+    ];
+    expect(judge.judge(note.id, [{ rows: 1, points }]).allJhv).toBe(true);
+    expect(judge.judge(note.id, [{ rows: 3, points }]).nearby).toMatchObject([
+      { noteId: tap.noteId, grade: JudgeGrade.GUILTY, cause: 'covered' },
+    ]);
   });
 
   it('moves exactly one key without a regrip when restricted to a single key', () => {
