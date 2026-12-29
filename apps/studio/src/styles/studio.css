@@ -4386,6 +4386,10 @@ select {
 }
 
 .overview-slide-alternative:not(:disabled) {
+  color: var(--ink-primary);
+  text-decoration: underline;
+  text-decoration-color: var(--ink-tertiary);
+  text-underline-offset: 3px;
   cursor: pointer;
 }
 

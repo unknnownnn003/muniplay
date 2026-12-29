@@ -148,8 +148,9 @@ export class OverviewSlideGuide {
     this.choice.disabled = !this.pinned || !alternative;
     if (!alternative || !this.plan) return;
     const wording = slideInstructions(alternative.steps, this.copy);
+    const saved = +(this.plan.distance - alternative.distance).toFixed(1);
     const detail = wording.length === 1 ? wording[0].text :
-      this.copy.slideJusticeLess.replace('{value}', String(+(this.plan.distance - alternative.distance).toFixed(1)));
+      saved > 0 ? this.copy.slideJusticeLess.replace('{value}', String(saved)) : this.copy.slideJusticeOther;
     this.choice.textContent = this.copy.slideJusticeOffer.replace('{path}', detail);
     this.choice.title = this.choice.textContent;
   }

@@ -3449,10 +3449,15 @@ it('offers a shorter JUSTICE route on the pinned card and uses it as the editor 
   const alternative: SlidePlan = { ...base, status: 'ready', distance: 0, route: [contact(6)], target: JudgeGrade.JUSTICE,
     steps: [{ ...base.steps[0], fromLane: 5, toLane: 5 }] };
   guide.attach(DEFAULT_PLAY_OPTIONS);
+  const choice = guide.intro.querySelector<HTMLButtonElement>('.overview-slide-alternative')!;
+  guide.receive({ ...base, status: 'ready' });
+  guide.receiveJustice({ ...alternative, distance: base.distance - 1 });
+  expect(choice.hidden).toBe(true);
+  guide.receiveJustice({ ...alternative, distance: base.distance - 2 });
+  expect(choice.hidden).toBe(false);
   guide.receive(base);
   guide.receiveJustice({ ...alternative, distance: base.distance });
-  const choice = guide.intro.querySelector<HTMLButtonElement>('.overview-slide-alternative')!;
-  expect(choice.hidden).toBe(true);
+  expect(choice.hidden).toBe(false);
   guide.receiveJustice(alternative);
   expect(choice.textContent).toBe('只求 JUSTICE：压住 6–7 不动');
   expect(choice.disabled).toBe(true);

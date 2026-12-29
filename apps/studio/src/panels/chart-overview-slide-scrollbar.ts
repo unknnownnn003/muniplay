@@ -49,7 +49,7 @@ export class SlideTimeScrollbar {
 
   private thumbFraction(): number {
     const height = this.element.clientHeight || 600;
-    return Math.min(1, Math.max(6 / height, this.span / (this.span + this.end - this.from)));
+    return Math.min(1, Math.max(28 / height, this.span / (this.span + this.end - this.from)));
   }
 
   private seek(pointer: PointerEvent): void {
