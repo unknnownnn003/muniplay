@@ -1,0 +1,115 @@
+import { describe, expect, it } from 'vitest';
+import { buildSlidePlan, JudgeGrade, MS_PER_FRAME, parseC2s, transformChartMirror, type SlidePlan } from '@muniplay/core';
+import { createSlideJudge, sampleSlideRouteMask } from '../src/analysis/slide-judge.js';
+import type { SlideRoute } from '../src/analysis/slide-route.js';
+
+const chartOf = (...rows: string[]) => parseC2s(['RESOLUTION\t384', 'BPM\t0\t0\t120', ...rows].join('\n'), { difficulty: 3 });
+
+function expectReady(plan: SlidePlan): void {
+  expect(plan.status).toBe('ready');
+  expect(plan.verdict?.allJhv).toBe(true);
+  expect(plan.verdict?.slide.length).toBeGreaterThan(0);
+  expect([...plan.verdict!.slide, ...plan.verdict!.nearby].every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN)).toBe(true);
+}
+
+describe('slide plan', () => {
+  it('finds a narrow static grip and replays the whole advertised extension', () => {
+    const chart = chartOf(
+      'SLD\t1\t0\t4\t2\t96\t5\t2\tSLD',
+      'SLD\t1\t96\t5\t2\t96\t4\t2\tSLD',
+    );
+    const note = chart.notes[0];
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, note.id, { judge });
+    expectReady(plan);
+    expect(plan.distance).toBe(0);
+    expect(plan.tight).toBe(false);
+    for (const shift of [-MS_PER_FRAME, MS_PER_FRAME]) {
+      const shifted: SlideRoute = plan.route.map(contact => ({
+        ...contact, points: [contact.points[0], { ...contact.points[1], ms: contact.points[1].ms + shift }],
+      }));
+      expect(judge.judge(note.id, shifted).allJhv).toBe(true);
+    }
+    expect(plan.steps).toMatchObject([{ kind: 'hold', fromLane: 5, fromWidth: 1, rows: 3 }]);
+    const [{ left, right }] = plan.spare;
+    expect(left + right).toBeGreaterThan(0);
+    const expanded: SlideRoute = plan.route.map(contact => ({
+      rows: contact.rows,
+      points: contact.points.map(point => ({ ...point, lane: point.lane - left, width: point.width + left + right })),
+    }));
+    expect(judge.judge(note.id, expanded).allJhv).toBe(true);
+  });
+
+  it('chooses a static grip that leaves the neighboring TAP free', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t3\t96\t4\t3\tSLD', 'TAP\t1\t48\t5\t1');
+    const note = chart.notes.find(n => n.noteType === 2)!;
+    const tap = chart.judgeTicks.find(tick => tick.category === 'TAP')!;
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, note.id, { judge });
+    expectReady(plan);
+    expect(plan.distance).toBe(0);
+    expect(plan.route[0].rows).toBe(3);
+    expect(sampleSlideRouteMask(plan.route, tap.msec) & (3 << (2 * tap.lane))).toBe(0);
+    const covering = plan.route.map(contact => ({
+      ...contact, points: contact.points.map(point => ({ ...point, lane: tap.lane })),
+    }));
+    const blocked = judge.judge(note.id, covering);
+    expect(blocked.allJhv).toBe(false);
+    expect(blocked.nearby.find(tick => tick.noteId === tap.noteId)?.grade).toBeLessThan(JudgeGrade.JUSTICE_HEAVEN);
+  });
+
+  it('uses one row when the neighboring TAP needs the same key', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t96\t4\t1\tSLD', 'TAP\t1\t48\t4\t1');
+    const note = chart.notes.find(n => n.noteType === 2)!;
+    const tap = chart.judgeTicks.find(tick => tick.category === 'TAP')!;
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, note.id, { judge });
+    expectReady(plan);
+    expect(plan.route[0].rows).not.toBe(3);
+    expect(plan.verdict?.nearby).toMatchObject([{ noteId: tap.noteId, grade: JudgeGrade.JUSTICE_HEAVEN }]);
+    expect(judge.judge(note.id, plan.route.map(contact => ({ ...contact, rows: 3 }))).allJhv).toBe(false);
+  });
+
+  it('moves exactly one key without a regrip when restricted to a single key', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t384\t5\t1\tSLD');
+    const note = chart.notes[0];
+    const plan = buildSlidePlan(chart, note.id, { maxWidth: 1 });
+    expectReady(plan);
+    expect(plan.distance).toBe(1);
+    expect(plan.steps.filter(step => step.kind !== 'hold')).toMatchObject([{ kind: 'slide', fromLane: 4, toLane: 5 }]);
+    expect(plan.route[0].points.every(point => point.width === 1)).toBe(true);
+  });
+
+  it('replays a mirrored jump and return with fractional timing offsets', () => {
+    const chart = transformChartMirror(chartOf(
+      'SLD\t1\t0\t0\t1\t96\t0\t1\tSLD',
+      'SLC\t1\t96\t0\t1\t0\t15\t1\tSLD',
+      'SLD\t1\t96\t15\t1\t96\t15\t1\tSLD',
+      'SLD\t1\t192\t15\t1\t96\t0\t2\tSLD',
+      'SLD\t1\t288\t0\t2\t96\t0\t1\tSLD',
+    ));
+    const options = { offsetA: 0.3, applyOffsetA: true, offsetB: -0.4, mirror: true };
+    const plan = buildSlidePlan(chart, chart.notes[0].id, { playOptions: options });
+    expectReady(plan);
+    const shifts = plan.steps.filter(step => step.kind === 'slide');
+    expect(shifts).toHaveLength(2);
+    expect(shifts[0].toLane).toBeLessThan(shifts[0].fromLane);
+    expect(shifts[1].toLane).toBeGreaterThan(shifts[1].fromLane);
+  });
+
+  it('releases after the last ground checkpoint before an AIR tail', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t4\t384\t12\t4\tSLD', 'AIR\t2\t0\t12\t4\tSLD\tDEF');
+    const note = chart.notes[0];
+    const plan = buildSlidePlan(chart, note.id);
+    expectReady(plan);
+    const contact = plan.route[plan.route.length - 1];
+    const release = contact.points[contact.points.length - 1].ms;
+    expect(release).toBeLessThan(note.endMsec - 5 * MS_PER_FRAME);
+    expect(sampleSlideRouteMask(plan.route, release)).toBe(0);
+  });
+
+  it('reports a SLIDE head with no key on the field as impossible', () => {
+    const chart = chartOf('SLD\t1\t0\t16\t1\t384\t16\t1\tSLD');
+    expect(buildSlidePlan(chart, chart.notes[0].id)).toMatchObject({ status: 'impossible', route: [], verdict: null });
+  });
+});

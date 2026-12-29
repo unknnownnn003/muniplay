@@ -18,7 +18,7 @@ import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../s
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { slideInstructions, slideMissText } from '../src/panels/chart-overview-slide-copy.js';
 import { OverviewSlideEditor } from '../src/panels/chart-overview-slide-editor.js';
-import type { SlidePlanStep } from '../src/panels/chart-overview-slide-plan-types.js';
+import type { SlidePlanStep } from '@muniplay/core';
 import { drawSlideContact, replaceSlideContact, SlideHistory } from '../src/panels/chart-overview-slide-route.js';
 import type { OverviewSlideService } from '../src/panels/chart-overview-slide-service.js';
 import { formatOverviewFraction } from '../src/panels/chart-overview-rhythm.js';
@@ -2995,7 +2995,7 @@ it('scrubs the pressed keys immediately and pauses the demonstration after point
   expect(panel.hasFrame()).toBe(false);
   vi.advanceTimersByTime(1);
   expect(panel.hasFrame()).toBe(true);
-  hover(144);
+  hover(216);
   expect(Math.min(...keys())).toBeGreaterThan(Math.min(...early));
   panel.paint();
   expect(panel.hasFrame()).toBe(false);

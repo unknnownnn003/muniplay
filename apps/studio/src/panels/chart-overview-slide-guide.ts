@@ -2,7 +2,7 @@ import type { NoteData, PlayOptions } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { OverviewModel } from './chart-overview-model.js';
 import { slideInstructions, slideRange, slideTickName } from './chart-overview-slide-copy.js';
-import type { SlidePlan } from './chart-overview-slide-plan-types.js';
+import type { SlidePlan } from '@muniplay/core';
 import { SlidePlot, slidePlaybackMs } from './chart-overview-slide-plot.js';
 
 import { slideMediaOffset } from './chart-overview-slide-route.js';

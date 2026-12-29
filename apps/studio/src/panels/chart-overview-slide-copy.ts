@@ -1,7 +1,7 @@
 import { JudgeGrade, type ChartData, type SlideTickResult } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import { GRADE_LABELS } from './chart-overview-draw.js';
-import type { SlidePlanStep } from './chart-overview-slide-plan-types.js';
+import type { SlidePlanStep } from '@muniplay/core';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 export const slideRange = (lane: number, width: number): string => {

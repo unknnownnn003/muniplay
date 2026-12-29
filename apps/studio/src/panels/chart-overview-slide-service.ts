@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import type { ChartData, PlayOptions, SlideRoute, SlideVerdict } from '@muniplay/core';
-import type { SlidePlan } from './chart-overview-slide-plan-types.js';
+import type { SlidePlan } from '@muniplay/core';
 import { slideWorkerSession, type SlideWorkerReply, type SlideWorkerRequest } from './chart-overview-slide-worker.js';
 import WorkerEntry from './chart-overview-slide-worker-entry.ts?worker&inline';
 

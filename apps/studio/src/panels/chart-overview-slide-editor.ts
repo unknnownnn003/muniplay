@@ -3,7 +3,7 @@ import type { chartOverviewText } from '../i18n/index.js';
 import { createButton, setButtonLabel } from '../ui/primitives.js';
 import { gradeInk, GRADES } from './chart-overview-draw.js';
 import { slideGrade, slideMissText, slideTickName } from './chart-overview-slide-copy.js';
-import type { SlidePlan } from './chart-overview-slide-plan-types.js';
+import type { SlidePlan } from '@muniplay/core';
 import { SlidePlot, slideLaneAtX, slidePlaybackMs, SLIDE_PLOT_HEIGHT, SLIDE_PLOT_WIDTH } from './chart-overview-slide-plot.js';
 import {
   drawSlideContact, joinHands, replaceSlideContact, slideClamp, slideDistance, slideEdge, slideMediaOffset, SlideHistory, SlideRevision,

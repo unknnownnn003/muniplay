@@ -1,7 +1,4 @@
-import type { ChartData, PlayOptions, SlideRoute, SlideVerdict } from '@muniplay/core';
-import type { SlidePlan } from './chart-overview-slide-plan-types.js';
-import { createSlideJudge } from '@muniplay/core';
-import { buildSlidePlan } from './chart-overview-slide-stub.js';
+import { buildSlidePlan, createSlideJudge, type ChartData, type PlayOptions, type SlidePlan, type SlideRoute, type SlideVerdict } from '@muniplay/core';
 
 type Init = { kind: 'init'; chart: ChartData; options: PlayOptions };
 type Job = { id: number; noteId: number } & ({ kind: 'plan' } | { kind: 'judge'; route: SlideRoute });
@@ -20,7 +17,8 @@ export function slideWorkerSession() {
     }
     try {
       if (!data) return { id: job.id, kind: 'error' };
-      judge ??= createSlideJudge(data.chart, data.options);
+      // The displayed chart is already mirrored.
+      judge ??= createSlideJudge(data.chart, { ...data.options, mirror: false });
       if (job.kind === 'judge') return { id: job.id, kind: 'judge', verdict: judge.judge(job.noteId, job.route) };
       return { id: job.id, kind: 'plan', plan: buildSlidePlan(data.chart, job.noteId, { playOptions: data.options, judge }) };
     } catch {
