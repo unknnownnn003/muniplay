@@ -514,8 +514,6 @@ select {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
 }
 
 .official-quick-row {
@@ -859,8 +857,6 @@ select {
   min-height: 0;
   overflow-y: auto;
   padding: var(--space-3);
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
 }
 
 .drawer-panel {
@@ -5043,5 +5039,87 @@ select {
 @media (prefers-reduced-motion: reduce) {
   .overview-settings-sheet {
     animation: none;
+  }
+}
+
+/* Keep the native high-contrast scrollbar in forced colors. */
+@media not all and (forced-colors: active) {
+  :root {
+    --scrollbar-size: var(--space-2);
+    --scrollbar-width: thin;
+  }
+
+  @media (pointer: coarse) and (hover: none) {
+    :root {
+      --scrollbar-size: 0px;
+      --scrollbar-width: none;
+    }
+  }
+
+  /* Non-auto standard values override the WebKit pseudo-elements in Chromium. */
+  @supports (scrollbar-width: thin) and (not selector(::-webkit-scrollbar)) {
+    :root {
+      scrollbar-color: var(--ink-tertiary) transparent;
+    }
+
+    * {
+      scrollbar-width: var(--scrollbar-width);
+    }
+  }
+
+  ::-webkit-scrollbar {
+    width: var(--scrollbar-size);
+    height: var(--scrollbar-size);
+  }
+
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    min-width: var(--space-6);
+    min-height: var(--space-6);
+    border: 2px solid transparent;
+    border-radius: var(--space-1);
+    background-clip: padding-box;
+    background-color: var(--ink-tertiary);
+  }
+
+  ::-webkit-scrollbar-thumb:hover,
+  ::-webkit-scrollbar-thumb:active {
+    border-width: 0;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--ink-secondary);
+  }
+
+  ::-webkit-scrollbar-thumb:active {
+    background-color: var(--ink-primary);
+  }
+}
+
+@media (hover: hover), (pointer: fine) {
+  @supports not (scrollbar-gutter: stable) {
+    :root {
+      --scrollbar-overflow-y: scroll;
+    }
+  }
+
+  .official-quick-list,
+  .drawer-body,
+  .shortcut-help,
+  .overview-detail-body,
+  .overview-settings-body,
+  .performance-report {
+    overflow-y: var(--scrollbar-overflow-y, auto);
+    scrollbar-gutter: stable;
+  }
+
+  /* Stable gutters only reserve space on the inline edges. */
+  .keybind-grid-16,
+  .overview-stack-choices {
+    overflow-x: scroll;
   }
 }
