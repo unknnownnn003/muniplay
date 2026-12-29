@@ -18,6 +18,7 @@ import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../s
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { slideInstructions, slideMissText } from '../src/panels/chart-overview-slide-copy.js';
 import { OverviewSlideEditor } from '../src/panels/chart-overview-slide-editor.js';
+import type { TargetSlidePlan } from '../src/panels/chart-overview-slide-target.js';
 import { OverviewSlideGuide } from '../src/panels/chart-overview-slide-guide.js';
 import type { SlidePlan, SlidePlanStep } from '@muniplay/core';
 import { SlidePlot, slideX } from '../src/panels/chart-overview-slide-plot.js';
@@ -3091,6 +3092,15 @@ it('snaps contact geometry, keeps turns and holds, and splits the old contact at
 
 it('draws a separate right-hand contact, undoes it and rolls back a cancelled two-pointer stroke', () => {
   vi.useFakeTimers();
+  let next = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.set(++next, callback); return next; });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+  const frame = () => {
+    const pending = [...frames.values()];
+    frames.clear();
+    for (const callback of pending) callback(16);
+  };
   const chart = parseC2s('BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t192\t4\t4');
   const note = chart.notes[0];
   const empty = { slide: [], nearby: [], helpers: [], allJhv: false };
@@ -3126,7 +3136,8 @@ it('draws a separate right-hand contact, undoes it and rolls back a cancelled tw
 
   pointer('pointerdown', 355, 370);
   pointer('pointermove', 355, 180);
-  expect(svg.querySelectorAll('path.overview-slide-right')).toHaveLength(2);
+  frame();
+  expect(svg.querySelector('polygon.overview-slide-right:not([visibility=hidden])')).not.toBeNull();
   pointer('pointerdown', 240, 220, 2);
   pointer('pointercancel', 240, 220, 2);
   pointer('pointerup', 355, 180);
@@ -3229,11 +3240,15 @@ it('snaps drawn and dragged endpoints on screen, and leaves exact numeric time a
   expect(points()[0].ms).toBe(note.msec + 21);
 
   click('Clear');
-  send('pointerdown', 130, y(note.msec) - 18, 'touch');
+  send('pointerdown', 130, y(note.msec) - 20, 'touch');
   send('pointerup', 130, y(recEnd), 'touch');
   expect(points()[0].ms).toBe(recStart);
   click('Clear');
   send('pointerdown', 130, y(note.msec) - 18);
+  send('pointerup', 130, y(recEnd));
+  expect(points()[0].ms).toBe(recStart);
+  click('Clear');
+  send('pointerdown', 130, y(note.msec) - 26);
   send('pointerup', 130, y(recEnd));
   expect(points()[0].ms).toBeGreaterThan(recStart + 25);
   click('Clear');
@@ -3334,13 +3349,13 @@ it('pans long SLIDEs outside the draw surface and keeps a sub-threshold tap on i
   editor.open({ chart, note, cursorMs: 5000, origin, onClose: () => {} }, DEFAULT_PLAY_OPTIONS, chartOverviewText('en'));
   const plot = editor.element.querySelector<SVGSVGElement>('.overview-slide-plot')!;
   vi.spyOn(plot, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 400, height: 400 } as DOMRect);
-  const pan = editor.element.querySelector<HTMLInputElement>('input[type=range]')!;
+  const pan = editor.element.querySelector<HTMLElement>('[role=scrollbar]')!;
   expect(pan.hidden).toBe(false);
   expect(pan.getAttribute('aria-orientation')).toBe('vertical');
   expect(pan.getAttribute('aria-valuetext')).toBe('+4.75 s – +6.75 s');
   expect(editor.element.querySelector('.overview-slide-editor-summary')?.textContent).toBe('No judgement results for this SLIDE.');
   pan.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
-  expect(pan.value).toBe(pan.max);
+  expect(pan.getAttribute('aria-valuenow')).toBe(pan.getAttribute('aria-valuemax'));
   const send = (type: string, x: number, y: number) => {
     const event = new MouseEvent(type, { button: 0, bubbles: true, cancelable: true, clientX: x, clientY: y });
     Object.defineProperty(event, 'pointerId', { value: 1 });
@@ -3355,6 +3370,139 @@ it('pans long SLIDEs outside the draw surface and keeps a sub-threshold tap on i
   expect(editor.element.querySelector<HTMLDetailsElement>('.overview-slide-editor-side > details')?.open).toBe(false);
   window.history.replaceState(previous, '');
   window.dispatchEvent(new PopStateEvent('popstate', { state: previous }));
+});
+
+it('bounds a 20-event drag and lazily pages 1221 judgements on a 147-second SLIDE', () => {
+  let handle = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.set(++handle, callback); return handle; });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+  const chart = parseC2s('BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t28224\t4\t4');
+  const note = chart.notes[0];
+  const ticks = Array.from({ length: 1221 }, (_, i) => ({
+    noteId: note.id, tickIndex: Math.min(i, chart.judgeTicks.length - 1), ms: note.msec + i * 120,
+    category: 'SLIDE_TICK' as const, grade: JudgeGrade.JUSTICE_HEAVEN, cause: null, unavoidable: false,
+  }));
+  const judge = vi.fn((_: number, __: SlideRoute, receive: (verdict: SlideVerdict) => void) =>
+    receive({ slide: ticks, nearby: [], helpers: [], allJhv: true }));
+  const editor = new OverviewSlideEditor({ judge } as unknown as OverviewSlideService, chartOverviewText('en'));
+  const origin = document.createElement('button');
+  document.body.append(editor.element, origin);
+  const before = window.history.state;
+  editor.open({ chart, note, cursorMs: 60_000, origin, onClose: () => {} }, DEFAULT_PLAY_OPTIONS, chartOverviewText('en'));
+  const graph = editor.element.querySelector<SVGSVGElement>('.overview-slide-plot')!;
+  vi.spyOn(graph, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 400, height: 400 } as DOMRect);
+  expect(graph.querySelectorAll('.overview-slide-checkpoint').length).toBeLessThan(24);
+  const fold = editor.element.querySelector<HTMLDetailsElement>('.overview-slide-editor-judgement details')!;
+  const list = fold.querySelector('ol')!;
+  expect(fold.querySelector('summary')?.textContent).toBe('1221 judgements');
+  expect(list.children).toHaveLength(0);
+  const pointer = (type: string, x: number, y: number) => {
+    const event = new MouseEvent(type, { button: 0, bubbles: true, cancelable: true, clientX: x, clientY: y });
+    Object.defineProperty(event, 'pointerId', { value: 1 });
+    graph.dispatchEvent(event);
+  };
+  pointer('pointerdown', 120, 330);
+  const make = vi.spyOn(document, 'createElement');
+  const makeSvg = vi.spyOn(document, 'createElementNS');
+  for (let batch = 0; batch < 5; batch++) {
+    for (let step = 0; step < 4; step++) pointer('pointermove', 120 + step * 8, 320 - batch * 45 - step * 8);
+    expect(frames.size).toBe(1);
+    const frame = frames.values().next().value!;
+    frames.clear();
+    frame(16 * (batch + 1));
+    expect(make).not.toHaveBeenCalled();
+    expect(makeSvg).not.toHaveBeenCalled();
+  }
+  expect(judge).toHaveBeenCalledTimes(1);
+  make.mockRestore();
+  makeSvg.mockRestore();
+  pointer('pointerup', 155, 103);
+  expect(judge).toHaveBeenCalledTimes(2);
+  expect(list.children).toHaveLength(0);
+  fold.open = true;
+  fold.dispatchEvent(new Event('toggle'));
+  expect(list.children).toHaveLength(33);
+  const more = [...list.querySelectorAll('button')].find(button => button.textContent === 'More results')!;
+  const first = list.firstElementChild?.textContent;
+  more.click();
+  expect(list.children).toHaveLength(33);
+  expect(list.firstElementChild?.textContent).not.toBe(first);
+  window.history.replaceState(before, '');
+  window.dispatchEvent(new PopStateEvent('popstate', { state: before }));
+});
+
+it('offers a shorter JUSTICE route on the pinned card and uses it as the editor baseline', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t192\t4\t4');
+  const note = chart.notes[0];
+  const model = new OverviewModel(chart, 1);
+  const copy = chartOverviewText('zh-CN');
+  const guide = new OverviewSlideGuide(copy, model, note);
+  const contact = (lane: number) => drawSlideContact([
+    { ms: note.msec, lane }, { ms: note.endMsec, lane },
+  ], 2);
+  const verdict: SlideVerdict = { allJhv: false, helpers: [], nearby: [],
+    slide: [{ noteId: note.id, tickIndex: 0, category: 'SLIDE_HEAD', ms: note.msec,
+      grade: JudgeGrade.JUSTICE, cause: null, unavoidable: false }] };
+  const base: TargetSlidePlan = { status: 'partial', distance: 6, route: [contact(9)], tight: false, target: JudgeGrade.JUSTICE_HEAVEN,
+    verdict, spare: [], steps: [{ kind: 'hold', fromMs: note.msec, toMs: note.endMsec,
+      fromLane: 8, toLane: 8, fromWidth: 2, toWidth: 2, rows: 3 }] };
+  const alternative: TargetSlidePlan = { ...base, status: 'ready', distance: 0, route: [contact(6)], target: JudgeGrade.JUSTICE,
+    steps: [{ ...base.steps[0], fromLane: 5, toLane: 5 }] };
+  guide.attach(DEFAULT_PLAY_OPTIONS);
+  guide.receive(base);
+  guide.receiveJustice({ ...alternative, distance: base.distance });
+  const choice = guide.intro.querySelector<HTMLButtonElement>('.overview-slide-alternative')!;
+  expect(choice.hidden).toBe(true);
+  guide.receiveJustice(alternative);
+  expect(choice.textContent).toBe('只求 JUSTICE：压住 6–7 不动');
+  expect(choice.disabled).toBe(true);
+  guide.setPinned(true);
+  choice.click();
+  expect(choice.getAttribute('aria-pressed')).toBe('true');
+  expect(guide.intro.querySelector('.overview-slide-conclusion')?.textContent).toBe('压住 6–7 不动');
+  choice.click();
+  expect(choice.getAttribute('aria-pressed')).toBe('false');
+  guide.detach();
+
+  const judge = vi.fn((_: number, __: SlideRoute, receive: (result: SlideVerdict) => void) => receive(verdict));
+  const editor = new OverviewSlideEditor({ judge } as unknown as OverviewSlideService, copy);
+  const origin = document.createElement('button');
+  document.body.append(editor.element, origin);
+  const before = window.history.state;
+  editor.open({ chart, note, origin, onClose: () => {}, plan: base, justicePlan: alternative }, DEFAULT_PLAY_OPTIONS, copy);
+  expect(editor.element.querySelector('.overview-slide-editor-summary')?.textContent).toBe('全部 JUSTICE 以上');
+  const button = (name: string) => [...editor.element.querySelectorAll('button')].find(button => button.textContent === name)!;
+  button('JUSTICE').click();
+  expect(button('JUSTICE').getAttribute('aria-pressed')).toBe('true');
+  expect(judge.mock.calls).toHaveLength(1);
+  button('恢复推荐').click();
+  expect(judge.mock.lastCall?.[1]).toEqual(alternative.route);
+  expect(editor.element.querySelector('.overview-slide-editor-route')?.textContent).toBe('推荐打法');
+  window.history.replaceState(before, '');
+  window.dispatchEvent(new PopStateEvent('popstate', { state: before }));
+});
+
+it('keeps a long card on the selected three-second view and highlights its local step', () => {
+  const chart = parseC2s('BPM\t0\t0\t120\nSLD\t0\t48\t4\t4\t28224\t4\t4');
+  const note = chart.notes[0];
+  const model = new OverviewModel(chart, 1);
+  const copy = chartOverviewText('zh-CN');
+  const guide = new OverviewSlideGuide(copy, model, note);
+  const steps = Array.from({ length: 70 }, (_, i): SlidePlanStep => ({
+    kind: 'hold', fromMs: note.msec + i * 2000, toMs: note.msec + (i + 1) * 2000,
+    fromLane: (i % 10), toLane: (i % 10), fromWidth: 2, toWidth: 2, rows: 3,
+  }));
+  guide.attach(DEFAULT_PLAY_OPTIONS);
+  guide.receive({ status: 'ready', distance: 1, tight: false, spare: [], verdict: null, steps,
+    route: [drawSlideContact([{ ms: note.msec, lane: 6 }, { ms: note.endMsec, lane: 6 }], 2)] });
+  guide.select(model.axis.atMs(61_000));
+  const labels = [...guide.intro.querySelectorAll('.overview-slide-step')].map(label => label.textContent);
+  expect(labels.length).toBeLessThanOrEqual(3);
+  expect(labels.some(label => label?.includes('另有') || label?.startsWith('1.'))).toBe(false);
+  expect(guide.intro.querySelector('.overview-slide-step.is-current')?.textContent).toMatch(/^31\./);
+  expect(guide.figure.querySelectorAll('.overview-slide-checkpoint').length).toBeLessThan(20);
+  guide.detach();
 });
 
 it('keeps the prior verdict during recomputation and presents relative misses before collapsed JHV results', () => {
@@ -3385,6 +3533,9 @@ it('keeps the prior verdict during recomputation and presents relative misses be
   expect(results.textContent).not.toContain('起点');
   expect(fold.open).toBe(false);
   expect(fold.querySelector('summary')?.textContent).toBe('其余 1 个 JHV');
+  expect(fold.querySelector('ol')?.children).toHaveLength(0);
+  fold.open = true;
+  fold.dispatchEvent(new Event('toggle'));
   expect(fold.querySelector('ol')?.textContent).toContain('起点');
   expect(editor.element.querySelector('.overview-slide-editor-route')?.textContent).toBe('推荐打法');
   const clear = [...editor.element.querySelectorAll('button')].find(button => button.textContent === '清空')!;

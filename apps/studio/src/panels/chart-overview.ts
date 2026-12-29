@@ -1229,7 +1229,7 @@ export class ChartOverview {
       slide.edit.disabled = true;
       slide.edit.addEventListener('click', () => {
         if (!this.pinned || this.detailCard?.slide !== slide) return;
-        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.plan, cursorMs: slide.selectionMs(), origin: slide.edit,
+        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.plan, justicePlan: slide.justicePlan, target: slide.target, cursorMs: slide.selectionMs(), origin: slide.edit,
           onClose: () => { if (this.detailCard?.slide === slide) slide.setEditing(false); } }, play, this.copy);
         if (opened) slide.setEditing(true);
       });
@@ -1238,6 +1238,9 @@ export class ChartOverview {
         slide.receive(plan);
         this.detailSizeDirty = true;
         this.requestDetailPosition();
+      }, alternative => {
+        slide.receiveJustice(alternative);
+        this.slideEditor.receiveJustice(note, slide.justicePlan);
       });
     }
     if (this.pinned) this.announceDetail();
@@ -1272,7 +1275,7 @@ export class ChartOverview {
       this.detailSizeDirty = true;
     }
     this.detailBody.tabIndex = this.pinned ? 0 : -1;
-    if (this.detailCard?.slide) this.detailCard.slide.edit.hidden = !this.pinned;
+    this.detailCard?.slide?.setPinned(!!this.pinned);
   }
 
   private anchorDetail(): void {

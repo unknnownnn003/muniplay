@@ -4360,6 +4360,45 @@ select {
   font-size: 11px;
 }
 
+.overview-slide-alternative-slot {
+  height: 16px;
+  min-width: 0;
+}
+
+.overview-slide-alternative {
+  display: block;
+  max-width: 100%;
+  min-height: 16px;
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: 11px;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-slide-alternative[hidden] {
+  display: none;
+}
+
+.overview-slide-alternative:not(:disabled) {
+  cursor: pointer;
+}
+
+.overview-slide-alternative:not(:disabled):hover,
+.overview-slide-alternative[aria-pressed='true'] {
+  color: var(--studio-accent);
+}
+
+.overview-slide-local-steps {
+  max-height: 56px;
+  overflow: auto;
+}
+
 .overview-slide-edit-open[hidden] {
   display: none;
 }
@@ -4702,19 +4741,24 @@ select {
 .overview-slide-editor-nav {
   position: relative;
   min-height: 0;
+  touch-action: none;
 }
 
-.overview-slide-editor-nav input {
+.overview-slide-editor-nav-thumb {
   position: absolute;
-  top: 50%;
   left: 50%;
-  width: var(--slide-time-height, 140px);
-  max-width: none;
-  height: 44px;
-  margin: 0;
-  transform: translate(-50%, -50%) rotate(-90deg);
-  accent-color: var(--studio-accent);
-  touch-action: none;
+  width: 4px;
+  border-radius: 4px;
+  background: var(--ink-tertiary);
+  transform: translateX(-50%);
+  pointer-events: auto;
+}
+
+.overview-slide-editor-nav:hover .overview-slide-editor-nav-thumb,
+.overview-slide-editor-nav:focus-visible .overview-slide-editor-nav-thumb,
+.overview-slide-editor-nav:active .overview-slide-editor-nav-thumb {
+  width: 8px;
+  background: var(--ink-secondary);
 }
 
 .overview-slide-editor-chart svg {
@@ -4866,6 +4910,15 @@ select {
   height: auto;
   padding-block: 5px;
   text-align: start;
+}
+
+.overview-slide-editor-results .overview-slide-result-nav {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.overview-slide-editor-results .overview-slide-result-nav .btn {
+  width: auto;
 }
 
 .overview-slide-editor-results small {

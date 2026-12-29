@@ -1,6 +1,6 @@
 import {
   buildChartLayout, buildJudgeRanges, chartTickAtMs, JUDGE_RANGE_BOUNDS, MS_PER_FRAME, resTickToMsec, slideContactKeyMask,
-  type ChartData, type NoteData, type PlayOptions, type SlideContact, type SlideRoute, type SlideVerdict,
+  type ChartData, type JudgeTick, type NoteData, type PlayOptions, type SlideContact, type SlideRoute, type SlideVerdict,
 } from '@muniplay/core';
 import { detailSvg as svg } from './chart-overview-detail-diagram.js';
 import { gradeInk, GRADES } from './chart-overview-draw.js';
@@ -8,6 +8,7 @@ import { firstIndex } from './chart-overview-model.js';
 import { NOTE_COLORS } from './chart-overview-sprites.js';
 import { slideGrade } from './chart-overview-slide-copy.js';
 import { slideEdge } from './chart-overview-slide-route.js';
+import { SlideTimeIndex } from './chart-overview-slide-time-index.js';
 
 const X = 4;
 const W = 9.5;
@@ -16,7 +17,40 @@ export const SLIDE_PLOT_HEIGHT = 100;
 export const slideX = (lane: number) => X + lane * W;
 export const slideLaneAtX = (x: number) => (x - X) / W;
 const coord = (n: number) => +n.toFixed(4);
-const tickPosition = (tick: ChartData['judgeTicks'][number]) => tick.resTick;
+const atMs = (entry: { msec: number }) => entry.msec;
+const atPoint = (entry: { ms: number }) => entry.ms;
+const plots = new WeakMap<ChartData, {
+  notes: SlideTimeIndex<NoteData>;
+  checkpoints: Map<number, Array<{ tickIndex: number; ms: number }>>;
+  mines: JudgeTick[];
+}>();
+const nearIds = new WeakMap<SlideVerdict, Set<number>>();
+const EMPTY_IDS = new Set<number>();
+function plotSource(chart: ChartData) {
+  let source = plots.get(chart);
+  if (!source) {
+    const checkpoints = new Map<number, Array<{ tickIndex: number; ms: number }>>();
+    const mines: JudgeTick[] = [];
+    chart.judgeTicks.forEach((tick, tickIndex) => {
+      if (tick.category === 'MINE') mines.push(tick);
+      if (tick.category !== 'SLIDE_HEAD' && tick.category !== 'SLIDE_TICK') return;
+      let times = checkpoints.get(tick.noteId);
+      if (!times) { times = []; checkpoints.set(tick.noteId, times); }
+      times.push({ tickIndex, ms: tick.msec });
+    });
+    for (const times of checkpoints.values()) times.sort((a, b) => a.ms - b.ms);
+    mines.sort((a, b) => a.msec - b.msec);
+    source = { notes: new SlideTimeIndex(chart.notes, atMs, note => note.endMsec), checkpoints, mines };
+    plots.set(chart, source);
+  }
+  return source;
+}
+function nearNotes(verdict?: SlideVerdict | null): Set<number> {
+  if (!verdict) return EMPTY_IDS;
+  let notes = nearIds.get(verdict);
+  if (!notes) { notes = new Set(verdict.nearby.map(tick => tick.noteId)); nearIds.set(verdict, notes); }
+  return notes;
+}
 let nextClip = 0;
 type Ink = { node: SVGCircleElement | SVGTextElement; x: number; y: number; label?: string };
 
@@ -30,6 +64,9 @@ export class SlidePlot {
   readonly root = svg('svg', { class: 'overview-slide-plot', viewBox: '0 0 160 100', preserveAspectRatio: 'none' });
   readonly notes = svg('g', {});
   readonly contacts = svg('g', {});
+  private readonly preview = svg('polygon', { visibility: 'hidden' });
+  private readonly selectedPath = svg('path', { class: 'overview-slide-chart' });
+  private readonly previewPoints: DOMPoint[] = [];
   private readonly pixel = svg('svg', { width: SLIDE_PLOT_WIDTH, height: SLIDE_PLOT_HEIGHT, preserveAspectRatio: 'none', 'aria-hidden': 'true' });
   private readonly beatGrid = svg('g', {});
   private readonly pointInk: Ink[] = [];
@@ -73,7 +110,7 @@ export class SlidePlot {
     clip.append(svg('rect', { x: 0, y: 1, width: SLIDE_PLOT_WIDTH, height: 92 }));
     const track = svg('g', { 'clip-path': `url(#${this.clipId})` });
     this.root.append(clip, track);
-    track.append(grid, this.notes, this.beatGrid, this.contacts, this.cursor);
+    track.append(grid, this.notes, this.beatGrid, this.contacts, this.preview, this.cursor);
     if (!mini) {
       this.live.push(svg('rect', { class: 'overview-slide-lift-indicator', height: 1.6, visibility: 'hidden' }),
         svg('rect', { class: 'overview-slide-lift-indicator overview-slide-right', height: 1.6, visibility: 'hidden' }));
@@ -100,6 +137,7 @@ export class SlidePlot {
     this.play = play;
     this.layout = layout;
     this.mineRanges.clear();
+    plotSource(chart);
   }
 
   observeSize(onHeight?: (height: number) => void): void {
@@ -199,10 +237,16 @@ export class SlidePlot {
     this.drawBeats(chart, offset);
     const bars = svg('g', {});
     const selectedRibbon = svg('g', {});
-    const near = new Set(verdict?.nearby.map(tick => tick.noteId));
-    const shown = this.mini && !near.size ? [note] : chart.notes;
-    const localMines = this.mini && !near.size ? [] : chart.judgeTicks.filter(tick => tick.category === 'MINE' && !this.mineRanges.has(tick.noteId) &&
-      (!this.mini || near.has(tick.noteId)) && tick.msec + offset >= this.from - 250 && tick.msec + offset <= this.to + 250);
+    const source = plotSource(chart);
+    const near = nearNotes(verdict);
+    const localMines: JudgeTick[] = [];
+    const low = this.from - offset - 250;
+    const high = this.to - offset + 250;
+    for (let i = firstIndex(source.mines, low, atMs); i < source.mines.length; i++) {
+      const tick = source.mines[i];
+      if (tick.msec > high) break;
+      if (!this.mineRanges.has(tick.noteId) && (!this.mini || near.has(tick.noteId))) localMines.push(tick);
+    }
     if (localMines.length && this.play) {
       const table = buildJudgeRanges({ ...chart, judgeTicks: localMines }, this.play);
       const offsetA = this.play.applyOffsetA ? Math.fround(this.play.offsetA) * MS_PER_FRAME : 0;
@@ -212,12 +256,12 @@ export class SlidePlot {
         this.mineRanges.set(table.noteId[i], [target + table.bounds[j], target + table.bounds[j + 1]]);
       }
     }
-    for (const entry of shown) {
+    const draw = (entry: NoteData): void => {
       const own = entry.id === note.id;
       const mine = this.mineRanges.get(entry.id);
       if (!own && (this.mini && !near.has(entry.id) ||
-          (mine?.[1] ?? entry.endMsec + offset) < this.from || (mine?.[0] ?? entry.msec + offset) > this.to)) continue;
-      if (!(entry.kind in NOTE_COLORS) || entry.kind.startsWith('AIR')) continue;
+          (mine?.[1] ?? entry.endMsec + offset) < this.from || (mine?.[0] ?? entry.msec + offset) > this.to)) return;
+      if (!(entry.kind in NOTE_COLORS) || entry.kind.startsWith('AIR')) return;
       const path = entry.slideNodes?.length ? entry.slideNodes : entry.kind === 'HOLD' ? [
         { msec: entry.msec, lane: entry.lane, width: entry.width },
         { msec: entry.endMsec, lane: entry.endLane, width: entry.endWidth },
@@ -229,33 +273,49 @@ export class SlidePlot {
         class: 'overview-slide-mine-zone' + ink }));
       if (path) {
         let d = '';
-        for (const n of path) d += `${d ? 'L' : 'M'}${coord(slideX(n.lane))} ${coord(this.y(n.msec + offset))}`;
-        for (let i = path.length - 1; i >= 0; i--) {
+        const first = Math.max(0, firstIndex(path, this.from - offset, atMs) - 1);
+        const last = Math.min(path.length - 1, firstIndex(path, this.to - offset, atMs));
+        for (let i = first; i <= last; i++) {
+          const n = path[i];
+          d += `${i === first ? 'M' : 'L'}${coord(slideX(n.lane))} ${coord(this.y(n.msec + offset))}`;
+        }
+        for (let i = last; i >= first; i--) {
           const n = path[i];
           d += `L${coord(slideX(n.lane + n.width))} ${coord(this.y(n.msec + offset))}`;
         }
-        (own ? selectedRibbon : this.notes).append(svg('path', { d: d + 'Z', stroke: color, fill: color,
-          class: own ? 'overview-slide-chart' : 'overview-slide-near-ribbon' + ink }));
-        if (own) continue;
+        if (own) {
+          this.selectedPath.setAttribute('d', d + 'Z');
+          this.selectedPath.setAttribute('stroke', color);
+          this.selectedPath.setAttribute('fill', color);
+          selectedRibbon.append(this.selectedPath);
+          return;
+        }
+        this.notes.append(svg('path', { d: d + 'Z', stroke: color, fill: color, class: 'overview-slide-near-ribbon' + ink }));
       }
+      if (entry.msec + offset < this.from || entry.msec + offset > this.to) return;
       const y = this.y(entry.msec + offset);
       const klass = 'overview-slide-near-mark' + ink + (entry.kind === 'MINE' ? ' is-mine' : '');
       bars.append(svg('line', { x1: slideX(entry.lane), x2: slideX(entry.lane + entry.width), y1: y, y2: y, stroke: color, class: klass }));
     }
+    if (this.mini && !near.size) draw(note);
+    else source.notes.visit(low, high, draw);
     this.notes.append(selectedRibbon, bars);
-    const ticks = verdict?.slide;
-    if (ticks?.length) {
-      for (const result of ticks) this.drawCheckpoint(chart, result.tickIndex, result.ms);
-    } else for (let i = firstIndex(chart.judgeTicks, note.resTick, tickPosition); i < chart.judgeTicks.length; i++) {
-      const tick = chart.judgeTicks[i];
-      if (tick.resTick > note.endResTick) break;
-      if (tick.noteId === note.id && (tick.category === 'SLIDE_HEAD' || tick.category === 'SLIDE_TICK')) this.drawCheckpoint(chart, i, tick.msec + offset);
+    const judged = verdict?.slide.length ? verdict.slide : undefined;
+    const ticks = judged ?? source.checkpoints.get(note.id) ?? [];
+    const bias = judged ? 0 : offset;
+    for (let i = firstIndex(ticks, this.from - bias, atPoint); i < ticks.length; i++) {
+      const point = ticks[i];
+      if (point.ms + bias > this.to) break;
+      this.drawCheckpoint(chart, point.tickIndex, point.ms + bias);
     }
     const anchors = verdict?.nearby;
-    if (anchors && !this.mini) for (const anchor of anchors) if (anchor.category === 'HOLD_TICK' || anchor.category === 'SLIDE_TICK') {
-      this.drawCheckpoint(chart, anchor.tickIndex, anchor.ms);
+    if (anchors && !this.mini) for (let i = firstIndex(anchors, this.from, atPoint); i < anchors.length; i++) {
+      const anchor = anchors[i];
+      if (anchor.ms > this.to) break;
+      if (anchor.category === 'HOLD_TICK' || anchor.category === 'SLIDE_TICK') this.drawCheckpoint(chart, anchor.tickIndex, anchor.ms);
     }
   }
+
 
   private drawBeats(chart: ChartData, offset: number): void {
     this.beatGrid.replaceChildren();
@@ -307,36 +367,83 @@ export class SlidePlot {
       y1: y, y2: y, class: 'overview-slide-checkpoint' }));
   }
 
-  band(contact: SlideContact, style: string, left = 0, right = 0): void {
+  band(contact: SlideContact, style: string, left = 0, right = 0): SVGPathElement | undefined {
+    const path = this.bandPath(contact, left, right);
+    if (!path) return undefined;
+    const shape = svg('path', { class: style, d: path });
+    if (contact.rows !== 3) shape.setAttribute('data-row', String(contact.rows));
+    this.contacts.append(shape);
+    return shape;
+  }
+
+  showPreview(contact?: SlideContact, rightHand = false): void {
+    if (!contact || contact.points[0].ms > this.to || contact.points[contact.points.length - 1].ms < this.from) {
+      this.preview.setAttribute('visibility', 'hidden');
+      return;
+    }
+    this.preview.removeAttribute('visibility');
+    this.preview.classList.add('overview-slide-band');
+    this.preview.classList.toggle('overview-slide-right', rightHand);
     const points = contact.points;
-    if (points.length < 2) return;
-    const start = points[0];
-    if (start.ms > this.to || points[points.length - 1].ms < this.from) return;
+    const first = Math.max(0, firstIndex(points, this.from, atPoint) - 1);
+    const last = Math.min(points.length - 1, Math.max(first + 1, firstIndex(points, this.to, atPoint)));
+    const list = typeof this.root.createSVGPoint === 'function' ? this.preview.points : undefined;
+    let count = 0;
+    let fallback = '';
+    const point = (lane: number, ms: number): void => {
+      const x = slideX(lane), y = this.y(ms);
+      if (!list) { fallback += `${coord(x)},${coord(y)} `; return; }
+      if (count === list.numberOfItems) list.appendItem(this.previewPoints.pop() ?? this.root.createSVGPoint());
+      const target = list.getItem(count++);
+      target.x = x;
+      target.y = y;
+    };
+    point(points[first].lane, points[first].ms);
+    for (let i = first + 1; i <= last; i++) {
+      const a = points[i - 1], b = points[i];
+      if (a.toNext === 'hold') point(a.lane, b.ms);
+      if (i < last || a.toNext === 'slide') point(b.lane, b.ms);
+    }
+    const release = points[last - 1].toNext === 'hold' ? points[last - 1] : points[last];
+    point(release.lane + release.width, points[last].ms);
+    for (let i = last; i > first; i--) {
+      const a = points[i - 1], b = points[i];
+      const right = a.lane + a.width;
+      if (a.toNext === 'hold' && i !== last) point(right, b.ms);
+      point(right, a.ms);
+    }
+    if (list) while (list.numberOfItems > count) this.previewPoints.push(list.removeItem(list.numberOfItems - 1));
+    else this.preview.setAttribute('points', fallback);
+  }
+
+  private bandPath(contact: SlideContact, left: number, right: number): string {
+    const points = contact.points;
+    if (points.length < 2 || points[0].ms > this.to || points[points.length - 1].ms < this.from) return '';
+    const first = Math.max(0, firstIndex(points, this.from, atPoint) - 1);
+    const last = Math.min(points.length - 1, Math.max(first + 1, firstIndex(points, this.to, atPoint)));
+    const start = points[first];
     let d = `M${coord(slideX(start.lane - left))} ${coord(this.y(start.ms))}`;
-    for (let i = 1; i < points.length; i++) {
+    for (let i = first + 1; i <= last; i++) {
       const a = points[i - 1], b = points[i];
       const y = coord(this.y(b.ms));
       if (a.toNext === 'hold') d += `V${y}`;
-      if (i < points.length - 1 || a.toNext === 'slide') d += `L${coord(slideX(b.lane - left))} ${y}`;
+      if (i < last || a.toNext === 'slide') d += `L${coord(slideX(b.lane - left))} ${y}`;
     }
-    const last = points.length - 1;
     const release = points[last - 1].toNext === 'hold' ? points[last - 1] : points[last];
     d += `H${coord(slideX(release.lane + release.width + right))}`;
-    for (let i = last; i > 0; i--) {
-      const a = points[i - 1], b = points[i];
+    for (let i = last; i > first; i--) {
+      const a = points[i - 1];
       const x = coord(slideX(a.lane + a.width + right));
       if (a.toNext === 'hold' && i !== last) d += `H${x}`;
       d += `L${x} ${coord(this.y(a.ms))}`;
     }
-    d += 'Z';
-    const shape = svg('path', { class: style, d });
-    if (contact.rows !== 3) shape.setAttribute('data-row', String(contact.rows));
-    this.contacts.append(shape);
+    return d + 'Z';
   }
 
   select(contact: SlideContact): void {
-    for (let i = 0; i < contact.points.length; i++) {
+    for (let i = firstIndex(contact.points, this.from, atPoint); i < contact.points.length; i++) {
       const point = contact.points[i];
+      if (point.ms > this.to) break;
       const y = this.y(point.ms);
       if (i === 0 || i === contact.points.length - 1) this.contacts.append(svg('line', {
         x1: slideX(point.lane), x2: slideX(point.lane + point.width), y1: y, y2: y, class: 'overview-slide-grip',
@@ -358,9 +465,10 @@ export class SlidePlot {
     this.failureInk.replaceChildren();
     this.gradeInk.length = 0;
     if (!verdict) return;
-    const ordered = [...verdict.slide, ...verdict.nearby].sort((a, b) => a.grade - b.grade || a.ms - b.ms);
+    const ordered = [verdict.slide, verdict.nearby].flatMap(ticks =>
+      ticks.slice(firstIndex(ticks, this.from, atPoint), firstIndex(ticks, this.to + 1e-6, atPoint)))
+      .filter(result => result.grade !== 4).sort((a, b) => a.grade - b.grade || a.ms - b.ms);
     for (const result of ordered) {
-      if (result.grade === 4 || result.ms < this.from || result.ms > this.to) continue;
       const tick = chart.judgeTicks[result.tickIndex];
       if (!tick) continue;
       const x = slideX(tick.lane + tick.width / 2);

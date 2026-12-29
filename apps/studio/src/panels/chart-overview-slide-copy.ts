@@ -10,7 +10,7 @@ export const slideRange = (lane: number, width: number): string => {
   return left === right ? String(left) : `${left}–${right}`;
 };
 
-export function slideInstructions(steps: readonly SlidePlanStep[], copy: Copy): { text: string; ms: number }[] {
+export function slideInstructions(steps: readonly SlidePlanStep[], copy: Copy): { text: string; ms: number; toMs: number }[] {
   const actions: SlidePlanStep[] = [];
   for (const step of steps) {
     const previous = actions[actions.length - 1];
@@ -29,7 +29,7 @@ export function slideInstructions(steps: readonly SlidePlanStep[], copy: Copy): 
       action.kind === 'lift' ? copy.slideLiftTo :
       action.fromLane === action.toLane && action.fromWidth !== action.toWidth ? copy.slideResizeTo :
       index === 0 ? copy.slideFrom : copy.slideTo;
-    return { text: wording.replace('{keys}', to).replace('{from}', from).replace('{to}', to), ms: action.fromMs };
+    return { text: wording.replace('{keys}', to).replace('{from}', from).replace('{to}', to), ms: action.fromMs, toMs: action.toMs };
   });
 }
 
@@ -58,12 +58,16 @@ export function slideRelativeTime(ms: number, origin: number, copy: Copy): strin
   return copy.slideRelativeTime.replace('{time}', value);
 }
 
-export function slideFailureLine(result: SlideTickResult, chart: ChartData, noteId: number, origin: number, copy: Copy): string {
+export function slideResultPoint(result: SlideTickResult, chart: ChartData, noteId: number, copy: Copy): string {
   const tick = chart.judgeTicks[result.tickIndex];
   const nearby = result.noteId !== noteId;
   const kind = nearby ? chart.notes[result.noteId]?.kind : undefined;
   const name = kind ? copy[kind] : result.category === 'SLIDE_TICK' ? 'SLIDE ' + copy.slidePoint : slideTickName(result, chart, copy);
-  const keys = tick ? ' ' + slideRange(tick.lane, tick.width) : '';
-  const reason = copy.slidePartial.replace('{note}', nearby ? copy.slideNearbyPoint.replace('{note}', name + keys) : name + keys);
+  const label = name + (tick && result.grade !== JudgeGrade.JUSTICE_HEAVEN ? ' ' + slideRange(tick.lane, tick.width) : '');
+  return nearby ? copy.slideNearbyPoint.replace('{note}', label) : label;
+}
+
+export function slideFailureLine(result: SlideTickResult, chart: ChartData, noteId: number, origin: number, copy: Copy): string {
+  const reason = copy.slidePartial.replace('{note}', slideResultPoint(result, chart, noteId, copy));
   return slideRelativeTime(result.ms, origin, copy) + ' · ' + reason;
 }
