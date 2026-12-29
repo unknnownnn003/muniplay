@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { buildSlidePlan, JudgeGrade, MS_PER_FRAME, parseC2s, SimulationEngine, transformChartMirror, type FrameInputEvent, type SlidePlan } from '@muniplay/core';
+import { buildSlidePlan, JudgeGrade, MS_PER_FRAME, normalizePlayOptions, parseC2s, SimulationEngine, transformChartMirror, type FrameInputEvent, type SlidePlan } from '@muniplay/core';
 import { createSlideJudge, sampleSlideRouteMask } from '../src/analysis/slide-judge.js';
+import { createSlideSoloReplay } from '../src/analysis/slide-plan-alone.js';
+import { slidePlanTicks, slideSearchTiming } from '../src/analysis/slide-plan-search.js';
 import type { SlideRoute } from '../src/analysis/slide-route.js';
 
 const chartOf = (...rows: string[]) => parseC2s(['RESOLUTION\t384', 'BPM\t0\t0\t120', ...rows].join('\n'), { difficulty: 3 });
@@ -235,6 +237,30 @@ describe('slide plan', () => {
       }));
       expect(judge.judge(note.id, shifted).allJhv).toBe(true);
     }
+  });
+
+  it('keeps CUT and Heaven promotion when checking a Slide without the other hand', () => {
+    const chart = chartOf(
+      'PROGJUDGE_BPM\t240',
+      'SLD\t2\t0\t4\t1\t96\t4\t1\tSLD',
+      'TAP\t2\t5\t4\t1',
+      'TAP\t2\t-1\t4\t1',
+    );
+    const note = chart.notes.find(n => n.noteType === 2)!;
+    const route: SlideRoute = [{ rows: 1, points: [
+      { ms: 240.4375 * MS_PER_FRAME, lane: 4, width: 1, toNext: 'hold' },
+      { ms: 271 * MS_PER_FRAME, lane: 4, width: 0, toNext: 'hold' },
+    ] }];
+    const play = normalizePlayOptions();
+    const ticks = slidePlanTicks(chart, note);
+    const solo = createSlideSoloReplay(chart, note, ticks, play, slideSearchTiming(note, ticks, chart.header.difficulty, play));
+    const judge = createSlideJudge(chart);
+
+    const mixed = judge.judge(note.id, route, { fullReplay: true, maxAttempts: 5 });
+    expect(mixed.allJhv).toBe(true);
+    expect(mixed.helpers.some(press => press.fromMs < route[0].points[0].ms)).toBe(true);
+    expect([...solo.gradesFor(route)]).toEqual(ticks.map(() => JudgeGrade.JUSTICE_HEAVEN));
+    expectReady(buildSlidePlan(chart, note.id, { judge }));
   });
 
   it('cannot use a neighboring hold to satisfy its own Heaven checkpoint', () => {
