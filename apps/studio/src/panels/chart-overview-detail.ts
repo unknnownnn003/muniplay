@@ -286,8 +286,8 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
   const air = !ground && !crush;
   const route = describeRoute(long, kind, copy);
   if (route) summary.classList.add('overview-detail-long-route');
-  const diagram = detailDiagram(model, long, kind, copy);
-  const slide = kind === 'SLIDE' ? new OverviewSlideGuide(copy, long, diagram.root, diagram.chartRoute) : undefined;
+  const slide = kind === 'SLIDE' ? new OverviewSlideGuide(copy, model, long.note) : undefined;
+  const diagram = slide ? undefined : detailDiagram(model, long, kind, copy);
   const facts = node('div', 'overview-detail-facts');
   const row = (text: string, className?: string, hint = text) => {
     const line = node('div', className);
@@ -350,9 +350,9 @@ function detailLong(model: OverviewModel, mark: OverviewMark, long: LongNote, co
     summary.classList.add('overview-detail-slide');
     const text = node('div', 'overview-slide-text');
     text.append(slide.intro, facts);
-    summary.append(slide.figure, text, slide.rule);
-  } else summary.append(diagram.root, facts);
-  return { summary, move: diagram.move, slide };
+    summary.append(slide.figure, text);
+  } else if (diagram) summary.append(diagram.root, facts);
+  return { summary, move: diagram?.move, slide };
 }
 
 function detailMine(model: OverviewModel, mark: OverviewMark, copy: OverviewCopy): HTMLElement {
@@ -433,7 +433,7 @@ export function overviewDetail(model: OverviewModel, mark: OverviewMark, copy: O
       oldWidth = current.width;
       updateDetailLanes(span, oldLane, oldWidth, copy, true);
     }
-    detail?.move(current);
+    detail?.move?.(current);
     const tick = at(current);
     const loose = !!long && current.tickIndex < 0 && current.style === 'checkpoint' && current.resTick < long.endPosition - 1e-6;
     if (tick !== oldTick || loose !== oldLoose) {

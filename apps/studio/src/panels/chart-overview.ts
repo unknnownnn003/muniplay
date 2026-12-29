@@ -15,7 +15,8 @@ import { overviewDetail } from './chart-overview-detail.js';
 import { exportChartOverview, fitOverviewBitmap } from './chart-overview-export.js';
 import { OverviewHitStack, sameOverviewNote } from './chart-overview-hit-stack.js';
 import { OverviewModel, type OverviewColumn, type OverviewMark } from './chart-overview-model.js';
-import { OverviewSlideLoader } from './chart-overview-slide-loader.js';
+import { OverviewSlideEditor } from './chart-overview-slide-editor.js';
+import { OverviewSlideService } from './chart-overview-slide-service.js';
 import { OverviewSprites } from './chart-overview-sprites.js';
 import { OverviewStackPicker } from './chart-overview-stack.js';
 
@@ -26,7 +27,7 @@ const ATLAS_EXPORT_WAIT_MS = 5000;
 const DETAIL_GAP = 8;
 const DETAIL_SIDE_MARGIN = 12;
 type OverviewCopy = ReturnType<typeof chartOverviewText>;
-type CopyKey = keyof OverviewCopy;
+type CopyKey = Exclude<keyof OverviewCopy, 'slideCauses'>;
 let nextSettingsHistoryId = 0;
 
 function clearSettingsHistoryState(): void {
@@ -136,7 +137,8 @@ export class ChartOverview {
   private detailHoldPosition = false;
   private detailFrame = 0;
   private detailCard?: ReturnType<typeof overviewDetail>;
-  private readonly slideLoader = new OverviewSlideLoader();
+  private readonly slideService = new OverviewSlideService();
+  private readonly slideEditor = new OverviewSlideEditor(this.slideService, chartOverviewText('en'));
   private readonly slideHoverColumn = { index: 0 };
   private readonly slideHoverBase = { x: 0, y: 0, width: 0 };
   private detailWindow?: HTMLElement;
@@ -435,7 +437,7 @@ export class ChartOverview {
     this.legends.append(this.legend, this.tickLegend);
     const top = node('div', 'overview-top');
     top.append(heading, this.toolbar, this.legends);
-    this.element.append(top, this.viewport, this.settings);
+    this.element.append(top, this.viewport, this.settings, this.slideEditor.element);
     this.element.addEventListener('cancel', (event) => { event.preventDefault(); this.dismiss(); });
     this.element.addEventListener('keydown', this.handleKey);
     this.element.addEventListener('pointerdown', () => this.viewport.removeAttribute('data-keyboard'), true);
@@ -521,6 +523,7 @@ export class ChartOverview {
   }
 
   private dismiss(): void {
+    this.slideEditor.close();
     this.closeSettings();
     this.element.close();
     for (const release of this.releases.splice(0)) release();
@@ -533,7 +536,7 @@ export class ChartOverview {
     this.pinned = this.inspected = undefined;
     this.hitStack.release();
     this.model = null;
-    this.slideLoader.reset();
+    this.slideService.reset();
     if (this.cancelExport()) this.onExportCancelled?.(this.copy.exportCancelled);
     this.cancelAtlasLoad();
     this.cancelRibbonLoad();
@@ -699,10 +702,11 @@ export class ChartOverview {
   }
 
   private refreshChart(): void {
+    this.slideEditor.close();
     this.closeSettings();
     this.cancelExport();
     this.cancelRibbonRequests();
-    this.slideLoader.reset();
+    this.slideService.reset();
     const chart = this.player.getChart();
     if (!this.columnsOverridden) {
       this.measuresPerColumn = this.viewport.clientHeight < 480 ? 1 : 2;
@@ -867,7 +871,8 @@ export class ChartOverview {
   private syncPlayerOptions(): void {
     if (this.model && this.model.chart !== this.player.getChart()) this.refreshChart();
     else if (this.model) {
-      this.slideLoader.configure(this.model.chart, this.player.getPlayOptions());
+      this.slideEditor.close();
+      this.slideService.configure(this.model.chart, this.player.getPlayOptions());
       if (!this.layers.judge && !this.inspected) return;
       this.updateRanges();
       this.renderDetail();
@@ -1184,7 +1189,8 @@ export class ChartOverview {
     this.detailWindow = undefined;
     this.cancelDetailPosition();
     previousSlide?.detach();
-    this.slideLoader.hide();
+    previousSlide?.edit.remove();
+    this.slideService.hide();
     this.detail.hidden = !mark;
     this.detail.toggleAttribute('data-long', !!mark?.longJudgements);
     if (!model || !mark) {
@@ -1210,17 +1216,26 @@ export class ChartOverview {
     this.updateDetailWindow(mark);
     this.detailBody.scrollTop = 0;
     setButtonLabel(this.detailSeek, this.copy.detailSeek);
+    const slide = card.slide;
+    if (slide) this.detailSeek.before(slide.edit);
     this.syncDetailPin();
     this.positionDetail();
-    const slide = card.slide;
     if (slide) {
       const play = this.player.getPlayOptions();
       const note = mark.longJudgements!.note;
       slide.attach(play);
       slide.select(previousSlide?.positionOn(note) ?? mark.resTick);
-      this.slideLoader.configure(model.chart, play);
-      this.slideLoader.show(note, demo => {
-        slide.receive(demo);
+      this.slideService.configure(model.chart, play);
+      slide.edit.disabled = true;
+      slide.edit.addEventListener('click', () => {
+        if (!this.pinned || this.detailCard?.slide !== slide) return;
+        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.plan, origin: slide.edit,
+          onClose: () => { if (this.detailCard?.slide === slide) slide.setEditing(false); } }, play, this.copy);
+        if (opened) slide.setEditing(true);
+      });
+      this.slideService.plan(note.id, plan => {
+        slide.edit.disabled = false;
+        slide.receive(plan);
         this.detailSizeDirty = true;
         this.requestDetailPosition();
       });
@@ -1257,7 +1272,7 @@ export class ChartOverview {
       this.detailSizeDirty = true;
     }
     this.detailBody.tabIndex = this.pinned ? 0 : -1;
-    if (this.detailCard?.slide) this.detailCard.slide.rule.hidden = !this.pinned;
+    if (this.detailCard?.slide) this.detailCard.slide.edit.hidden = !this.pinned;
   }
 
   private anchorDetail(): void {

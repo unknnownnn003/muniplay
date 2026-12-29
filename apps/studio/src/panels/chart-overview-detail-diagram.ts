@@ -8,12 +8,6 @@ type Route = NonNullable<LongNote['note']['slideNodes']>;
 const coord = (n: number) => +n.toFixed(2);
 const laneWidth = 54 / SPACE.LANE_COUNT;
 const laneX = (lane: number) => 5 + lane * laneWidth;
-export const SLIDE_DIAGRAM_WIDTH = 156;
-export const SLIDE_DIAGRAM_BOTTOM = 108;
-export const SLIDE_DIAGRAM_TOP = 26;
-export const SLIDE_DIAGRAM_LANE = (SLIDE_DIAGRAM_WIDTH - 24) / SPACE.LANE_COUNT;
-export const slideDiagramX = (lane: number) => 12 + lane * SLIDE_DIAGRAM_LANE;
-
 export function detailSvg<K extends keyof SVGElementTagNameMap>(tag: K, attributes: Record<string, string | number>): SVGElementTagNameMap[K] {
   const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, String(value));
@@ -66,15 +60,13 @@ function routeShape(model: OverviewModel, route: Route, yAt: (position: number) 
   return path + 'Z';
 }
 
-function slideDiagram(model: OverviewModel, long: LongNote, route: Route, yAt: (position: number) => number,
-  air: boolean, copy: OverviewCopy) {
-  const root = surface(air ? copy.detailAirRouteDiagram : copy.detailRouteDiagram, air ? 64 : SLIDE_DIAGRAM_WIDTH, air ? 96 : 115);
-  if (!air) root.setAttribute('preserveAspectRatio', 'none');
-  const xAt = air ? laneX : slideDiagramX;
-  if (air) root.classList.add(long.note.airColor === 'PNK' ? 'overview-detail-diagram-pink' : 'overview-detail-diagram-air');
+function airSlideDiagram(model: OverviewModel, long: LongNote, route: Route, yAt: (position: number) => number, copy: OverviewCopy) {
+  const root = surface(copy.detailAirRouteDiagram, 64, 96);
+  const xAt = laneX;
+  root.classList.add(long.note.airColor === 'PNK' ? 'overview-detail-diagram-pink' : 'overview-detail-diagram-air');
   let guides = '';
   for (let lane = 0; lane <= SPACE.LANE_COUNT; lane += 4) {
-    guides += `M${xAt(lane)} ${air ? 5 : SLIDE_DIAGRAM_TOP - 2}V${air ? 91 : SLIDE_DIAGRAM_BOTTOM + 2}`;
+    guides += `M${xAt(lane)} 5V91`;
   }
   root.append(svg('path', { class: 'overview-diagram-guides', d: guides }));
   const chartRoute = svg('g', {});
@@ -110,7 +102,7 @@ function slideDiagram(model: OverviewModel, long: LongNote, route: Route, yAt: (
   const cursor = svg('line', { class: 'overview-diagram-cursor' });
   chartRoute.append(cursor);
   return {
-    root, chartRoute,
+    root,
     move(mark: OverviewMark) {
       const y = yAt(mark.resTick);
       const center = xAt(mark.lane + mark.width / 2);
@@ -163,7 +155,7 @@ function timelineDiagram(model: OverviewModel, long: LongNote, progress: (positi
     root.append(laneTrack);
   }
   let lanesVisible = false;
-  return { root, chartRoute: undefined, move: (mark: OverviewMark) => {
+  return { root, move: (mark: OverviewMark) => {
     const x = xAt(mark.resTick);
     setLine(cursor, x, 2, x, 14);
     if (laneTrack && laneCursor) {
@@ -178,9 +170,7 @@ function timelineDiagram(model: OverviewModel, long: LongNote, progress: (positi
 export function detailDiagram(model: OverviewModel, long: LongNote, kind: OverviewMark['kind'], copy: OverviewCopy) {
   const span = long.endPosition - long.startPosition;
   const progress = (at: number) => span > 0 ? Math.max(0, Math.min(1, (at - long.startPosition) / span)) : 0;
-  const route = kind === 'SLIDE' ? long.note.slideNodes : kind === 'AIR_SLIDE' ? long.note.airSlideNodes : undefined;
-  const bottom = kind === 'AIR_SLIDE' ? 89 : SLIDE_DIAGRAM_BOTTOM;
-  return route?.length ? slideDiagram(model, long, route,
-    at => bottom - (SLIDE_DIAGRAM_BOTTOM - SLIDE_DIAGRAM_TOP) * progress(at), kind === 'AIR_SLIDE', copy)
+  const route = kind === 'AIR_SLIDE' ? long.note.airSlideNodes : undefined;
+  return route?.length ? airSlideDiagram(model, long, route, at => 89 - 82 * progress(at), copy)
     : timelineDiagram(model, long, progress, kind === 'AIR_CRUSH', copy);
 }
