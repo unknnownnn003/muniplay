@@ -50,3 +50,20 @@ export function slideMissText(result: SlideTickResult, chart: ChartData, copy: C
 }
 
 export const slideGrade = (result: SlideTickResult) => GRADE_LABELS[result.grade];
+
+export function slideRelativeTime(ms: number, origin: number, copy: Copy): string {
+  const relative = (ms - origin) / 1000;
+  if (Math.abs(relative) < 0.005) return copy.slideStartTime;
+  const value = (relative < 0 ? '−' : '+') + Math.abs(relative).toFixed(2);
+  return copy.slideRelativeTime.replace('{time}', value);
+}
+
+export function slideFailureLine(result: SlideTickResult, chart: ChartData, noteId: number, origin: number, copy: Copy): string {
+  const tick = chart.judgeTicks[result.tickIndex];
+  const nearby = result.noteId !== noteId;
+  const kind = nearby ? chart.notes[result.noteId]?.kind : undefined;
+  const name = kind ? copy[kind] : result.category === 'SLIDE_TICK' ? 'SLIDE ' + copy.slidePoint : slideTickName(result, chart, copy);
+  const keys = tick ? ' ' + slideRange(tick.lane, tick.width) : '';
+  const reason = copy.slidePartial.replace('{note}', nearby ? copy.slideNearbyPoint.replace('{note}', name + keys) : name + keys);
+  return slideRelativeTime(result.ms, origin, copy) + ' · ' + reason;
+}

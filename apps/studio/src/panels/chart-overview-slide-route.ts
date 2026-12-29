@@ -64,20 +64,26 @@ export function replaceSlideContact(route: SlideRoute, contact: SlideContact): S
 
 export interface SlideStrokePoint { ms: number; lane: number }
 
-export function drawSlideContact(stroke: readonly SlideStrokePoint[], width: number, rows: SlideRows = 3): SlideContact {
-  const first = snapSlideTime(stroke[0].ms);
-  const last = snapSlideTime(stroke[stroke.length - 1].ms);
-  const direction = last < first ? -1 : 1;
+type StrokeTiming = { readonly startMs?: number; readonly endMs?: number };
+
+export function drawSlideContact(stroke: readonly SlideStrokePoint[], width: number, rows: SlideRows = 3,
+  timing?: StrokeTiming): SlideContact {
+  const firstMs = stroke[0].ms;
+  const lastMs = stroke[stroke.length - 1].ms;
+  const reverse = lastMs < firstMs;
+  const start = timing?.startMs ?? snapSlideTime(Math.min(firstMs, lastMs));
+  const release = timing?.endMs ?? (firstMs === lastMs ? start + SLIDE_SAMPLE_MS : snapSlideTime(Math.max(firstMs, lastMs)));
+  const end = release > start ? release : start + SLIDE_SAMPLE_MS;
   const samples: SlideStrokePoint[] = [];
-  for (const point of stroke) {
-    const ms = slideClamp(snapSlideTime(point.ms), Math.min(first, last), Math.max(first, last));
+  for (let i = 0; i < stroke.length; i++) {
+    const point = stroke[reverse ? stroke.length - i - 1 : i];
+    const ms = !i ? start : i === stroke.length - 1 ? end : slideClamp(snapSlideTime(point.ms), start, end);
     const lane = slideClamp(Math.round(point.lane - width / 2), 0, 16 - width);
     const previous = samples[samples.length - 1];
-    if (!previous || direction * (ms - previous.ms) > 0) samples.push({ ms, lane });
+    if (!previous || ms > previous.ms) samples.push({ ms, lane });
     else if (ms === previous.ms && samples.length > 1) previous.lane = lane;
   }
-  if (direction < 0) samples.reverse();
-  if (samples.length === 1) samples.push({ ...samples[0], ms: first + SLIDE_SAMPLE_MS });
+  if (samples.length === 1) samples.push({ ...samples[0], ms: end });
   // Keep the ends of flat runs and lane changes that a straight segment would hide.
   const keep = new Uint8Array(samples.length);
   keep[0] = keep[samples.length - 1] = 1;
@@ -152,6 +158,23 @@ export class SlideHistory {
     this.before.push(this.value);
     this.after.length = 0;
     this.value = next;
+  }
+  shiftTime(deltaMs: number): void {
+    if (!deltaMs) return;
+    const shifted = new Map<SlideRoute, SlideRoute>();
+    const shift = (route: SlideRoute): SlideRoute => {
+      const cached = shifted.get(route);
+      if (cached) return cached;
+      const result = route.map(contact => ({
+        ...contact, points: contact.points.map(point => ({ ...point, ms: point.ms + deltaMs })),
+      }));
+      shifted.set(route, result);
+      return result;
+    };
+    const rebase = (hands: Hands): Hands => [shift(hands[0]), shift(hands[1])];
+    this.value = rebase(this.value);
+    for (let i = 0; i < this.before.length; i++) this.before[i] = rebase(this.before[i]);
+    for (let i = 0; i < this.after.length; i++) this.after[i] = rebase(this.after[i]);
   }
   undo(): void {
     const next = this.before.pop();

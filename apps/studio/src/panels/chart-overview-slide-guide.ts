@@ -1,7 +1,7 @@
 import type { NoteData, PlayOptions } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import type { OverviewModel } from './chart-overview-model.js';
-import { slideInstructions, slideRange, slideTickName } from './chart-overview-slide-copy.js';
+import { slideFailureLine, slideInstructions, slideRange } from './chart-overview-slide-copy.js';
 import type { SlidePlan } from '@muniplay/core';
 import { SlidePlot, slidePlaybackMs } from './chart-overview-slide-plot.js';
 
@@ -63,7 +63,7 @@ export class OverviewSlideGuide {
   }
 
   attach(play: PlayOptions): void {
-    this.plot.configure(this.model.chart, play);
+    this.plot.configure(this.model.chart, play, this.model.source);
     this.active = true;
     this.offset = slideMediaOffset(play);
     document.addEventListener('visibilitychange', this.refreshMotion);
@@ -84,6 +84,8 @@ export class OverviewSlideGuide {
     this.active = !editing;
     this.refreshMotion();
   }
+
+  selectionMs(): number { return this.model.axis.toMs(this.selected) + this.offset; }
 
   positionOn(note: NoteData): number | undefined { return note === this.note ? this.selected : undefined; }
 
@@ -131,20 +133,12 @@ export class OverviewSlideGuide {
     if (plan?.tight && plan.route.length) this.spare.textContent += (this.spare.textContent ? ' · ' : '') + this.copy.slideTight;
     const nearby = plan?.verdict?.nearby ?? [];
     const count = new Set(nearby.map(tick => tick.noteId)).size;
-    const miss = nearby.find(tick => tick.grade !== 4);
-    if (miss) {
-      const tick = this.model.chart.judgeTicks[miss.tickIndex];
-      const name = this.model.notesById.get(miss.noteId)?.kind;
-      const label = name ? this.copy[name] : slideTickName(miss, this.model.chart, this.copy);
-      this.nearby.textContent = this.copy.slidePartial.replace('{note}', tick ? label + ' ' + slideRange(tick.lane, tick.width) : label);
-      this.nearby.title = nearby.filter(tick => tick.grade !== 4).map(result => {
-        const checkpoint = this.model.chart.judgeTicks[result.tickIndex];
-        return slideTickName(result, this.model.chart, this.copy) + ' ' + (checkpoint ? slideRange(checkpoint.lane, checkpoint.width) : '');
-      }).join(' · ');
-    } else {
-      this.nearby.title = '';
-      this.nearby.textContent = count && plan?.status === 'ready' ? this.copy.slideNearbyGood.replace('{count}', String(count)) : '';
-    }
+    const misses = [...plan?.verdict?.slide ?? [], ...nearby].filter(tick => tick.grade !== 4);
+    const origin = this.note.msec + this.offset;
+    const detail = misses.map(result => slideFailureLine(result, this.model.chart, this.note.id, origin, this.copy));
+    this.nearby.textContent = detail[0] ?? (count && plan?.status === 'ready' ?
+      this.copy.slideNearbyGood.replace('{count}', String(count)) : '');
+    this.nearby.title = detail.join(' · ');
     if (plan?.route.length || plan?.verdict) this.draw();
     this.refreshMotion();
   }
@@ -187,7 +181,7 @@ export class OverviewSlideGuide {
 
   private readonly refreshMotion = (): void => {
     this.stop();
-    this.paint(this.model.axis.toMs(this.selected) + this.offset);
+    this.paint(this.selectionMs());
     this.resume();
   };
 

@@ -1,5 +1,5 @@
 import {
-  buildChartLayout, buildJudgeRanges, chartTickAtMs, JUDGE_RANGE_BOUNDS, MS_PER_FRAME, resTickToMsec,
+  buildChartLayout, buildJudgeRanges, chartTickAtMs, JUDGE_RANGE_BOUNDS, MS_PER_FRAME, resTickToMsec, slideContactKeyMask,
   type ChartData, type NoteData, type PlayOptions, type SlideContact, type SlideRoute, type SlideVerdict,
 } from '@muniplay/core';
 import { detailSvg as svg } from './chart-overview-detail-diagram.js';
@@ -35,10 +35,13 @@ export class SlidePlot {
   private readonly pointInk: Ink[] = [];
   private readonly gradeInk: Ink[] = [];
   private readonly keyInk: Ink[] = [];
+  private readonly beatInk: Ink[] = [];
+  private readonly beatLabels = svg('g', {});
   private readonly failureInk = svg('g', { class: 'overview-slide-failures' });
   private readonly selectedInk = svg('g', {});
   private readonly clipId = 'overview-slide-clip-' + ++nextClip;
   private observer?: ResizeObserver;
+  private onHeight?: (height: number) => void;
   private pixelWidth = SLIDE_PLOT_WIDTH;
   private pixelHeight = SLIDE_PLOT_HEIGHT;
   private layout?: ReturnType<typeof buildChartLayout>;
@@ -70,13 +73,13 @@ export class SlidePlot {
     clip.append(svg('rect', { x: 0, y: 1, width: SLIDE_PLOT_WIDTH, height: 92 }));
     const track = svg('g', { 'clip-path': `url(#${this.clipId})` });
     this.root.append(clip, track);
-    track.append(grid, this.beatGrid, this.notes, this.contacts, this.cursor);
+    track.append(grid, this.notes, this.beatGrid, this.contacts, this.cursor);
     if (!mini) {
       this.live.push(svg('rect', { class: 'overview-slide-lift-indicator', height: 1.6, visibility: 'hidden' }),
         svg('rect', { class: 'overview-slide-lift-indicator overview-slide-right', height: 1.6, visibility: 'hidden' }));
       track.append(...this.live);
     }
-    this.pixel.append(this.selectedInk, this.failureInk);
+    this.pixel.append(this.beatLabels, this.selectedInk, this.failureInk);
     this.root.append(this.pixel);
     this.resizeInk(SLIDE_PLOT_WIDTH, SLIDE_PLOT_HEIGHT);
     this.cursorTransform = this.root.createSVGTransform?.();
@@ -93,13 +96,14 @@ export class SlidePlot {
     }
   }
 
-  configure(chart: ChartData, play: PlayOptions): void {
+  configure(chart: ChartData, play: PlayOptions, layout = buildChartLayout(chart)): void {
     this.play = play;
-    this.layout = this.mini ? undefined : buildChartLayout(chart);
+    this.layout = layout;
     this.mineRanges.clear();
   }
 
-  observeSize(): void {
+  observeSize(onHeight?: (height: number) => void): void {
+    this.onHeight = onHeight;
     this.syncSize();
     if (typeof ResizeObserver !== 'undefined') {
       this.observer = new ResizeObserver(entries => {
@@ -113,6 +117,7 @@ export class SlidePlot {
   unobserveSize(): void {
     this.observer?.disconnect();
     this.observer = undefined;
+    this.onHeight = undefined;
     window.removeEventListener('resize', this.syncSize);
   }
 
@@ -122,6 +127,7 @@ export class SlidePlot {
     if (!width || !height) return;
     this.pixelWidth = width;
     this.pixelHeight = height;
+    this.onHeight?.(height);
     this.pixel.setAttribute('viewBox', `0 0 ${width} ${height}`);
     this.positionInk();
   }
@@ -133,6 +139,15 @@ export class SlidePlot {
     for (const { node, x } of this.keyInk) {
       node.setAttribute('x', String(x * sx));
       node.setAttribute('y', String(this.pixelHeight - 5));
+    }
+    let prior = Infinity;
+    for (const { node, x, y } of this.beatInk) {
+      const py = y * sy;
+      const visible = prior - py >= 13 && py >= 10;
+      node.setAttribute('visibility', visible ? 'visible' : 'hidden');
+      node.setAttribute('x', String(x * sx + 2));
+      node.setAttribute('y', String(py - 3));
+      if (visible) prior = py;
     }
     for (const { node, x, y } of this.pointInk) {
       node.setAttribute('cx', String(x * sx));
@@ -183,6 +198,7 @@ export class SlidePlot {
     this.notes.replaceChildren();
     this.drawBeats(chart, offset);
     const bars = svg('g', {});
+    const selectedRibbon = svg('g', {});
     const near = new Set(verdict?.nearby.map(tick => tick.noteId));
     const shown = this.mini && !near.size ? [note] : chart.notes;
     const localMines = this.mini && !near.size ? [] : chart.judgeTicks.filter(tick => tick.category === 'MINE' && !this.mineRanges.has(tick.noteId) &&
@@ -207,7 +223,7 @@ export class SlidePlot {
         { msec: entry.endMsec, lane: entry.endLane, width: entry.endWidth },
       ] : null;
       const color = NOTE_COLORS[entry.kind];
-      const ink = near.has(entry.id) ? '' : ' is-context';
+      const ink = !own && entry.kind === 'SLIDE' ? ' is-other-slide' : near.has(entry.id) ? '' : ' is-context';
       if (mine) this.notes.append(svg('rect', { x: slideX(entry.lane), width: entry.width * W,
         y: this.y(mine[1]), height: this.y(mine[0]) - this.y(mine[1]), fill: color, stroke: color,
         class: 'overview-slide-mine-zone' + ink }));
@@ -218,7 +234,7 @@ export class SlidePlot {
           const n = path[i];
           d += `L${coord(slideX(n.lane + n.width))} ${coord(this.y(n.msec + offset))}`;
         }
-        this.notes.append(svg('path', { d: d + 'Z', stroke: color, fill: color,
+        (own ? selectedRibbon : this.notes).append(svg('path', { d: d + 'Z', stroke: color, fill: color,
           class: own ? 'overview-slide-chart' : 'overview-slide-near-ribbon' + ink }));
         if (own) continue;
       }
@@ -226,9 +242,9 @@ export class SlidePlot {
       const klass = 'overview-slide-near-mark' + ink + (entry.kind === 'MINE' ? ' is-mine' : '');
       bars.append(svg('line', { x1: slideX(entry.lane), x2: slideX(entry.lane + entry.width), y1: y, y2: y, stroke: color, class: klass }));
     }
-    this.notes.append(bars);
+    this.notes.append(selectedRibbon, bars);
     const ticks = verdict?.slide;
-    if (ticks) {
+    if (ticks?.length) {
       for (const result of ticks) this.drawCheckpoint(chart, result.tickIndex, result.ms);
     } else for (let i = firstIndex(chart.judgeTicks, note.resTick, tickPosition); i < chart.judgeTicks.length; i++) {
       const tick = chart.judgeTicks[i];
@@ -243,6 +259,8 @@ export class SlidePlot {
 
   private drawBeats(chart: ChartData, offset: number): void {
     this.beatGrid.replaceChildren();
+    this.beatLabels.replaceChildren();
+    this.beatInk.length = 0;
     if (!this.layout) return;
     const bars = this.layout.measures;
     const from = chartTickAtMs(chart, this.from - offset);
@@ -250,30 +268,40 @@ export class SlidePlot {
     let last = Infinity;
     let beatLines = '';
     let barLines = '';
+    let lastBar = Infinity;
     for (let i = firstIndex(bars, from, bar => bar.endTick); i < bars.length; i++) {
       const bar = bars[i];
       if (bar.startTick > to) break;
       const step = chart.header.resolution / bar.denominator;
       if (!(step > 0)) continue;
-      for (let tick = bar.startTick + Math.max(0, Math.ceil((from - bar.startTick) / step)) * step;
+      for (let tick = bar.startTick + Math.max(0, Math.ceil((from - bar.startTick) / step - 1e-7)) * step;
         tick < bar.endTick && tick <= to; tick += step) {
         const ms = resTickToMsec(chart.bpmTable, tick, chart.header.resolution) + offset;
         const y = this.y(ms);
         const barStart = tick === bar.startTick;
-        if (last - y < 2.4 && !barStart) continue;
-        const line = `M${X} ${coord(y)}H${barStart ? slideX(16) : X + 7}`;
-        if (barStart) barLines += line;
-        else beatLines += line;
+        if ((barStart ? lastBar : last) - y < 2.4) continue;
+        const line = `M${X} ${coord(y)}H${slideX(16)}`;
+        if (barStart) {
+          barLines += line;
+          lastBar = y;
+        } else beatLines += line;
+        if (!this.mini) {
+          const label = svg('text', { class: barStart ? 'overview-slide-measure-label' : 'overview-slide-beat-label' });
+          label.textContent = barStart ? String(bar.number) : String(bar.number) + '.' + (Math.round((tick - bar.startTick) / step) + 1);
+          this.beatInk.push({ node: label, x: X, y });
+          this.beatLabels.append(label);
+        }
         last = y;
       }
     }
     if (beatLines) this.beatGrid.append(svg('path', { d: beatLines, class: 'overview-slide-beats' }));
     if (barLines) this.beatGrid.append(svg('path', { d: barLines, class: 'overview-slide-measures' }));
+    if (this.beatInk.length) this.positionInk();
   }
 
   private drawCheckpoint(chart: ChartData, index: number, ms: number): void {
     const tick = chart.judgeTicks[index];
-    if (!tick) return;
+    if (!tick || ms < this.from || ms > this.to) return;
     const y = this.y(ms);
     this.notes.append(svg('line', { x1: slideX(tick.lane), x2: slideX(tick.lane + tick.width),
       y1: y, y2: y, class: 'overview-slide-checkpoint' }));
@@ -283,6 +311,7 @@ export class SlidePlot {
     const points = contact.points;
     if (points.length < 2) return;
     const start = points[0];
+    if (start.ms > this.to || points[points.length - 1].ms < this.from) return;
     let d = `M${coord(slideX(start.lane - left))} ${coord(this.y(start.ms))}`;
     for (let i = 1; i < points.length; i++) {
       const a = points[i - 1], b = points[i];
@@ -331,7 +360,7 @@ export class SlidePlot {
     if (!verdict) return;
     const ordered = [...verdict.slide, ...verdict.nearby].sort((a, b) => a.grade - b.grade || a.ms - b.ms);
     for (const result of ordered) {
-      if (result.grade === 4) continue;
+      if (result.grade === 4 || result.ms < this.from || result.ms > this.to) continue;
       const tick = chart.judgeTicks[result.tickIndex];
       if (!tick) continue;
       const x = slideX(tick.lane + tick.width / 2);
@@ -360,9 +389,8 @@ export class SlidePlot {
     for (let i = 0; i < route.length; i++) {
       const contact = route[i];
       if (ms < contact.points[0].ms || ms >= contact.points[contact.points.length - 1].ms) continue;
-      const left = Math.max(0, Math.floor(slideEdge(contact, ms) + 1e-6));
-      const right = Math.min(16, Math.ceil(slideEdge(contact, ms, true) - 1e-6));
-      mask |= (1 << right) - (1 << left);
+      const left = slideEdge(contact, ms);
+      mask |= slideContactKeyMask(left, slideEdge(contact, ms, true) - left);
     }
     if (mask === this.pressed) return;
     this.pressed = mask;

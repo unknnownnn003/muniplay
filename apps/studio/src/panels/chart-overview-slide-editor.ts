@@ -1,9 +1,11 @@
-import type { ChartData, NoteData, PlayOptions, SlideContact, SlideContactPoint, SlideRoute, SlideRows, SlideTickResult, SlideVerdict } from '@muniplay/core';
+import {
+  buildJudgeRanges, MS_PER_FRAME, type ChartData, type NoteData, type PlayOptions, type SlideContact, type SlideContactPoint,
+  type SlidePlan, type SlideRoute, type SlideRows, type SlideTickResult, type SlideVerdict,
+} from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import { createButton, setButtonLabel } from '../ui/primitives.js';
 import { gradeInk, GRADES } from './chart-overview-draw.js';
-import { slideGrade, slideMissText, slideTickName } from './chart-overview-slide-copy.js';
-import type { SlidePlan } from '@muniplay/core';
+import { slideFailureLine, slideGrade, slideMissText, slideRelativeTime, slideTickName } from './chart-overview-slide-copy.js';
 import { SlidePlot, slideLaneAtX, slidePlaybackMs, SLIDE_PLOT_HEIGHT, SLIDE_PLOT_WIDTH } from './chart-overview-slide-plot.js';
 import {
   drawSlideContact, joinHands, replaceSlideContact, slideClamp, slideDistance, slideEdge, slideMediaOffset, SlideHistory, SlideRevision,
@@ -13,10 +15,11 @@ import type { OverviewSlideService } from './chart-overview-slide-service.js';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 type Edit = 'draw' | 'move' | 'left' | 'right' | 'start' | 'end' | 'point';
-type State = { chart: ChartData; note: NoteData; plan?: SlidePlan; origin: HTMLElement; onClose: () => void };
+type State = { chart: ChartData; note: NoteData; plan?: SlidePlan; cursorMs?: number; origin: HTMLElement; onClose: () => void };
 type Drag = { id: number; mode: Edit; first: SlideStrokePoint; stroke: SlideStrokePoint[];
-  source?: SlideContact; index: number; point: number; x: number; y: number; moved: boolean };
+  source?: SlideContact; index: number; point: number; x: number; y: number; moved: boolean; snapPx: number };
 type PlotHit = { mode: Edit; index: number; point: number };
+type Draft = { start: number; history: SlideHistory };
 const DRAFT_EMPTY: Hands = [[], []];
 let nextHistoryId = 0;
 
@@ -29,7 +32,7 @@ const startOf = (contact: SlideContact) => contact.points[0].ms;
 const endOf = (contact: SlideContact) => contact.points[contact.points.length - 1].ms;
 const historyKey = 'muniplaySlideEditor';
 const DRAW_THRESHOLD = 4;
-const LONG_WINDOW_MS = 3000;
+const LONG_WINDOW_MS = 2000;
 const ZOOM_AFTER_MS = 6200;
 
 function editorIcon(path: string): string {
@@ -51,9 +54,9 @@ export class OverviewSlideEditor {
   readonly element = node('dialog', 'overview-slide-editor');
   private readonly title = node('h2');
   private readonly routeLabel = node('span', 'overview-slide-editor-route');
-  private readonly zoomTools = node('div', 'overview-slide-editor-zoom');
+  private readonly timeline = node('div', 'overview-slide-editor-nav');
+  private readonly chartPanel = node('div', 'overview-slide-editor-chart');
   private readonly timePan = node('input');
-  private readonly zoomButton: HTMLButtonElement;
   private readonly precise = node('details', 'overview-slide-editor-fold');
   private readonly preciseLabel = node('summary');
   private readonly passed = node('details', 'overview-slide-editor-fold');
@@ -88,7 +91,7 @@ export class OverviewSlideEditor {
   private readonly helper = node('p', 'overview-slide-editor-hint');
   private readonly list = node('ol', 'overview-slide-editor-results');
   private readonly resultSection = node('div', 'overview-slide-editor-side');
-  private readonly drafts = new WeakMap<ChartData, Map<number, SlideHistory>>();
+  private readonly drafts = new WeakMap<ChartData, Map<number, Draft>>();
   private readonly revision = new SlideRevision();
   private readonly pointers = new Set<number>();
   private state?: State;
@@ -114,6 +117,8 @@ export class OverviewSlideEditor {
   private cursorMs = 0;
   private offset = 0;
   private start = 0;
+  private headCentre = 0;
+  private readonly releaseTimes: number[] = [];
   private viewFrom = 0;
   private viewTo = 1;
   private zoomed = false;
@@ -143,9 +148,10 @@ export class OverviewSlideEditor {
     this.deleteButton = createButton({ onClick: () => this.deleteContact() });
     this.playButton = createButton({ label: copy.slidePlay, className: 'overview-slide-editor-play',
       iconSvg: editorIcon('M5 3l7 5-7 5z'), onClick: () => this.frame ? this.stop() : this.play() });
-    this.zoomButton = createButton({ onClick: () => this.changeZoom() });
     this.timePan.type = 'range';
     this.timePan.step = 'any';
+    this.timePan.setAttribute('aria-orientation', 'vertical');
+    this.timePan.addEventListener('keydown', this.navigateTime);
     this.timePan.addEventListener('input', () => {
       this.cancelDrag();
       this.stop();
@@ -170,9 +176,8 @@ export class OverviewSlideEditor {
     header.append(commands);
     controls.append(brush);
     const body = node('div', 'overview-slide-editor-body');
-    const chart = node('div', 'overview-slide-editor-chart');
-    this.zoomTools.append(this.zoomButton, this.timePan);
-    chart.append(this.plot.root, this.zoomTools, this.hint);
+    this.timeline.append(this.timePan);
+    this.chartPanel.append(this.plot.root, this.timeline, this.hint);
     this.segmentFields.append(this.segment, this.deleteButton);
     this.segment.classList.add('overview-slide-editor-input');
     for (const field of [this.point, this.lane, this.width, this.time, this.rows]) {
@@ -185,10 +190,12 @@ export class OverviewSlideEditor {
     secondary.append(this.resetButton, this.clearButton);
     this.pendingStatus.setAttribute('role', 'status');
     this.passed.append(this.passedLabel, this.passedList);
-    this.judgement.append(this.summary, this.list, this.passed);
+    const judgementHeading = node('div', 'overview-slide-editor-judgement-heading');
+    judgementHeading.append(this.summary, this.pendingStatus);
+    this.judgement.append(judgementHeading, this.list, this.passed);
     this.precise.append(this.preciseLabel, this.pointFields);
-    this.resultSection.append(this.judgement, this.pendingStatus, this.segmentFields, this.precise, this.distance, this.helper, secondary);
-    body.append(chart, this.resultSection);
+    this.resultSection.append(this.judgement, this.segmentFields, this.precise, this.distance, this.helper, secondary);
+    body.append(this.chartPanel, this.resultSection);
     this.element.append(header, controls, body);
     this.segment.addEventListener('change', () => { this.index = Number(this.segment.value); this.pointIndex = 0; this.selectionChanged(true); });
     this.point.addEventListener('change', () => { this.pointIndex = Number(this.point.value); this.selectionChanged(true); });
@@ -225,17 +232,27 @@ export class OverviewSlideEditor {
     this.hand = 0;
     this.index = -1;
     this.pointIndex = 0;
-    this.firstFailure = true;
     this.offset = slideMediaOffset(play);
     this.start = state.note.msec + this.offset;
     const duration = state.note.endMsec - state.note.msec;
+    this.zoomed = duration > ZOOM_AFTER_MS;
+    this.firstFailure = !this.zoomed;
+    const head = state.chart.judgeTicks.find(tick => tick.noteId === state.note.id && tick.category === 'SLIDE_HEAD');
+    const centres = head ? buildJudgeRanges({ ...state.chart, judgeTicks: [head] }, play).centreMs : undefined;
+    this.headCentre = centres?.length ? centres[0] + (play.applyOffsetA ? Math.fround(play.offsetA) * MS_PER_FRAME : 0) : this.start;
+    this.releaseTimes.length = 0;
+    for (const contact of state.plan?.route ?? []) this.releaseTimes.push(endOf(contact));
     const pad = Math.min(150, Math.max(38, duration * 0.16));
     this.from = state.note.msec + this.offset - pad;
     this.to = state.note.endMsec + this.offset + pad;
-    const drafts = this.drafts.get(state.chart) ?? new Map<number, SlideHistory>();
+    const drafts = this.drafts.get(state.chart) ?? new Map<number, Draft>();
     this.drafts.set(state.chart, drafts);
-    this.history = drafts.get(state.note.id) ?? new SlideHistory([state.plan?.route ?? [], []]);
-    drafts.set(state.note.id, this.history);
+    const draft = drafts.get(state.note.id);
+    if (draft && (draft.history.canUndo || draft.history.canRedo)) {
+      this.history = draft.history;
+      this.history.shiftTime(this.start - draft.start);
+    } else this.history = new SlideHistory([state.plan?.route ?? [], []]);
+    drafts.set(state.note.id, { start: this.start, history: this.history });
     for (const contact of [...this.history.value[0], ...this.history.value[1], ...state.plan?.route ?? []]) {
       this.from = Math.min(this.from, startOf(contact) - SLIDE_SAMPLE_MS);
       this.to = Math.max(this.to, endOf(contact) + SLIDE_SAMPLE_MS);
@@ -246,7 +263,7 @@ export class OverviewSlideEditor {
     }
     this.allowRows = joinHands(this.history.value).some(contact => contact.rows !== 3) ||
       !!state.plan?.route.some(contact => contact.rows !== 3);
-    this.cursorMs = state.note.msec + this.offset;
+    this.cursorMs = slideClamp(state.cursorMs ?? this.start, this.from, this.to);
     this.keyboardLane = 7.5;
     this.verdict = undefined;
     this.localize();
@@ -262,13 +279,12 @@ export class OverviewSlideEditor {
     this.plot.setPending(false);
     this.plot.configure(state.chart, play);
     this.plot.showCursor(true);
-    this.zoomed = false;
-    this.setTimeView(this.from);
+    this.setTimeView(this.zoomed ? this.cursorMs : this.from);
     this.selectionChanged();
     this.resultSection.scrollTop = 0;
     if (this.element.showModal) this.element.showModal();
     else this.element.setAttribute('open', '');
-    this.plot.observeSize();
+    this.plot.observeSize(height => this.timeline.style.setProperty('--slide-time-height', height + 'px'));
     this.title.focus();
     this.openHistory();
     document.addEventListener('visibilitychange', this.visibility);
@@ -333,7 +349,7 @@ export class OverviewSlideEditor {
       button.title = label;
     }
     this.preciseLabel.textContent = c.slidePrecise;
-    this.timePan.setAttribute('aria-label', c.slideTime);
+    this.timePan.setAttribute('aria-label', c.slideTimeline);
     this.playButton.setAttribute('aria-label', c.slidePlay);
     this.less.setAttribute('aria-label', c.slideLess);
     this.more.setAttribute('aria-label', c.slideMore);
@@ -447,6 +463,7 @@ export class OverviewSlideEditor {
   private historyAction(action: 'undo' | 'redo'): void {
     this.cancelDrag();
     if (action === 'undo' ? !this.history.canUndo : !this.history.canRedo) return;
+    this.stop();
     this.history[action]();
     this.index = -1;
     this.selectionChanged();
@@ -510,11 +527,11 @@ export class OverviewSlideEditor {
     const hit = this.hit(first);
     const source = this.history.value[this.hand][hit.index];
     this.drag = { id: event.pointerId, first, source, index: hit.index, point: hit.point, mode: hit.mode, stroke: [first],
-      x: event.clientX, y: event.clientY, moved: false };
+      x: event.clientX, y: event.clientY, moved: false, snapPx: event.pointerType === 'touch' ? 22 : 14 };
     this.index = hit.index;
     this.pointIndex = hit.point;
     this.selectionChanged();
-    this.seek(first.ms);
+    this.seek(hit.mode === 'draw' ? this.snapContactTime(first.ms, false, this.drag.snapPx) ?? first.ms : first.ms);
   };
 
   private readonly move = (event: PointerEvent): void => {
@@ -599,9 +616,26 @@ export class OverviewSlideEditor {
   private clampPointTime(contact: SlideContact, i: number, ms: number): number {
     const a = contact.points[i - 1];
     const b = contact.points[i + 1];
-    const lo = a ? a.ms + SLIDE_SAMPLE_MS : this.from;
-    const hi = b ? b.ms - SLIDE_SAMPLE_MS : this.to;
-    return hi < lo ? contact.points[i].ms : slideClamp(snapSlideTime(ms), lo, hi);
+    const current = contact.points[i].ms;
+    const lo = a ? a.ms + Math.min(SLIDE_SAMPLE_MS, current - a.ms) : this.from;
+    const hi = b ? b.ms - Math.min(SLIDE_SAMPLE_MS, b.ms - current) : this.to;
+    return hi < lo ? contact.points[i].ms : slideClamp(ms, lo, hi);
+  }
+
+  private snapContactTime(ms: number, end: boolean, radius: number): number | undefined {
+    const height = this.plot.root.clientHeight || this.plot.root.getBoundingClientRect().height;
+    if (!height) return undefined;
+    const pixels = (anchor: number) => Math.abs(this.plot.y(ms) - this.plot.y(anchor)) * height / SLIDE_PLOT_HEIGHT;
+    if (!end) return pixels(this.headCentre) <= radius ? this.state?.plan?.route[0]?.points[0]?.ms ?? this.headCentre : undefined;
+    let nearest: number | undefined;
+    let distance = radius;
+    for (const release of this.releaseTimes) {
+      const gap = pixels(release);
+      if (gap > distance) continue;
+      nearest = release;
+      distance = gap;
+    }
+    return nearest;
   }
 
   private updateDrag(position: SlideStrokePoint): void {
@@ -611,7 +645,12 @@ export class OverviewSlideEditor {
     const source = drag.source;
     if (!source) {
       drag.stroke.push(position);
-      contact = drawSlideContact(drag.stroke, this.brush);
+      const start = Math.min(drag.first.ms, position.ms);
+      const end = Math.max(drag.first.ms, position.ms);
+      contact = drawSlideContact(drag.stroke, this.brush, 3, {
+        startMs: this.snapContactTime(start, false, drag.snapPx),
+        endMs: end > start ? this.snapContactTime(end, true, drag.snapPx) : undefined,
+      });
     } else {
       const dx = Math.round(position.lane - drag.first.lane);
       const dt = snapSlideTime(position.ms - drag.first.ms);
@@ -628,7 +667,10 @@ export class OverviewSlideEditor {
         }
         if (drag.mode === 'right') return { ...point, width: slideClamp(point.width + dx, 1, Math.min(8, 16 - point.lane)) };
         if (i !== drag.point) return point;
-        const ms = this.clampPointTime(source, i, point.ms + dt);
+        const desired = point.ms + position.ms - drag.first.ms;
+        const snapped = drag.mode === 'start' || drag.mode === 'end' ?
+          this.snapContactTime(desired, drag.mode === 'end', drag.snapPx) : undefined;
+        const ms = this.clampPointTime(source, i, snapped ?? (drag.mode === 'point' ? point.ms + dt : snapSlideTime(desired)));
         if (drag.mode === 'point') return { ...point, ms, lane: slideClamp(point.lane + dx, 0, 16 - point.width) };
         return { ...point, ms };
       }) };
@@ -648,8 +690,8 @@ export class OverviewSlideEditor {
     this.queued = true;
     this.judgement.setAttribute('aria-busy', 'true');
     this.plot.setPending(!!this.verdict);
-    if (this.verdict) this.pendingStatus.textContent = this.copy.slideChecking;
-    else if (!this.list.children.length) this.summary.textContent = this.copy.slideChecking;
+    if (this.verdict || this.list.children.length) this.pendingStatus.textContent = this.copy.slideChecking;
+    else this.summary.textContent = this.copy.slideChecking;
     const hands = this.preview ?? this.history.value;
     if (!preview) this.distance.textContent = this.distanceText(hands);
     if (this.judging) return;
@@ -685,6 +727,8 @@ export class OverviewSlideEditor {
   private showVerdict(verdict?: SlideVerdict): void {
     const state = this.state;
     if (!state) return;
+    const empty = verdict?.slide.length === 0;
+    if (empty) verdict = undefined;
     this.verdict = verdict;
     this.judgement.removeAttribute('aria-busy');
     this.pendingStatus.textContent = '';
@@ -694,7 +738,7 @@ export class OverviewSlideEditor {
     this.passed.hidden = true;
     this.helper.textContent = verdict?.helpers.length ? this.copy.slideHelpers : '';
     if (!verdict) {
-      this.summary.textContent = this.copy.slideError;
+      this.summary.textContent = empty ? this.copy.slideNoVerdict : this.copy.slideError;
       const retry = node('li');
       retry.append(createButton({ label: this.copy.slideRetry, onClick: () => this.requestJudge(false) }));
       this.list.append(retry);
@@ -720,7 +764,8 @@ export class OverviewSlideEditor {
         button.setAttribute('aria-current', 'true');
       } });
       const name = node('span');
-      name.textContent = this.displayTime(result.ms) + ' · ' + slideTickName(result, state.chart, this.copy);
+      name.textContent = result.grade === 4 ? this.displayTime(result.ms) + ' · ' + slideTickName(result, state.chart, this.copy) :
+        slideFailureLine(result, state.chart, state.note.id, this.start, this.copy);
       const grade = node('strong');
       grade.style.color = gradeInk(GRADES[result.grade]);
       grade.textContent = slideGrade(result);
@@ -737,7 +782,7 @@ export class OverviewSlideEditor {
     }
     const passed = this.passedList.children.length;
     this.passed.hidden = !passed;
-    this.passedLabel.textContent = this.copy.slideOtherJhv.replace('{count}', String(passed));
+    this.passedLabel.textContent = (verdict.allJhv ? this.copy.slideJudgementCount : this.copy.slideOtherJhv).replace('{count}', String(passed));
     this.plot.drawNotes(state.chart, state.note, this.offset, verdict);
     this.plot.showFailures(state.chart, verdict);
     if (this.firstFailure && !this.preview) {
@@ -749,10 +794,7 @@ export class OverviewSlideEditor {
   }
 
   private displayTime(ms: number): string {
-    const relative = (ms - this.start) / 1000;
-    if (Math.abs(relative) < 0.005) return this.copy.slideStartTime;
-    const value = (relative < 0 ? '−' : '+') + Math.abs(relative).toFixed(2);
-    return this.copy.slideRelativeTime.replace('{time}', value);
+    return slideRelativeTime(ms, this.start, this.copy);
   }
 
   private setKeyboardFocus(active: boolean): void {
@@ -767,26 +809,34 @@ export class OverviewSlideEditor {
     return dx * dx + dy * dy >= DRAW_THRESHOLD * DRAW_THRESHOLD;
   }
 
-  private changeZoom(): void {
+  private readonly navigateTime = (event: KeyboardEvent): void => {
+    let next: number;
+    switch (event.key) {
+      case 'ArrowUp':
+      case 'ArrowRight': next = this.viewFrom + 250; break;
+      case 'ArrowDown':
+      case 'ArrowLeft': next = this.viewFrom - 250; break;
+      case 'PageUp': next = this.viewFrom + LONG_WINDOW_MS; break;
+      case 'PageDown': next = this.viewFrom - LONG_WINDOW_MS; break;
+      case 'Home': next = this.from; break;
+      case 'End': next = this.to; break;
+      default: return;
+    }
+    event.preventDefault();
     this.cancelDrag();
     this.stop();
-    this.zoomed = !this.zoomed;
-    this.setTimeView(this.cursorMs - LONG_WINDOW_MS / 2);
-  }
+    this.setTimeView(next);
+  };
 
   private updateTimeView(from: number): void {
-    const canZoom = this.to - this.from > ZOOM_AFTER_MS;
-    this.zoomTools.hidden = !canZoom;
-    const zoom = canZoom && this.zoomed;
-    setButtonLabel(this.zoomButton, zoom ? this.copy.slideFullTime : this.copy.slideZoomTime);
-    this.zoomButton.setAttribute('aria-pressed', String(zoom));
-    this.timePan.hidden = !zoom;
-    this.viewFrom = zoom ? slideClamp(from, this.from, this.to - LONG_WINDOW_MS) : this.from;
-    this.viewTo = zoom ? this.viewFrom + LONG_WINDOW_MS : this.to;
+    this.timeline.hidden = !this.zoomed;
+    this.chartPanel.classList.toggle('has-time-nav', this.zoomed);
+    this.viewFrom = this.zoomed ? slideClamp(from, this.from, this.to - LONG_WINDOW_MS) : this.from;
+    this.viewTo = this.zoomed ? this.viewFrom + LONG_WINDOW_MS : this.to;
     this.timePan.min = String(this.from);
     this.timePan.max = String(this.to - LONG_WINDOW_MS);
     this.timePan.value = String(this.viewFrom);
-    if (zoom) this.timePan.setAttribute('aria-valuetext', this.displayTime(this.viewFrom) + ' – ' + this.displayTime(this.viewTo));
+    if (this.zoomed) this.timePan.setAttribute('aria-valuetext', this.displayTime(this.viewFrom) + ' – ' + this.displayTime(this.viewTo));
     this.plot.setSpan(this.viewFrom, this.viewTo);
   }
 
@@ -842,6 +892,7 @@ export class OverviewSlideEditor {
     cancelAnimationFrame(this.frame);
     this.frame = 0;
     this.lastFrame = NaN;
+    this.playingRoute = DRAFT_EMPTY;
     this.playButton.setAttribute('aria-label', this.copy.slidePlay);
     this.playButton.querySelector('path')?.setAttribute('d', 'M5 3l7 5-7 5z');
     setButtonLabel(this.playButton, this.copy.slidePlay);

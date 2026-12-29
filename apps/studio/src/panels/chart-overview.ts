@@ -1229,7 +1229,7 @@ export class ChartOverview {
       slide.edit.disabled = true;
       slide.edit.addEventListener('click', () => {
         if (!this.pinned || this.detailCard?.slide !== slide) return;
-        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.plan, origin: slide.edit,
+        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.plan, cursorMs: slide.selectionMs(), origin: slide.edit,
           onClose: () => { if (this.detailCard?.slide === slide) slide.setEditing(false); } }, play, this.copy);
         if (opened) slide.setEditing(true);
       });
@@ -1492,6 +1492,7 @@ export class ChartOverview {
         this.announceDetail();
       }
     }
+    if (this.pinned) this.detailCard?.slide?.select(this.slidePositionAt(y, this.hitColumn.index));
     if (!this.pinned && hit && !closeDock) this.seek(hit.resTick);
   }
 
