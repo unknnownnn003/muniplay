@@ -47,11 +47,11 @@ interface CoverageLocks {
 }
 
 export function coverageLocks(timing: SlideSearchTiming, heads: readonly NearbyHead[], width: number,
-  contacts: readonly ContactWindow[], speed: number, from = 0, to = timing.end): CoverageLocks {
+  contacts: readonly ContactWindow[], speed: number, from = 0, to = timing.end, nominal = false): CoverageLocks {
   const { first } = timing, poses = grips(width);
   const crossingOffset = 0.125 + (Math.ceil(2 / speed - 1e-9) % 2) * 0.5;
-  const jc = clearanceLocks(heads, first + from, first + to, 'jc', contacts, crossingOffset, first);
-  const outer = clearanceLocks(heads, first + from, first + to, 'outer', contacts, crossingOffset, first);
+  const jc = clearanceLocks(heads, first + from, first + to, 'jc', contacts, crossingOffset, first, nominal);
+  const outer = clearanceLocks(heads, first + from, first + to, 'outer', contacts, crossingOffset, first, nominal);
   const spare = new Uint8Array((to - from + 1) * poses.length);
   for (let t = 0; t <= to - from; t++) {
     for (let p = 0; p < poses.length; p++) {
@@ -76,7 +76,8 @@ function sampleTime(timing: SlideSearchTiming, index: number): number {
   return (timing.first + index - 0.125) * SLIDE_SAMPLE_MS;
 }
 
-export function corridorSegment(timing: SlideSearchTiming, route: SlideRoute, window: readonly [number, number]): Segment | undefined {
+export function corridorSegment(timing: SlideSearchTiming, route: SlideRoute,
+  window: readonly [number, number], shoulder = 10): Segment | undefined {
   if (route.length !== 1) return;
   const points = route[0].points;
   const start = (ms: number) => Math.ceil(ms / SLIDE_SAMPLE_MS - timing.first + 0.125);
@@ -85,12 +86,12 @@ export function corridorSegment(timing: SlideSearchTiming, route: SlideRoute, wi
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1], b = points[i];
     if (a.toNext !== 'hold' || !Number.isInteger(a.lane) || !Number.isInteger(a.width)) continue;
-    const left = Math.min(end(b.ms - SLIDE_SAMPLE_MS), end(window[0]) - 10);
+    const left = Math.min(end(b.ms - SLIDE_SAMPLE_MS), end(window[0]) - shoulder);
     if (left >= Math.max(start(a.ms), timing.starts[0] + 5)) {
       from = left;
       initial = a;
     }
-    const right = Math.max(start(a.ms), start(window[1]) + 9);
+    const right = Math.max(start(a.ms), start(window[1]) + shoulder - 1);
     if (!terminal && right <= Math.min(end(b.ms - SLIDE_SAMPLE_MS), timing.end - 2)) {
       to = right;
       terminal = a;

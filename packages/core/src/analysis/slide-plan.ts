@@ -5,7 +5,7 @@ import { getExpandedFlickBounds } from '../simulation/judge.js';
 import { JudgeGrade, type ChartData, type NoteData } from '../types.js';
 import { createSlideJudge, type SlideJudge } from './slide-judge.js';
 import { createSlideSoloReplay } from './slide-plan-alone.js';
-import { chooseClearerPlan, hasSlideInterference, improveSlideClearance } from './slide-plan-avoid.js';
+import { chooseClearerPlan, hasSlideInterference, improveSlideClearance, type SlideReplayContext } from './slide-plan-avoid.js';
 import { nearbySlideHeads, slideClearance } from './slide-plan-clearance.js';
 import { allowSlideRoom, describeSlidePlanSteps, liftSlideContact, shiftSlideBody, shiftSlideLanding, slidePlanDistance, slidePlanSteps, slidePoseAt, smoothSlideMotion, type SlidePlanStep } from './slide-plan-gestures.js';
 import { followSlideCorridor, holdSlideGrip, missedSlideCheckpoints, passesSlideBody, SLIDE_SAMPLE_MS, slideKeyMask, slidePlanTicks,
@@ -333,10 +333,13 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   const heads = nearbySlideHeads(chart, note, play);
   function planFor(grade: SlidePlanTarget, fallback?: SlidePlan, allowLonger = false): SlidePlan {
     let spare: (() => SlidePlan['spare']) | undefined;
+    let replay: SlideReplayContext | undefined;
+    const alternatives: SlideRoute[] = [];
     const usual = searchSlidePlan(chart, note, ticks, play, judge, width, grade, fallback, allowLonger,
-      verify => { spare = verify; });
+      verify => { spare = verify; }, routes => alternatives.push(...routes.map(candidate => candidate.route)),
+      context => { replay = context; });
     const seed = usual.status === 'ready' || fallback?.status !== 'ready' ? usual : fallback;
-    const settled = improveSlideClearance(chart, note, ticks, play, judge, width, grade, seed, heads);
+    const settled = improveSlideClearance(chart, note, ticks, play, judge, width, grade, seed, heads, alternatives, replay);
     const chosen = fallback ? chooseClearerPlan(fallback, settled, heads) : settled;
     return chosen !== fallback && chosen.route === usual.route && spare ? { ...chosen, spare: spare() } : chosen;
   }
@@ -353,6 +356,8 @@ function searchSlidePlan(
   chart: ChartData, note: NoteData, ticks: ReturnType<typeof slidePlanTicks>, play: PlayOptions,
   judge: NonNullable<SlidePlanOptions['judge']>, width: number, target: SlidePlanTarget, heaven: SlidePlan | undefined,
   allowLonger: boolean, deferSpare: (verify: () => SlidePlan['spare']) => void,
+  offer?: (routes: readonly Candidate[]) => void,
+  shareReplay?: (context: SlideReplayContext) => void,
 ): SlidePlan {
   const noteId = note.id;
   const justice = target === JudgeGrade.JUSTICE;
@@ -385,6 +390,7 @@ function searchSlidePlan(
   let bestSoloMiss: Candidate | undefined;
   let bestSoloLoss = Infinity;
   const solo = createSlideSoloReplay(chart, note, ticks, play, timing);
+  shareReplay?.({ timing: originalTiming, solo });
   const soloPasses = (route: SlideRoute) => solo.gradesFor(route).every(grade => grade >= target);
   const complete = (verdict: SlideVerdict) => (justice || verdict.allJhv) && meetsTarget(verdict, ticks.length, target);
   const robust = () => winner !== undefined && !winner.tight;
@@ -525,6 +531,7 @@ function searchSlidePlan(
       for (const grip of starts.slice(0, long ? 1 : hasHeaven ? 2 : 3)) propose(traceSlideNodes(timing, note, press, w, grip.left, 0));
     }
   }
+  offer?.(moving);
   const movingLimit = count + 12;
   for (const item of moving.sort(compare)) {
     if (!available() || count >= movingLimit || winner && item.distance > winner.distance) break;

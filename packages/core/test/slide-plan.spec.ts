@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildSlidePlan, JudgeGrade, MS_PER_FRAME, normalizePlayOptions, parseC2s, SimulationEngine, transformChartMirror, type FrameInputEvent, type SlidePlan } from '@muniplay/core';
 import { createSlideJudge, sampleSlideRouteMask } from '../src/analysis/slide-judge.js';
 import { createSlideSoloReplay } from '../src/analysis/slide-plan-alone.js';
-import { nearbySlideHeads, slideClearance } from '../src/analysis/slide-plan-clearance.js';
+import { chooseClearerPlan } from '../src/analysis/slide-plan-avoid.js';
+import { compareClearance, nearbySlideHeads, slideClearance } from '../src/analysis/slide-plan-clearance.js';
+import { describeSlidePlanSteps, slidePlanDistance } from '../src/analysis/slide-plan-gestures.js';
+import { movingDuration, settleStrokes } from '../src/analysis/slide-plan-settle.js';
 import { slidePlanTicks, slideSearchTiming } from '../src/analysis/slide-plan-search.js';
 import type { SlideRoute } from '../src/analysis/slide-route.js';
 
@@ -348,6 +351,40 @@ describe('slide plan', () => {
     const atTap = sampleSlideRouteMask(plan.route, tap.msec) & keys;
     for (let i = -12; i <= 12; i++) {
       expect(sampleSlideRouteMask(plan.route, tap.msec + i * MS_PER_FRAME / 2) & keys).toBe(atTap);
+    }
+  });
+
+  it('compresses a slow or interrupted stroke and keeps the better replayed clearance', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t384\t5\t1\tSLD', 'TAP\t1\t304\t1\t4');
+    const note = chart.notes[0];
+    const judge = createSlideJudge(chart);
+    const heads = nearbySlideHeads(chart, note, normalizePlayOptions());
+    const base = buildSlidePlan(chart, note.id, { maxWidth: 1, judge });
+    for (const middle of [[], [
+      { ms: 3574, lane: 4.45, width: 1, toNext: 'hold' as const },
+      { ms: 3608, lane: 4.45, width: 1, toNext: 'slide' as const },
+    ]]) {
+      const slow: SlideRoute = [{ rows: 3, points: [
+        { ms: note.msec - 8, lane: 4, width: 1, toNext: 'hold' },
+        { ms: 3300, lane: 4, width: 1, toNext: 'slide' },
+        ...middle,
+        { ms: 3900, lane: 5, width: 1, toNext: 'hold' },
+        { ms: note.endMsec + 25, lane: 5, width: 1, toNext: 'hold' },
+      ] }];
+      const settled = [...settleStrokes(slow, heads, 0.5)].find(route =>
+        !slideClearance(route, heads).movingOuter && movingDuration(route) <= 2 * MS_PER_FRAME + 1e-6 &&
+        judge.judge(note.id, route).allJhv);
+      expect(settled).toBeDefined();
+      function plan(route: SlideRoute): SlidePlan {
+        return { ...base, route, distance: slidePlanDistance(route), steps: describeSlidePlanSteps(route),
+          verdict: judge.judge(note.id, route) };
+      }
+      const original = plan(slow), candidate = plan(settled!);
+      expectReady(original);
+      expectReady(candidate);
+      expect(compareClearance(slideClearance(candidate.route, heads), slideClearance(original.route, heads))).toBeLessThan(0);
+      expect(chooseClearerPlan(original, candidate, heads)).toBe(candidate);
+      expect(chooseClearerPlan(candidate, original, heads)).toBe(candidate);
     }
   });
 

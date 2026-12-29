@@ -56,6 +56,8 @@ export function createSlideSoloReplay(
   const worst = new Uint8Array(ticks.length);
   const input: FrameInputEvent = { frame: 0, touch: { groundMask: 0, lanesMask: 0, pressMask: 0 }, air: {} };
   const recent = new WeakMap<SlideRoute, Uint8Array>();
+  const inputs = new Map<string, { masks: Uint32Array; grades: Uint8Array }>();
+  let reuseInput = false;
 
   function gradesFor(route: SlideRoute): Uint8Array {
     let grades = recent.get(route);
@@ -90,7 +92,17 @@ export function createSlideSoloReplay(
       const release = lastContact.points[lastContact.points.length - 1].ms;
       const last = Math.max(timing.first + timing.end + 2, Math.ceil(release / SLIDE_SAMPLE_MS));
       const masks = new Uint32Array(last - start + 1);
-      for (let i = 0; i < masks.length; i++) masks[i] = sampleSlideRouteMask(route, (start + i) * SLIDE_SAMPLE_MS);
+      let signature = 0;
+      for (let i = 0; i < masks.length; i++) {
+        masks[i] = sampleSlideRouteMask(route, (start + i) * SLIDE_SAMPLE_MS);
+        if (reuseInput) signature = Math.imul(signature ^ masks[i], 16777619);
+      }
+      const key = reuseInput ? `${start}/${masks.length}/${signature}` : '';
+      const same = reuseInput ? inputs.get(key) : undefined;
+      if (same && masks.every((mask, i) => mask === same.masks[i])) {
+        recent.set(route, same.grades);
+        return same.grades;
+      }
       worst.fill(JudgeGrade.JUSTICE_HEAVEN);
       for (const [stride, phase] of TRACKS) {
         engine.seek((start + phase - stride) / 2);
@@ -129,6 +141,11 @@ export function createSlideSoloReplay(
         for (let i = 0; i < checked.length; i++) if (!checked[i]) worst[i] = JudgeGrade.GUILTY;
       }
       grades = worst.slice();
+      // Different fractional strokes often send exactly the same sampled input.
+      if (reuseInput) {
+        if (inputs.size >= 12) inputs.delete(inputs.keys().next().value!);
+        inputs.set(key, { masks, grades });
+      }
       recent.set(route, grades);
     }
     return grades;
@@ -148,5 +165,5 @@ export function createSlideSoloReplay(
     return { ...verdict, slide, allJhv: false };
   }
 
-  return { gradesFor, apply };
+  return { gradesFor, apply, reuseSampledInput: () => { reuseInput = true; } };
 }

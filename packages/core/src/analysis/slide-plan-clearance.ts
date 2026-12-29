@@ -21,6 +21,12 @@ export interface NearbyHead {
   readonly simultaneous?: boolean;
   readonly center: number;
   readonly bands: readonly Band[];
+  readonly open: number;
+  readonly close: number;
+  readonly actualJC: [number, number];
+  readonly actualOuter: [number, number];
+  readonly moveJC: [number, number];
+  readonly moveOuter: [number, number];
 }
 
 interface HeadIndex {
@@ -77,11 +83,13 @@ function makeHead(chart: ChartData, field: HeadIndex, index: number): NearbyHead
     } else bands.push({ keys: key, from, to, jcFrom, jcTo });
   }
   const tapKeys = keys;
+  let close = at(Math.fround(offset + window.LATE_MIS));
   if (tick.category === 'FLICK' && bands.length) {
     const slash = preset.FLICK.SLASH;
     const bounds = getExpandedFlickBounds(preset, tick.lane, tick.width);
     keys |= slideContactKeyMask(bounds.left, bounds.right - bounds.left);
     const lastSweep = at(Math.fround(offset + slash.LATE_MIS));
+    close = Math.max(close, lastSweep);
     // The sweep uses expanded keys after the cut tap window has opened.
     bands.push({
       keys, from: Math.min(...bands.map(b => b.from)), to: lastSweep,
@@ -89,8 +97,10 @@ function makeHead(chart: ChartData, field: HeadIndex, index: number): NearbyHead
       jcTo: Math.max(...bands.map(b => b.jcTo), at(Math.fround(offset + slash.LATE_JCR))),
     });
   }
+  const center = at(offset), actualJC = bandRange(bands, 'jc'), actualOuter = bandRange(bands, 'outer');
   const head: NearbyHead = {
-    keys, tapKeys, center: at(offset), bands,
+    keys, tapKeys, center, bands, open: at(Math.fround(offset + window.FAST_MIS)), close,
+    actualJC, actualOuter, moveJC: padded(actualJC, center, 2), moveOuter: padded(actualOuter, center, 6),
   };
   field.heads.set(index, head);
   return head;
@@ -181,6 +191,8 @@ export interface Clearance {
   readonly outer: number;
   readonly movingJC: number;
   readonly movingOuter: number;
+  readonly regularJC: number;
+  readonly regularOuter: number;
   readonly covered: number;
   readonly oneFree: number;
   readonly release: number;
@@ -190,11 +202,15 @@ export function compareClearance(a: Clearance, b: Clearance): number {
   return a.jc - b.jc || a.outer - b.outer || a.movingJC - b.movingJC || a.movingOuter - b.movingOuter;
 }
 
+export function compareWindowMotion(a: Clearance, b: Clearance): number {
+  return compareClearance(a, b) || a.regularJC - b.regularJC || a.regularOuter - b.regularOuter;
+}
+
 export type ClearanceWindow = 'outer' | 'jc';
 
-export function headRange(head: NearbyHead, level: ClearanceWindow): [number, number] {
+function bandRange(bands: readonly Band[], level: ClearanceWindow): [number, number] {
   let from = Infinity, to = -Infinity;
-  for (const band of head.bands) {
+  for (const band of bands) {
     const start = level === 'jc' ? band.jcFrom : band.from;
     const end = level === 'jc' ? band.jcTo : band.to;
     if (end <= start) continue;
@@ -204,11 +220,18 @@ export function headRange(head: NearbyHead, level: ClearanceWindow): [number, nu
   return [from, to];
 }
 
+export function headRange(head: NearbyHead, level: ClearanceWindow): [number, number] {
+  return level === 'jc' ? head.actualJC : head.actualOuter;
+}
+
 // Leave room for the usual uncut playing windows even on keys shortened by CUT.
+function padded([from, to]: [number, number], center: number, frames: number): [number, number] {
+  const pad = frames * MS_PER_FRAME;
+  return [Math.min(from, center - pad), Math.max(to, center + pad)];
+}
+
 export function movementRange(head: NearbyHead, level: ClearanceWindow): [number, number] {
-  const [from, to] = headRange(head, level);
-  const pad = (level === 'jc' ? 2 : 6) * MS_PER_FRAME;
-  return [Math.min(from, head.center - pad), Math.max(to, head.center + pad)];
+  return level === 'jc' ? head.moveJC : head.moveOuter;
 }
 
 export function sparePairs(keys: number): number[] {
@@ -235,25 +258,28 @@ function firstChange(edges: readonly Change[], ms: number): number {
 
 function inspectWindow(
   head: NearbyHead, level: ClearanceWindow, route: SlideRoute, edges: readonly Change[],
-): { occupied: number; violation: boolean; moving: boolean } {
+): { occupied: number; violation: boolean; moving: boolean; regular: boolean } {
   const [from, to] = headRange(head, level);
   const [moveFrom, moveTo] = movementRange(head, level);
   let occupied = from < to ? sampleSlidePlanKeys(route, from) : 0;
-  let moving = false, press = false;
+  const pad = (level === 'jc' ? 2 : 6) * MS_PER_FRAME;
+  let moving = false, press = false, regular = false;
   for (let i = firstChange(edges, moveFrom); i < edges.length && edges[i].ms < moveTo; i++) {
     const edge = edges[i];
     if (edge.ms >= from && edge.ms < to) occupied |= edge.added;
     if (edge.exempt || !(edge.keys & head.keys)) continue;
     moving = true;
+    regular ||= Boolean(edge.keys & head.tapKeys) && Math.abs(edge.ms - head.center) < pad;
     if (edge.added) press ||= head.bands.some(b =>
       (edge.added & b.keys) && (level === 'jc' ? edge.ms >= b.jcFrom && edge.ms < b.jcTo : edge.ms >= b.from && edge.ms < b.to));
   }
-  return { occupied, violation: !head.simultaneous && from < to && (press || !hasSpare(head.tapKeys, occupied)), moving };
+  return { occupied, violation: !head.simultaneous && from < to && (press || !hasSpare(head.tapKeys, occupied)), moving, regular };
 }
 
 export function slideClearance(route: SlideRoute, heads: readonly NearbyHead[]): Clearance {
   const edges = changes(route);
   let jc = 0, outer = 0, movingJC = 0, movingOuter = 0, covered = 0, oneFree = 0, release = 0;
+  let regularJC = 0, regularOuter = 0;
   const last = route[route.length - 1].points, end = last[last.length - 1];
   const before = last[last.length - 2];
   const released = poseKeys(before.toNext === 'hold' ? before : end);
@@ -267,20 +293,23 @@ export function slideClearance(route: SlideRoute, heads: readonly NearbyHead[]):
     outer += Number(whole.violation);
     movingJC += Number(critical.moving);
     movingOuter += Number(whole.moving);
+    regularJC += Number(critical.regular);
+    regularOuter += Number(whole.regular);
     const busy = whole.occupied;
     covered += popcount(head.tapKeys & busy);
     if (!hasSpare(head.tapKeys, busy | (busy << 1) | (busy >>> 1)) && hasSpare(head.tapKeys, busy)) oneFree++;
     if (released & head.keys && end.ms >= from && end.ms < to) release++;
   }
-  return { jc, outer, movingJC, movingOuter, covered, oneFree, release };
+  return { jc, outer, movingJC, movingOuter, regularJC, regularOuter, covered, oneFree, release };
 }
 
-export function settlingWindows(route: SlideRoute, heads: readonly NearbyHead[]) {
+export function settlingWindows(route: SlideRoute, heads: readonly NearbyHead[], regular = false) {
   const edges = changes(route);
   const windows: { head: NearbyHead; range: [number, number]; rank: number }[] = [];
   for (const head of heads) {
     const jc = inspectWindow(head, 'jc', route, edges), outer = inspectWindow(head, 'outer', route, edges);
-    const rank = jc.violation ? 3 : outer.violation ? 2 : jc.moving ? 1 : 0;
+    const rank = 4 * (jc.violation ? 3 : outer.violation ? 2 : jc.moving ? 1 : 0) +
+      (regular ? (jc.regular ? 2 : outer.regular ? 1 : 0) : 0);
     if (rank || outer.moving) windows.push({ head, range: movementRange(head, 'outer'), rank });
   }
   return windows.sort((a, b) => b.rank - a.rank);
@@ -311,7 +340,7 @@ export interface WindowLocks {
 
 export function clearanceLocks(
   heads: readonly NearbyHead[], first: number, last: number, mode: ClearanceWindow,
-  contacts: readonly ContactWindow[], crossingOffset: number, origin: number,
+  contacts: readonly ContactWindow[], crossingOffset: number, origin: number, nominal = false,
 ): WindowLocks {
   const size = last - first + 1;
   const change = new Uint16Array(size), press = new Uint16Array(size);
@@ -324,7 +353,9 @@ export function clearanceLocks(
   for (const head of heads) {
     const [moveFrom, moveTo] = movementRange(head, mode);
     if (moveTo < first * SLIDE_SAMPLE_MS || moveFrom > last * SLIDE_SAMPLE_MS) continue;
-    mark(change, moveFrom, moveTo, head.keys);
+    const pad = (mode === 'jc' ? 2 : 6) * MS_PER_FRAME;
+    if (nominal) mark(change, head.center - pad, head.center + pad, head.tapKeys);
+    else mark(change, moveFrom, moveTo, head.keys);
     if (head.simultaneous) continue;
     const [from, to] = headRange(head, mode);
     if (to <= from) continue;
