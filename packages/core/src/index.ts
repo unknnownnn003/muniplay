@@ -16,3 +16,4 @@ export * from './analysis/chart-layout.js';
 export * from './analysis/slide-guide.js';
 export * from './analysis/slide-route.js';
 export * from './simulation/judge-ranges.js';
+export * from './analysis/slide-judge.js';

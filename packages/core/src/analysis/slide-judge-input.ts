@@ -1,0 +1,350 @@
+import { computeFlickCentroid, evaluateTapWindow, type GradeEvaluation } from '../simulation/judge.js';
+import type { SimulationEngine } from '../simulation/engine.js';
+import { getPlayFrame } from '../options.js';
+import { JudgeGrade, type FrameInputEvent } from '../types.js';
+import { areaAt, isKeep, keySpan, type GroundNote, type GroundTick, type SlideContext } from './slide-judge-context.js';
+
+const f = Math.fround;
+const EVEN = 0x55555555;
+
+export function rowBits(keys: number): number {
+  let bits = keys & 0xffff;
+  bits = (bits | bits << 8) & 0x00ff00ff;
+  bits = (bits | bits << 4) & 0x0f0f0f0f;
+  bits = (bits | bits << 2) & 0x33333333;
+  return (bits | bits << 1) & EVEN;
+}
+
+export function rowKeys(raw: number): number {
+  let bits = raw & EVEN;
+  bits = (bits | bits >>> 1) & 0x33333333;
+  bits = (bits | bits >>> 2) & 0x0f0f0f0f;
+  bits = (bits | bits >>> 4) & 0x00ff00ff;
+  return (bits | bits >>> 8) & 0xffff;
+}
+
+export function groundKeys(raw: number): number {
+  return rowKeys(raw | raw >>> 1);
+}
+
+export function bothRows(keys: number): number {
+  return rowBits(keys) * 3;
+}
+
+export interface SlideScene {
+  context: SlideContext;
+  engine: SimulationEngine;
+  fullEngine?: SimulationEngine;
+  first: number;
+  fixed: Uint32Array;
+  notes: GroundNote[];
+  ticks: GroundTick[];
+  target: GroundNote;
+  helperNotes: ReadonlySet<number>;
+}
+
+export interface SlideInput {
+  rows: Uint32Array;
+  owner: Int32Array;
+}
+
+export interface SlideTrace {
+  grade: Int8Array;
+  frame: Int32Array;
+  press: Int32Array;
+  side: Int8Array;
+  phase: number;
+}
+
+function inputSample(): FrameInputEvent {
+  return { frame: 0, touch: { lanesMask: 0, pressMask: 0, groundMask: 0 }, air: {} };
+}
+
+function setInput(input: FrameInputEvent, half: number, raw: number, previous: number): void {
+  input.frame = half / 2;
+  input.touch.groundMask = raw >>> 0;
+  input.touch.lanesMask = groundKeys(raw);
+  input.touch.pressMask = groundKeys(raw & ~previous);
+}
+
+function traceStorage(size: number, phase: number): SlideTrace {
+  return { grade: new Int8Array(size).fill(-1), frame: new Int32Array(size),
+    side: new Int8Array(size), press: new Int32Array(size), phase };
+}
+
+function record(trace: SlideTrace, engine: SimulationEngine, input: FrameInputEvent, map?: Int32Array): void {
+  const events = engine.step(input.frame, input).judgeEvents;
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
+    const index = map ? map[event.tickId] : event.tickId;
+    if (index < 0) continue;
+    trace.grade[index] = event.grade;
+    trace.frame[index] = Math.round(event.frame * 2);
+    trace.side[index] = event.timingSide === 'FAST' ? -1 : event.timingSide === 'LATE' ? 1 : 0;
+    trace.press[index] = event.category === 'FLICK'
+      ? Math.round(2 * (engine.getJudgeRangeFlickTapFrame(event.tickId) ?? event.frame))
+      : trace.frame[index];
+  }
+}
+
+export function replaySlideInput(scene: SlideScene, fixed: Uint32Array, helper: SlideInput, phase: number): SlideTrace {
+  const trace = traceStorage(scene.ticks.length, phase);
+  const engine = scene.fullEngine ?? scene.engine;
+  const stride = phase === 0 ? 1 : 2;
+  const parity = phase === 2 ? 1 : 0;
+  let half = scene.first;
+  let map: Int32Array | undefined;
+  if (scene.fullEngine) {
+    map = new Int32Array(scene.context.chart.judgeTicks.length).fill(-1);
+    for (let i = 0; i < scene.ticks.length; i++) map[scene.ticks[i].tick.id] = i;
+    half = Math.min(half, -240);
+  }
+  if (stride === 2 && (half & 1) !== parity) half++;
+  engine.seek((half - stride) / 2);
+  const input = inputSample();
+  let previous = 0;
+  for (; half < scene.first + fixed.length; half += stride) {
+    const i = half - scene.first;
+    const raw = i < 0 ? 0 : fixed[i] | helper.rows[i];
+    setInput(input, half, raw, previous);
+    record(trace, engine, input, map);
+    previous = raw;
+  }
+  return trace;
+}
+
+export function candidateMask(context: SlideContext, head: GroundTick, elapsed: number): number {
+  let mask = 0;
+  const arbiter = context.arbiter;
+  for (let lane = Math.max(0, head.tick.lane); lane < Math.min(16, head.tick.lane + head.tick.width); lane++) {
+    if (elapsed >= arbiter.fastBoundary(head.index, lane) && elapsed < arbiter.lateBoundary(head.index, lane)) mask |= 1 << lane;
+  }
+  return mask;
+}
+
+export function tapIsHeaven(context: SlideContext, head: GroundTick, elapsed: number, scratch: GradeEvaluation): boolean {
+  if (!head.window || !evaluateTapWindow(elapsed, head.window, scratch, context.offset)) return false;
+  return scratch.grade === JudgeGrade.JUSTICE_HEAVEN || (scratch.grade === JudgeGrade.JUSTICE_CRITICAL &&
+    context.arbiter.promotesCritical(head.index, head.window, elapsed < context.offset));
+}
+
+function oneSensor(raw: number, alternateRow: boolean, right: boolean): number {
+  const preferred = raw & (alternateRow ? EVEN << 1 : EVEN);
+  const bits = preferred || raw;
+  return right ? 1 << (31 - Math.clz32(bits)) : bits & -bits;
+}
+
+function sensorCount(bits: number): number {
+  let n = 0;
+  while (bits) {
+    bits &= bits - 1;
+    n++;
+  }
+  return n;
+}
+
+function sampleFor(ms: number): number {
+  return Math.ceil(ms * 2 - 1e-5);
+}
+
+const BIASES = [-0.5, -0.99, 0, -0.75, 0.2];
+
+/** Plans one shared stream, using engine events to update its pending notes. */
+export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: boolean, attempt: number) {
+  const { context, engine, ticks, notes, first, target } = scene;
+  const { options, offset, preset } = context;
+  const trace = traceStorage(ticks.length, 0);
+  const result: SlideInput = { rows: new Uint32Array(fixed.length), owner: new Int32Array(fixed.length * 32) };
+  const input = inputSample();
+  const scratch: GradeEvaluation = { grade: JudgeGrade.GUILTY, timingSide: 'NONE' };
+  const heads = ticks.map((_, i) => i).filter(i => ticks[i].window);
+  const mines = ticks.filter(g => g.tick.category === 'MINE');
+  const bodies = notes.filter(n => (n.note.noteType === 1 || n.note.noteType === 2) && scene.helperNotes.has(n.note.id));
+  const lastKeep = new Int32Array(bodies.length).fill(-1);
+  const localByIndex = new Map(ticks.map((tick, i) => [tick.index, i]));
+  for (let i = 0; i < bodies.length; i++) {
+    const own = bodies[i].ticks;
+    for (let j = own.length - 1; j >= 0; j--) {
+      const local = localByIndex.get(own[j].index);
+      if (local === undefined || !isKeep(own[j])) continue;
+      lastKeep[i] = local;
+      break;
+    }
+  }
+  const from = Float32Array.from(bodies, n => n.start - context.media);
+  const until = Float32Array.from(bodies, n => n.end - context.media + 1);
+  const armed = new Uint32Array(bodies.length);
+  const activeArea = new Uint16Array(bodies.length);
+  const triggerArea = new Uint16Array(bodies.length);
+  const eligible = new Uint16Array(ticks.length);
+  const heaven = new Uint16Array(ticks.length);
+  const pendingMask = new Uint16Array(ticks.length);
+  const rankByLane = new Int32Array(16);
+  const pulseOwner = new Int32Array(32);
+  const pulseUntil = new Int32Array(32).fill(-1);
+  const firstFlickRaw = new Uint32Array(ticks.length);
+  const chosen = new Int32Array(32);
+  const right = (attempt & 1) !== 0;
+  const alternateRow = attempt % 3 === 2;
+  const bias = BIASES[attempt % BIASES.length];
+  const budget = baseline ? 10 : 5;
+  let previous = 0;
+  let previousHelper = 0;
+  let previousAccepted = 0;
+  engine.seek((first - 1) / 2);
+  for (let sample = 0; sample < fixed.length; sample++) {
+    const half = first + sample;
+    const frame = half / 2;
+    const play = getPlayFrame(frame, options);
+    const hand = fixed[sample];
+    const handRise = groundKeys(hand & ~previous);
+    let helper = 0;
+    let count = 0;
+    let badRise = 0;
+    let mineKeys = 0;
+    chosen.fill(0);
+    rankByLane.fill(0x7fffffff);
+    for (let m = 0; m < mines.length; m++) {
+      const mine = mines[m];
+      if (frame >= mine.from && frame <= mine.to) mineKeys |= mine.keys;
+    }
+    for (let j = 0; j < heads.length; j++) {
+      const i = heads[j];
+      const head = ticks[i];
+      const isPending = engine.isJudgeRangePending(i);
+      const mask = isPending && frame >= head.from - 0.01 && frame <= head.to + 0.01
+        ? candidateMask(context, head, f(play - head.target)) : 0;
+      pendingMask[i] = mask;
+      const rank = Math.trunc(head.target);
+      if (rank < 0) continue;
+      for (let rest = mask; rest; rest &= rest - 1) {
+        const lane = 31 - Math.clz32(rest & -rest);
+        rankByLane[lane] = Math.min(rankByLane[lane], rank);
+      }
+    }
+    for (let j = 0; j < heads.length; j++) {
+      const i = heads[j];
+      const head = ticks[i];
+      let accepted = pendingMask[i];
+      if (!head.flick) {
+        const rank = Math.trunc(head.target);
+        for (let rest = accepted; rest; rest &= rest - 1) {
+          const key = rest & -rest;
+          if (rankByLane[31 - Math.clz32(key)] !== rank) accepted &= ~key;
+        }
+      }
+      eligible[i] = accepted;
+      heaven[i] = 0;
+      if (!accepted) continue;
+      const good = tapIsHeaven(context, head, f(play - head.target), scratch);
+      if (good || (head.flick && attempt >= 3 && scratch.grade >= JudgeGrade.JUSTICE)) heaven[i] = accepted;
+      else if (!head.flick || scratch.grade < JudgeGrade.JUSTICE) badRise |= accepted;
+    }
+    for (let sensor = 0; sensor < 32; sensor++) {
+      const bit = 1 << sensor;
+      if (sample <= pulseUntil[sensor] && !(hand & bit) && !(mineKeys & (1 << (sensor >>> 1))) &&
+          ((previous & bit) || !(badRise & (1 << (sensor >>> 1)))) && count < budget) {
+        helper |= bit;
+        chosen[sensor] = pulseOwner[sensor];
+        count++;
+      }
+    }
+    for (let j = 0; j < heads.length && count < budget; j++) {
+      const i = heads[j];
+      const head = ticks[i];
+      if (!heaven[i] || !scene.helperNotes.has(head.tick.noteId) || (!baseline && head.tick.noteId === target.note.id)) continue;
+      const delta = f(f(play - head.target) - offset);
+      const earliest = head.flick && attempt === 3 ? preset.FLICK.TAP.FAST_JUS : bias;
+      if (delta < earliest || (eligible[i] & (handRise | groundKeys(helper & ~previous)))) continue;
+      const keys = heaven[i] & ~badRise & ~mineKeys;
+      const candidates = bothRows(keys) & ~(hand | helper | previous);
+      if (!candidates) continue;
+      const bit = oneSensor(candidates, alternateRow, right);
+      const sensor = 31 - Math.clz32(bit);
+      helper |= bit;
+      chosen[sensor] = pulseOwner[sensor] = head.tick.noteId + 1;
+      pulseUntil[sensor] = sample + 1;
+      count++;
+    }
+    for (let j = 0; j < heads.length && count < budget; j++) {
+      const i = heads[j];
+      const { flick, tick } = ticks[i];
+      if (!flick || !scene.helperNotes.has(tick.noteId) || trace.grade[i] >= 0) continue;
+      const tapped = engine.getJudgeRangeFlickTapFrame(i);
+      if (tapped === undefined || frame - tapped < 1 || frame - tapped > 2.5) continue;
+      const within = keySpan(flick.left, flick.right);
+      const candidates = bothRows(within & ~mineKeys) & ~(hand | helper);
+      let choice = 0;
+      let score = -Infinity;
+      for (let rest = candidates; rest; rest &= rest - 1) {
+        const bit = rest & -rest;
+        const sensor = 31 - Math.clz32(bit);
+        if (!(bit & previous) && (badRise & (1 << (sensor >>> 1)))) continue;
+        const actual = hand | helper | bit;
+        let distance = 0;
+        for (let channel = 0; channel < 3; channel++) {
+          const mask = channel === 0 ? groundKeys(actual) : rowKeys(actual >>> (channel - 1));
+          const start = channel === 0 ? groundKeys(firstFlickRaw[i]) : rowKeys(firstFlickRaw[i] >>> (channel - 1));
+          const a = computeFlickCentroid(start, flick.left, flick.right, NaN);
+          const b = computeFlickCentroid(mask, flick.left, flick.right, NaN);
+          if (Number.isFinite(a) && Number.isFinite(b)) distance = Math.max(distance, Math.abs(b - a));
+        }
+        const weight = distance + (right ? sensor : -sensor) * 1e-4;
+        if (weight > score) { score = weight; choice = bit; }
+      }
+      if (choice) {
+        const sensor = 31 - Math.clz32(choice);
+        helper |= choice;
+        chosen[sensor] = pulseOwner[sensor] = tick.noteId + 1;
+        pulseUntil[sensor] = sample + 1;
+        count++;
+      }
+    }
+    for (let i = 0; i < bodies.length; i++) {
+      const body = bodies[i];
+      activeArea[i] = triggerArea[i] = 0;
+      if (play > until[i] || play < from[i] - 10) continue;
+      const area = activeArea[i] = areaAt(body.area, play, body.keys);
+      triggerArea[i] = areaAt(body.trigger, play, body.keys);
+      if ((!baseline && body === target) || play < from[i] || count >= budget ||
+          lastKeep[i] < 0 || trace.grade[lastKeep[i]] >= 0) continue;
+      const combined = hand | helper;
+      const shared = bothRows(groundKeys(previousAccepted & combined));
+      const covered = (armed[i] | shared) & bothRows(area) & combined;
+      if (covered) continue;
+      let candidates = bothRows(area & ~mineKeys) & ~(hand | helper);
+      candidates &= previous | ~bothRows(badRise);
+      if (!candidates) continue;
+      const ready = candidates & (armed[i] | shared | bothRows(groundKeys(previousAccepted)));
+      if (ready) candidates = ready;
+      const held = candidates & previousHelper;
+      if (held && (attempt < 3 || (half & 7) !== 0)) candidates = held;
+      const bit = oneSensor(candidates, alternateRow, right);
+      helper |= bit;
+      chosen[31 - Math.clz32(bit)] = body.note.id + 1;
+      count++;
+    }
+
+    const raw = hand | helper;
+    const shared = bothRows(groundKeys(previousAccepted & raw));
+    previousAccepted = 0;
+    for (let i = 0; i < bodies.length; i++) {
+      armed[i] = (armed[i] | (shared & raw) | (~shared & ~raw)) & bothRows(triggerArea[i]);
+      previousAccepted |= armed[i] & raw & bothRows(activeArea[i]);
+    }
+    result.rows[sample] = helper;
+    for (let rest = helper; rest; rest &= rest - 1) {
+      const sensor = 31 - Math.clz32(rest & -rest);
+      result.owner[sample * 32 + sensor] = chosen[sensor];
+    }
+    setInput(input, half, raw, previous);
+    record(trace, engine, input);
+    for (let j = 0; j < heads.length; j++) {
+      const i = heads[j];
+      if (ticks[i].flick && engine.getJudgeRangeFlickTapFrame(i) === frame) firstFlickRaw[i] = raw;
+    }
+    previous = raw;
+    previousHelper = helper;
+  }
+  return { input: result, trace };
+}

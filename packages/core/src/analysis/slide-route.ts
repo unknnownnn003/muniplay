@@ -66,3 +66,10 @@ export interface SlideVerdict {
   readonly helpers: readonly SlideHelperPress[];
   readonly allJhv: boolean;
 }
+
+/** Quantizes both contact edges to the nearest key boundary, clipped to the controller. */
+export function slideContactKeyMask(lane: number, width: number): number {
+  const left = Math.max(0, Math.min(16, Math.round(lane + 1e-9)));
+  const right = Math.max(0, Math.min(16, Math.round(lane + width + 1e-9)));
+  return right > left ? (1 << right) - (1 << left) : 0;
+}
