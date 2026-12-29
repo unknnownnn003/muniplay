@@ -2,7 +2,7 @@ import { computeFlickCentroid, evaluateTapWindow, type GradeEvaluation } from '.
 import type { SimulationEngine } from '../simulation/engine.js';
 import { getPlayFrame } from '../options.js';
 import { JudgeGrade, type FrameInputEvent } from '../types.js';
-import { areaAt, isKeep, keySpan, type GroundNote, type GroundTick, type SlideContext } from './slide-judge-context.js';
+import { areaAt, isKeep, keySpan, PRE_ROLL, type GroundNote, type GroundTick, type SlideContext } from './slide-judge-context.js';
 
 const f = Math.fround;
 const EVEN = 0x55555555;
@@ -41,6 +41,8 @@ export interface SlideScene {
   ticks: GroundTick[];
   target: GroundNote;
   helperNotes: ReadonlySet<number>;
+  warm: boolean;
+  before: (half: number) => number;
 }
 
 export interface SlideInput {
@@ -102,10 +104,12 @@ export function replaySlideInput(scene: SlideScene, fixed: Uint32Array, helper: 
   if (stride === 2 && (half & 1) !== parity) half++;
   engine.seek((half - stride) / 2);
   const input = inputSample();
-  let previous = 0;
+  const routed = fixed === scene.fixed;
+  let previous = routed ? scene.before(half - stride) : 0;
+  if (previous) engine.seedHeldLanes(groundKeys(previous), previous);
   for (; half < scene.first + fixed.length; half += stride) {
     const i = half - scene.first;
-    const raw = i < 0 ? 0 : fixed[i] | helper.rows[i];
+    const raw = i < 0 ? routed ? scene.before(half) : 0 : fixed[i] | helper.rows[i];
     setInput(input, half, raw, previous);
     record(trace, engine, input, map);
     previous = raw;
@@ -143,10 +147,6 @@ function sensorCount(bits: number): number {
   return n;
 }
 
-function sampleFor(ms: number): number {
-  return Math.ceil(ms * 2 - 1e-5);
-}
-
 const BIASES = [-0.5, -0.99, 0, -0.75, 0.2];
 
 /** Plans one shared stream, using engine events to update its pending notes. */
@@ -174,6 +174,13 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
   const from = Float32Array.from(bodies, n => n.start - context.media);
   const until = Float32Array.from(bodies, n => n.end - context.media + 1);
   const armed = new Uint32Array(bodies.length);
+  const bodyOrder = bodies.map((_, i) => i).sort((a, b) => from[a] - from[b]);
+  const activeBodies = new Int32Array(bodies.length);
+  let activeCount = 0;
+  let bodyCursor = 0;
+  let firstHead = 0;
+  let lastHead = 0;
+  let firstMine = 0;
   const activeArea = new Uint16Array(bodies.length);
   const triggerArea = new Uint16Array(bodies.length);
   const eligible = new Uint16Array(ticks.length);
@@ -188,15 +195,22 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
   const alternateRow = attempt % 3 === 2;
   const bias = BIASES[attempt % BIASES.length];
   const budget = baseline ? 10 : 5;
-  let previous = 0;
+  let previous = baseline ? 0 : scene.before(first - 1);
   let previousHelper = 0;
   let previousAccepted = 0;
   engine.seek((first - 1) / 2);
+  if (previous) engine.seedHeldLanes(groundKeys(previous), previous);
   for (let sample = 0; sample < fixed.length; sample++) {
     const half = first + sample;
     const frame = half / 2;
     const play = getPlayFrame(frame, options);
     const hand = fixed[sample];
+    if (scene.warm && sample < 2) {
+      setInput(input, half, hand, previous);
+      record(trace, engine, input);
+      previous = hand;
+      continue;
+    }
     const handRise = groundKeys(hand & ~previous);
     let helper = 0;
     let count = 0;
@@ -204,11 +218,12 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
     let mineKeys = 0;
     chosen.fill(0);
     rankByLane.fill(0x7fffffff);
-    for (let m = 0; m < mines.length; m++) {
-      const mine = mines[m];
-      if (frame >= mine.from && frame <= mine.to) mineKeys |= mine.keys;
-    }
-    for (let j = 0; j < heads.length; j++) {
+    while (firstMine < mines.length && mines[firstMine].to < frame) firstMine++;
+    for (let m = firstMine; m < mines.length && mines[m].from <= frame; m++) mineKeys |= mines[m].keys;
+    while (firstHead < heads.length && ticks[heads[firstHead]].to < frame - 1) firstHead++;
+    lastHead = Math.max(lastHead, firstHead);
+    while (lastHead < heads.length && ticks[heads[lastHead]].target <= play + PRE_ROLL) lastHead++;
+    for (let j = firstHead; j < lastHead; j++) {
       const i = heads[j];
       const head = ticks[i];
       const isPending = engine.isJudgeRangePending(i);
@@ -222,7 +237,7 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
         rankByLane[lane] = Math.min(rankByLane[lane], rank);
       }
     }
-    for (let j = 0; j < heads.length; j++) {
+    for (let j = firstHead; j < lastHead; j++) {
       const i = heads[j];
       const head = ticks[i];
       let accepted = pendingMask[i];
@@ -249,7 +264,7 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
         count++;
       }
     }
-    for (let j = 0; j < heads.length && count < budget; j++) {
+    for (let j = firstHead; j < lastHead && count < budget; j++) {
       const i = heads[j];
       const head = ticks[i];
       if (!heaven[i] || !scene.helperNotes.has(head.tick.noteId) || (!baseline && head.tick.noteId === target.note.id)) continue;
@@ -266,7 +281,7 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
       pulseUntil[sensor] = sample + 1;
       count++;
     }
-    for (let j = 0; j < heads.length && count < budget; j++) {
+    for (let j = firstHead; j < lastHead && count < budget; j++) {
       const i = heads[j];
       const { flick, tick } = ticks[i];
       if (!flick || !scene.helperNotes.has(tick.noteId) || trace.grade[i] >= 0) continue;
@@ -300,10 +315,25 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
         count++;
       }
     }
-    for (let i = 0; i < bodies.length; i++) {
+    let active = 0;
+    for (let k = 0; k < activeCount; k++) {
+      const i = activeBodies[k];
+      if (play <= until[i]) activeBodies[active++] = i;
+    }
+    while (bodyCursor < bodyOrder.length && play >= from[bodyOrder[bodyCursor]] - 10) {
+      const i = bodyOrder[bodyCursor++];
+      if (play > until[i]) continue;
+      let at = active++;
+      while (at > 0 && activeBodies[at - 1] > i) {
+        activeBodies[at] = activeBodies[at - 1];
+        at--;
+      }
+      activeBodies[at] = i;
+    }
+    activeCount = active;
+    for (let k = 0; k < activeCount; k++) {
+      const i = activeBodies[k];
       const body = bodies[i];
-      activeArea[i] = triggerArea[i] = 0;
-      if (play > until[i] || play < from[i] - 10) continue;
       const area = activeArea[i] = areaAt(body.area, play, body.keys);
       triggerArea[i] = areaAt(body.trigger, play, body.keys);
       if ((!baseline && body === target) || play < from[i] || count >= budget ||
@@ -328,7 +358,8 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
     const raw = hand | helper;
     const shared = bothRows(groundKeys(previousAccepted & raw));
     previousAccepted = 0;
-    for (let i = 0; i < bodies.length; i++) {
+    for (let k = 0; k < activeCount; k++) {
+      const i = activeBodies[k];
       armed[i] = (armed[i] | (shared & raw) | (~shared & ~raw)) & bothRows(triggerArea[i]);
       previousAccepted |= armed[i] & raw & bothRows(activeArea[i]);
     }
@@ -339,7 +370,7 @@ export function planSlideInput(scene: SlideScene, fixed: Uint32Array, baseline: 
     }
     setInput(input, half, raw, previous);
     record(trace, engine, input);
-    for (let j = 0; j < heads.length; j++) {
+    for (let j = firstHead; j < lastHead; j++) {
       const i = heads[j];
       if (ticks[i].flick && engine.getJudgeRangeFlickTapFrame(i) === frame) firstFlickRaw[i] = raw;
     }

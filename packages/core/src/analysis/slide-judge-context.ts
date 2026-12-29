@@ -5,6 +5,7 @@ import { normalizePlayOptions, type PlayOptions } from '../options.js';
 import { judgeTargetFrame, LaneArbiter, selectHeadWindow } from '../simulation/arbiter.js';
 import { getExpandedFlickBounds, type ExpandedFlickBounds } from '../simulation/judge.js';
 import { SimulationEngine } from '../simulation/engine.js';
+import { isAirHoldNote } from '../simulation/keep-checkpoints.js';
 import type { ChartData, JudgeTick, NoteData } from '../types.js';
 
 export interface GroundTick {
@@ -28,6 +29,8 @@ export interface GroundNote {
   keys: number;
   area?: Float32Array;
   trigger?: Float32Array;
+  checkpoints?: Float64Array;
+  settleBy?: Float64Array;
 }
 
 export function keySpan(left: number, right: number): number {
@@ -66,6 +69,8 @@ export function prepareSlideContext(baseChart: ChartData, playOptions?: Partial<
   const notes = new Map<number, GroundNote>();
   const buckets = new Map<number, GroundNote[]>();
   const long: GroundNote[] = [];
+  let firstFrame = Infinity;
+  let lastFrame = -Infinity;
   for (let index = 0; index < chart.judgeTicks.length; index++) {
     const tick = chart.judgeTicks[index];
     if (tick.category.startsWith('AIR')) continue;
@@ -115,6 +120,21 @@ export function prepareSlideContext(baseChart: ChartData, playOptions?: Partial<
     body.ticks.push({ tick, index, target, from, to, keys, window, flick });
   }
   for (const note of notes.values()) {
+    firstFrame = Math.min(firstFrame, note.from);
+    lastFrame = Math.max(lastFrame, note.to);
+    if (note.note.noteType === 1 || note.note.noteType === 2) {
+      const scored = note.ticks.filter(isKeep).map(t => Math.fround(t.target + offset) + media);
+      const splitsAir = isAirHoldNote(note.note) && note.note.airEndResTick !== undefined;
+      for (const ms of note.note.disabledKeepMsec ?? []) {
+        if (!splitsAir || ms <= note.note.endMsec) {
+          scored.push(Math.fround(judgeTargetFrame(ms) + offset) + media);
+        }
+      }
+      note.checkpoints = Float64Array.from(scored.sort((a, b) => a - b));
+      // At 60 Hz a note can consume at most one checkpoint per frame.
+      let previous = -Infinity;
+      note.settleBy = Float64Array.from(scored, frame => previous = Math.max(previous, frame) + 1);
+    }
     const first = Math.floor(note.from / BUCKET);
     const last = Math.floor(note.to / BUCKET);
     if (last - first > MAX_BUCKET_SPAN) {
@@ -147,7 +167,29 @@ export function prepareSlideContext(baseChart: ChartData, playOptions?: Partial<
       { mode: 'play', recordReplay: false, playOptions: options });
   }
 
-  return { options, chart, preset, offset, media, arbiter, notes, query, makeEngine };
+  return { options, chart, preset, offset, media, arbiter, notes, firstFrame, lastFrame, query, makeEngine };
 }
 
 export type SlideContext = ReturnType<typeof prepareSlideContext>;
+
+function keepBefore(note: GroundNote, frame: number): number {
+  const checkpoints = note.checkpoints;
+  if (!checkpoints) return -1;
+  let lo = 0;
+  let hi = checkpoints.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (checkpoints[mid] < frame) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** Last scored or hidden keep checkpoint strictly before a media frame. */
+export function precedingKeep(note: GroundNote, frame: number): number {
+  return note.checkpoints?.[keepBefore(note, frame)] ?? -Infinity;
+}
+
+export function keepDeadline(note: GroundNote, frame: number): number {
+  return note.settleBy?.[keepBefore(note, frame)] ?? -Infinity;
+}

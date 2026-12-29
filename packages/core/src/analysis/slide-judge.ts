@@ -2,10 +2,9 @@ import { MS_PER_FRAME } from '../constants.js';
 import type { PlayOptions } from '../options.js';
 import { getPlayFrame } from '../options.js';
 import { SimulationEngine } from '../simulation/engine.js';
-import { judgeTargetFrame } from '../simulation/arbiter.js';
 import type { GradeEvaluation } from '../simulation/judge.js';
 import { JudgeGrade, type ChartData } from '../types.js';
-import { areaAt, isKeep, keySpan, prepareSlideContext, PRE_ROLL, type GroundNote, type GroundTick } from './slide-judge-context.js';
+import { areaAt, isKeep, keepDeadline, keySpan, prepareSlideContext, precedingKeep, PRE_ROLL, type GroundNote, type GroundTick } from './slide-judge-context.js';
 import {
   bothRows, candidateMask, groundKeys, planSlideInput, replaySlideInput, rowBits, tapIsHeaven,
   type SlideInput, type SlideScene, type SlideTrace,
@@ -38,45 +37,56 @@ export interface SlideJudge {
 }
 
 const HALF_MS = MS_PER_FRAME / 2;
-const MAX_SAMPLES = 4096;
-const MAX_TICKS = 640;
 const MAX_WORK = 720_000;
 const JHV = JudgeGrade.JUSTICE_HEAVEN;
 const f = Math.fround;
 const EMPTY: SlideVerdict = { slide: [], nearby: [], helpers: [], allJhv: false };
 
+function sampleContactMask(contact: SlideRoute[number], ms: number): number {
+  const { points, rows } = contact;
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid].ms <= ms) lo = mid + 1;
+    else hi = mid;
+  }
+  if (!lo || lo === points.length) return 0;
+  const a = points[lo - 1];
+  const b = points[lo];
+  let left = a.lane;
+  let right = a.lane + a.width;
+  if (a.toNext === 'slide') {
+    const fraction = (ms - a.ms) / (b.ms - a.ms);
+    left += (b.lane - left) * fraction;
+    right += (b.lane + b.width - right) * fraction;
+  }
+  const sensors = rows === 3 ? 3 : 3 - rows;
+  return rowBits(slideContactKeyMask(left, right - left)) * sensors;
+}
+
 /** Samples the interleaved 32-bit ground mask. Bit 2 * lane is the upper sensor. */
 export function sampleSlideRouteMask(route: SlideRoute, ms: number): number {
   let raw = 0;
-  for (let i = 0; i < route.length; i++) {
-    const { points, rows } = route[i];
-    let lo = 0;
-    let hi = points.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (points[mid].ms <= ms) lo = mid + 1;
-      else hi = mid;
-    }
-    if (!lo || lo === points.length) continue;
-    const a = points[lo - 1];
-    const b = points[lo];
-    let left = a.lane;
-    let right = a.lane + a.width;
-    if (a.toNext === 'slide') {
-      const fraction = (ms - a.ms) / (b.ms - a.ms);
-      left += (b.lane - left) * fraction;
-      right += (b.lane + b.width - right) * fraction;
-    }
-    const sensors = rows === 3 ? 3 : 3 - rows;
-    raw |= rowBits(slideContactKeyMask(left, right - left)) * sensors;
-  }
+  for (let i = 0; i < route.length; i++) raw |= sampleContactMask(route[i], ms);
   return raw >>> 0;
+}
+
+function sampleRoute(route: SlideRoute, first: number, size: number): Uint32Array {
+  const fixed = new Uint32Array(size);
+  for (const contact of route) {
+    const { points } = contact;
+    if (points.length < 2) continue;
+    const begin = Math.max(first, Math.floor(points[0].ms / HALF_MS));
+    const end = Math.min(first + size, Math.ceil(points[points.length - 1].ms / HALF_MS) + 1);
+    for (let half = begin; half < end; half++) fixed[half - first] |= sampleContactMask(contact, half * HALF_MS);
+  }
+  return fixed;
 }
 
 function routeBounds(route: SlideRoute): { from: number; to: number; keys: number } | null {
   let from = Infinity;
   let to = -Infinity;
-  let count = 0;
   let keys = 0;
   for (const contact of route) {
     if (contact.rows !== 1 && contact.rows !== 2 && contact.rows !== 3) return null;
@@ -85,7 +95,7 @@ function routeBounds(route: SlideRoute): { from: number; to: number; keys: numbe
     let left = Infinity;
     let right = -Infinity;
     for (const point of contact.points) {
-      if (++count > MAX_SAMPLES || point.ms <= prior || !Number.isFinite(point.ms) ||
+      if (point.ms <= prior || !Number.isFinite(point.ms) ||
           !Number.isFinite(point.lane) || !Number.isFinite(point.width) || point.width < 0) return null;
       prior = point.ms;
       left = Math.min(left, point.lane);
@@ -144,10 +154,11 @@ function reportedTicks(scene: SlideScene): number[] {
   for (let j = 0; j < direct.length; j++) {
     const selected = scene.ticks[direct[j]];
     if (!selected.window || selected.flick) continue;
-    for (let i = 0; i < scene.ticks.length; i++) {
+    for (let i = direct[j] - 1; i >= 0; i--) {
       const other = scene.ticks[i];
+      if (other.target < selected.from - scene.context.media - scene.context.offset - PRE_ROLL) break;
       if (kept[i] || !other.window || Math.trunc(other.target) >= Math.trunc(selected.target) ||
-          !(other.keys & selected.keys) || other.from >= selected.to || other.to <= selected.from) continue;
+          !(other.keys & selected.keys) || other.from >= selected.to || other.to <= selected.from || other.to < scene.first / 2) continue;
       kept[i] = 1;
       direct.push(i);
     }
@@ -201,13 +212,48 @@ function worstTrace(traces: SlideTrace[], index: number): SlideTrace {
 
 interface Diagnosis { cause: SlideMissCause; fromMs?: number; toMs?: number }
 
-function diagnose(scene: SlideScene, index: number, trace: SlideTrace, helper: SlideInput): Diagnosis {
+interface KeepEvidence {
+  first: number;
+  stride: number;
+  contact: Int32Array;
+  firstTouch: number;
+  firstArmedTouch: number;
+}
+
+function inspectKeep(scene: SlideScene, body: GroundNote, trace: SlideTrace, helper: SlideInput): KeepEvidence {
+  const { fixed, first: sceneFirst, context } = scene;
+  const stride = trace.phase ? 2 : 1;
+  const first = phaseStart(trace.phase, Math.max(sceneFirst, Math.floor(body.from * 2) - 1));
+  const end = Math.min(sceneFirst + fixed.length - 1, Math.ceil(body.to * 2) + 2);
+  const contact = new Int32Array(Math.max(0, Math.floor((end - first) / stride) + 1));
+  let last = Math.ceil(Math.max(body.start * 2, first));
+  let firstTouch = Infinity;
+  let firstArmedTouch = Infinity;
+  let armed = 0;
+  for (let i = 0; i < contact.length; i++) {
+    const h = first + i * stride;
+    const play = getPlayFrame(h / 2, context.options);
+    const raw = fixed[h - sceneFirst] | helper.rows[h - sceneFirst];
+    const area = bothRows(areaAt(body.area, play, body.keys));
+    const trigger = bothRows(areaAt(body.trigger, play, body.keys));
+    armed = (armed | ~raw) & trigger;
+    if (area & raw) {
+      firstTouch = Math.min(firstTouch, h);
+      if (area & raw & armed) firstArmedTouch = Math.min(firstArmedTouch, h);
+      last = h;
+    }
+    contact[i] = last;
+  }
+  return { first, stride, contact, firstTouch, firstArmedTouch };
+}
+
+function diagnose(scene: SlideScene, index: number, trace: SlideTrace, helper: SlideInput, keep: Map<number, KeepEvidence>): Diagnosis {
   const g = scene.ticks[index];
   const { context, first, fixed } = scene;
   const { offset, options, preset, media } = context;
   const own = g.tick.noteId === scene.target.note.id;
   const step = trace.phase ? 2 : 1;
-  const fixedAt = (half: number) => fixed[half - first] ?? 0;
+  const fixedAt = (half: number) => half < first ? scene.before(half) : fixed[half - first] ?? 0;
   const merged = (half: number) => fixedAt(half) | (helper.rows[half - first] ?? 0);
   const scratch: GradeEvaluation = { grade: JudgeGrade.GUILTY, timingSide: 'NONE' };
   if (trace.grade[index] < 0) return { cause: 'other' };
@@ -231,48 +277,27 @@ function diagnose(scene: SlideScene, index: number, trace: SlideTrace, helper: S
   if (isKeep(g)) {
     const body = context.notes.get(g.tick.noteId)!;
     const checkpoint = trace.frame[index];
-    let previousCheckpoint = body.start * 2;
-    for (const prior of body.ticks) {
-      if (prior === g) break;
-      if (isKeep(prior)) previousCheckpoint = (f(prior.target + offset) + media) * 2;
+    let evidence = keep.get(g.tick.noteId);
+    if (!evidence) {
+      evidence = inspectKeep(scene, body, trace, helper);
+      keep.set(g.tick.noteId, evidence);
     }
-    for (const ms of body.note.disabledKeepMsec ?? []) {
-      const at = f(judgeTargetFrame(ms) + offset) + media;
-      if (at * 2 < checkpoint) previousCheckpoint = Math.max(previousCheckpoint, at * 2);
-    }
-    const otherCanArm = scene.notes.some(note => note !== body && (note.note.noteType === 1 || note.note.noteType === 2) &&
-      (note.keys & body.keys) && note.start <= checkpoint / 2 && note.end >= body.from);
-    if (body.trigger && !otherCanArm && trace.grade[index] === JudgeGrade.GUILTY) {
-      let armed = 0;
-      let pressed = false;
-      let couldHold = false;
-      for (let h = phaseStart(trace.phase, Math.floor(body.from * 2) - 1); h <= checkpoint; h += step) {
-        const play = getPlayFrame(h / 2, options);
-        const raw = merged(h);
-        const trigger = bothRows(areaAt(body.trigger, play, 0));
-        const area = bothRows(areaAt(body.area, play, 0));
-        armed = (armed | ~raw) & trigger;
-        pressed ||= Boolean(area & raw);
-        couldHold ||= Boolean(area & armed & raw);
-      }
-      if (pressed && !couldHold) return { cause: 'never-released' };
-    }
-    let since = body.start * 2;
+    const before = Math.max(g.from, precedingKeep(body, f(g.target + offset) + media));
+    const start = Math.max(evidence.first, phaseStart(trace.phase, Math.ceil(before * 2)));
     const end = Math.min(checkpoint, (body.end + preset.KEEP.OFFSET) * 2);
-    for (let h = phaseStart(trace.phase, Math.ceil(body.start * 2)); h <= checkpoint; h += step) {
-      const play = getPlayFrame(h / 2, options);
-      const keys = areaAt(body.area, play, body.keys);
-      if (keys & groundKeys(merged(h))) {
-        since = Math.min(h, end);
-      } else if (h >= previousCheckpoint && Math.min(h, end) - since > 2 * preset.KEEP.KEEP_JHV) {
-        let to = h;
-        while (to + step <= checkpoint) {
-          const next = to + step;
-          if (areaAt(body.area, getPlayFrame(next / 2, options), body.keys) & groundKeys(merged(next))) break;
-          to = next;
-        }
-        return { cause: 'gap', fromMs: since * HALF_MS, toMs: Math.min(end, to) * HALF_MS };
-      }
+    const { first: inspectFrom, stride, contact, firstTouch, firstArmedTouch } = evidence;
+    if (body.trigger && scene.first <= Math.floor(body.from * 2) && firstTouch <= checkpoint &&
+        firstArmedTouch > checkpoint && trace.grade[index] === JudgeGrade.GUILTY) {
+      const otherCanArm = scene.notes.some(note => note !== body && note.checkpoints &&
+        (note.keys & body.keys) && note.start <= checkpoint / 2 && note.end >= body.from);
+      if (!otherCanArm) return { cause: 'never-released' };
+    }
+    for (let h = start; h <= checkpoint; h += stride) {
+      const since = contact[(h - inspectFrom) / stride];
+      if (Math.min(h, end) - since <= 2 * preset.KEEP.KEEP_JHV || !Number.isFinite(since)) continue;
+      let to = h;
+      while (to + stride <= checkpoint && contact[(to + stride - inspectFrom) / stride] === since) to += stride;
+      return { cause: 'gap', fromMs: since * HALF_MS, toMs: Math.min(end, to) * HALF_MS };
     }
     return { cause: 'other' };
   }
@@ -378,34 +403,48 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
     if (!target || target.note.noteType !== 2) return EMPTY;
     const bounds = routeBounds(route);
     if (!bounds) return EMPTY;
-    const start = Math.min(target.start, bounds.from);
-    const finish = Math.max(target.end, bounds.to, target.to);
-    if ((finish - start) * 2 >= MAX_SAMPLES) return EMPTY;
+    const routeStart = Math.max(bounds.from, context.firstFrame - PRE_ROLL);
+    const routeEnd = Math.min(bounds.to, context.lastFrame + PRE_ROLL);
+    const intersects = routeStart <= routeEnd;
+    const start = intersects ? Math.min(target.start, routeStart) : target.start;
+    const finish = Math.max(target.to, target.end, intersects ? routeEnd : target.end);
     const neighbors = context.query(start - 1, finish + 1);
     let from = start - PRE_ROLL;
     let to = finish + PRE_ROLL;
     for (const note of neighbors) {
       if (!(note.keys & (target.keys | bounds.keys))) continue;
-      if (note.note.noteType === 1 || note.note.noteType === 2) from = Math.min(from, note.from - 2);
-      for (const tick of note.ticks) if (tick.from <= finish + 1) to = Math.max(to, tick.to + 2);
+      if (note.checkpoints?.length || note.note.noteType === 1 || note.note.noteType === 2) {
+        const checkpoint = precedingKeep(note, start - 3);
+        const headStart = note.from - 2;
+        // After a real checkpoint, the engine carries only the current gap.
+        // Keep the head when there is no earlier checkpoint to absorb the pre-roll.
+        const warmStart = headStart < start - 2 * PRE_ROLL && Number.isFinite(checkpoint)
+          ? Math.max(headStart, checkpoint - 6) : headStart;
+        // Leave a still-pending checkpoint queue intact when its head cannot be skipped.
+        const queued = keepDeadline(note, warmStart + 1) > warmStart + 2;
+        from = Math.min(from, queued ? headStart : warmStart);
+      }
+      let last = -Infinity;
+      for (const tick of note.ticks) if (tick.from <= finish + 1) last = Math.max(last, tick.to);
+      to = Math.max(to, last + 2, keepDeadline(note, last) + 2);
     }
     const first = Math.floor(from * 2);
     const size = Math.ceil(to * 2) - first + 1;
-    if (size > MAX_SAMPLES || route.length * size > MAX_WORK) return EMPTY;
     const relevant = context.query(from - PRE_ROLL, to + PRE_ROLL);
     const ticks = relevant.flatMap(n => n.ticks.filter(t => t.to >= from - PRE_ROLL && t.from <= to + PRE_ROLL))
       .sort((a, b) => a.index - b.index);
-    if (ticks.length > MAX_TICKS || size * ticks.length > MAX_WORK) return EMPTY;
     if (!cached || !sameTicks(cached.ticks, ticks)) cached = { ticks, engine: context.makeEngine(relevant, ticks) };
     if (opts?.fullReplay && !fullEngine) {
       fullEngine = new SimulationEngine(context.chart,
         { mode: 'play', recordReplay: false, playOptions: context.options });
     }
-    const fixed = new Uint32Array(size);
-    for (let i = 0; i < size; i++) fixed[i] = sampleSlideRouteMask(route, (first + i) * HALF_MS);
+    const fixed = sampleRoute(route, first, size);
+    const warm = relevant.some(note => note.checkpoints && note.start < from && note.end >= from);
     const helperNotes = new Set<number>();
+    const before = (half: number) => half / 2 < bounds.from || half / 2 >= bounds.to
+      ? 0 : sampleSlideRouteMask(route, half * HALF_MS);
     const scene: SlideScene = { context, engine: cached.engine, fullEngine: opts?.fullReplay ? fullEngine : undefined,
-      first, fixed, notes: relevant, ticks, target, helperNotes };
+      first, fixed, notes: relevant, ticks, target, helperNotes, warm, before };
     const indices = reportedTicks(scene);
     for (const index of indices) helperNotes.add(ticks[index].tick.noteId);
     const requested = opts?.maxAttempts ?? 5;
@@ -417,11 +456,12 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
     const baseline = fail ? evaluate(scene, indices, new Uint32Array(size), true, Math.min(attempts, 3)) : null;
     const slide: SlideTickResult[] = [];
     const nearby: SlideTickResult[] = [];
+    const keep = [new Map<number, KeepEvidence>(), new Map<number, KeepEvidence>(), new Map<number, KeepEvidence>()];
     for (const i of indices) {
       const t = ticks[i];
       const trace = worstTrace(chosen.traces, i);
       const grade = gradeOf(trace, i);
-      const diagnosis = grade === JHV ? null : diagnose(scene, i, trace, chosen.input);
+      const diagnosis = grade === JHV ? null : diagnose(scene, i, trace, chosen.input, keep[trace.phase]);
       const unavoidable = grade !== JHV && trace.grade[i] >= 0 && baseline !== null &&
         baseline.traces.every(run => run.grade[i] >= 0) && baseline.bestGrades[i] === grade;
       (t.tick.noteId === noteId ? slide : nearby).push(resultFor(t, grade, diagnosis, unavoidable));
@@ -433,7 +473,7 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
     const note = context.notes.get(noteId);
     const firstSample = note ? Math.floor((note.start - PRE_ROLL) * 2) : 0;
     const rawSize = note ? Math.ceil((note.to + 2) * 2) - firstSample + 1 : 0;
-    const size = rawSize <= MAX_SAMPLES ? rawSize : 0;
+    const size = Math.max(0, rawSize);
     const forbid = new Uint16Array(size);
     const noRise = new Uint16Array(size);
     const priorFree = new Uint16Array(size);

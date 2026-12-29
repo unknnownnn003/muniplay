@@ -70,7 +70,7 @@ describe('SLIDE route judgement', () => {
     expect(result.slide[0].fromMs).toBeCloseTo(241 * MS_PER_FRAME);
   });
 
-  it.each([hand(220, 271), hand(220, 271, 4, 1, 1), hand(220, 271, 0, 16)])(
+  it.each([hand(220, 271), hand(220, 271, 4, 1, 1), hand(220, 271, 0, 16), hand(-360_000, 271)])(
     'reports presettled contact without a free sample',
     contact => {
       const verdict = judge('', [contact]);
@@ -181,12 +181,56 @@ describe('SLIDE route judgement', () => {
     expect(result.nearby.find(t => t.category === 'HOLD_TICK')?.fromMs).toBeUndefined();
   });
 
-  it('marks a bounded-out route as unverified without attributing a failure', () => {
-    const result = judge('', [hand(239, 6000)]);
-    expect(result.allJhv).toBe(false);
-    expect(result.helpers).toEqual([]);
-    expect(result.slide).toEqual([]);
-    expect(result.nearby).toEqual([]);
+  it('judges an empty route and reserves an empty verdict for invalid input', () => {
+    const verdict = judge('', []);
+    expect(verdict.allJhv).toBe(false);
+    expect(verdict.slide.map(t => t.grade)).toEqual([MISS, MISS, MISS]);
+    const invalid = judge('', [hand(239, 238)]);
+    expect(invalid).toEqual({ slide: [], nearby: [], helpers: [], allJhv: false });
+  });
+
+  it('grades a long route through every keep checkpoint', () => {
+    const chart = parseC2s(HEADER.replace('240', '480') + 'SLD\t0\t96\t4\t1\t28224\t4\t1\tSLD');
+    const id = slideId(chart);
+    const checker = createSlideJudge(chart);
+    const route = [hand(29.5, 8852)];
+    const result = checker.judge(id, route);
+    expect(result.slide.length).toBeGreaterThan(640);
+    expect(result.slide.map(t => t.grade)).toEqual(chart.judgeTicks.map(() => JHV));
+    expect(checker.judge(id, route, { fullReplay: true }).slide).toEqual(result.slide);
+    const empty = checker.judge(id, []);
+    expect(empty.slide.map(t => t.grade)).toEqual(chart.judgeTicks.map(() => MISS));
+  });
+
+  it('keeps sampling when closely spaced checkpoints settle beyond the tail', () => {
+    const chart = parseC2s(HEADER + 'BPM\t2\t0\t60000\nSLD\t1\t0\t4\t1\t30000\t4\t1\tSLD');
+    const id = slideId(chart);
+    const end = chart.notes[id].endMsec / MS_PER_FRAME;
+    const result = createSlideJudge(chart).judge(id, [hand(119.5, end + 1)]);
+    expect(result.slide.length).toBeGreaterThan(75);
+    expect(result.slide.map(t => t.grade)).toEqual(chart.judgeTicks.map(() => JHV));
+  });
+
+  it('joins an overlapping long body before the window and keeps only the affected checkpoints', () => {
+    const chart = parseC2s(HEADER + 'SLD\t1\t0\t4\t2\t30000\t4\t2\tSLD\nSLD\t60\t0\t4\t1\t96\t4\t1\tSLD');
+    const target = chart.notes.find(note => note.bar === 60)!;
+    const route = [hand(7199.5, 7231)];
+    const checker = createSlideJudge(chart);
+    const sliced = checker.judge(target.id, route);
+    const full = checker.judge(target.id, route, { fullReplay: true });
+    expect(sliced.allJhv).toBe(true);
+    expect(sliced.nearby.map(t => [t.category, t.grade])).toEqual([['SLIDE_TICK', JHV], ['SLIDE_TICK', JHV], ['SLIDE_TICK', JHV], ['SLIDE_TICK', JHV]]);
+    expect(sliced.helpers.length).toBeGreaterThan(0);
+    expect(Math.min(...sliced.helpers.map(press => press.fromMs))).toBeGreaterThan(target.msec - 700);
+    expect(full).toEqual(sliced);
+  });
+
+  it('samples a hand-drawn route with more than 4096 points', () => {
+    const { rows } = hand(239, 271);
+    const points = Array.from({ length: 4200 }, (_, i) => ({
+      ms: (239 + i * 32 / 4199) * MS_PER_FRAME, lane: 4, width: 1, toNext: 'hold' as const,
+    }));
+    expect(judge('', [{ rows, points }]).slide.map(t => t.grade)).toEqual([JHV, JHV, JHV]);
   });
 });
 
