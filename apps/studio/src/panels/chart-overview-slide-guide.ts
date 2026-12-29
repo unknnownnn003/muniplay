@@ -63,6 +63,7 @@ export class OverviewSlideGuide {
   }
 
   attach(play: PlayOptions): void {
+    this.plot.configure(this.model.chart, play);
     this.active = true;
     this.offset = slideMediaOffset(play);
     document.addEventListener('visibilitychange', this.refreshMotion);
