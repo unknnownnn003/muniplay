@@ -11,8 +11,12 @@ import type { SlideContact, SlideRoute, SlideRows, SlideTickResult, SlideVerdict
 
 export type { SlidePlanStep } from './slide-plan-gestures.js';
 
+export type SlidePlanTarget = JudgeGrade.JUSTICE | JudgeGrade.JUSTICE_HEAVEN;
+
 export interface SlidePlan {
   readonly status: 'ready' | 'partial' | 'impossible' | 'unresolved';
+  /** An unchanged Justice request returns the original JHV plan. */
+  readonly target: SlidePlanTarget;
   readonly route: SlideRoute;
   /** An unverified fallback route has no verdict. */
   readonly verdict: SlideVerdict | null;
@@ -29,6 +33,7 @@ export interface SlidePlanOptions {
   /** A judge created for the same displayed chart and timing options. */
   readonly judge?: Pick<SlideJudge, 'judge'> & Partial<Pick<SlideJudge, 'constraints'>>;
   readonly maxWidth?: number;
+  readonly target?: SlidePlanTarget;
 }
 
 interface Candidate {
@@ -143,8 +148,8 @@ function stationaryReleaseIsIndependent(
   return true;
 }
 
-function impossible(): SlidePlan {
-  return { status: 'impossible', route: [], verdict: null, spare: [], steps: [], distance: 0, tight: true };
+function impossible(target: SlidePlanTarget): SlidePlan {
+  return { status: 'impossible', target, route: [], verdict: null, spare: [], steps: [], distance: 0, tight: true };
 }
 
 function candidate(route: SlideRoute): Candidate {
@@ -287,24 +292,72 @@ function repairPoses(note: NoteData, chart: ChartData, picked: JudgedCandidate):
   return result;
 }
 
+interface RecentHeaven {
+  readonly chart: ChartData;
+  readonly noteId: number;
+  readonly width: number;
+  readonly play: PlayOptions;
+  readonly plan: SlidePlan;
+}
+
+const recentHeaven = new WeakMap<NonNullable<SlidePlanOptions['judge']>, RecentHeaven>();
+
+function meetsTarget(verdict: SlideVerdict, tickCount: number, target: SlidePlanTarget): boolean {
+  return verdict.slide.length === tickCount &&
+    verdict.slide.every(tick => tick.grade >= target) &&
+    verdict.nearby.every(tick => tick.grade >= target);
+}
+
+function gradeLoss(verdict: SlideVerdict): number {
+  return verdict.slide.reduce((loss, tick) => loss + JudgeGrade.JUSTICE_HEAVEN - tick.grade, nearbyLoss(verdict));
+}
+
 /** Finds and replays a one-hand ground route for the selected SLIDE. */
 export function buildSlidePlan(chart: ChartData, noteId: number, options: SlidePlanOptions = {}): SlidePlan {
+  const target = options.target === JudgeGrade.JUSTICE ? JudgeGrade.JUSTICE : JudgeGrade.JUSTICE_HEAVEN;
   const note = chart.notes[noteId];
-  if (note?.noteType !== 2 || !note.slideNodes || note.slideNodes.length < 2) return impossible();
+  if (note?.noteType !== 2 || !note.slideNodes || note.slideNodes.length < 2) return impossible(target);
   const ticks = slidePlanTicks(chart, note);
-  if (ticks[0]?.category !== 'SLIDE_HEAD') return impossible();
+  if (ticks[0]?.category !== 'SLIDE_HEAD') return impossible(target);
 
   const play = normalizePlayOptions({ ...options.playOptions, mirror: false });
   const judge = judgeFor(chart, options);
   const width = Number.isFinite(options.maxWidth) ? Math.max(1, Math.min(5, Math.floor(options.maxWidth!))) : 5;
-  const originalTiming = slideSearchTiming(note, ticks, chart.header.difficulty, play);
+  const prior = target === JudgeGrade.JUSTICE ? recentHeaven.get(judge) : undefined;
+  const cached = prior?.chart === chart && prior.noteId === noteId && prior.width === width &&
+    prior.play.judgePreset === play.judgePreset && prior.play.offsetB === play.offsetB &&
+    prior.play.offsetA === play.offsetA && prior.play.applyOffsetA === play.applyOffsetA;
+  const heaven = cached ? prior.plan :
+    searchSlidePlan(chart, note, ticks, play, judge, width, JudgeGrade.JUSTICE_HEAVEN);
+  if (!cached) recentHeaven.set(judge, { chart, noteId, width, play, plan: heaven });
+  if (target === JudgeGrade.JUSTICE_HEAVEN || heaven.status === 'impossible' ||
+      (heaven.status === 'ready' && heaven.distance === 0)) return heaven;
+  const justice = searchSlidePlan(chart, note, ticks, play, judge, width, target, heaven);
+  if (heaven.status === 'ready' && (justice.status !== 'ready' || justice.distance >= heaven.distance)) return heaven;
+  return justice;
+}
+
+function searchSlidePlan(
+  chart: ChartData, note: NoteData, ticks: ReturnType<typeof slidePlanTicks>, play: PlayOptions,
+  judge: NonNullable<SlidePlanOptions['judge']>, width: number, target: SlidePlanTarget, heaven?: SlidePlan,
+): SlidePlan {
+  const noteId = note.id;
+  const justice = target === JudgeGrade.JUSTICE;
+  const distanceLimit = heaven?.verdict && meetsTarget(heaven.verdict, ticks.length, target) ? heaven.distance : Infinity;
+  const underLimit = (item: Candidate) => item.distance < distanceLimit ||
+    (item.distance === distanceLimit && heaven?.status !== 'ready');
+  const compareReady = (a: JudgedCandidate, b: JudgedCandidate) => justice
+    ? a.distance - b.distance || gradeLoss(a.verdict) - gradeLoss(b.verdict) || compare(a, b)
+    : compare(a, b);
+  const originalTiming = slideSearchTiming(note, ticks, chart.header.difficulty, play, target);
   const headMask = originalTiming.headMask || originalTiming.area.find(Boolean);
-  if (!headMask) return impossible();
+  if (!headMask) return impossible(target);
   const timing = originalTiming.headMask ? originalTiming : { ...originalTiming, headMask };
   const long = timing.end >= LONG_SLIDE_SAMPLES;
   const replayWork = replaySize(chart, note, timing.end);
-  const workLimit = long ? Math.max(replayWork, 4_000_000) : Math.max(REPLAY_WORK, replayWork * 7);
-  const center = note.slideNodes.reduce((sum, node) => sum + node.lane + node.width / 2, 0) / note.slideNodes.length;
+  const workLimit = long ? Math.max(replayWork * (justice ? 3 : 1), 4_000_000) : Math.max(REPLAY_WORK, replayWork * 7);
+  const nodes = note.slideNodes!;
+  const center = nodes.reduce((sum, node) => sum + node.lane + node.width / 2, 0) / nodes.length;
   const attempted = new Map<string, number>();
   const seeds: JudgedCandidate[] = [];
   let count = 0;
@@ -314,9 +367,7 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   let winner: JudgedCandidate | undefined;
   let partial: JudgedCandidate | undefined;
   let staticWitness: Candidate | undefined;
-  const complete = (verdict: SlideVerdict) => verdict.allJhv && verdict.slide.length === ticks.length &&
-    verdict.slide.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN) &&
-    verdict.nearby.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN);
+  const complete = (verdict: SlideVerdict) => (justice || verdict.allJhv) && meetsTarget(verdict, ticks.length, target);
   const robust = () => winner !== undefined && !winner.tight;
   const available = () => emptyReplays < 3 && count < (long ? 4 : MAX_CHECKS) && work + replayWork <= workLimit;
 
@@ -324,24 +375,24 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
     const attempts = Math.max(1, Math.min(maxAttempts, Math.floor((workLimit - work) / replayWork)));
     count++;
     work += replayWork * attempts;
-    const verdict = judge.judge(noteId, route, { maxAttempts: attempts });
+    const verdict = judge.judge(noteId, route, { maxAttempts: attempts, target });
     emptyReplays = verdict.slide.length ? 0 : emptyReplays + 1;
     return verdict;
   }
 
-  function check(item: Candidate, maxAttempts = 1): JudgedCandidate | undefined {
-    if (!available()) return undefined;
+  function check(item: Candidate, maxAttempts = 1, knownVerdict?: SlideVerdict): JudgedCandidate | undefined {
+    if (!available() || !underLimit(item)) return undefined;
     const key = item.route.map(({ rows, points }) =>
       rows + '/' + points.map(p => [p.ms, p.lane, p.width, p.toNext].join(',')).join(';')).join('/');
     const attempts = Math.min(maxAttempts, Math.floor((workLimit - work) / replayWork));
     if ((attempted.get(key) ?? 0) >= attempts) return undefined;
     attempted.set(key, attempts);
-    const verdict = replay(item.route, attempts);
+    const verdict = knownVerdict ?? replay(item.route, attempts);
     if (!complete(verdict)) return { ...item, verdict, tight: true };
-    if (stationaryReleaseIsIndependent(chart, noteId, item.route, play, (timing.first + timing.end) / 2)) {
+    if (!justice && stationaryReleaseIsIndependent(chart, noteId, item.route, play, (timing.first + timing.end) / 2)) {
       return { ...item, verdict, tight: false };
     }
-    if (long) return { ...item, verdict, tight: true };
+    if (long && !justice) return { ...item, verdict, tight: true };
     const early = shiftSlideBody(item.route, -MS_PER_FRAME);
     const late = shiftSlideBody(item.route, MS_PER_FRAME);
     const tight = !early || !late || !available() || !complete(replay(early)) ||
@@ -350,9 +401,9 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   }
 
   function retain(judged: JudgedCandidate): void {
-    if (complete(judged.verdict)) {
+    if (complete(judged.verdict) && (!justice || !judged.tight)) {
       if (!winner || Number(judged.tight) < Number(winner.tight) ||
-          judged.tight === winner.tight && compare(judged, winner) < 0) winner = judged;
+          judged.tight === winner.tight && compareReady(judged, winner) < 0) winner = judged;
       return;
     }
     if (!judged.verdict.slide.length) return;
@@ -361,15 +412,15 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   }
 
   function consider(item: Candidate, screenBody = true): void {
-    if (winner && !winner.tight && compare(item, winner) >= 0) return;
+    if (winner && !winner.tight && (justice ? item.distance > winner.distance : compare(item, winner) >= 0)) return;
     if (screenBody && !passesSlideBody(timing, item.route)) return;
     const judged = check(item);
     if (!judged) return;
     retain(judged);
     if (winner || long || headRepairs >= 6 || !available()) return;
     const [head, ...body] = judged.verdict.slide;
-    if (head?.category !== 'SLIDE_HEAD' || head.grade === JudgeGrade.JUSTICE_HEAVEN ||
-        !body.every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN)) return;
+    if (head?.category !== 'SLIDE_HEAD' || head.grade >= target ||
+        !body.every(tick => tick.grade >= target)) return;
     const later = shiftSlideLanding(item.route, SLIDE_SAMPLE_MS);
     if (later) {
       headRepairs++;
@@ -386,10 +437,14 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
       probes++;
       return complete(replay(route));
     }) : picked.route.map(() => ({ left: 0, right: 0 }));
-    return { status, route: picked.route, verdict, spare, steps: describeSlidePlanSteps(picked.route),
+    return { status, target, route: picked.route, verdict, spare, steps: describeSlidePlanSteps(picked.route),
       distance: picked.distance, tight };
   }
 
+  if (justice && heaven?.verdict && complete(heaven.verdict) && heaven.status !== 'ready') {
+    const reference = check(candidate(heaven.route), 1, heaven.verdict);
+    if (reference) retain(reference);
+  }
   const stationary = timing.starts.map(press => ({ press, canHold: stationarySlideContact(timing, press) }));
   staticGrips: for (let w = 1; w <= width && available(); w++) {
     for (const grip of staticSlideGrips(timing, w, center)) {
@@ -399,16 +454,21 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
         const hold = { route: holdSlideGrip(timing, press, grip), distance: 0, moves: 0, width: w };
         staticWitness ??= hold;
         consider(hold, false);
-        if (winner && !winner.tight) return finish(winner, 'ready', winner.verdict, false);
+        if (winner && !winner.tight && (!justice || gradeLoss(winner.verdict) === 0)) {
+          return finish(winner, 'ready', winner.verdict, false);
+        }
       }
     }
   }
+
+  if (justice && winner?.distance === 0) return finish(winner, 'ready', winner.verdict, false);
 
   const moving: Candidate[] = [];
   const fallback: Candidate[] = [];
   function propose(route: SlideRoute | undefined): void {
     if (!route) return;
     const item = candidate(route);
+    if (!underLimit(item)) return;
     if (passesSlideBody(timing, route)) {
       moving.push(item);
       const smooth = smoothSlideMotion(route);
@@ -416,7 +476,7 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
     } else fallback.push(item);
   }
 
-  const restrictions = seeds.length && available() ? judge.constraints?.(noteId) : undefined;
+  const restrictions = !justice && seeds.length && available() ? judge.constraints?.(noteId) : undefined;
   let forbidden: Uint16Array | undefined;
   if (restrictions) {
     forbidden = new Uint16Array(timing.end + 1);
@@ -429,7 +489,8 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   const needRoute = () => available() || !staticWitness && !partial && !winner && moving.length === 0;
   for (const press of timing.starts.slice(0, long ? 1 : 2)) {
     for (let w = width; w >= 1 && needRoute(); w--) {
-      propose(followSlideCorridor(timing, press, w, center, 0.12));
+      propose(followSlideCorridor(timing, press, w, center, 0.12,
+        undefined, 0, undefined, justice ? 8 : 0));
       propose(followSlideCorridor(timing, press, w, center, 0.40, forbidden, 2, restrictions));
       const starts = staticSlideGrips(timing, w, center);
       for (const grip of starts.slice(0, long ? 1 : 3)) propose(traceSlideNodes(timing, note, press, w, grip.left, 0));
@@ -437,9 +498,9 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   }
   const movingLimit = count + 12;
   for (const item of moving.sort(compare)) {
-    if (!available() || count >= movingLimit) break;
+    if (!available() || count >= movingLimit || justice && winner && item.distance > winner.distance) break;
     consider(item, false);
-    if (robust()) break;
+    if (!justice && robust()) break;
   }
   if (!robust() && available()) {
     const repairs = new Set<SlideRoute>();
@@ -462,7 +523,7 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
     if (!winner) {
       for (const seed of seeds.sort(compareGrades).slice(0, long ? 1 : 3)) {
         const head = seed.verdict.slide[0];
-        if (head?.category !== 'SLIDE_HEAD' || head.grade === JudgeGrade.JUSTICE_HEAVEN) continue;
+        if (head?.category !== 'SLIDE_HEAD' || head.grade >= target) continue;
         for (const shift of [-1, 2, -2]) {
           if (!available() || winner) break;
           const route = shiftSlideLanding(seed.route, shift * SLIDE_SAMPLE_MS);
@@ -481,7 +542,14 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   if (winner) return finish(winner, 'ready', winner.verdict, winner.tight);
   if (partial && !long && available()) {
     const verdict = replay(partial.route, 5);
-    if (complete(verdict)) return finish(partial, 'ready', verdict);
+    if (complete(verdict)) {
+      if (!justice) return finish(partial, 'ready', verdict);
+      const early = shiftSlideBody(partial.route, -MS_PER_FRAME);
+      const late = shiftSlideBody(partial.route, MS_PER_FRAME);
+      if (early && late && available() && complete(replay(early)) && available() && complete(replay(late))) {
+        return finish(partial, 'ready', verdict, false);
+      }
+    }
     const retry = { ...partial, verdict };
     if (verdict.slide.length && compareGrades(retry, partial) < 0) partial = retry;
   }
@@ -501,6 +569,6 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
   const grip = staticSlideGrips(timing, width, center)[0];
   const route = estimate ?? candidate(traceSlideNodes(timing, note, timing.starts[0], width, grip.left, 0));
   const verdict = count === 0 ? replay(route.route) : null;
-  if (verdict && complete(verdict)) return finish(route, 'ready', verdict);
+  if (!justice && verdict && complete(verdict)) return finish(route, 'ready', verdict);
   return finish(route, 'partial', verdict?.slide.length ? verdict : null);
 }

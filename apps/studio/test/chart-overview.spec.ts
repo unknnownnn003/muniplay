@@ -18,7 +18,6 @@ import { OVERVIEW_FONT_FAMILY, OverviewModel, arrowSpan, markCenter } from '../s
 import { layoutGroundFills } from '../src/panels/chart-overview-ranges.js';
 import { slideInstructions, slideMissText } from '../src/panels/chart-overview-slide-copy.js';
 import { OverviewSlideEditor } from '../src/panels/chart-overview-slide-editor.js';
-import type { TargetSlidePlan } from '../src/panels/chart-overview-slide-target.js';
 import { OverviewSlideGuide } from '../src/panels/chart-overview-slide-guide.js';
 import type { SlidePlan, SlidePlanStep } from '@muniplay/core';
 import { SlidePlot, slideX } from '../src/panels/chart-overview-slide-plot.js';
@@ -3444,10 +3443,10 @@ it('offers a shorter JUSTICE route on the pinned card and uses it as the editor 
   const verdict: SlideVerdict = { allJhv: false, helpers: [], nearby: [],
     slide: [{ noteId: note.id, tickIndex: 0, category: 'SLIDE_HEAD', ms: note.msec,
       grade: JudgeGrade.JUSTICE, cause: null, unavoidable: false }] };
-  const base: TargetSlidePlan = { status: 'partial', distance: 6, route: [contact(9)], tight: false, target: JudgeGrade.JUSTICE_HEAVEN,
+  const base: SlidePlan = { status: 'partial', distance: 6, route: [contact(9)], tight: false, target: JudgeGrade.JUSTICE_HEAVEN,
     verdict, spare: [], steps: [{ kind: 'hold', fromMs: note.msec, toMs: note.endMsec,
       fromLane: 8, toLane: 8, fromWidth: 2, toWidth: 2, rows: 3 }] };
-  const alternative: TargetSlidePlan = { ...base, status: 'ready', distance: 0, route: [contact(6)], target: JudgeGrade.JUSTICE,
+  const alternative: SlidePlan = { ...base, status: 'ready', distance: 0, route: [contact(6)], target: JudgeGrade.JUSTICE,
     steps: [{ ...base.steps[0], fromLane: 5, toLane: 5 }] };
   guide.attach(DEFAULT_PLAY_OPTIONS);
   guide.receive(base);

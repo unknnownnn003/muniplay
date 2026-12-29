@@ -1,8 +1,8 @@
-import { JudgeGrade, type NoteData, type PlayOptions, type SlidePlan } from '@muniplay/core';
+import { JudgeGrade, type NoteData, type PlayOptions, type SlidePlan, type SlidePlanTarget } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import { firstIndex, type OverviewModel } from './chart-overview-model.js';
 import { slideFailureLine, slideInstructions, slideRange } from './chart-overview-slide-copy.js';
-import { slideAlternative, type SlideTarget, type TargetSlidePlan } from './chart-overview-slide-target.js';
+import { slideAlternative } from './chart-overview-slide-target.js';
 import { SlidePlot, slidePlaybackMs } from './chart-overview-slide-plot.js';
 
 import { slideMediaOffset } from './chart-overview-slide-route.js';
@@ -15,8 +15,8 @@ export class OverviewSlideGuide {
   readonly figure = document.createElement('div');
   readonly edit: HTMLButtonElement;
   plan?: SlidePlan;
-  justicePlan?: TargetSlidePlan;
-  target: SlideTarget = JudgeGrade.JUSTICE_HEAVEN;
+  justicePlan?: SlidePlan;
+  target: SlidePlanTarget = JudgeGrade.JUSTICE_HEAVEN;
   private readonly choice = document.createElement('button');
   private readonly localWindow: boolean;
   private wording: ReturnType<typeof slideInstructions> = [];
@@ -141,7 +141,7 @@ export class OverviewSlideGuide {
     this.refreshMotion();
   }
 
-  receiveJustice(plan?: TargetSlidePlan): void {
+  receiveJustice(plan?: SlidePlan): void {
     const alternative = slideAlternative(this.plan, plan);
     this.justicePlan = alternative;
     this.choice.hidden = !alternative;

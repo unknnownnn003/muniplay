@@ -1,14 +1,13 @@
 /// <reference types="vite/client" />
-import { JudgeGrade, type ChartData, type PlayOptions, type SlideRoute, type SlideVerdict } from '@muniplay/core';
-import type { SlideTarget, TargetSlidePlan } from './chart-overview-slide-target.js';
+import { JudgeGrade, type ChartData, type PlayOptions, type SlideRoute, type SlideVerdict, type SlidePlan, type SlidePlanTarget } from '@muniplay/core';
 import { slideWorkerSession, type SlideWorkerReply, type SlideWorkerRequest } from './chart-overview-slide-worker.js';
 import WorkerEntry from './chart-overview-slide-worker-entry.ts?worker&inline';
 
 type Job = Exclude<SlideWorkerRequest, { kind: 'init' }>;
 
 export class OverviewSlideService {
-  private readonly cache = new Map<number, TargetSlidePlan>();
-  private readonly plans = new Map<number, (plan?: TargetSlidePlan) => void>();
+  private readonly cache = new Map<number, SlidePlan>();
+  private readonly plans = new Map<number, (plan?: SlidePlan) => void>();
   private readonly requests = new Map<number, (reply?: SlideWorkerReply) => void>();
   private data?: Extract<SlideWorkerRequest, { kind: 'init' }>;
   private worker?: Worker;
@@ -41,7 +40,7 @@ export class OverviewSlideService {
     this.fail();
   }
 
-  plan(noteId: number, receive: (plan?: TargetSlidePlan) => void, receiveJustice?: (plan?: TargetSlidePlan) => void): void {
+  plan(noteId: number, receive: (plan?: SlidePlan) => void, receiveJustice?: (plan?: SlidePlan) => void): void {
     this.hide();
     const hover = this.hover;
     this.requestPlan(noteId, JudgeGrade.JUSTICE_HEAVEN, 40, hover, plan => {
@@ -50,8 +49,8 @@ export class OverviewSlideService {
     });
   }
 
-  private requestPlan(noteId: number, target: SlideTarget, delay: number, hover: number,
-    receive: (plan?: TargetSlidePlan) => void): void {
+  private requestPlan(noteId: number, target: SlidePlanTarget, delay: number, hover: number,
+    receive: (plan?: SlidePlan) => void): void {
     const key = noteId * 2 + Number(target === JudgeGrade.JUSTICE);
     const cached = this.cache.get(key);
     if (cached) { receive(cached); return; }

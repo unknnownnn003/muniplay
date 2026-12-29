@@ -175,6 +175,51 @@ describe('slide plan', () => {
     }
   });
 
+  it('offers a stationary Justice route when the Heaven route must move', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t384\t5\t1\tSLD');
+    const note = chart.notes[0];
+    const judge = createSlideJudge(chart);
+    const heaven = buildSlidePlan(chart, note.id, { judge, maxWidth: 1 });
+    const justice = buildSlidePlan(chart, note.id, { judge, maxWidth: 1, target: JudgeGrade.JUSTICE });
+
+    expectReady(heaven);
+    expect(heaven.target).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(heaven.distance).toBe(1);
+    expect(justice).toMatchObject({ status: 'ready', target: JudgeGrade.JUSTICE, distance: 0, tight: false });
+    expect(justice.verdict?.allJhv).toBe(false);
+    expect(justice.verdict?.slide.at(-1)?.grade).toBe(JudgeGrade.JUSTICE);
+
+    for (const shift of [-MS_PER_FRAME, 0, MS_PER_FRAME]) {
+      const shifted: SlideRoute = justice.route.map(contact => ({
+        rows: contact.rows, points: contact.points.map((point, i) => i ? { ...point, ms: point.ms + shift } : point),
+      }));
+      const verdict = judge.judge(note.id, shifted, { fullReplay: true });
+      expect(verdict.slide).toHaveLength(heaven.verdict!.slide.length);
+      expect([...verdict.slide, ...verdict.nearby].every(tick => tick.grade >= JudgeGrade.JUSTICE)).toBe(true);
+    }
+  });
+
+  it('reuses the Heaven plan when Justice still needs the same movement', () => {
+    const chart = chartOf(
+      'SLD\t1\t0\t4\t1\t96\t4\t1\tSLD',
+      'SLC\t1\t96\t4\t1\t0\t8\t1\tSLD',
+      'SLD\t1\t96\t8\t1\t192\t8\t1\tSLD',
+    );
+    const options = { judge: createSlideJudge(chart), maxWidth: 1 };
+    const id = chart.notes[0].id;
+    const heaven = buildSlidePlan(chart, id, options);
+    expectReady(heaven);
+    expect(heaven.distance).toBe(4);
+    expect(buildSlidePlan(chart, id, { ...options, target: JudgeGrade.JUSTICE })).toBe(heaven);
+  });
+
+  it('does not promote a missed head to a Justice recommendation', () => {
+    const chart = chartOf('SLD\t0\t-96\t4\t1\t192\t4\t1\tSLD');
+    const plan = buildSlidePlan(chart, chart.notes[0].id, { target: JudgeGrade.JUSTICE });
+    expect(plan).toMatchObject({ status: 'partial', target: JudgeGrade.JUSTICE });
+    expect(plan.verdict?.slide[0]).toMatchObject({ category: 'SLIDE_HEAD', grade: JudgeGrade.GUILTY });
+  });
+
   it('reports a SLIDE head with no key on the field as impossible', () => {
     const chart = chartOf('SLD\t1\t0\t16\t1\t384\t16\t1\tSLD');
     expect(buildSlidePlan(chart, chart.notes[0].id)).toMatchObject({ status: 'impossible', route: [], verdict: null });

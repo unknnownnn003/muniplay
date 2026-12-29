@@ -1,7 +1,5 @@
-import {
-  buildJudgeRanges, MS_PER_FRAME, type ChartData, type NoteData, type PlayOptions, type SlideContact, type SlideContactPoint,
-  JudgeGrade, type SlidePlan, type SlideRoute, type SlideRows, type SlideTickResult, type SlideVerdict,
-} from '@muniplay/core';
+import { buildJudgeRanges, MS_PER_FRAME, type ChartData, type NoteData, type PlayOptions, type SlideContact, type SlideContactPoint,
+  JudgeGrade, type SlidePlan, type SlideRoute, type SlideRows, type SlideTickResult, type SlideVerdict, type SlidePlanTarget } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
 import { createButton, setButtonLabel } from '../ui/primitives.js';
 import { gradeInk, GRADES } from './chart-overview-draw.js';
@@ -12,14 +10,14 @@ import {
   SLIDE_SAMPLE_MS, snapSlideTime, withHand, type Hand, type Hands, type SlideStrokePoint,
 } from './chart-overview-slide-route.js';
 import { firstIndex } from './chart-overview-model.js';
-import { meetsSlideTarget, type SlideTarget, type TargetSlidePlan } from './chart-overview-slide-target.js';
+import { meetsSlideTarget } from './chart-overview-slide-target.js';
 import { SlideTimeScrollbar } from './chart-overview-slide-scrollbar.js';
 import { SlideTimeIndex } from './chart-overview-slide-time-index.js';
 import type { OverviewSlideService } from './chart-overview-slide-service.js';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 type Edit = 'draw' | 'move' | 'left' | 'right' | 'start' | 'end' | 'point';
-type State = { chart: ChartData; note: NoteData; plan?: SlidePlan; justicePlan?: TargetSlidePlan; target?: SlideTarget; cursorMs?: number; origin: HTMLElement; onClose: () => void };
+type State = { chart: ChartData; note: NoteData; plan?: SlidePlan; justicePlan?: SlidePlan; target?: SlidePlanTarget; cursorMs?: number; origin: HTMLElement; onClose: () => void };
 type Drag = { id: number; mode: Edit; first: SlideStrokePoint; stroke: SlideStrokePoint[];
   source?: SlideContact; index: number; point: number; x: number; y: number; moved: boolean; painted: boolean; snapPx: number; minLeft: number; maxRight: number; last: SlideStrokePoint };
 type PlotHit = { mode: Edit; index: number; point: number };
@@ -124,7 +122,7 @@ export class OverviewSlideEditor {
   private sourceInk?: SVGPathElement;
   private failures: SlideTickResult[] = [];
   private successes: SlideTickResult[] = [];
-  private target = JudgeGrade.JUSTICE_HEAVEN as SlideTarget;
+  private target = JudgeGrade.JUSTICE_HEAVEN as SlidePlanTarget;
   private readonly targetTools = node('div', 'overview-slide-hand-switch');
   private readonly targetButtons: readonly [HTMLButtonElement, HTMLButtonElement];
   private keyboard?: SlideStrokePoint;
@@ -506,7 +504,7 @@ export class OverviewSlideEditor {
     return this.target === JudgeGrade.JUSTICE ? this.state?.justicePlan : this.state?.plan;
   }
 
-  receiveJustice(note: NoteData, plan?: TargetSlidePlan): void {
+  receiveJustice(note: NoteData, plan?: SlidePlan): void {
     if (this.state?.note !== note) return;
     this.state.justicePlan = plan;
     if (plan?.route.some(contact => contact.rows !== 3)) this.allowRows = true;
@@ -519,7 +517,7 @@ export class OverviewSlideEditor {
     this.targetButtons[1].setAttribute('aria-pressed', String(this.target === JudgeGrade.JUSTICE));
   }
 
-  private setTarget(target: SlideTarget): void {
+  private setTarget(target: SlidePlanTarget): void {
     if (this.target === target || !this.state?.justicePlan) return;
     this.cancelDrag();
     this.stop();

@@ -2,7 +2,7 @@ import { JUDGE_TIMING_PRESETS, MS_PER_FRAME } from '../constants.js';
 import { buildSlideContactAreas } from '../kinematics.js';
 import { getPlayFrame, type PlayOptions } from '../options.js';
 import { judgeTargetFrame, selectHeadWindow } from '../simulation/arbiter.js';
-import type { ChartData, JudgeTick, NoteData } from '../types.js';
+import { JudgeGrade, type ChartData, type JudgeTick, type NoteData } from '../types.js';
 import type { SlideJudgeConstraints } from './slide-judge.js';
 import { slideContactKeyMask, type SlideContactPoint, type SlideRoute, type SlideRows } from './slide-route.js';
 
@@ -66,10 +66,12 @@ export function slidePlanTicks(chart: ChartData, note: NoteData): JudgeTick[] {
 
 export function slideSearchTiming(
   note: NoteData, ticks: readonly JudgeTick[], difficulty: number, options: PlayOptions,
+  grade: JudgeGrade.JUSTICE | JudgeGrade.JUSTICE_HEAVEN = JudgeGrade.JUSTICE_HEAVEN,
 ): SlideSearchTiming {
   const preset = JUDGE_TIMING_PRESETS[options.judgePreset];
   const head = ticks[0];
   const window = selectHeadWindow(head, difficulty, preset)!;
+  const justice = grade === JudgeGrade.JUSTICE;
   const offset = f32(options.offsetB);
   const mediaOffset = options.applyOffsetA ? f32(options.offsetA) : 0;
   const target = judgeTargetFrame(head.msec);
@@ -81,21 +83,21 @@ export function slideSearchTiming(
   const deadlines = ticks.slice(1).map(tick => ({ frame: f32(judgeTargetFrame(tick.msec) + offset), scored: true }));
   for (const ms of note.disabledKeepMsec ?? []) deadlines.push({ frame: f32(judgeTargetFrame(ms) + offset), scored: false });
   deadlines.sort((a, b) => a.frame - b.frame || Number(a.scored) - Number(b.scored));
-  const latest = Math.max(f32(target + offset + window.LATE_JHV), deadlines[deadlines.length - 1]?.frame ?? -Infinity);
+  const latest = Math.max(f32(target + offset + (justice ? window.LATE_JUS : window.LATE_JHV)), deadlines[deadlines.length - 1]?.frame ?? -Infinity);
   const size = Math.ceil(2 * (latest + mediaOffset)) - first + deadlines.length * 2 + 8;
   const frames = new Float32Array(size);
   const body = new Float32Array(size);
-  const heaven = new Uint8Array(size);
+  const headEligible = new Uint8Array(size);
   const starts: number[] = [];
-  const early = f32(window.FAST_JHV + offset);
-  const late = f32(window.LATE_JHV + offset);
+  const early = f32((justice ? window.FAST_JUS : window.FAST_JHV) + offset);
+  const late = f32((justice ? window.LATE_JUS : window.LATE_JHV) + offset);
   for (let i = 0; i < size; i++) {
     const play = frames[i] = getPlayFrame((first + i) / 2, options);
     const relative = f32(play - origin);
     body[i] = relative < f32(window.FAST_MIS + offset + preset.KEEP.OFFSET) ? NaN : Math.min(relative, duration);
     const delta = f32(play - target);
-    heaven[i] = delta >= early && delta < late ? 1 : 0;
-    if (heaven[i] && heaven[i - 1]) starts.push(i - 1);
+    headEligible[i] = delta >= early && delta < late ? 1 : 0;
+    if (headEligible[i] && headEligible[i - 1]) starts.push(i - 1);
   }
   const headCenter = f32(target + offset) * 2 + mediaOffset * 2 - first;
   if (!starts.length) starts.push(Math.round(headCenter - 0.5));
@@ -120,7 +122,7 @@ export function slideSearchTiming(
   const trigger = intervalsOnGrid(buildSlideContactAreas(note.slideNodes!, preset, offset, true), frames);
   return {
     first, end: last, release: last + 2.25, starts,
-    headMask: slideKeyMask(head.lane, head.lane + head.width), body, area, trigger, grids, limit: preset.KEEP.KEEP_JHV, lower: preset.KEEP.OFFSET,
+    headMask: slideKeyMask(head.lane, head.lane + head.width), body, area, trigger, grids, limit: justice ? preset.KEEP.KEEP_JUS : preset.KEEP.KEEP_JHV, lower: preset.KEEP.OFFSET,
   };
 }
 
@@ -202,12 +204,12 @@ export function staticSlideGrips(timing: SlideSearchTiming, width: number, cente
 /** The corridor proposes motions. All recommendations still go through the judgement replay. */
 export function followSlideCorridor(
   timing: SlideSearchTiming, press: number, width: number, center: number, reachWeight: number,
-  forbidden?: Uint16Array, anticipation = 0, restrictions?: SlideJudgeConstraints,
+  forbidden?: Uint16Array, anticipation = 0, restrictions?: SlideJudgeConstraints, bridgeGap = 0,
 ): SlideRoute | undefined {
   const { area, end, headMask, release } = timing;
   const count = 17 - width;
   const segmentSize = 512;
-  const lookahead = 32 + anticipation;
+  const lookahead = 32 + anticipation + bridgeGap;
   const stops = new Int32Array(Math.min(end + 1 - press, segmentSize + lookahead) * count);
   const masks = new Uint16Array(count);
   for (let k = 0; k < count; k++) masks[k] = slideKeyMask(k, k + width);
@@ -220,8 +222,16 @@ export function followSlideCorridor(
     for (let k = 0; k < count; k++) {
       const mask = masks[k];
       let stop = lookUntil;
+      let nextTouch = lookUntil === end + 1 ? lookUntil : Infinity;
       for (let i = lookUntil - 1; i >= first; i--) {
-        if (!(mask & area[i]) || (mask & (forbidden?.[i] ?? 0))) stop = i;
+        if (mask & (forbidden?.[i] ?? 0)) {
+          stop = i;
+          nextTouch = Infinity;
+        } else if (mask & area[i]) {
+          nextTouch = i;
+        } else if (!bridgeGap || nextTouch - i > bridgeGap) {
+          stop = i;
+        }
         stops[(i - first) * count + k] = stop;
       }
     }
@@ -234,7 +244,8 @@ export function followSlideCorridor(
       let next = left;
       let score = -Infinity;
       for (let k = 0; k < count; k++) {
-        if (!(masks[k] & allowed) || (masks[k] & (forbidden?.[i] ?? 0)) || (masks[k] & ~(masks[left] ?? 0) & noRise)) continue;
+        const canStay = bridgeGap && i !== press ? stops[row + k] > i : masks[k] & allowed;
+        if (!canStay || (masks[k] & (forbidden?.[i] ?? 0)) || (masks[k] & ~(masks[left] ?? 0) & noRise)) continue;
         const stable = Math.min(32, Math.max(0, stops[row + k] - i));
         const effort = left < 0 ? Math.abs(k + width / 2 - center) : Math.abs(left - k);
         const value = stable * reachWeight - effort + (k === left ? 0.01 : 0);
