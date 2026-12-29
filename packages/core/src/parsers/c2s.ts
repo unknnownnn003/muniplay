@@ -133,7 +133,6 @@ export function generateProgJudgeTicks(
   let curRes = startRes;
   const pjAerF = f32(progJudgeAer);
   let first = skipFirst;
-  let aerCut = false;
 
   while (true) {
     const curMs = resTickToMsec(bpmTable, curRes, resolution);
@@ -148,18 +147,16 @@ export function generateProgJudgeTicks(
       continue;
     }
 
-    if (applyAerCut && !aerCut) {
+    let disabled = false;
+    if (applyAerCut) {
+      // 11f38a0..11f3a41 tests every entry, so a later BPM can keep one after a disabled entry.
       const nextMs = resTickToMsec(bpmTable, nextRes, resolution);
       const nextIv = calcInterval(getBpmAtMsec(bpmTable, nextMs), progJudgeBpm, resolution);
       const aerMargin = Math.floor(f32(f32(nextIv) * pjAerF));
-      aerCut = nextRes >= noteEndForAer - aerMargin;
+      disabled = nextRes >= noteEndForAer - aerMargin;
     }
-    if (aerCut) {
-      if (!disabledResTicks) break;
-      disabledResTicks.push(nextRes);
-    } else {
-      out.push(nextRes);
-    }
+    if (disabled) disabledResTicks?.push(nextRes);
+    else out.push(nextRes);
     curRes = nextRes;
   }
 

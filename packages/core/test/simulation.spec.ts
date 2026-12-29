@@ -754,6 +754,19 @@ describe('Ground keep state', () => {
     expect(engine.verifyReplay(engine.exportReplay()).valid).toBe(true);
   });
 
+  it('tests the AER margin on every keep, not only until the first cut (0x11f3a2e..0x11f3a41)', () => {
+    const chart = parseC2s(makeSimpleC2s([
+      'PROGJUDGE_AER\t2',
+      'PROGJUDGE_BPM\t60',
+      'BPM\t2\t192\t60',
+      'HLD\t1\t0\t4\t1\t1000',
+      'AIR\t3\t232\t4\t1\tHLD\tDEF',
+    ], 3, 240, 60));
+    const kept = chart.judgeTicks.filter(t => t.category === 'HOLD_TICK').map(t => t.resTick - 384);
+    // The entry at 384 is cut under the longer interval, yet 768 stays.
+    expect(kept).toEqual([768]);
+  });
+
   it('consumes an AER-disabled keep before a due relay (0x11f3a32, 0xc325f9, 0xc3269f)', () => {
     const chart = parseC2s(makeSimpleC2s([
       'PROGJUDGE_AER\t2',
