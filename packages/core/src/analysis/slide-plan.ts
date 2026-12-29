@@ -4,6 +4,7 @@ import { judgeTargetFrame, selectHeadWindow } from '../simulation/arbiter.js';
 import { getExpandedFlickBounds } from '../simulation/judge.js';
 import { JudgeGrade, type ChartData, type NoteData } from '../types.js';
 import { createSlideJudge, type SlideJudge } from './slide-judge.js';
+import { createSlideSoloReplay } from './slide-plan-alone.js';
 import { allowSlideRoom, describeSlidePlanSteps, liftSlideContact, shiftSlideBody, shiftSlideLanding, slidePlanDistance, slidePlanSteps, slidePoseAt, smoothSlideMotion, type SlidePlanStep } from './slide-plan-gestures.js';
 import { followSlideCorridor, holdSlideGrip, missedSlideCheckpoints, passesSlideBody, SLIDE_SAMPLE_MS, slideKeyMask, slidePlanTicks,
   slideSearchTiming, staticSlideGrips, stationarySlideContact, traceSlideNodes } from './slide-plan-search.js';
@@ -348,7 +349,7 @@ function searchSlidePlan(
     (item.distance === distanceLimit && heaven?.status !== 'ready');
   const compareReady = (a: JudgedCandidate, b: JudgedCandidate) => justice
     ? a.distance - b.distance || gradeLoss(a.verdict) - gradeLoss(b.verdict) || compare(a, b)
-    : compare(a, b);
+    : a.distance - b.distance || Number(a.tight) - Number(b.tight) || compare(a, b);
   const originalTiming = slideSearchTiming(note, ticks, chart.header.difficulty, play, target);
   const headMask = originalTiming.headMask || originalTiming.area.find(Boolean);
   if (!headMask) return impossible(target);
@@ -367,6 +368,10 @@ function searchSlidePlan(
   let winner: JudgedCandidate | undefined;
   let partial: JudgedCandidate | undefined;
   let staticWitness: Candidate | undefined;
+  let bestSoloMiss: Candidate | undefined;
+  let bestSoloLoss = Infinity;
+  const solo = createSlideSoloReplay(chart, note, ticks, play, timing);
+  const soloPasses = (route: SlideRoute) => solo.gradesFor(route).every(grade => grade >= target);
   const complete = (verdict: SlideVerdict) => (justice || verdict.allJhv) && meetsTarget(verdict, ticks.length, target);
   const robust = () => winner !== undefined && !winner.tight;
   const available = () => emptyReplays < 3 && count < (long ? 4 : MAX_CHECKS) && work + replayWork <= workLimit;
@@ -377,7 +382,7 @@ function searchSlidePlan(
     work += replayWork * attempts;
     const verdict = judge.judge(noteId, route, { maxAttempts: attempts, target });
     emptyReplays = verdict.slide.length ? 0 : emptyReplays + 1;
-    return verdict;
+    return complete(verdict) ? solo.apply(route, verdict) : verdict;
   }
 
   function check(item: Candidate, maxAttempts = 1, knownVerdict?: SlideVerdict): JudgedCandidate | undefined {
@@ -387,6 +392,15 @@ function searchSlidePlan(
     const attempts = Math.min(maxAttempts, Math.floor((workLimit - work) / replayWork));
     if ((attempted.get(key) ?? 0) >= attempts) return undefined;
     attempted.set(key, attempts);
+    const grades = solo.gradesFor(item.route);
+    if (grades.some(grade => grade < target)) {
+      const loss = grades.reduce((sum, grade) => sum + Number(grade < target) * 4 + JudgeGrade.JUSTICE_HEAVEN - grade, 0);
+      if (!bestSoloMiss || loss < bestSoloLoss || loss === bestSoloLoss && compare(item, bestSoloMiss) < 0) {
+        bestSoloMiss = item;
+        bestSoloLoss = loss;
+      }
+      return undefined;
+    }
     const verdict = knownVerdict ?? replay(item.route, attempts);
     if (!complete(verdict)) return { ...item, verdict, tight: true };
     if (!justice && stationaryReleaseIsIndependent(chart, noteId, item.route, play, (timing.first + timing.end) / 2)) {
@@ -395,15 +409,14 @@ function searchSlidePlan(
     if (long && !justice) return { ...item, verdict, tight: true };
     const early = shiftSlideBody(item.route, -MS_PER_FRAME);
     const late = shiftSlideBody(item.route, MS_PER_FRAME);
-    const tight = !early || !late || !available() || !complete(replay(early)) ||
-      !available() || !complete(replay(late));
+    const tight = !early || !late || !available() || !soloPasses(early) || !soloPasses(late) ||
+      !complete(replay(early)) || !available() || !complete(replay(late));
     return { ...item, verdict, tight };
   }
 
   function retain(judged: JudgedCandidate): void {
     if (complete(judged.verdict) && (!justice || !judged.tight)) {
-      if (!winner || Number(judged.tight) < Number(winner.tight) ||
-          judged.tight === winner.tight && compareReady(judged, winner) < 0) winner = judged;
+      if (!winner || compareReady(judged, winner) < 0) winner = judged;
       return;
     }
     if (!judged.verdict.slide.length) return;
@@ -412,15 +425,16 @@ function searchSlidePlan(
   }
 
   function consider(item: Candidate, screenBody = true): void {
-    if (winner && !winner.tight && (justice ? item.distance > winner.distance : compare(item, winner) >= 0)) return;
+    if (winner && item.distance > winner.distance) return;
+    if (winner && !winner.tight && !justice && compare(item, winner) >= 0) return;
     if (screenBody && !passesSlideBody(timing, item.route)) return;
     const judged = check(item);
-    if (!judged) return;
-    retain(judged);
-    if (winner || long || headRepairs >= 6 || !available()) return;
-    const [head, ...body] = judged.verdict.slide;
-    if (head?.category !== 'SLIDE_HEAD' || head.grade >= target ||
-        !body.every(tick => tick.grade >= target)) return;
+    if (judged) retain(judged);
+    if (winner || long || headRepairs >= 6 || !available() || !underLimit(item)) return;
+    const grades = solo.gradesFor(item.route);
+    const head = judged?.verdict.slide[0];
+    const headMiss = head?.category === 'SLIDE_HEAD' && head.grade < target || grades[0] < target;
+    if (!headMiss || grades.subarray(1).some(grade => grade < target)) return;
     const later = shiftSlideLanding(item.route, SLIDE_SAMPLE_MS);
     if (later) {
       headRepairs++;
@@ -435,9 +449,9 @@ function searchSlidePlan(
     const spare = status === 'ready' ? spareKeys(picked.route, route => {
       if (probes >= limit) return false;
       probes++;
-      return complete(replay(route));
+      return soloPasses(route) && complete(replay(route));
     }) : picked.route.map(() => ({ left: 0, right: 0 }));
-    return { status, target, route: picked.route, verdict, spare, steps: describeSlidePlanSteps(picked.route),
+    return { status, target, route: picked.route, verdict: status === 'partial' && verdict ? solo.apply(picked.route, verdict) : verdict, spare, steps: describeSlidePlanSteps(picked.route),
       distance: picked.distance, tight };
   }
 
@@ -461,7 +475,7 @@ function searchSlidePlan(
     }
   }
 
-  if (justice && winner?.distance === 0) return finish(winner, 'ready', winner.verdict, false);
+  if (winner?.distance === 0) return finish(winner, 'ready', winner.verdict, winner.tight);
 
   const moving: Candidate[] = [];
   const fallback: Candidate[] = [];
@@ -498,7 +512,7 @@ function searchSlidePlan(
   }
   const movingLimit = count + 12;
   for (const item of moving.sort(compare)) {
-    if (!available() || count >= movingLimit || justice && winner && item.distance > winner.distance) break;
+    if (!available() || count >= movingLimit || winner && item.distance > winner.distance) break;
     consider(item, false);
     if (!justice && robust()) break;
   }
@@ -539,6 +553,26 @@ function searchSlidePlan(
       }
     }
   }
+  if (!justice && available() && (!winner || winner.distance > 0)) {
+    // Give relaxed geometry its own shortlist so it cannot displace the regular search.
+    const relaxed: Candidate[] = [];
+    const press = timing.starts[0];
+    for (let w = width; w >= 1; w--) {
+      const bridged = followSlideCorridor(timing, press, w, center, 0.12, undefined, 0, undefined, 6);
+      const anticipated = followSlideCorridor(timing, press, w, center, 0.12, undefined, 7, undefined, 5);
+      const earlier = anticipated && shiftSlideBody(anticipated, -1.5 * MS_PER_FRAME);
+      for (const route of [bridged, earlier]) {
+        if (!route) continue;
+        const item = candidate(route);
+        if ((!winner || item.distance < winner.distance) && passesSlideBody(timing, route)) relaxed.push(item);
+      }
+    }
+    for (const item of relaxed.sort(compare).slice(0, long ? 1 : 4)) {
+      if (!available()) break;
+      if (winner && item.distance > winner.distance) break;
+      consider(item, false);
+    }
+  }
   if (winner) return finish(winner, 'ready', winner.verdict, winner.tight);
   if (partial && !long && available()) {
     const verdict = replay(partial.route, 5);
@@ -546,7 +580,8 @@ function searchSlidePlan(
       if (!justice) return finish(partial, 'ready', verdict);
       const early = shiftSlideBody(partial.route, -MS_PER_FRAME);
       const late = shiftSlideBody(partial.route, MS_PER_FRAME);
-      if (early && late && available() && complete(replay(early)) && available() && complete(replay(late))) {
+      if (early && late && available() && soloPasses(early) && soloPasses(late) &&
+          complete(replay(early)) && available() && complete(replay(late))) {
         return finish(partial, 'ready', verdict, false);
       }
     }
@@ -554,6 +589,10 @@ function searchSlidePlan(
     if (verdict.slide.length && compareGrades(retry, partial) < 0) partial = retry;
   }
   if (partial) return finish(partial, 'partial', partial.verdict);
+  if (bestSoloMiss && available()) {
+    const verdict = replay(bestSoloMiss.route);
+    if (verdict.slide.length) return finish(bestSoloMiss, 'partial', verdict);
+  }
 
   const witness = staticWitness ?? moving[0];
   if (witness) return finish(witness, 'partial', null);

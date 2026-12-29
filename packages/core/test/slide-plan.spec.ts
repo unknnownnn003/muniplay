@@ -220,6 +220,48 @@ describe('slide plan', () => {
     expect(plan.verdict?.slide[0]).toMatchObject({ category: 'SLIDE_HEAD', grade: JudgeGrade.GUILTY });
   });
 
+  it('checks a cheaper relaxed corridor at Heaven without relying on a helper', () => {
+    const chart = chartOf(...Array.from({ length: 8 }, (_, i) =>
+      `SLD\t1\t${48 * i}\t${i % 2 ? 9 : 0}\t1\t48\t${i % 2 ? 0 : 9}\t1\tSLD`));
+    const note = chart.notes[0];
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, note.id, { judge });
+    expectReady(plan);
+    expect(plan.distance).toBe(2);
+    for (const shift of [-MS_PER_FRAME, MS_PER_FRAME]) {
+      const shifted: SlideRoute = plan.route.map((contact, j) => ({
+        rows: contact.rows,
+        points: contact.points.map((point, i) => j || i ? { ...point, ms: point.ms + shift } : point),
+      }));
+      expect(judge.judge(note.id, shifted).allJhv).toBe(true);
+    }
+  });
+
+  it('cannot use a neighboring hold to satisfy its own Heaven checkpoint', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t384\t5\t1\tSLD', 'HLD\t1\t0\t5\t1\t384');
+    const note = chart.notes.find(n => n.noteType === 2)!;
+    const judge = createSlideJudge(chart);
+    const alone = createSlideJudge({ ...chart, judgeTicks: chart.judgeTicks.filter(t => t.noteId === note.id && t.judgeGroup !== 'AIR') });
+    const borrowed: SlideRoute = [{ rows: 3, points: [
+      { ms: note.msec - 8.5, lane: 4, width: 2, toNext: 'hold' },
+      { ms: note.endMsec - 50, lane: 4, width: 1, toNext: 'hold' },
+      { ms: note.endMsec + 20, lane: 4, width: 1, toNext: 'hold' },
+    ] }];
+    expect(judge.judge(note.id, borrowed).allJhv).toBe(true);
+    expect(alone.judge(note.id, borrowed).slide.at(-1)?.grade).toBe(JudgeGrade.JUSTICE);
+
+    const heaven = buildSlidePlan(chart, note.id, { judge });
+    expectReady(heaven);
+    expect(alone.judge(note.id, heaven.route).allJhv).toBe(true);
+
+    const justice = buildSlidePlan(chart, note.id, { judge, target: JudgeGrade.JUSTICE });
+    expect(justice.status).toBe('ready');
+    expect(justice.distance).toBeLessThanOrEqual(heaven.distance);
+    const played = alone.judge(note.id, justice.route);
+    expect(played.slide).toHaveLength(heaven.verdict!.slide.length);
+    expect(played.slide.every(tick => tick.grade >= JudgeGrade.JUSTICE)).toBe(true);
+  });
+
   it('reports a SLIDE head with no key on the field as impossible', () => {
     const chart = chartOf('SLD\t1\t0\t16\t1\t384\t16\t1\tSLD');
     expect(buildSlidePlan(chart, chart.notes[0].id)).toMatchObject({ status: 'impossible', route: [], verdict: null });
