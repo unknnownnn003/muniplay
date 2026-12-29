@@ -5,7 +5,7 @@ import {
 } from '@muniplay/core';
 import type { JudgeHistoryEntry } from '@muniplay/player';
 import { AnalyticsPanel } from '../src/panels/analytics-panel.js';
-import { replayChartFingerprint } from '../src/replay-chart.js';
+import { matchesReplayChart, replayChartFingerprint } from '../src/replay-chart.js';
 import { saveFile } from '../src/ui/save-file.js';
 
 vi.mock('../src/ui/save-file.js', () => ({ saveFile: vi.fn() }));
@@ -130,6 +130,15 @@ it('verifies the opened file and only publishes a matching replay', async () => 
   open({ ...replay, chartId: 'unknown' });
   await vi.waitFor(() => expect(status.textContent).toContain('Chart identity is unconfirmed'));
   expect(imported).toHaveBeenCalledTimes(2);
+});
+
+it('matches a replay chart fingerprint exported before AER checkpoints were retained', () => {
+  const source = 'BPM\t0\t0\t120\nHLD\t1\t0\t4\t2\t60\nAIR\t1\t60\t4\t2\tHLD\tDEF';
+  const aerChart = parseC2s(source);
+  const previous = 'v1.13611d3b.66258a77';
+  expect(replayChartFingerprint(aerChart)).not.toBe(previous);
+  expect(matchesReplayChart(aerChart, previous)).toBe(true);
+  expect(matchesReplayChart(parseC2s(source.replaceAll('\t4\t2', '\t5\t2')), previous)).toBe(false);
 });
 
 it('enables saving only after a recording and reports export errors before success', async () => {

@@ -288,6 +288,21 @@ describe('SimulationEngine: Verified Judgement Mechanics', () => {
     expect(flick2Grade).toBe(JudgeGrade.ATTACK);
   });
 
+  it('rounds the Flick centroid division before adding the lane centre (0xc448ca..0xc448d6)', () => {
+    const chart = parseC2s(makeSimpleC2s(['FLK\t1\t0\t1\t4']));
+    const engine = new SimulationEngine(chart, { mode: 'play' });
+    engine.step(119, emptyInput(119));
+    engine.step(120, { ...emptyInput(120), touch: { lanesMask: 0x1a, groundMask: 0x144, pressMask: 0x1a } });
+    const result = engine.step(121, {
+      ...emptyInput(121), touch: { lanesMask: 0x34, groundMask: 0x510, pressMask: 0x24 },
+    });
+    expect(result.judgeEvents).toHaveLength(1);
+    expect(result.judgeEvents[0]).toMatchObject({
+      category: 'FLICK', grade: JudgeGrade.JUSTICE_HEAVEN, frame: 121, flickMotion: 'R',
+    });
+    expect(engine.verifyReplay(engine.exportReplay()).valid).toBe(true);
+  });
+
   it('grades the Hold end cue by how long the lane has been released', () => {
     const chart = parseC2s(makeSimpleC2s(['HLD\t1\t0\t4\t4\t384']));
     const start = chart.notes[0].msec / MS_PER_FRAME;
@@ -719,5 +734,59 @@ describe('Ground keep state', () => {
     const ticks = judged.filter((e) => e.category === 'SLIDE_TICK').map((e) => e.grade);
     expect(ticks.length).toBeGreaterThan(1);
     expect(ticks).not.toContain(JudgeGrade.GUILTY);
+  });
+
+  it.each([
+    ['SLD\t1\t0\t4\t1\t4\t4\t1\tSLD', 'SLIDE_TICK', JudgeGrade.JUSTICE_HEAVEN],
+    ['SLD\t1\t0\t4\t1\t11\t4\t1\tSLD', 'SLIDE_TICK', JudgeGrade.JUSTICE],
+    ['HLD\t1\t0\t4\t1\t4', 'HOLD_TICK', JudgeGrade.GUILTY],
+  ])('judges an early-only touch in %s (0xc3236d, 0xc3d97d, 0xc4df1b)', (body, category, grade) => {
+    const chart = parseC2s(makeSimpleC2s([body]));
+    const engine = new SimulationEngine(chart, { mode: 'play', playOptions: { offsetB: 1.5, inputRateHz: 120 } });
+    engine.step(120, emptyInput(120));
+    const head = engine.step(120.5, { ...emptyInput(120.5), touch: { lanesMask: 16, pressMask: 16 } });
+    expect(head.judgeEvents.map(e => e.grade)).toEqual([JudgeGrade.JUSTICE_HEAVEN]);
+    const tail = [];
+    for (let f = 121; f <= 125; f += 0.5) {
+      for (const e of engine.step(f, emptyInput(f)).judgeEvents) tail.push({ category: e.category, grade: e.grade });
+    }
+    expect(tail).toEqual([{ category, grade }]);
+    expect(engine.verifyReplay(engine.exportReplay()).valid).toBe(true);
+  });
+
+  it('consumes an AER-disabled keep before a due relay (0x11f3a32, 0xc325f9, 0xc3269f)', () => {
+    const chart = parseC2s(makeSimpleC2s([
+      'PROGJUDGE_AER\t2',
+      'BPM\t1\t120\t120',
+      'SLD\t1\t0\t4\t1\t126\t4\t1\tSLD',
+      'SLD\t1\t126\t4\t1\t98\t4\t1\tSLD',
+      'AIR\t1\t224\t4\t1\tSLD\tDEF',
+    ], 3, 240));
+    expect(chart.judgeCounts).toMatchObject({ tap: 1, sld: 1, air: 1, all: 3 });
+    expect(chart.judgeTicks.filter(t => t.category === 'SLIDE_TICK').map(t => t.resTick)).toEqual([510]);
+    expect(chart.notes[0].disabledKeepMsec?.map(ms => Math.round(ms / MS_PER_FRAME * 8) / 8))
+      .toEqual([75, 95.625, 110.625, 111.25]);
+
+    const engine = new SimulationEngine(chart, { mode: 'play' });
+    const touch = (frame: number) => ({ ...emptyInput(frame), touch: { lanesMask: 16, pressMask: 0 } });
+    const play = () => {
+      engine.step(59, emptyInput(59));
+      engine.step(60, touch(60));
+      engine.step(65, emptyInput(65));
+      engine.step(66, touch(66));
+      expect(engine.step(81, touch(81)).judgeEvents).toHaveLength(0);
+      expect(engine.step(82, touch(82)).judgeEvents).toMatchObject([
+        { category: 'SLIDE_TICK', grade: JudgeGrade.JUSTICE_HEAVEN },
+      ]);
+    };
+    play();
+    engine.step(150, emptyInput(150));
+    expect(engine.verifyReplay(engine.exportReplay()).valid).toBe(true);
+    engine.seek(80);
+    expect(engine.step(81, touch(81)).judgeEvents).toMatchObject([
+      { category: 'SLIDE_TICK', grade: JudgeGrade.JUSTICE_HEAVEN },
+    ]);
+    engine.reset();
+    play();
   });
 });

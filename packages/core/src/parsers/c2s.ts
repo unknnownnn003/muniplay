@@ -112,6 +112,7 @@ function resolveSlaTimeline(
  * - `skipFirst`: true for AirHold/AirSlide (skips the first `start + iv` tick after AIR/AirAction, also before an AirAction).
  * - `applyAerCut`: suppresses any tick `t` where `t >= noteEndForAer - floor(f32(iv * pjAer))` (no +0.5f).
  * - `includeEnd`: emits a tick at `endRes` (unless suppressed by `applyAerCut` relative to `noteEndForAer`).
+ * - `disabledResTicks`: retains AER-disabled ticks separately from scoring ticks.
  */
 export function generateProgJudgeTicks(
   bpmTable: readonly BpmChange[],
@@ -124,6 +125,7 @@ export function generateProgJudgeTicks(
   applyAerCut: boolean,
   skipFirst = false,
   noteEndForAer = endRes,
+  disabledResTicks?: number[],
 ): number[] {
   const out: number[] = [];
   if (endRes <= startRes) return out;
@@ -131,6 +133,7 @@ export function generateProgJudgeTicks(
   let curRes = startRes;
   const pjAerF = f32(progJudgeAer);
   let first = skipFirst;
+  let aerCut = false;
 
   while (true) {
     const curMs = resTickToMsec(bpmTable, curRes, resolution);
@@ -145,13 +148,18 @@ export function generateProgJudgeTicks(
       continue;
     }
 
-    if (applyAerCut) {
+    if (applyAerCut && !aerCut) {
       const nextMs = resTickToMsec(bpmTable, nextRes, resolution);
       const nextIv = calcInterval(getBpmAtMsec(bpmTable, nextMs), progJudgeBpm, resolution);
       const aerMargin = Math.floor(f32(f32(nextIv) * pjAerF));
-      if (nextRes >= noteEndForAer - aerMargin) break;
+      aerCut = nextRes >= noteEndForAer - aerMargin;
     }
-    out.push(nextRes);
+    if (aerCut) {
+      if (!disabledResTicks) break;
+      disabledResTicks.push(nextRes);
+    } else {
+      out.push(nextRes);
+    }
     curRes = nextRes;
   }
 
@@ -165,9 +173,14 @@ export function generateProgJudgeTicks(
         suppressEndTick = true;
       }
     }
-    if (!suppressEndTick) {
+    if (suppressEndTick) {
+      disabledResTicks?.push(endRes);
+    } else {
       out.push(endRes);
     }
+  } else if (applyAerCut && endRes === noteEndForAer && progJudgeAer >= 0) {
+    // The keep list retains its disabled tail (11f3a32, 11f3c69).
+    disabledResTicks?.push(endRes);
   }
   return out;
 }
@@ -1144,6 +1157,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
   // Pass 5: Build JudgeTicks, JudgeCounts, and First/Final Timestamps
   // =========================================================================
   const judgeTicks: JudgeTick[] = [];
+  const disabledResTicks: number[] = [];
   const counts: JudgeCounts = { tap: 0, hld: 0, sld: 0, air: 0, flk: 0, mne: 0, all: 0 };
   let nextTickId = 0;
 
@@ -1323,6 +1337,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
           hasAir,
           false,
           n.endResTick,
+          disabledResTicks,
         );
         for (let k = 0; k < bodyTicks.length; k++) {
           const rt = bodyTicks[k];
@@ -1387,6 +1402,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
             hasAir,
             false,
             n.endResTick,
+            disabledResTicks,
           );
           for (let k = 0; k < spanTicks.length; k++) {
             const rt = spanTicks[k];
@@ -1504,6 +1520,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
           !se.hasAction,
           true,
           se.resTick,
+          disabledResTicks,
         );
         for (let k = 0; k < holdTicks.length; k++) {
           const rt = holdTicks[k];
@@ -1585,6 +1602,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
           !isRelayAction,
           true,
           spanEnd,
+          disabledResTicks,
         );
         for (let k = 0; k < spanTicks.length; k++) {
           const rt = spanTicks[k];
@@ -1631,6 +1649,12 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
         }
         segStartIdx = j;
       }
+    }
+    if (disabledResTicks.length) {
+      const aer = disabledResTicks.map(rt => resTickToMsec(bpmTable, rt, res));
+      n.aerDisabledKeepMsec = aer;
+      n.disabledKeepMsec = n.disabledKeepMsec?.concat(aer).sort((a, b) => a - b) ?? aer;
+      disabledResTicks.length = 0;
     }
   }
 

@@ -3,7 +3,7 @@ import {
   deserializeReplay, MS_PER_FRAME,
 } from '@muniplay/core';
 import { type I18nKey, type StudioLocale, t } from '../i18n/index.js';
-import { replayChartFingerprint } from '../replay-chart.js';
+import { matchesReplayChart, replayChartFingerprint } from '../replay-chart.js';
 import { saveFile } from '../ui/save-file.js';
 import { createButton, createSection, formatScore, setButtonLabel } from '../ui/primitives.js';
 import { readLocalText } from './local-chart-import.js';
@@ -182,7 +182,7 @@ export class ReplayPanel {
       if (generation !== this.generation) return;
       const { replay, fingerprint } = decodeReplay(text, chart, this.callbacks.getAudioDuration());
       const legacy = fingerprint === undefined;
-      if (!legacy && fingerprint !== replayChartFingerprint(chart)) {
+      if (!legacy && !matchesReplayChart(chart, fingerprint)) {
         this.report('anaReplayWrongChart', 'fail');
         return;
       }

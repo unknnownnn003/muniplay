@@ -192,11 +192,12 @@ export function computeFlickCentroid(
 
   for (let l = lo; l <= hi; l++) {
     if ((lanesMask & (1 << l)) !== 0) {
-      sum += l + 0.5;
+      sum += l;
       count++;
     }
   }
-  return count === 0 ? Number.NaN : Math.fround(sum / count);
+  // c448ca..c448d6 rounds DIVSS before adding the half-lane centre.
+  return count === 0 ? Number.NaN : Math.fround(Math.fround(sum / count) + 0.5);
 }
 
 /**

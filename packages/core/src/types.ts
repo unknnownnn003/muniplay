@@ -237,8 +237,10 @@ export interface NoteData {
   timelineId: number;
   endTimelineId: number;
 
-  /** Tutorial keep checkpoints inside a timeline-0 stop. No grade or combo. */
+  /** Keep checkpoints disabled by AER or tutorial rules. No grade or combo. */
   disabledKeepMsec?: number[];
+  /** AER subset of disabledKeepMsec, used to match charts in earlier replay exports. */
+  aerDisabledKeepMsec?: readonly number[];
 
   // Slide body nodes (includes head node at index 0)
   slideNodes?: SlideNode[];

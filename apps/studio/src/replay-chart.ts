@@ -1,6 +1,28 @@
-import type { ChartData } from '@muniplay/core';
+import type { ChartData, NoteData } from '@muniplay/core';
 
 export function replayChartFingerprint(chart: ChartData): string {
+  return fingerprint(chart, false);
+}
+
+export function matchesReplayChart(chart: ChartData, recorded: string): boolean {
+  return recorded === replayChartFingerprint(chart) ||
+    (chart.notes.some(n => n.aerDisabledKeepMsec) && recorded === fingerprint(chart, true));
+}
+
+function keepTimes(note: NoteData, beforeAer: boolean): readonly number[] | undefined {
+  const aer = note.aerDisabledKeepMsec;
+  if (!beforeAer || !aer) return note.disabledKeepMsec;
+  if (aer === note.disabledKeepMsec) return undefined;
+  const tutorial: number[] = [];
+  let index = 0;
+  for (const ms of note.disabledKeepMsec ?? []) {
+    if (ms === aer[index]) index++;
+    else tutorial.push(ms);
+  }
+  return tutorial.length ? tutorial : undefined;
+}
+
+function fingerprint(chart: ChartData, beforeAer: boolean): string {
   // Hash the parsed judgement inputs, independent of titles, file names and display levels.
   const { header, judgeTicks, notes, bpmTable, soflanIntervals, dcmIntervals } = chart;
   const data = JSON.stringify([
@@ -13,7 +35,8 @@ export function replayChartFingerprint(chart: ChartData): string {
       t.countsInTotal, t.gaugeWeight]),
     notes.map(n => [n.noteType, n.kind, n.msec, n.endMsec, n.endResTick,
       n.lane, n.width, n.endLane, n.endWidth, n.isEx, n.slideMode, n.timelineId, n.endTimelineId,
-      n.airType, n.airDirection, n.airEndMsec, n.airEndResTick, n.airEndAction, n.disabledKeepMsec,
+      n.airType, n.airDirection, n.airEndMsec, n.airEndResTick, n.airEndAction,
+      keepTimes(n, beforeAer),
       n.slideNodes?.map(s => [s.msec, s.resTick, s.lane, s.width, s.isRelay, s.timelineId]),
       n.airHoldNodes?.map(s => [s.resTick, s.hasAction]),
       n.airSlideNodes?.map(s => [s.resTick, s.msec, s.lane, s.width, s.height10, s.isRelay]),
