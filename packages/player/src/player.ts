@@ -930,9 +930,12 @@ export class MuniPlayer {
     this.interruptMs = -1;
     this.hudRenderer?.reset();
     this.resetSequence();
+    if (this.audioStarting) {
+      this.audio.pause();
+      this.startTarget = targetMs;
+    }
     this.audio.seek(targetMs);
-    if (this.audioStarting) this.startTarget = targetMs;
-    else if (resume) void this.audio.play(targetMs);
+    if (resume && !this.audioStarting) void this.audio.play(targetMs);
     if (this.sim) {
       const targetFrame = targetMs / MS_PER_FRAME;
       this.sim.seek(targetFrame);

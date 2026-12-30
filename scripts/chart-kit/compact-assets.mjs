@@ -151,17 +151,6 @@ export async function compactAssets(root, { ffmpeg, cache }) {
   manifest.flipbooks.count = manifest.flipbooks.sheets.length;
   for (const layer of ribbons.layers) image(layer.file, straightAlpha);
   for (const wall of Object.values(manifest.fieldWalls)) image(wall.file, lossy(88));
-  for (const stage of Object.values(manifest.stages)) {
-    image(stage.backdrop, lossy(90));
-    image(stage.field?.deck, lossless);
-    image(stage.particles?.image, lossy(88));
-    if (stage.metadata) await load(stage.metadata);
-    if (stage.scene) {
-      const scene = await load(stage.scene.metadata);
-      for (const file of [...scene.textures.small, ...scene.textures.large]) image(file, straightAlpha);
-      for (const file of scene.textures.images) image(file, lossy(90));
-    }
-  }
 
   if (notes.width % 2 || notes.height % 2 || Object.values(notes.rects).some(({ x, y, w, h }) => (x | y | w | h) & 1)) {
     throw new Error('The note atlas does not halve evenly');

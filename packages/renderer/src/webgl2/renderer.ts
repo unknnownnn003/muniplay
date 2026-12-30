@@ -1249,7 +1249,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
   private applyStage(pack: GameAssetPack, stageId: string): void {
     const entry = pack.stages[stageId];
-    const lineColor = entry?.notesFieldLine ?? 'orange';
+    const lineColor = entry?.notesFieldLine ?? pack.manifest?.noStage?.notesFieldLine ?? 'orange';
     this.stageFieldLineLayer = pack.ribbons.byName[`field_line_${lineColor}`] ?? 28;
     this.stageBarlineLayer = pack.ribbons.byName[`barline_${lineColor}`] ?? 27;
     this.stageRailTint = STAGE_LINE_RGB[lineColor] ?? STAGE_LINE_RGB.orange;
@@ -1811,7 +1811,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       gl.scissor(vp.x, vp.y, vp.width, vp.height);
       drawCalls += this.stageSceneRenderer.updatedDrawCalls;
     }
-    if (!liveStage && !plainBackdrop) {
+    if (!liveStage && !plainBackdrop && !pack?.manifest?.noStage) {
       // A scene with nothing visible still leaves its own framebuffer bound.
       gl.bindFramebuffer(gl.FRAMEBUFFER, target);
       gl.viewport(vp.x, vp.y, vp.width, vp.height);

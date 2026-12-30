@@ -23,7 +23,6 @@ import { atomicOutput, lockOutput } from './kit-io.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const REPO = resolve(HERE, '../..');
-const STAGE = '024901';
 
 const readJson = async (path) => JSON.parse(await readFile(path, 'utf8'));
 const readOptional = (path) => readJson(path).catch((error) => {
@@ -42,7 +41,7 @@ async function listFiles(root, dir = '') {
   return files.sort();
 }
 
-/** Autoplay needs the field, the note art and the hit sounds. The arcade HUD, other stages and voices stay out. */
+/** Autoplay needs the field, the note art and the hit sounds. The arcade HUD, stages and voices stay out. */
 async function copyAssets(source, out) {
   const manifest = await readJson(join(source, 'manifest.json'));
   const files = new Set();
@@ -62,13 +61,6 @@ async function copyAssets(source, out) {
   files.add((await read(arcadeGlyphs.metadata)).image || arcadeGlyphs.image);
   for (const wall of Object.values(fieldWalls)) files.add(wall.file);
   await read(uvcCurves.metadata);
-  const stage = manifest.stages[STAGE];
-  const collect = (value) => {
-    if (typeof value === 'string' && value.startsWith(`stages/${STAGE}/`)) files.add(value);
-    else if (value && typeof value === 'object') Object.values(value).forEach(collect);
-  };
-  collect(stage);
-  if (stage.scene) collect(await read(stage.scene.metadata));
   const sounds = await readJson(join(source, seManifest));
   // Result, skill and menu sounds never play in a preview.
   const kept = Object.fromEntries(Object.entries(sounds.files).filter(([, cue]) => !/se_(?:result|skill|system|trackskip)/.test(cue.file)));
@@ -81,7 +73,7 @@ async function copyAssets(source, out) {
   await writeFile(join(out, seManifest), JSON.stringify({ files: kept }));
   await writeFile(join(out, 'manifest.json'), JSON.stringify({
     schemaVersion: manifest.schemaVersion, format: manifest.format, atlases, ribbons, flipbooks, fxSprites, arcadeGlyphs, uvcCurves,
-    fieldWalls, hideFieldWallAtLevelZero: true, seManifest, stages: { [STAGE]: stage },
+    fieldWalls, hideFieldWallAtLevelZero: true, seManifest, stages: {}, noStage: { notesFieldLine: 'white' },
   }));
 }
 

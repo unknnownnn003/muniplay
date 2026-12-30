@@ -230,3 +230,18 @@ it('only times manual tiers with diagnostics and drops pending samples when reen
   expect(renderer.getTelemetry().gpuRenderId).toBe(21);
   renderer.dispose();
 });
+
+it('draws no backdrop for a pack that says it has no stage', () => {
+  const { gl, calls } = mockGl();
+  const renderer = new WebGL2FieldRenderer({ canvas: {} as HTMLCanvasElement, quality: 'high' }, gl);
+  renderer.resize(1280, 720, 1);
+  const backdrops = (manifest: object) => {
+    Object.assign(renderer, { assetPack: { arcadeGlyphs: { glyphs: {} }, manifest } });
+    calls.useProgram?.mockClear();
+    renderer.render(frameAt(500, 'high'));
+    return calls.useProgram.mock.calls.filter(([program]) => program === renderer['backdropProg']).length;
+  };
+  expect(backdrops({})).toBe(1);
+  expect(backdrops({ noStage: { notesFieldLine: 'white' } })).toBe(0);
+  renderer.dispose();
+});

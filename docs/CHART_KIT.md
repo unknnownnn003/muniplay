@@ -6,7 +6,7 @@ an autoplay preview, and sealed chart files with a reference key endpoint.
 | Folder | Content |
 | --- | --- |
 | `sdk/` | ES modules `viewer.js`, `overview.js`, `player.js` and `chart.js` with shared `chunks/`, and declarations in `types/`. No other dependency. |
-| `assets/` | The game art and sounds the picture and the preview use. The arcade HUD, other stages and voices are left out. |
+| `assets/` | The game art and sounds the picture and the preview use. The arcade HUD, stages and voices are left out. |
 | `charts/` | One sealed file per chart revision and `manifest.json`. |
 | `catalog.json` | Song and difficulty list for search, with a revision count for each difficulty. |
 | `songs/<id>.json` | One song with the designers and revisions of its charts. |
@@ -137,7 +137,6 @@ document.querySelector('#preview').append(element);
 const pack = await loadGameAssetPack('/assets', { streamWebGL: true });
 element.setAssetPack(pack);
 element.setArcadeHudVisible(false);
-element.setStageId(Object.keys(pack.stages)[0]);
 await element.player.loadSePackManifest(`/assets/${pack.manifest.seManifest}`);
 await element.load(chart, '/music/0003.mp3');
 ```

@@ -655,7 +655,6 @@ export class ChartViewer {
       element.setAssetPack(pack);
       // The art of the arcade HUD is not part of the kit.
       element.setArcadeHudVisible(false);
-      element.setStageId(Object.keys(pack.stages)[0] ?? null);
       if (pack.manifest.seManifest) void element.loadSePackManifest(`${base}/${pack.manifest.seManifest}`);
     }
     const player = element.player!;

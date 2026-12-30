@@ -193,3 +193,26 @@ it('gives up or moves a start that still waits for the browser to unlock the aud
   expect(audio['playing']).toBe(false);
   expect(waiting).toHaveLength(0);
 });
+
+it('moves a start that still waits for the pitch-preserving music without playing it twice', async () => {
+  await setup();
+  const audio = player.getAudioEngine();
+  vi.stubGlobal('Audio', class {});
+  audio.setPitchMode('preserve-pitch');
+  vi.spyOn(audio, 'hasBgm').mockReturnValue(true);
+  const starts: Array<[number, () => void]> = [];
+  vi.spyOn(audio as never as { startMediaElementPlayback(ms: number): Promise<boolean> }, 'startMediaElementPlayback')
+    .mockImplementation((ms) => new Promise((done) => { starts.push([ms, () => done(true)]); }));
+  const started = player.play();
+  await vi.waitFor(() => expect(starts).toHaveLength(1));
+  player.seek(1500);
+  expect(starts).toHaveLength(1);
+  starts[0][1]();
+  await vi.waitFor(() => expect(starts).toHaveLength(2));
+  expect(starts[1][0]).toBe(1500);
+  starts[1][1]();
+  await started;
+  expect(starts).toHaveLength(2);
+  expect(player.getState()).toBe('playing');
+  vi.unstubAllGlobals();
+});

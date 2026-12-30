@@ -720,6 +720,8 @@ export interface GameAssetManifest {
   fieldWalls: Record<FieldWallId, FieldWallManifestEntry>;
   /** Preview packs with no HUD hide the level-zero wall panel. */
   hideFieldWallAtLevelZero?: boolean;
+  /** Packs without stages draw nothing behind the field and colour its lines like this. */
+  noStage?: { notesFieldLine: string };
   stages: Record<string, StageManifestEntry>;
   /** Preferred fallback when the requested stage is outside this pack. */
   fallbackStageId?: string;
