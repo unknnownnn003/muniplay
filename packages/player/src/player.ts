@@ -864,10 +864,11 @@ export class MuniPlayer {
   pause(): void {
     if (this.destroyed) return;
     this.playGeneration++;
+    const starting = this.pendingStart > 0;
+    this.pendingStart = 0;
     if (this.state !== 'playing') {
       // The audio may still be waiting for the browser to unlock it.
-      if (this.pendingStart) this.audio.pause();
-      this.pendingStart = 0;
+      if (starting) this.audio.pause();
       return;
     }
     const curMs = this.audio.pause();
@@ -918,12 +919,12 @@ export class MuniPlayer {
     this.resultPractice = true;
     const targetMs = Number.isFinite(ms) ? ms : 0;
     this.inputHub.drainEvents();
-    const resume = this.state === 'playing' ? this.interruptMs >= 0 : this.pendingStart > 0;
+    const resume = this.pendingStart > 0 || (this.interruptMs >= 0 && this.state === 'playing');
     this.interruptMs = -1;
     this.hudRenderer?.reset();
     this.resetSequence();
     this.audio.seek(targetMs);
-    if (resume) void this.audio.play(targetMs);
+    if (resume) void this.startAudio(() => this.audio.play(targetMs));
     if (this.sim) {
       const targetFrame = targetMs / MS_PER_FRAME;
       this.sim.seek(targetFrame);

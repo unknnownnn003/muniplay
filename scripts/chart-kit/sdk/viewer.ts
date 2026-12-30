@@ -427,6 +427,7 @@ export class ChartViewer {
     });
     this.audio.addEventListener('ended', () => {
       if (this.view !== 'chart' || !this.playing) return;
+      this.ms = Math.max(this.ms, this.audio.duration * 1000 || 0);
       // Notes can go on after the music.
       if (this.ms < (this.data?.finalMsec ?? 0)) this.startSilence();
       else this.pause();
