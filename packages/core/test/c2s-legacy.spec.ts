@@ -25,3 +25,29 @@ it('preserves explicit end widths on modern slide rows', () => {
 
   expect(chart.notes[0]).toMatchObject({ width: 3, endWidth: 1, slideMode: 1 });
 });
+
+it.each(['SLD', 'SLC', 'SXD', 'SXC'])('distinguishes a missing %s end width from a blank or zero', (tag) => {
+  const row = `${tag}\t1\t0\t1\t3\t96\t4`;
+
+  expect(parseC2s(row).notes[0]).toMatchObject({ width: 3, endWidth: 3 });
+  for (const field of ['', '  ', '0']) {
+    expect(parseC2s(`${row}\t${field}\r\n`).notes[0].endWidth).toBe(1);
+    expect(parseC2s(`${row}\t${field}\t NCL `).notes[0]).toMatchObject({ endWidth: 1, slideMode: 1 });
+  }
+});
+
+it('limits note widths before matching parents and keeps air-slide end widths independent', () => {
+  const chart = parseC2s([
+    'SXD\t0\t0\t0\t17\t48\t4\t-2\t NCL \t CE ',
+    'AIR\t0\t48\t4\t1\t SXD ',
+    'TAP\t0\t96\t0\t-5',
+    'ASD\t0\t96\t0\t1\t TAP \t1\t48\t4\t18\t1',
+    'FLK\t0\t144\t0\t3\t R ',
+  ].join('\n'));
+
+  expect(chart.notes[0]).toMatchObject({ width: 16, endWidth: 1, slideMode: 1, exDirection: 'CE', airType: 3 });
+  expect(chart.notes[1]).toMatchObject({ width: 1, airSlideNodes: [{ width: 1 }, { width: 16 }] });
+  expect(chart.notes[2]).toMatchObject({ flickDirection: 'R' });
+  const independent = parseC2s('TAP\t0\t0\t0\t3\nASD\t0\t0\t0\t3\tTAP\t1\t48\t4');
+  expect(independent.notes[0].airSlideNodes?.[1].width).toBe(1);
+});

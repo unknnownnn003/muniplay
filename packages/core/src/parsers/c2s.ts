@@ -1,3 +1,4 @@
+import { splitC2sRecord } from './c2s-fields.js';
 import { CHART_RESOLUTION, CLEAR_GAUGE_WEIGHTS, MS_PER_FRAME } from '../constants.js';
 import { buildSoflanPrefixTable } from '../kinematics.js';
 import type {
@@ -43,6 +44,10 @@ export interface C2sParseOptions {
 
 const VALID_EX_DIRS = new Set<ExTapDirection>(['UP', 'DW', 'CE', 'BS', 'LS', 'RS', 'LC', 'RC']);
 const AIR_TAGS = new Set<AirDirection>(['AIR', 'AUR', 'AUL', 'ADW', 'ADL', 'ADR']);
+
+function parseWidth(field: string | undefined): number {
+  return Math.max(1, Math.min(16, parseInt(field ?? '', 10) || 1));
+}
 
 function parseExDir(token: string | undefined): ExTapDirection {
   if (token && VALID_EX_DIRS.has(token as ExTapDirection)) {
@@ -285,9 +290,8 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
   const tokenized: string[][] = [];
 
   for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i].trim();
-    if (!raw) continue;
-    tokenized.push(raw.split('\t'));
+    const fields = splitC2sRecord(lines[i]);
+    if (fields) tokenized.push(fields);
   }
 
   // =========================================================================
@@ -552,7 +556,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'TAP' || tag === 'CHR') {
       const nt = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const msec = resTickToMsec(bpmTable, nt.resTick, res);
       const isEx = tag === 'CHR';
       notes.push({
@@ -586,7 +590,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'FLK') {
       const nt = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const msec = resTickToMsec(bpmTable, nt.resTick, res);
       notes.push({
         id: nextNoteId++,
@@ -619,7 +623,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'MNE') {
       const nt = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const msec = resTickToMsec(bpmTable, nt.resTick, res);
       notes.push({
         id: nextNoteId++,
@@ -651,7 +655,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'HLD' || tag === 'HXD') {
       const st = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const len = parseInt(p[5] ?? '0', 10) || 0;
       const et = setTime(st.bar, st.tick + len, res);
       const startMs = resTickToMsec(bpmTable, st.resTick, res);
@@ -688,10 +692,10 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'SLD' || tag === 'SXD' || tag === 'SLC' || tag === 'SXC') {
       const st = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const len = parseInt(p[5] ?? '0', 10) || 0;
       const endLane = parseInt(p[6] ?? '0', 10) || 0;
-      const endWidth = p[7] === undefined ? width : parseInt(p[7], 10) || 1;
+      const endWidth = p[7] === undefined ? width : parseWidth(p[7]);
       const slideMode: SlideMode = p[8] === 'NCL' ? 1 : 0;
       const isEx = tag === 'SXD' || tag === 'SXC';
       const isRelay = tag === 'SLD' || tag === 'SXD';
@@ -784,12 +788,12 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'ALD') {
       const st = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const density = parseInt(p[5] ?? '0', 10) || 0;
       const startHeight = parseFloat(p[6] ?? '1') || 0;
       const len = parseInt(p[7] ?? '0', 10) || 0;
       const endLane = parseInt(p[8] ?? '0', 10) || 0;
-      const endWidth = parseInt(p[9] ?? '1', 10) || 1;
+      const endWidth = parseWidth(p[9]);
       const endHeight = parseFloat(p[10] ?? '1') || 0;
       const color = (p[11] ?? 'DEF').trim() || 'DEF';
 
@@ -896,7 +900,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (AIR_TAGS.has(tag as AirDirection)) {
       const nt = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const parentTag = (p[5] ?? '').trim();
       const color = (p[6] ?? 'DEF').trim() || 'DEF';
 
@@ -926,7 +930,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'AHD' || tag === 'AHX') {
       const st = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const parentTag = (p[5] ?? '').trim();
       const len = parseInt(p[6] ?? '0', 10) || 0;
       const color = (p[7] ?? 'DEF').trim() || 'DEF';
@@ -1008,12 +1012,12 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
     if (tag === 'ASD' || tag === 'ASC') {
       const st = setTime(parseInt(p[1] ?? '0', 10) || 0, parseInt(p[2] ?? '0', 10) || 0, res);
       const lane = parseInt(p[3] ?? '0', 10) || 0;
-      const width = parseInt(p[4] ?? '1', 10) || 1;
+      const width = parseWidth(p[4]);
       const parentTag = (p[5] ?? '').trim();
       const startHeight = parseFloat(p[6] ?? '1') || 0;
       const len = parseInt(p[7] ?? '0', 10) || 0;
       const endLane = parseInt(p[8] ?? '0', 10) || 0;
-      const endWidth = parseInt(p[9] ?? '1', 10) || 1;
+      const endWidth = parseWidth(p[9]);
       const endHeight = parseFloat(p[10] ?? '1') || 0;
       const color = (p[11] ?? 'DEF').trim() || 'DEF';
 

@@ -7,7 +7,7 @@ import { inflateSync } from 'node:zlib';
 import { compareFooter, inspectRecords } from './chart-archive-stats.mjs';
 
 const USAGE = 'Usage: node scripts/verify-chart-archive.mjs --db <sqlite> [--jobs <1-3>] [--out <new-json-file>]';
-const INPUT_FAILURES = new Set(['unknown-record', 'invalid-field', 'extra-field']);
+const INPUT_FAILURES = new Set(['unknown-record', 'invalid-field', 'extra-field', 'duplicate-footer']);
 
 function runAutoplay(chart, SimulationEngine, msPerFrame) {
   const engine = new SimulationEngine(chart, { mode: 'autoplay' });
@@ -20,11 +20,12 @@ function runAutoplay(chart, SimulationEngine, msPerFrame) {
   for (let frame = start; frame <= end; frame++) {
     events += engine.step(frame).judgeEvents.length;
   }
-  return events;
+  return { events, scored: engine.getSnapshot().judgedCount };
 }
 
 async function startWorker() {
-  const { MS_PER_FRAME, parseC2s, SimulationEngine } = await import('../packages/core/dist/index.js');
+  const { MS_PER_FRAME, parseC2s, SimulationEngine, resTickToMsec } = await import('../packages/core/dist/index.js');
+  const { splitC2sRecord } = await import('../packages/core/dist/parsers/c2s-fields.js');
   const db = new DatabaseSync(workerData.db, { readOnly: true });
   const blob = db.prepare('SELECT size, z FROM blob WHERE sha = ?');
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -44,7 +45,7 @@ async function startWorker() {
         : bytes.some(byte => byte >= 0x80) ? 'utf8' : 'ascii';
 
       stage = 'records';
-      const scan = inspectRecords(text);
+      const scan = inspectRecords(text, splitC2sRecord);
       result.issues = scan.issues;
       result.editorVersion = scan.editorVersion;
       if (scan.recordCount === 0) {
@@ -65,18 +66,32 @@ async function startWorker() {
       if (!chart.c2sFooter) result.issues.push({ code: 'no-footer' });
       else {
         stage = 'footer';
-        const footer = compareFooter(chart, scan);
+        const footer = compareFooter(chart, scan, source.versions, resTickToMsec);
         result.footerFields = footer.fields;
         result.mismatches = footer.mismatches;
+        result.issues.push(...footer.issues);
       }
 
+      const total = chart.c2sFooter?.tJudgeAll;
+      if (total === undefined) result.issues.push({ code: 'missing-judge-total' });
+      if (chart.judgeTicks.length === 0) {
+        result.issues.push({ code: 'no-simulatable-notes' });
+        result.unverified = true;
+        return result;
+      }
       stage = 'autoplay';
-      const events = runAutoplay(chart, SimulationEngine, MS_PER_FRAME);
+      const { events, scored } = runAutoplay(chart, SimulationEngine, MS_PER_FRAME);
+      result.autoplayJudgeCount = scored;
       if (events !== chart.judgeTicks.length) {
         result.failed = true;
         result.issues.push({ code: 'autoplay-incomplete', expected: chart.judgeTicks.length, actual: events });
-      } else {
-        result.autoplayed = true;
+        return result;
+      }
+      result.autoplayed = true;
+      if (total === undefined) result.unverified = true;
+      else if (scored !== total) {
+        result.failed = true;
+        result.issues.push({ code: 'autoplay-judge-total', expected: total, actual: scored });
       }
     } catch (error) {
       result.failed = true;
@@ -108,12 +123,12 @@ function* chartSources(db) {
 }
 
 function counters() {
-  return { total: 0, success: 0, failure: 0, parsed: 0, autoplayed: 0, withWarnings: 0, withFooter: 0 };
+  return { total: 0, success: 0, failure: 0, unverified: 0, parsed: 0, autoplayed: 0, withWarnings: 0, withFooter: 0 };
 }
 
 function count(counters, result, warnings, amount = 1) {
   counters.total += amount;
-  counters[result.failed ? 'failure' : 'success'] += amount;
+  counters[result.failed ? 'failure' : result.unverified ? 'unverified' : 'success'] += amount;
   if (result.parsed) counters.parsed += amount;
   if (result.autoplayed) counters.autoplayed += amount;
   if (result.footerFields) counters.withFooter += amount;
@@ -121,7 +136,7 @@ function count(counters, result, warnings, amount = 1) {
 }
 
 function tallyResult(summary, result) {
-  const warnings = !result.failed && (result.issues.length > 0 || result.mismatches.length > 0);
+  const warnings = !result.failed && !result.unverified && (result.issues.length > 0 || result.mismatches.length > 0);
   count(summary.unique, result, warnings);
   for (const { ver, files } of result.versions) {
     const version = summary.byVersion[ver] ??= { unique: counters(), files: counters() };
@@ -131,7 +146,7 @@ function tallyResult(summary, result) {
   }
   if (result.encoding) summary.encodings[result.encoding] = (summary.encodings[result.encoding] ?? 0) + 1;
   for (const [tag, status] of Object.entries(result.footerFields ?? {})) {
-    const field = summary.footerFields[tag] ??= { matched: 0, mismatched: 0, uncompared: 0 };
+    const field = summary.footerFields[tag] ??= { matched: 0, mismatched: 0, alternate: 0, uncompared: 0 };
     field[status]++;
   }
   const seen = new Set();
@@ -211,8 +226,8 @@ async function main() {
     const consume = result => {
       tallyResult(summary, result);
       if (!result.failed && !result.issues.length && !result.mismatches.length) return;
-      const { sha, versions, failed, parsed, autoplayed, encoding, editorVersion, issues, mismatches } = result;
-      const detail = { sha, versions, failed, parsed, autoplayed, encoding, editorVersion, issues, mismatches };
+      const { sha, versions, failed, unverified, parsed, autoplayed, autoplayJudgeCount, encoding, editorVersion, issues, mismatches } = result;
+      const detail = { sha, versions, failed, unverified, parsed, autoplayed, autoplayJudgeCount, encoding, editorVersion, issues, mismatches };
       writeFileSync(fd, (first ? '' : ',\n') + JSON.stringify(detail));
       first = false;
     };
@@ -223,10 +238,10 @@ async function main() {
     summary.byVersion = Object.fromEntries(Object.entries(summary.byVersion).sort(([a], [b]) => a.localeCompare(b)));
     writeFileSync(fd, '\n],"summary":' + JSON.stringify(summary, null, 2) + '}\n');
     if (values.out) {
-      const { total, success, failure, withWarnings } = summary.unique;
-      console.log(`${total} unique charts, ${success} passed, ${failure} failed, ${withWarnings} passed with warnings`);
+      const { total, success, failure, unverified, withWarnings } = summary.unique;
+      console.log(`${total} unique charts, ${success} passed, ${failure} failed, ${unverified} unverified, ${withWarnings} passed with warnings`);
     }
-    if (summary.unique.failure || !summary.unique.total) process.exitCode = 1;
+    if (summary.unique.success !== summary.unique.total || !summary.unique.total) process.exitCode = 1;
   } finally {
     sources.return();
     db.close();
