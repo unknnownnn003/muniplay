@@ -25,6 +25,8 @@ export interface ChartNoteRef {
 }
 
 export interface ChartNoteChange {
+  /** How far the surroundings of `before` moved. Its place on the newer chart is `before.startMs + shiftMs`. */
+  readonly shiftMs: number;
   readonly before: ChartNoteRef | null;
   readonly after: ChartNoteRef | null;
   readonly changes: readonly NoteChangeKind[];
@@ -50,6 +52,11 @@ export interface ChartChangeRegion {
   /** Number of note change records and shifted notes in this region, counted once. */
   readonly noteCount: number;
   readonly counts: Readonly<Partial<Record<ChartChangeKind, number>>>;
+  /** The same place on the clock of the older chart. */
+  readonly before: { readonly startMs: number; readonly endMs: number };
+  /** Indices into `notes` and `shifts` of the difference. */
+  readonly notes: readonly number[];
+  readonly shifts: readonly number[];
 }
 
 export interface ChartCues {
@@ -78,6 +85,7 @@ interface IndexedNote {
   time: number;
   type: NotationNote['type'];
   shifted: boolean;
+  body?: string;
 }
 
 function noteRef(notes: readonly NoteData[], index: number): ChartNoteRef {
@@ -97,8 +105,8 @@ function sameType(a: NotationNote['type'], b: NotationNote['type']): boolean {
 function chartNoteChanges(
   before: ChartData, after: ChartData, left: readonly IndexedNote[], right: readonly IndexedNote[],
   beforeIds: ReadonlyMap<number, number>, afterIds: ReadonlyMap<number, number>,
-): ChartNoteChange[] {
-  const result: ChartNoteChange[] = [];
+): Omit<ChartNoteChange, 'shiftMs'>[] {
+  const result: Omit<ChartNoteChange, 'shiftMs'>[] = [];
   const takenA = new Uint8Array(left.length);
   const takenB = new Uint8Array(right.length);
   function pair(a: IndexedNote, b: IndexedNote) {
@@ -158,6 +166,9 @@ function chartNoteChanges(
   }
   match(n => `${n.time}/${n.source.lane}/${n.source.width}/${n.type.join('/')}`, true);
   match(n => `${n.time}/${n.source.lane}`);
+  match(n => `${n.time}/${n.source.width}/${n.type.join('/')}`);
+  match(n => `${n.time}/${n.type.join('/')}`);
+  match(n => String(n.time));
 
   const candidates = right.filter(n => !takenB[n.index]);
   for (const a of left) {
@@ -200,7 +211,7 @@ function chartNoteChanges(
     (a.before?.index ?? Infinity) - (b.before?.index ?? Infinity) || (a.after?.index ?? 0) - (b.after?.index ?? 0));
 }
 
-function noteStart(change: ChartNoteChange): number {
+function noteStart(change: Pick<ChartNoteChange, 'before' | 'after'>): number {
   return Math.min(change.before?.startMs ?? Infinity, change.after?.startMs ?? Infinity);
 }
 
@@ -225,13 +236,40 @@ function shiftOffsetAt(shifts: readonly ChartShift[], time: number): number {
   return shift && time >= shift.startMs ? shift.offsetMs : 0;
 }
 
-/** How far the surroundings of a moment of the older chart moved. */
-export function chartShiftAt(diff: Pick<ChartDiff, 'shifts'>, beforeMs: number): number {
-  return shiftOffsetAt(diff.shifts, notationTime(beforeMs));
-}
-
 function shiftTime(shifts: readonly ChartShift[], time: number): number {
   return notationTime(time + shiftOffsetAt(shifts, time));
+}
+
+function preserveStationaryNotes(
+  left: readonly IndexedNote[], right: readonly IndexedNote[], shifts: readonly ChartShift[],
+): Set<number> {
+  const retained = new Set<number>();
+  if (!shifts.length) return retained;
+  const key = (n: IndexedNote, time: number) =>
+    `${time}/${n.source.lane}/${n.source.width}/${n.type.join('/')}/${n.body ?? ''}`;
+  const remaining = new Map<string, number>();
+  for (const n of right) {
+    const k = key(n, n.time);
+    remaining.set(k, (remaining.get(k) ?? 0) + 1);
+  }
+  const claim = (n: IndexedNote, time: number) => {
+    const k = key(n, time);
+    const count = remaining.get(k) ?? 0;
+    if (!count) return false;
+    remaining.set(k, count - 1);
+    return true;
+  };
+  const moved = left.map(n => {
+    const offset = shiftOffsetAt(shifts, n.time);
+    if (!offset) return false;
+    const target = notationTime(n.time + offset);
+    return claim(n, target) || claim(n, notationTime(target - 0.1)) || claim(n, notationTime(target + 0.1));
+  });
+  for (let i = 0; i < left.length; i++) {
+    const n = left[i];
+    if (!moved[i] && claim(n, n.time) && shiftOffsetAt(shifts, n.time)) retained.add(n.index);
+  }
+  return retained;
 }
 
 function alignShifted<T>(
@@ -255,6 +293,50 @@ function alignShifted<T>(
     const shifted = translate(value);
     return reserve(JSON.stringify(shifted)) ? shifted : value;
   });
+}
+
+function alignShiftedScroll(
+  before: readonly NotationScroll[], after: readonly NotationScroll[], shifts: readonly ChartShift[],
+): readonly NotationScroll[] {
+  if (!shifts.length) return before;
+  const intervalKey = (iv: NotationScroll) => JSON.stringify(
+    [iv.startMs, iv.endMs, iv.value[0], iv.value[0] === 'dcm' ? null : iv.value[1]],
+  );
+  const exact = new Map<string, number[]>();
+  const positions = new Map<string, number[]>();
+  const used = new Uint8Array(after.length);
+  for (let i = 0; i < after.length; i++) {
+    for (const [map, key] of [[exact, JSON.stringify(after[i])], [positions, intervalKey(after[i])]] as const) {
+      const bucket = map.get(key) ?? [];
+      bucket.push(i);
+      map.set(key, bucket);
+    }
+  }
+  const claim = (map: Map<string, number[]>, key: string) => {
+    const bucket = map.get(key);
+    while (bucket?.length) {
+      const i = bucket.pop()!;
+      if (!used[i]) { used[i] = 1; return true; }
+    }
+    return false;
+  };
+  const assigned = before.map(iv => claim(exact, JSON.stringify(iv)));
+  const result = [...before];
+  for (let i = 0; i < before.length; i++) {
+    if (assigned[i]) continue;
+    const iv = before[i];
+    const startOffset = shiftOffsetAt(shifts, iv.startMs);
+    const endOffset = shiftOffsetAt(shifts, iv.endMs);
+    const offsets = [[startOffset, startOffset], [endOffset, endOffset], [startOffset, endOffset]];
+    for (const [start, end] of offsets) {
+      if (!start && !end) continue;
+      const moved = { ...iv, startMs: notationTime(iv.startMs + start), endMs: notationTime(iv.endMs + end) };
+      if (!claim(positions, intervalKey(moved))) continue;
+      result[i] = moved;
+      break;
+    }
+  }
+  return result;
 }
 
 function diffEvents<T>(a: readonly NotationEvent<T>[], b: readonly NotationEvent<T>[], end: number): ChartValueChange<T | null>[] {
@@ -328,9 +410,23 @@ interface RegionEntry {
   kinds: readonly ChartChangeKind[];
   noteIndices?: readonly number[];
   added?: boolean;
+  /** Extent on the older chart, when something there takes part. */
+  before?: readonly [number, number];
+  note?: number;
+  shift?: number;
 }
 
-function groupRegions(entries: RegionEntry[]): Pick<ChartDiff, 'regions' | 'summary'> {
+/** The older time behind a newer one, for edits without anything on the older chart. */
+function unshiftTime(shifts: readonly ChartShift[], time: number): number {
+  for (const { startMs, endMs, offsetMs } of shifts) {
+    if (time >= startMs + offsetMs && time <= endMs + offsetMs) return notationTime(time - offsetMs);
+  }
+  // Inserted time has no place of its own: use the seam.
+  const seam = shifts.find(({ startMs, endMs }) => time >= startMs && time <= endMs);
+  return seam ? seam.offsetMs > 0 ? seam.startMs : seam.endMs : time;
+}
+
+function groupRegions(entries: RegionEntry[], shifts: readonly ChartShift[]): Pick<ChartDiff, 'regions' | 'summary'> {
   entries.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
   const regions: ChartChangeRegion[] = [];
   const summary: Partial<Record<ChartChangeKind, number>> = {};
@@ -340,17 +436,33 @@ function groupRegions(entries: RegionEntry[]): Pick<ChartDiff, 'regions' | 'summ
     let added = 0;
     const affected = new Set<number>();
     const counts: Partial<Record<ChartChangeKind, number>> = {};
+    const notes: number[] = [];
+    const moved: number[] = [];
+    let from = Infinity;
+    let to = -Infinity;
     do {
       const e = entries[i++];
       endMs = Math.max(endMs, e.endMs);
       if (e.added) added++;
+      if (e.note !== undefined) notes.push(e.note);
+      if (e.shift !== undefined) moved.push(e.shift);
+      if (e.before) {
+        from = Math.min(from, e.before[0]);
+        to = Math.max(to, e.before[1]);
+      }
       for (const index of e.noteIndices ?? []) affected.add(index);
       for (const kind of e.kinds) {
         counts[kind] = (counts[kind] ?? 0) + 1;
         summary[kind] = (summary[kind] ?? 0) + 1;
       }
     } while (entries[i] && entries[i].startMs <= entries[i - 1].startMs + 500);
-    regions.push({ startMs, endMs, noteCount: affected.size + added, counts });
+    if (from > to) {
+      from = unshiftTime(shifts, startMs);
+      to = Math.max(from, unshiftTime(shifts, endMs));
+    }
+    regions.push({
+      startMs, endMs, noteCount: affected.size + added, counts, before: { startMs: from, endMs: to }, notes, shifts: moved,
+    });
   }
   return { regions, summary };
 }
@@ -365,23 +477,51 @@ export function diffCharts(before: ChartData, after: ChartData): ChartDiff {
   })).sort((a, b) => a.time - b.time || a.source.lane - b.source.lane || a.index - b.index);
   const left = index(before.notes);
   const right = index(after.notes);
-  const onset = (n: IndexedNote) => ({ time: n.time, lane: n.source.lane, width: n.source.width, type: n.type });
-  const shifts = findChartShifts(left.map(onset), right.map(onset));
+  const onsets = (notes: IndexedNote[], resolution: number) => notes.map(n => {
+    const s = n.source;
+    const relative = (tick: number) => (tick - s.resTick) / resolution;
+    if (s.endResTick !== s.resTick || s.airEndResTick !== undefined || s.slideNodes || s.airCrushNodes) {
+      n.body = JSON.stringify([
+        relative(s.endResTick), s.endLane, s.endWidth,
+        s.airEndResTick === undefined ? null : relative(s.airEndResTick),
+        s.slideNodes?.map(x => [relative(x.resTick), x.lane, x.width, x.isRelay]),
+        s.airHoldNodes?.map(x => [relative(x.resTick), x.hasAction]),
+        s.airSlideNodes?.map(x => [relative(x.resTick), x.lane, x.width, x.height10, x.isRelay]),
+        s.airCrushNodes?.map(x => [relative(x.resTick), x.lane, x.width, x.height10]),
+      ]);
+    }
+    return { time: n.time, lane: s.lane, width: s.width, type: n.type, body: n.body ?? '' };
+  });
+  const shifts = left.length === right.length && left.every((n, i) => n.time === right[i].time) ? [] :
+    findChartShifts(onsets(left, before.header.resolution), onsets(right, after.header.resolution));
+  const retained = preserveStationaryNotes(left, right, shifts);
   const entries: RegionEntry[] = [];
+  const offsets = new Float64Array(left.length);
   let i = 0;
-  for (const shift of shifts) {
+  for (let slot = 0; slot < shifts.length; slot++) {
+    const shift = shifts[slot];
     while (i < left.length && left[i].time < shift.startMs) i++;
     const noteIndices: number[] = [];
+    let first = Infinity;
+    let last = -Infinity;
     while (i < left.length && left[i].time <= shift.endMs) {
       const note = left[i++];
+      if (retained.has(note.index)) continue;
+      first = Math.min(first, note.time);
+      last = Math.max(last, note.time);
       note.time = notationTime(note.time + shift.offsetMs);
       note.shifted = true;
+      offsets[note.index] = shift.offsetMs;
       noteIndices.push(note.index);
     }
-    const startMs = notationTime(shift.startMs + shift.offsetMs);
-    entries.push({ startMs, endMs: startMs, kinds: ['shift'], noteIndices });
+    if (shift.wholeChart && noteIndices.length !== left.length) {
+      shifts[slot] = { ...shift, startMs: first, endMs: last, wholeChart: false };
+    }
+    const startMs = notationTime(first + shift.offsetMs);
+    entries.push({ startMs, endMs: startMs, kinds: ['shift'], noteIndices, before: [first, first], shift: slot });
   }
-  const notes = chartNoteChanges(before, after, left, right, beforeIds, afterIds);
+  const notes = chartNoteChanges(before, after, left, right, beforeIds, afterIds)
+    .map((note): ChartNoteChange => ({ ...note, shiftMs: note.before ? offsets[note.before.index] : 0 }));
   const x = normalizeChartControls(before, beforeIds);
   const y = normalizeChartControls(after, afterIds);
   const end = Math.max(before.finalMsec, after.finalMsec, x.bpm.at(-1)?.time ?? 0, y.bpm.at(-1)?.time ?? 0,
@@ -395,20 +535,18 @@ export function diffCharts(before: ChartData, after: ChartData): ChartDiff {
     return { time: at, value: value.length === 3 ? [value[0], value[1], at] as const : value };
   })].sort((a, b) => a.time - b.time);
   const meter = diffEvents(meterBefore, y.meter, end);
-  const scroll = diffScroll(alignShifted(x.scroll, y.scroll, shifts, iv => ({
-    ...iv, startMs: shiftTime(shifts, iv.startMs), endMs: shiftTime(shifts, iv.endMs),
-  })), y.scroll);
+  const scroll = diffScroll(alignShiftedScroll(x.scroll, y.scroll, shifts), y.scroll);
   const cue = ({ clicks, countIn, audioOffsetMs }: typeof x): ChartCues => ({ clicks, countIn, audioOffsetMs });
   const cueBefore = { ...cue(x), clicks: [...alignShifted(x.clicks, y.clicks, shifts, t => shiftTime(shifts, t))]
     .sort((a, b) => a - b) };
   const cues = same(cueBefore, cue(y)) ? null : { before: cue(x), after: cue(y) };
 
-  for (const note of notes) {
-    const offset = note.before ? shiftOffsetAt(shifts, notationTime(note.before.startMs)) : 0;
-    const startMs = Math.min((note.before?.startMs ?? Infinity) + offset, note.after?.startMs ?? Infinity);
-    const endMs = Math.max((note.before?.endMs ?? -Infinity) + offset, note.after?.endMs ?? -Infinity);
+  for (const [slot, note] of notes.entries()) {
+    const startMs = Math.min((note.before?.startMs ?? Infinity) + note.shiftMs, note.after?.startMs ?? Infinity);
+    const endMs = Math.max((note.before?.endMs ?? -Infinity) + note.shiftMs, note.after?.endMs ?? -Infinity);
     entries.push({ startMs, endMs, kinds: note.changes,
-      noteIndices: note.before ? [note.before.index] : undefined, added: note.before === null });
+      noteIndices: note.before ? [note.before.index] : undefined, added: note.before === null,
+      before: note.before ? [note.before.startMs, note.before.endMs] : undefined, note: slot });
   }
   for (const [kind, intervals] of [['bpm', bpm], ['meter', meter], ['scroll', scroll]] as const) {
     for (const iv of intervals) entries.push({ startMs: iv.startMs, endMs: iv.startMs, kinds: [kind] });
@@ -420,5 +558,5 @@ export function diffCharts(before: ChartData, after: ChartData): ChartDiff {
     const changed = [...tally].filter(([, count]) => count !== 0).map(([time]) => time);
     for (const time of changed.length ? changed : [0]) entries.push({ startMs: time, endMs: time, kinds: ['cues'] });
   }
-  return { notes, shifts, bpm, meter, scroll, cues, ...groupRegions(entries) };
+  return { notes, shifts, bpm, meter, scroll, cues, ...groupRegions(entries, shifts) };
 }

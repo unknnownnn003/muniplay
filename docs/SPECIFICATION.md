@@ -426,9 +426,19 @@ alignment change. SDHD 2.50 sends keep checkpoints through
 consumed at `0xc325f9`, `0xc4e1fa`, `0xc46548`, and `0xc4a771`.
 Compare each owner's enabled and disabled schedule. Compare CUT only on
 intersecting input windows (`0x11f0e85…0x11f0f7e`). Keep the effective
-binary32 frame for judgement (`0xc41400`).
+binary32 frame for judgement (`0xc41400`). Unequal effective BPM event
+tables are conservatively gameplay when a changed event can reach any note
+head or body. Equal event positions and binary32 values compare equally.
+Keep equivalence across the 1.06/1.10 timing change remains unverified.
 
-A revision is `none` for ignored fields or identical decoded behavior.
+A revision is `none` for ignored fields or identical decoded behavior. Header text
+(`VERSION`, `MUSIC`, `SEQUENCEID`, `DIFFICULT`, `LEVEL`, `CREATOR`) has no
+reader in body parsing, checkpoint generation, windows, flow or scoring in
+the eight programs examined from 1.01 to 2.50 (fields written from
+`0x11fc440`, copied by `0x11e8b40`), and the difficulty preset comes from
+the external slot (`0xb4355a`). The search covered the chart code, not
+indirect reads elsewhere.
+
 C2S FLK ignores p5 (`0x11fca79`), a joined EX slide keeps its original
 head direction (`0x11fd681…0x11fd6ae`), and omitted slide tail widths
 inherit the head width (`0x11e64b7`). Compare decoded heights
@@ -445,8 +455,12 @@ HOLD entrance flow are conservative (`0xb428c0`, `0x11f9950`).
 Same-frame dispatch reorder is conservative (`0xb44580`). Distinct
 dispatch frames can retain the same order when source rows move.
 
-Archive comparisons submit unsupported-record changes, missing BPM
-(`0x11f46db`), and unresolved legacy parent changes as source evidence.
+`classifyChartDiff` compares the parsed `ChartData`. Callers can supply
+source evidence in its third argument. The archive script passes changes
+to unsupported records, missing BPM (`0x11f46db`), records discarded
+because no AIR-family parent was attached, and unresolved legacy parent
+changes. It observes discarded records during parsing without adding them
+to `ChartData`.
 HHD and HHX are unsupported even though they enter the original keep
 count branch (`0x11fd3d9`, `0x11f6a78[13]`). For unchanged effective
 legacy streams, omitting an unread TargetNote yields the same first
@@ -455,12 +469,14 @@ eligible tail. AIR uses `0xef5625` in 1.25, `0xf70975` in 1.30, and
 1.35. No parent equivalence is inferred for unresolved mixed streams.
 
 The diff pairs identical heads first, then searches a bounded neighborhood
-for edits. Offset votes from matching chords are checked with bounded time
-scans. A shift must explain onsets better than leaving them stationary.
-Segmented shifts are selected in order on both charts. Isolated distant edits can appear as an addition
-and a removal. Navigation regions join onsets and control or shift starts
-separated by at most 500 ms. The ranges use the after clock and include
-individual note tails for display.
+for edits. Repeated long-note heads use body lengths and paths when
+voting for offsets. A shift must explain onsets better than leaving them
+stationary. Matches left in place are retained, and mixed stationary
+and shifted edits are segmented. Shifted flow intervals can be paired
+by their translated endpoints and timeline before comparing rates.
+Navigation regions join starts separated by at most 500 ms on the after
+clock and include individual note tails for display. Each region lists its note edits and shifts
+and gives the same place on the older clock.
 
 The archive comparison command accepts an optional `--pairs` JSONL input.
 Each input row gives `music_id`, `difficulty`, `before_sha` and `after_sha`.

@@ -135,6 +135,7 @@ async function show() {
     if (shown !== key) await showChart(key, compare ? previous : null, signal);
     if (signal.aborted) return;
     showStage(true);
+    note('');
     if (state.view === 'preview') await preview(signal);
   } catch (error) {
     if (signal.aborted) return;
@@ -250,11 +251,13 @@ function setListen(song) {
   syncListen();
 }
 
+let listenFrame = 0;
+
 /** The playhead of the picture follows the music. */
 function followListen() {
-  if (audio.paused) return;
+  cancelAnimationFrame(listenFrame);
   overview?.setTime(audio.currentTime * 1000);
-  requestAnimationFrame(followListen);
+  if (!audio.paused) listenFrame = requestAnimationFrame(followListen);
 }
 
 function syncListen() {
@@ -276,7 +279,10 @@ $('listen-play').addEventListener('click', () => {
     void audio.play().catch(() => {});
   } else audio.pause();
 });
-$('listen-seek').addEventListener('change', (event) => { audio.currentTime = Number(event.target.value); });
+$('listen-seek').addEventListener('change', (event) => {
+  audio.currentTime = Number(event.target.value);
+  followListen();
+});
 
 /* Controls */
 

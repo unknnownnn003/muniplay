@@ -83,9 +83,10 @@ function load(file, difficulty) {
     return { skip: 'invalid-blob' };
   }
   const source = readComparisonSource(text, decodeChartAirColor);
+  const unattachedAir = [];
   let chart;
   try {
-    chart = parseC2s(source.text, { difficulty });
+    chart = parseC2s(source.text, { difficulty, onUnattachedAir: row => unattachedAir.push(row.join('\t')) });
   } catch {
     return { skip: 'parse-error' };
   }
@@ -93,7 +94,7 @@ function load(file, difficulty) {
     return { skip: 'unparsed-notation' };
   }
   const total = chart.c2sFooter?.tJudgeAll;
-  return { chart, source, comboDelta: total === undefined ? null : chart.judgeCounts.all - total };
+  return { chart, source, unattachedAir, comboDelta: total === undefined ? null : chart.judgeCounts.all - total };
 }
 
 function loadTracked(file, difficulty) {
@@ -198,10 +199,13 @@ function compare({ musicId, difficulty, before, after, previous, current }) {
   }
   const versions = file => file.ver ? [file.ver] : versionsBySha.get(file.sha) ?? [];
   const { evidence, legacyParent } = compareRevisionSources(previous.source, current.source, versions(before), versions(after));
-  const equivalent = legacyParent === 'same-first-eligible-tail';
+  const unattachedAirRecordsChanged = previous.unattachedAir.length !== current.unattachedAir.length ||
+    previous.unattachedAir.some((row, i) => row !== current.unattachedAir[i]);
+  const legacyKeepComparison = versions(before).includes('1.06') && versions(after).includes('1.10');
+  const equivalent = legacyParent === 'same-first-eligible-tail' && !unattachedAirRecordsChanged;
   const afterChart = equivalent ? previous.chart : current.chart;
   const diff = diffCharts(previous.chart, afterChart);
-  const { impact: category, reasons } = classifyChartDiff(previous.chart, afterChart, diff, evidence);
+  const { impact: category, reasons } = classifyChartDiff(previous.chart, afterChart, { ...evidence, diff, unattachedAirRecordsChanged, legacyKeepComparison });
   return { ...source,
     category, impact: category, reasons, summary: { counts: diff.summary, reasons },
     legacyParent, footerComboDelta: [previous.comboDelta, current.comboDelta], diff };

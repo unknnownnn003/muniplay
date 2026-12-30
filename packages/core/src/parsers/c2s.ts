@@ -40,6 +40,8 @@ export interface C2sParseOptions {
   difficulty?: number;
   /** Also compute x87 BPM table & x87 first/final msec for editor footer parity checks. */
   computeX87Footer?: boolean;
+  /** Observe AIR-family source records that failed to attach. */
+  onUnattachedAir?: (fields: readonly string[]) => void;
 }
 
 const VALID_EX_DIRS = new Set<ExTapDirection>(['UP', 'DW', 'CE', 'BS', 'LS', 'RS', 'LC', 'RC']);
@@ -904,6 +906,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
       const parentTag = (p[5] ?? '').trim();
       const color = (p[6] ?? 'DEF').trim() || 'DEF';
 
+      let attached = false;
       const airBucket = notesByEndRes.get(nt.resTick);
       if (airBucket) {
         for (let bi = 0; bi < airBucket.length; bi++) {
@@ -919,10 +922,12 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
             cand.airType = 3;
             cand.airDirection = tag as AirDirection;
             cand.airColor = color;
+            attached = true;
             break;
           }
         }
       }
+      if (!attached) options?.onUnattachedAir?.(p);
       continue;
     }
 
@@ -1000,11 +1005,13 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
               cand.airEndAction = endAct;
               cand.airHoldNodes = [];
               insertSortedIdx(notesByAirEndRes, et.resTick, k);
+              chained = true;
               break;
             }
           }
         }
       }
+      if (!chained) options?.onUnattachedAir?.(p);
       continue;
     }
 
@@ -1110,11 +1117,13 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
               cand.airEndMsec = endMs;
               cand.airSlideNodes = [headNode, tailNode];
               insertSortedIdx(notesByAirEndRes, et.resTick, k);
+              chained = true;
               break;
             }
           }
         }
       }
+      if (!chained) options?.onUnattachedAir?.(p);
       continue;
     }
   }

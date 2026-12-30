@@ -10,7 +10,7 @@ export interface ChartShift {
   readonly wholeChart: boolean;
 }
 
-type Onset = Pick<NotationNote, 'time' | 'lane' | 'width' | 'type'>;
+type Onset = Pick<NotationNote, 'time' | 'lane' | 'width' | 'type'> & { body: string };
 type Match = readonly [before: number, after: number];
 
 interface Chord {
@@ -33,7 +33,7 @@ function chords(sorted: readonly Onset[]): Chord[] {
     const keys: string[] = [];
     do {
       const note = sorted[i++];
-      keys.push(JSON.stringify([note.lane, note.width, note.type]));
+      keys.push(JSON.stringify([note.lane, note.width, note.type, note.body]));
     } while (sorted[i]?.time === time);
     result.push({ time: Math.round(time / CHART_TIME_QUANTUM_MS), key: keys.sort().join(';') });
   }
@@ -162,6 +162,12 @@ function selectRuns(runs: Run[], targetLength: number): Run[] {
   return result.reverse();
 }
 
+function leavesStationaryNotes(stationary: readonly Match[], shifted: readonly Match[]): boolean {
+  const before = new Set(shifted.map(pair => pair[0]));
+  const after = new Set(shifted.map(pair => pair[1]));
+  return stationary.some(([i, j]) => !before.has(i) && !after.has(j));
+}
+
 const inMs = (time: number) => time / (1 / CHART_TIME_QUANTUM_MS);
 
 /** The input onsets are sorted by time. Candidate scans are bounded even for one repeating chord. */
@@ -189,7 +195,8 @@ export function findChartShifts(before: readonly Onset[], after: readonly Onset[
     const first = matches[0];
     const last = matches.at(-1);
     if (first && last && matches.length >= Math.max(2, longer * 0.85) && matches.length > stationary.length &&
-        first[0] <= 2 && first[1] <= 2 && last[0] >= a.length - 3 && last[1] >= b.length - 3) {
+        first[0] <= 2 && first[1] <= 2 && last[0] >= a.length - 3 && last[1] >= b.length - 3 &&
+        !leavesStationaryNotes(stationary, matches)) {
       if (!whole || matches.length > whole.support) whole = { offset, support: matches.length };
     } else runs.push(...collectRuns(matches, offset, prefixA, prefixB));
   }

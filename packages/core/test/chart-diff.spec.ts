@@ -38,7 +38,7 @@ describe('chart notation and revisions', () => {
     const diff = diffCharts(a, b);
     expect(diff.shifts).toEqual([{ startMs: 0, endMs: 750, offsetMs: 250, wholeChart: true }]);
     expect(diff.notes).toEqual([]);
-    expect(diff.regions[0]).toEqual({ startMs: 250, endMs: 250, noteCount: 4, counts: { shift: 1 } });
+    expect(diff.regions[0]).toMatchObject({ startMs: 250, endMs: 250, noteCount: 4, counts: { shift: 1 } });
     expect(classifyChartDiff(a, b, diff).impact).toBe('gameplay');
     expect(JSON.parse(JSON.stringify(diff))).toEqual(diff);
   });
@@ -50,7 +50,7 @@ describe('chart notation and revisions', () => {
     const diff = diffCharts(a, b);
     expect(diff.shifts).toEqual([{ startMs: 0, endMs: 6500, offsetMs: 2000, wholeChart: true }]);
     expect(diff.notes).toMatchObject([{ before: { index: 18, startMs: 3000 }, after: null, changes: ['removed'] }]);
-    expect(diff.regions).toEqual([
+    expect(diff.regions).toMatchObject([
       { startMs: 2000, endMs: 2000, noteCount: 40, counts: { shift: 1 } },
       { startMs: 5000, endMs: 5000, noteCount: 1, counts: { removed: 1 } },
     ]);
@@ -69,7 +69,7 @@ describe('chart notation and revisions', () => {
     const diff = diffCharts(a, b);
     expect(diff.bpm).toEqual([{ startMs: 0, endMs: 6000, before: 120, after: 100 }]);
     expect(diff.scroll[0]?.endMs).toBe(6000);
-    expect(diff.regions).toEqual([
+    expect(diff.regions).toMatchObject([
       { startMs: 0, endMs: 6000, noteCount: 1, counts: { width: 1, bpm: 1, meter: 1, scroll: 1 } },
       { startMs: 2000, endMs: 2000, noteCount: 1, counts: { lane: 1 } },
       { startMs: 4000, endMs: 4000, noteCount: 1, counts: { lane: 1 } },
@@ -88,6 +88,49 @@ describe('chart notation and revisions', () => {
     expect(diff.shifts).toEqual([{ startMs: 0, endMs: 2437.5, offsetMs: 500, wholeChart: true }]);
     expect(diff.notes.every(note => !note.changes.includes('time'))).toBe(true);
     expect(diff.summary).toEqual({ shift: 1, lane: 4 });
+  });
+
+  it('uses the long-note bodies to distinguish repeated heads', () => {
+    const holds = (offset: number) => Array.from({ length: 8 }, (_, i) => `HLD 0 ${i * 96 + offset} 2 3 ${10 + i * 3}`);
+    const diff = diffCharts(chart(...holds(0)), chart(...holds(96)));
+    expect(diff.shifts).toEqual([{ startMs: 0, endMs: 3500, offsetMs: 500, wholeChart: true }]);
+    expect(diff.notes).toEqual([]);
+  });
+
+  it('distinguishes identical-length slides by their paths when voting for offsets', () => {
+    const slides = (offset: number) => Array.from({ length: 8 }, (_, i) => `SLD 0 ${i * 96 + offset} 2 3 48 ${i} 3`);
+    const diff = diffCharts(chart(...slides(0)), chart(...slides(96)));
+    expect(diff.shifts).toEqual([{ startMs: 0, endMs: 3500, offsetMs: 500, wholeChart: true }]);
+    expect(diff.notes).toEqual([]);
+  });
+
+  it('preserves a stationary tail when the rest of the chart shifts', () => {
+    const taps = (offset: number) => Array.from({ length: 9 }, (_, i) => head(i * 96 + offset, i));
+    const a = chart(...taps(0), head(1920, 12));
+    const b = chart(...taps(384), head(1920, 12));
+    const diff = diffCharts(a, b);
+    expect(diff.shifts).toEqual([{ startMs: 0, endMs: 4000, offsetMs: 2000, wholeChart: false }]);
+    expect(diff.notes).toEqual([]);
+    expect(diff.regions).toMatchObject([{ startMs: 2000, endMs: 2000, noteCount: 9, counts: { shift: 1 } }]);
+  });
+
+  it('preserves a stationary note inside a moved run when only part of a chord moves', () => {
+    const a = chart(head(0, 1), head(48, 2), head(96, 3), head(96, 12), head(144, 4), head(192, 5), head(240, 6));
+    const b = chart(head(96, 12), head(384, 1), head(432, 2), head(480, 3), head(528, 4), head(576, 5), head(624, 6));
+    const diff = diffCharts(a, b);
+    expect(diff.shifts).toHaveLength(1);
+    expect(diff.shifts[0].wholeChart).toBe(false);
+    expect(diff.notes).toEqual([]);
+  });
+
+  it('compares a moved speed interval at its after position even when its rate changes', () => {
+    const early = [head(0, 1), head(48, 2), head(96, 3)];
+    const a = chart(...early, head(384, 4), head(480, 5), head(576, 6), 'SFL 1 48 192 2');
+    const b = chart(...early, head(768, 4), head(864, 5), head(960, 6), 'SFL 2 48 192 3');
+    const diff = diffCharts(a, b);
+    expect(diff.shifts).toEqual([{ startMs: 2000, endMs: 3000, offsetMs: 2000, wholeChart: false }]);
+    expect(diff.scroll).toEqual([{ startMs: 4250, endMs: 5250, before: [['soflan', 0, 2]], after: [['soflan', 0, 3]] }]);
+    expect(diff.regions).toMatchObject([{ startMs: 4000, endMs: 4250, noteCount: 3, counts: { shift: 1, scroll: 1 } }]);
   });
 
   it('recognizes a suffix shift and retains a local edit', () => {
@@ -180,7 +223,7 @@ describe('chart notation and revisions', () => {
   it('reports unknown source records and an unverified HOLD entry as gameplay', () => {
     const a = chart('HLD 1 0 2 3 96');
     const b = chart('HLD 1 0 2 3 96', 'SFL 0 0 72 -2');
-    expect(classifyChartDiff(a, a, diffCharts(a, a), { unsupportedRecordsChanged: true }))
+    expect(classifyChartDiff(a, a, { diff: diffCharts(a, a), unsupportedRecordsChanged: true }))
       .toEqual({ impact: 'gameplay', reasons: ['unsupported-records'] });
     expect(classifyChartDiff(a, b)).toEqual({ impact: 'gameplay', reasons: ['scroll-entry-unverified'] });
     const late = chart('HLD 1 0 2 3 96', 'SFL 2 0 72 -2');
@@ -207,6 +250,62 @@ describe('chart notation and revisions', () => {
     const c = chart(head(0, 2), head(192, 4), 'BPM 0 96 180');
     expect(diffCharts(a, c).bpm).toEqual([{ startMs: 500, endMs: a.finalMsec, before: 120, after: 180 }]);
     expect(fingerprint(a).scroll).not.toBe(fingerprint(b).scroll);
+  });
+
+  it('treats any effective BPM value change that reaches a note as gameplay', () => {
+    const a = chart('BPM 0 0 120.00000762939453', head(80, 2));
+    const b = chart('BPM 0 0 120.00001525878906', head(80, 2));
+    expect(classifyChartDiff(a, b)).toEqual({ impact: 'gameplay', reasons: ['bpm-affects-notes'] });
+    const same = chart('BPM 0 0 120.0000076293945300', head(80, 2));
+    expect(classifyChartDiff(a, same).impact).toBe('none');
+    const hold = chart('BPM 0 0 120', 'BPM 0 96 120.00000762939453', 'HLD 0 0 2 3 192');
+    const changedTail = chart('BPM 0 0 120', 'BPM 0 96 120.00001525878906', 'HLD 0 0 2 3 192');
+    expect(classifyChartDiff(hold, changedTail).reasons).toContain('bpm-affects-notes');
+    const afterEnd = chart('BPM 0 0 120.00000762939453', head(80, 2), 'BPM 1 0 144');
+    expect(classifyChartDiff(a, afterEnd)).toEqual({ impact: 'visual', reasons: ['beat-grid'] });
+  });
+
+  it('accepts original record evidence as options without changing ChartData', () => {
+    const a = chart(head(48, 2));
+    const input = [
+      'TAP 0 48 2 3', 'AIR 0 48 2 3 HLD', 'AHD 0 48 2 3 HLD 96',
+      'ASD 0 48 2 3 HLD 1 96 2 3 1', 'ASC 0 48 2 3 HLD 1 96 2 3 1', 'AUL 0 48 2 3 TAP',
+    ].join('\n').replaceAll(' ', '\t');
+    const dropped: string[] = [];
+    const b = parseC2s(input, { onUnattachedAir: row => dropped.push(row[0]) });
+    expect(b).toEqual(parseC2s(input));
+    expect(dropped).toEqual(['AIR', 'AHD', 'ASD', 'ASC']);
+    const same = parseC2s(input.split('\n').slice(0, -1).join('\n'));
+    expect(same).toEqual(a);
+    expect(classifyChartDiff(a, same, { unattachedAirRecordsChanged: true }))
+      .toEqual({ impact: 'gameplay', reasons: ['unattached-air-records'] });
+  });
+
+  it('retains the gameplay classification when legacy Keep timing is unverified', () => {
+    const a = chart('BPM 0 0 120', 'HLD 0 0 2 3 192');
+    const b = chart('BPM 0 0 120', 'BPM 0 240 180', 'TAP 0 288 4 3', 'HLD 0 0 2 3 192');
+    expect(classifyChartDiff(a, b, { legacyKeepComparison: true }).reasons)
+      .toEqual(expect.arrayContaining(['bpm-affects-notes', 'legacy-keep-unverified']));
+    expect(classifyChartDiff(a, a, { legacyKeepComparison: true }).impact).toBe('none');
+  });
+
+  it('keeps header classification pending the executable review', () => {
+    const a = chart(head(0, 2), 'MUSIC 1', 'CREATOR First');
+    const b = chart(head(0, 2), 'MUSIC 2', 'CREATOR Second');
+    expect(classifyChartDiff(a, b).impact).toBe('none');
+  });
+
+  it('pairs all dense same-time lane and width edits', () => {
+    const a = chart(...Array<string>(10_000).fill(head(0, 2, 2)));
+    const b = chart(...Array<string>(10_000).fill(head(0, 4, 3)));
+    expect(diffCharts(a, b).summary).toEqual({ lane: 10_000, width: 10_000 });
+  });
+
+  it('leaves dense CUT context alone when only a disjoint head changes source tick', () => {
+    const common = ['BPM 1 0 1000000000000', ...Array<string>(2500).fill('TAP 1 0 2 1')];
+    const a = chart(...common, 'TAP 1 0 8 1');
+    const b = chart(...common, 'TAP 1 1 8 1');
+    expect(classifyChartDiff(a, b)).toEqual({ impact: 'none', reasons: [] });
   });
 
   it('normalizes timeline IDs allocated from SUS definition order', () => {

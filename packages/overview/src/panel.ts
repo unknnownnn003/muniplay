@@ -678,12 +678,11 @@ export class OverviewPanel {
 
   /** Goes to a region of change, counted from zero. */
   showRegion(index: number): void {
-    const diff = this.comparisonData;
-    const region = diff?.regions[index];
+    const region = this.comparisonData?.regions[index];
     if (!region) return;
     this.regionIndex = index;
     if (this.model?.comparison) this.model.comparison.focused = index;
-    const [start, end] = regionSpan(diff!, region, this.compareSide);
+    const [start, end] = regionSpan(region, this.compareSide);
     this.showTime((start + Math.min(end, start + 4000)) / 2);
     this.requestDraw();
     this.updateCompareBar();
@@ -758,7 +757,7 @@ export class OverviewPanel {
       ? copy.compareCount.replace('{index}', String(this.regionIndex + 1)).replace('{count}', String(count))
       : copy.compareTotal.replace('{count}', String(count));
     if (!region) { this.compareRegion.replaceChildren(); return; }
-    const [start, end] = regionSpan(diff, region, this.compareSide);
+    const [start, end] = regionSpan(region, this.compareSide);
     const from = this.timeToPosition(start)?.measure;
     const to = this.timeToPosition(end)?.measure;
     const place = from === to ? copy.compareMeasure.replace('{measure}', String(from))

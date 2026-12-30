@@ -1809,6 +1809,11 @@
     height: 91px;
   }
 
+  /* An embed shares the little height with its page, so the card may use all of it. */
+  .chart-overview[data-inline] .overview-detail {
+    max-height: calc(100% - 2 * var(--space-1));
+    bottom: var(--space-1);
+  }
 }
 
 @media (any-pointer: coarse), (max-width: 720px), (orientation: landscape) and (max-height: 500px) {

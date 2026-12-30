@@ -1,5 +1,5 @@
 import {
-  CHART_TIME_QUANTUM_MS, chartShiftAt, diffCharts, type ChartChangeKind, type ChartChangeRegion, type ChartData, type ChartDiff, type ChartNoteChange, type NoteData,
+  diffCharts, type ChartChangeKind, type ChartChangeRegion, type ChartData, type ChartDiff, type ChartNoteChange, type NoteData,
 } from '@muniplay/core';
 import type { OverviewAxis } from './axis.js';
 import type { OverviewColumnSpan } from './columns.js';
@@ -47,22 +47,10 @@ interface Band {
   readonly to: number;
 }
 
-/** Regions use the clock of the newer chart. This gives the same place on the older one. */
-function beforeTime(diff: ChartDiff, ms: number): number {
-  for (const { startMs, endMs, offsetMs } of diff.shifts) {
-    const time = ms - offsetMs;
-    if (time >= startMs - CHART_TIME_QUANTUM_MS && time <= endMs + CHART_TIME_QUANTUM_MS) return time;
-  }
-  // Time that was inserted has no place of its own: point at the seam.
-  const seam = diff.shifts.find(({ startMs, endMs }) => ms >= startMs && ms <= endMs);
-  return seam ? seam.offsetMs > 0 ? seam.startMs : seam.endMs : ms;
-}
-
 /** Start and end of a region on the chart that a side shows. */
-export function regionSpan(diff: ChartDiff, { startMs, endMs }: ChartChangeRegion, side: CompareSide): readonly [number, number] {
-  if (side !== 'before') return [startMs, endMs];
-  const start = beforeTime(diff, startMs);
-  return [start, Math.max(start, beforeTime(diff, endMs))];
+export function regionSpan(region: ChartChangeRegion, side: CompareSide): readonly [number, number] {
+  const { startMs, endMs } = side === 'before' ? region.before : region;
+  return [startMs, endMs];
 }
 
 export function changeTone(change: ChartNoteChange): ChangeTone {
@@ -90,22 +78,18 @@ export class ComparisonOverlay {
     /** Names of the older and the newer chart for the exported picture. */
     public labels: readonly [string, string]) {
     const now = (ms: number) => axis.atMs(ms);
-    // On the newer chart an old note belongs where the shift took its surroundings.
-    const moved = (note: NoteData) => {
-      const offset = side === 'before' ? 0 : chartShiftAt(diff, note.msec);
-      return (ms: number) => axis.atMs(ms + offset);
-    };
     for (const change of diff.notes) {
       const tone = changeTone(change);
       const long = tone !== 'changed' || change.changes.some((kind) => kind === 'length' || kind === 'shape' || kind === 'time');
+      // On the newer chart an old note belongs where the shift took its surroundings.
       if (change.before && side !== 'after') {
-        const note = before.notes[change.before.index];
-        this.add(note, moved(note), tone, true, long);
+        const offset = side === 'before' ? 0 : change.shiftMs;
+        this.add(before.notes[change.before.index], (ms) => axis.atMs(ms + offset), tone, true, long);
       }
       if (change.after && side !== 'before') this.add(after.notes[change.after.index], now, tone, false, long);
     }
     for (const region of diff.regions) {
-      const [start, end] = regionSpan(diff, region, side);
+      const [start, end] = regionSpan(region, side);
       this.bands.push({ region, from: now(start), to: now(end) });
     }
   }
@@ -187,19 +171,12 @@ export function describeCounts(counts: ChartDiff['summary'], notes: readonly Cha
   return parts;
 }
 
-export function regionNotes(diff: ChartDiff, region: ChartChangeRegion): ChartNoteChange[] {
-  return diff.notes.filter(({ before, after }) => {
-    const start = Math.min(before ? before.startMs + chartShiftAt(diff, before.startMs) : Infinity, after?.startMs ?? Infinity);
-    return start >= region.startMs - CHART_TIME_QUANTUM_MS && start <= region.endMs + CHART_TIME_QUANTUM_MS;
-  });
-}
-
 const signedShift = (ms: number, copy: OverviewText) => (ms < 0 ? copy.compareEarlier : copy.compareLater)
   .replace('{ms}', String(+Math.abs(ms).toFixed(1)));
 
 /** One region in words. Value changes also name the old and the new value. */
 export function describeRegion(diff: ChartDiff, region: ChartChangeRegion, copy: OverviewText): ChangePart[] {
-  const notes = regionNotes(diff, region);
+  const notes = region.notes.map((index) => diff.notes[index]);
   const overlaps = (item: { startMs: number }) => item.startMs >= region.startMs && item.startMs <= region.endMs;
   return describeCounts(region.counts, notes, copy).map((part) => {
     if (part.text === copy.diffBpm) {
@@ -207,9 +184,8 @@ export function describeRegion(diff: ChartDiff, region: ChartChangeRegion, copy:
       if (change) return { text: `BPM ${+(change.before ?? 0).toFixed(3)} → ${+(change.after ?? 0).toFixed(3)}` };
     }
     if (part.text === copy.diffShift) {
-      const shift = diff.shifts.find(({ startMs, endMs, offsetMs }) =>
-        Math.min(startMs, startMs + offsetMs) <= region.endMs && Math.max(endMs, endMs + offsetMs) >= region.startMs);
-      if (shift) return { text: `${copy.diffShift} · ${signedShift(shift.offsetMs, copy)}` };
+      const offsets = [...new Set(region.shifts.map((index) => signedShift(diff.shifts[index].offsetMs, copy)))];
+      return { text: `${copy.diffShift} · ${offsets.join(' · ')}` };
     }
     return part;
   });

@@ -10,7 +10,8 @@ export type ChartImpact = 'none' | 'visual' | 'gameplay';
 export type ChartImpactReason =
   | 'combo-count' | 'judge-events' | 'judge-context' | 'keep-contact' | 'keep-checkpoints'
   | 'audio-offset' | 'timing-shift' | 'note-appearance' | 'beat-grid' | 'scroll' | 'guide-cues'
-  | 'unsupported-records' | 'missing-bpm' | 'legacy-parent-unverified'
+  | 'unsupported-records' | 'missing-bpm' | 'legacy-parent-unverified' | 'unattached-air-records'
+  | 'bpm-affects-notes' | 'legacy-keep-unverified'
   | 'same-frame-order-unverified' | 'scroll-entry-unverified' | 'slide-offset-unverified';
 
 /** Source-only evidence that cannot be recovered from ChartData. */
@@ -18,6 +19,12 @@ export interface ChartDiffSourceEvidence {
   readonly unsupportedRecordsChanged?: boolean;
   readonly missingBpmChanged?: boolean;
   readonly legacyParentUnverified?: boolean;
+  readonly unattachedAirRecordsChanged?: boolean;
+  readonly legacyKeepComparison?: boolean;
+}
+
+export interface ChartDiffImpactOptions extends ChartDiffSourceEvidence {
+  readonly diff?: ChartDiff;
 }
 
 export interface ChartDiffImpact {
@@ -85,12 +92,33 @@ function sameFrameOrderChanged(before: ChartData, after: ChartData): boolean {
   return false;
 }
 
-function headSourceKeys(chart: ChartData): string[] {
-  return sortedKeys(chart.judgeTicks.filter(isHead).map(t => [eventKey(t), t.resTick]));
+function sharedCutChords(chart: ChartData): string[] {
+  const groups = new Map<string, string[]>();
+  for (const t of chart.judgeTicks) {
+    if (!isHead(t) || !PRESETS.some(preset => selectHeadWindow(t, chart.header.difficulty, preset)?.CUT)) continue;
+    const [lo, hi] = footprint(t);
+    const key = JSON.stringify(eventKey(t));
+    for (let lane = lo; lane < hi; lane++) {
+      const id = `${t.resTick}/${lane}`;
+      const group = groups.get(id) ?? [];
+      group.push(key);
+      groups.set(id, group);
+    }
+  }
+  return sortedKeys([...groups.entries()].flatMap(([id, notes]) =>
+    notes.length < 2 ? [] : [[id.split('/')[1], notes.sort()]]));
 }
 
 function headCuts(chart: ChartData, preset: JudgeTimingPreset): string[] {
-  const heads = chart.judgeTicks.filter(isHead);
+  const heads: JudgeTick[] = [];
+  const seen = new Set<string>();
+  for (const t of chart.judgeTicks) {
+    if (!selectHeadWindow(t, chart.header.difficulty, preset)?.CUT) continue;
+    const key = JSON.stringify([t.resTick, eventKey(t)]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    heads.push(t);
+  }
   const arbiter = new LaneArbiter();
   arbiter.configure(heads, chart.header.difficulty, preset);
   return sortedKeys(heads.flatMap((t, i) => {
@@ -236,19 +264,54 @@ function bpmChanges(chart: ChartData): string {
     .map(b => [b.msec, b.bpm]));
 }
 
-/** Classify effective arcade inputs and conservatively flag behavior not verified by the executable. */
+function firstChangedBpmPosition(before: ChartData, after: ChartData): number {
+  const a = before.bpmTable;
+  const b = after.bpmTable;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = (a[i]?.resTick ?? Infinity) / before.header.resolution;
+    const y = (b[i]?.resTick ?? Infinity) / after.header.resolution;
+    if (x !== y || a[i].bpm !== b[i].bpm) return Math.min(x, y);
+  }
+  return Infinity;
+}
+
+function reachesBpmChange(chart: ChartData, position: number): boolean {
+  if (!Number.isFinite(position)) return false;
+  const tick = position * chart.header.resolution;
+  return chart.notes.some(n => Math.max(n.endResTick, n.airEndResTick ?? n.endResTick) >= tick);
+}
+
+function hasKeep(chart: ChartData): boolean {
+  return chart.notes.some(n => n.noteType === 1 || n.noteType === 2 || n.airType === 5 || n.airType === 8);
+}
+
+/**
+ * Compare parsed ChartData. Source-only evidence such as discarded AIR or
+ * unsupported commands is supplied in the third argument by callers with the original text.
+ * A precomputed diff can be supplied in that options object or directly.
+ */
 export function classifyChartDiff(
-  before: ChartData, after: ChartData, diff: ChartDiff = diffCharts(before, after), source: ChartDiffSourceEvidence = {},
+  before: ChartData, after: ChartData, options: ChartDiffImpactOptions | ChartDiff = {}, legacySource: ChartDiffSourceEvidence = {},
 ): ChartDiffImpact {
+  const directDiff = 'notes' in options;
+  const source = directDiff ? legacySource : options;
+  const diff = (directDiff ? options : options.diff) ?? diffCharts(before, after);
   const reasons: ChartImpactReason[] = [];
   if (source.unsupportedRecordsChanged) reasons.push('unsupported-records');
   if (source.missingBpmChanged) reasons.push('missing-bpm');
   if (source.legacyParentUnverified) reasons.push('legacy-parent-unverified');
+  if (source.unattachedAirRecordsChanged) reasons.push('unattached-air-records');
+  const bpmPosition = firstChangedBpmPosition(before, after);
+  const bpmAffectsNotes = reachesBpmChange(before, bpmPosition) || reachesBpmChange(after, bpmPosition);
+  if (bpmAffectsNotes) reasons.push('bpm-affects-notes');
+  if (source.legacyKeepComparison && (hasKeep(before) || hasKeep(after)) &&
+      (bpmAffectsNotes || before.header.progJudgeBpm !== after.header.progJudgeBpm ||
+        before.header.progJudgeAer !== after.header.progJudgeAer)) reasons.push('legacy-keep-unverified');
   if (before.judgeCounts.all !== after.judgeCounts.all) reasons.push('combo-count');
   const judgeChanged = !sameKeys(judgeEvents(before), judgeEvents(after));
   if (judgeChanged) reasons.push('judge-events');
   if ((before.header.difficulty < 2) !== (after.header.difficulty < 2) || before.header.tutorial !== after.header.tutorial ||
-      !judgeChanged && !sameKeys(headSourceKeys(before), headSourceKeys(after)) &&
+      !judgeChanged && !sameKeys(sharedCutChords(before), sharedCutChords(after)) &&
       PRESETS.some(preset => !sameKeys(headCuts(before, preset), headCuts(after, preset)))) reasons.push('judge-context');
   if ((before.header.waveOffsetMs ?? 0) !== (after.header.waveOffsetMs ?? 0)) reasons.push('audio-offset');
   if (diff.shifts.length && judgeChanged) reasons.push('timing-shift');

@@ -227,13 +227,21 @@ it('keeps regions beside their notes on both sides of a shift', () => {
   expect(diff.shifts).toHaveLength(1);
   const region = diff.regions.find(({ counts }) => counts.lane)!;
   expect(describeRegion(diff, region, chartOverviewText('zh-CN')).map(({ text }) => text).join()).toContain('轨道 1');
-  expect(regionSpan(diff, region, 'both')[0]).toBeCloseTo(after.notes[20].msec, 0);
-  expect(regionSpan(diff, region, 'before')[0]).toBeCloseTo(before.notes[20].msec, 0);
+  expect(regionSpan(region, 'both')[0]).toBeCloseTo(after.notes[20].msec, 0);
+  expect(regionSpan(region, 'before')[0]).toBeCloseTo(before.notes[20].msec, 0);
   // The hold starts inside the shift. Its tail moves with its head.
   const { axis } = new OverviewModel(after, 2);
   const shapes = new ComparisonOverlay(before, after, diff, 'both', axis, ['a', 'b'])['shapes'];
   const old = shapes.filter((shape) => shape.old && shape.to > shape.from);
   for (const shape of old) expect(shape.to - shape.from).toBeCloseTo(768);
+});
+
+it('counts only the notes of the region, not those a long tail reaches', () => {
+  const lines = (lane: number, width: number) => [`HLD\t1\t0\t${lane}\t2\t1536`, `TAP\t3\t0\t8\t${width}`];
+  const diff = comparisonDiff({ before: chartOf(...lines(0, 2)), after: chartOf(...lines(2, 4)) });
+  expect(diff.regions.map(({ notes }) => notes.length)).toEqual([1, 1]);
+  const copy = chartOverviewText('zh-CN');
+  expect(diff.regions.map((region) => describeRegion(diff, region, copy)[0].text)).toEqual(['修改 1（轨道 1）', '修改 1（宽度 1）']);
 });
 
 it('reserves room for the comparison in the exported header', () => {
