@@ -70,8 +70,8 @@ export class OverviewSlideService {
   }
 
   judge(noteId: number, route: SlideRoute, receive: (verdict?: SlideVerdict) => void,
-    target: SlidePlanTarget = JudgeGrade.JUSTICE_HEAVEN): void {
-    this.send({ kind: 'judge', id: ++this.sequence, noteId, route, target }, reply => {
+    target: SlidePlanTarget = JudgeGrade.JUSTICE_HEAVEN, twoHands = false, holdIds?: readonly number[]): void {
+    this.send({ kind: 'judge', id: ++this.sequence, noteId, route, target, twoHands, holdIds }, reply => {
       receive(reply?.kind === 'judge' ? reply.verdict : undefined);
     });
   }

@@ -1,7 +1,9 @@
-import { JudgeGrade, type ChartData, type SlideTickResult } from '@muniplay/core';
+import { JudgeGrade, slideContactKeyMask, type ChartData, type SlideTickResult } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
+import { firstIndex } from './chart-overview-model.js';
+import { slideEdge } from './chart-overview-slide-route.js';
 import { GRADE_LABELS } from './chart-overview-draw.js';
-import type { SlidePlanStep } from '@muniplay/core';
+import type { SlideHoldPlan, SlidePlanStep } from '@muniplay/core';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 export const slideRange = (lane: number, width: number): string => {
@@ -33,6 +35,53 @@ export function slideInstructions(steps: readonly SlidePlanStep[], copy: Copy): 
     const row = action.rows === 3 ? '' : copy.slideRowOnly.replace('{row}', action.rows === 2 ? copy.slideUpper : copy.slideLower);
     return { text: text + row, ms: action.fromMs, toMs: action.toMs };
   });
+}
+
+export const SLIDE_STEP_LIMIT = 4;
+
+export function slideHandInstructions(plan: SlideHoldPlan, tail: number, copy: Copy, from: number, to: number): string[] {
+  const lines: string[] = [];
+  for (const [index, route] of plan.hands.entries()) {
+    const begin = firstIndex(route, from, c => c.points[c.points.length - 1].ms);
+    const end = firstIndex(route, to + 1e-6, c => c.points[0].ms);
+    if (begin >= end) continue;
+    const contact = route[begin];
+    const first = contact.points[0];
+    const last = route[end - 1].points;
+    const release = last[last.length - 1].ms;
+    const actions: string[] = [];
+    let throughEnd = false;
+    if (index !== plan.headHand) {
+      for (let i = begin; i < end; i++) {
+        const grip = route[i].points[0];
+        actions.push(slideRange(grip.lane, grip.width));
+      }
+      throughEnd = plan.extendHold && end === route.length;
+    } else {
+      const tap = release - first.ms < 60 && release < tail;
+      const at = Math.max(first.ms, from);
+      const lane = slideEdge(contact, at);
+      const mask = slideContactKeyMask(lane, slideEdge(contact, at, true) - lane);
+      const left = 31 - Math.clz32(mask & -mask);
+      const keys = slideRange(left, 32 - Math.clz32(mask) - left);
+      actions.push((tap ? copy.slideBorrowTap : copy.slideHold).replace('{keys}', keys));
+      const start = firstIndex(plan.steps, from, step => step.toMs);
+      for (let i = start; i < plan.steps.length && plan.steps[i].fromMs <= to; i++) {
+        const step = plan.steps[i];
+        if (step.kind === 'slide') actions.push(copy.slideTo.replace('{keys}', slideRange(step.toLane, step.toWidth)));
+      }
+      throughEnd = release >= tail;
+    }
+    if (actions.length > SLIDE_STEP_LIMIT) {
+      const more = actions.length - SLIDE_STEP_LIMIT + 1;
+      actions.splice(SLIDE_STEP_LIMIT - 1, more, copy.slideSteps.replace('{count}', String(more)));
+    }
+    let action = actions.join(' → ');
+    if (index !== plan.headHand) action = copy.slideSupport.replace('{keys}', action);
+    if (throughEnd && tail <= to) action = copy.slideThroughEnd.replace('{action}', action);
+    lines.push(copy.slideHandAction.replace('{hand}', index ? copy.slideRightHand : copy.slideLeftHand).replace('{action}', action));
+  }
+  return lines;
 }
 
 export function slideTickName(result: SlideTickResult, chart: ChartData, copy: Copy): string {

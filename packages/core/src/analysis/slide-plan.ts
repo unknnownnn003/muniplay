@@ -4,14 +4,16 @@ import { judgeTargetFrame, selectHeadWindow } from '../simulation/arbiter.js';
 import { getExpandedFlickBounds } from '../simulation/judge.js';
 import { JudgeGrade, type ChartData, type NoteData } from '../types.js';
 import { createSlideJudge, type SlideJudge } from './slide-judge.js';
+import { borrowSlideHolds, type SlideHoldPlan } from './slide-plan-hold.js';
 import { createSlideSoloReplay } from './slide-plan-alone.js';
 import { chooseClearerPlan, hasSlideInterference, improveSlideClearance, type SlideReplayContext } from './slide-plan-avoid.js';
-import { nearbySlideHeads, slideClearance } from './slide-plan-clearance.js';
+import { nearbySlideHeads, slideClearance, type NearbyHead } from './slide-plan-clearance.js';
 import { allowSlideRoom, describeSlidePlanSteps, liftSlideContact, shiftSlideBody, shiftSlideLanding, slidePlanDistance, slidePlanSteps, slidePoseAt, smoothSlideMotion, type SlidePlanStep } from './slide-plan-gestures.js';
 import { followSlideCorridor, holdSlideGrip, missedSlideCheckpoints, passesSlideBody, SLIDE_SAMPLE_MS, slideKeyMask, slidePlanTicks,
   slideSearchTiming, staticSlideGrips, stationarySlideContact, traceSlideNodes } from './slide-plan-search.js';
 import type { SlideContact, SlideRoute, SlideRows, SlideTickResult, SlideVerdict } from './slide-route.js';
 
+export type { SlideHoldPlan } from './slide-plan-hold.js';
 export type { SlidePlanStep } from './slide-plan-gestures.js';
 
 export type SlidePlanTarget = JudgeGrade.JUSTICE | JudgeGrade.JUSTICE_HEAVEN;
@@ -25,6 +27,13 @@ export interface SlidePlan {
   readonly verdict: SlideVerdict | null;
   /** Whole keys that can be added throughout each contact. */
   readonly spare: readonly { left: number; right: number }[];
+  /** A separate full-row hint replaces per-contact extensions. */
+  readonly fullCover?: boolean;
+  readonly borrow?: SlideHoldPlan;
+  /** Left and right hands in display coordinates. */
+  readonly hands?: readonly [SlideRoute, SlideRoute];
+  readonly headHand?: 0 | 1;
+  readonly holdIds?: readonly number[];
   readonly steps: readonly SlidePlanStep[];
   readonly distance: number;
   readonly tight: boolean;
@@ -54,7 +63,7 @@ interface JudgedCandidate extends Candidate {
 const MAX_CHECKS = 43;
 const LONG_SLIDE_SAMPLES = 2400;
 const REPLAY_WORK = 280_000;
-const SPARE_WORK = 16_000;
+const SPARE_WORK = 48_000;
 const MIN_REPAIR_WINDOW_MS = 2 * SLIDE_SAMPLE_MS;
 
 const defaultJudges = new WeakMap<ChartData, ReturnType<typeof createSlideJudge>>();
@@ -136,6 +145,10 @@ function stationaryReleaseIsIndependent(
   const to = release - shift + 2;
   const keys = slideKeyMask(lane, lane + width);
   // The variants differ only in samples after the last selected checkpoint.
+  return !overlapsGround(chart, play, from, to, range => range.noteId !== noteId && Boolean(range.keys & keys));
+}
+
+function overlapsGround(chart: ChartData, play: PlayOptions, from: number, to: number, matches: (range: GroundRange) => boolean): boolean {
   const { ranges, latestEnds } = groundRanges(chart, play);
   let lo = 0;
   let hi = ranges.length;
@@ -146,9 +159,9 @@ function stationaryReleaseIsIndependent(
   }
   for (let i = lo - 1; i >= 0 && latestEnds[i] >= from; i--) {
     const range = ranges[i];
-    if (range.noteId !== noteId && range.end >= from && (range.keys & keys)) return false;
+    if (range.end >= from && matches(range)) return true;
   }
-  return true;
+  return false;
 }
 
 function impossible(target: SlidePlanTarget): SlidePlan {
@@ -206,36 +219,106 @@ function widen(contact: SlideContact, left: number, right: number): SlideContact
   };
 }
 
-function spareKeys(route: SlideRoute, verify: (route: SlideRoute) => boolean): SlidePlan['spare'] {
+function continuousRoom(contact: SlideContact, width: number): number {
+  let room = width;
+  const { points } = contact;
+  for (let i = 0; i < points.length && room > 0; i++) {
+    const a = points[i], b = points[i + 1];
+    const left = a.lane, right = left + a.width;
+    const touched = Math.round(right + 1e-9) - Math.round(left - 1e-9);
+    room = Math.min(room, Math.floor(width - a.width), width - touched);
+    if (!b || a.toNext !== 'slide') continue;
+    // Occupancy changes only at half-key crossings. Count both edges at a tie.
+    const dl = b.lane - left, dr = b.lane + b.width - right;
+    for (let key = 0.5; key < 16 && room > 0; key++) {
+      if (dl) {
+        const t = (key - left) / dl;
+        if (t > 0 && t < 1) room = Math.min(room, width - (Math.round(right + t * dr + 1e-9) - Math.floor(key)));
+      }
+      if (dr) {
+        const t = (key - right) / dr;
+        if (t > 0 && t < 1) room = Math.min(room, width - (Math.ceil(key) - Math.round(left + t * dl - 1e-9)));
+      }
+    }
+  }
+  return room;
+}
+
+function spareKeys(
+  chart: ChartData, note: NoteData, plan: SlidePlan, width: number, heads: readonly NearbyHead[],
+  play: PlayOptions, judge: Pick<SlideJudge, 'judge'>, { timing, solo }: SlideReplayContext,
+): SlidePlan {
+  const { route, target } = plan;
+  const original = slideClearance(route, heads);
+  const fields = Object.keys(original) as (keyof typeof original)[];
+  const shift = play.offsetB + (play.applyOffsetA ? play.offsetA : 0);
+  const lastSample = (timing.first + timing.end) / 2;
+  const cost = replaySize(chart, note, timing.end);
+  let budget = Math.min(16, Math.floor(SPARE_WORK / cost));
+  if (!budget) return plan;
+  function passes(test: SlideRoute): boolean | undefined {
+    if (budget-- <= 0) return;
+    const verdict = judge.judge(note.id, test, { target, maxAttempts: 3 });
+    if (verdict.slide.length !== plan.verdict!.slide.length) return;
+    return meetsTarget(verdict, verdict.slide.length, target);
+  }
+  // Tight may also mean interference. Only a measured failure waives the margin.
+  let needsMargin: boolean | undefined = plan.tight ? undefined : true;
+  function requireMargin(): boolean {
+    if (needsMargin !== undefined) return needsMargin;
+    needsMargin = true;
+    for (const delta of [-MS_PER_FRAME, MS_PER_FRAME]) {
+      const shifted = shiftSlideBody(route, delta);
+      const result = shifted ? passes(shifted) : undefined;
+      if (result === undefined) return true;
+      if (!result) {
+        needsMargin = false;
+        break;
+      }
+    }
+    return needsMargin;
+  }
+  const soloPass = (test: SlideRoute) => solo.gradesFor(test).every(g => g >= target);
+  function verify(test: SlideRoute): boolean {
+    if (budget <= 0) return false;
+    const score = slideClearance(test, heads);
+    if (fields.some(key => score[key] > original[key]) || !soloPass(test)) return false;
+    if (needsMargin === false || stationaryReleaseIsIndependent(chart, note.id, test, play, lastSample)) return passes(test) === true;
+    if (budget < 3) return false;
+    const early = shiftSlideBody(test, -MS_PER_FRAME), late = shiftSlideBody(test, MS_PER_FRAME);
+    if (!early || !late || !soloPass(early) || !soloPass(late)) return !requireMargin() && passes(test) === true;
+    if (!passes(test)) return false;
+    return Boolean(passes(early) && passes(late)) || !requireMargin();
+  }
+
+  // The normal head list omits distant lanes and bodies already in progress.
+  const otherHand = route.some(({ points }) => overlapsGround(chart, play,
+    points[0].ms / MS_PER_FRAME - shift, points[points.length - 1].ms / MS_PER_FRAME - shift,
+    range => range.noteId !== note.id && chart.notes[range.noteId].kind !== 'MINE'));
+  if (!otherHand && verify(route.map(({ rows, points }) => ({
+    rows, points: points.map(point => ({ ...point, lane: 0, width: 16, toNext: 'hold' })),
+  })))) return { ...plan, fullCover: true };
+
   const expanded = route.slice();
-  return route.map((contact, index) => {
-    let leftLimit = 16;
-    let rightLimit = 16;
+  const spare = route.map((contact, index) => {
+    const room = continuousRoom(contact, width);
+    let leftLimit = width, rightLimit = width;
     for (const point of contact.points) {
       leftLimit = Math.min(leftLimit, Math.floor(point.lane));
       rightLimit = Math.min(rightLimit, Math.floor(16 - point.lane - point.width));
     }
-    const probe = (left: number, right: number) => {
-      const variant = expanded.slice();
-      variant[index] = widen(contact, left, right);
-      return verify(variant);
-    };
-    const oneSide = (limit: number, leftSide: boolean): number => {
-      for (const n of new Set([limit, Math.floor(limit / 2), 1])) {
-        if (n <= limit && n > 0 && probe(leftSide ? n : 0, leftSide ? 0 : n)) return n;
+    // At most 14 splits for a one-key grip. Test the widest legal band first.
+    for (let extra = Math.min(room, leftLimit + rightLimit); extra > 0; extra--) {
+      for (let left = Math.min(extra, leftLimit); left >= Math.max(0, extra - rightLimit); left--) {
+        const right = extra - left;
+        expanded[index] = widen(contact, left, right);
+        if (verify(expanded.slice())) return { left, right };
       }
-      return 0;
-    };
-    let left = oneSide(leftLimit, true);
-    let right = oneSide(rightLimit, false);
-    if (left && right && !probe(left, right)) {
-      const smaller = (left <= right ? left : right) >>> 1;
-      if (left <= right) left = smaller && probe(smaller, 0) && probe(smaller, right) ? smaller : 0;
-      else right = smaller && probe(0, smaller) && probe(left, smaller) ? smaller : 0;
     }
-    expanded[index] = widen(contact, left, right);
-    return { left, right };
+    expanded[index] = contact;
+    return { left: 0, right: 0 };
   });
+  return { ...plan, spare };
 }
 
 function targetSpan(chart: ChartData, miss: SlideTickResult): { left: number; right: number } | undefined {
@@ -332,16 +415,30 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
     prior.play.offsetA === play.offsetA && prior.play.applyOffsetA === play.applyOffsetA;
   const heads = nearbySlideHeads(chart, note, play);
   function planFor(grade: SlidePlanTarget, fallback?: SlidePlan, allowLonger = false): SlidePlan {
-    let spare: (() => SlidePlan['spare']) | undefined;
     let replay: SlideReplayContext | undefined;
     const alternatives: SlideRoute[] = [];
     const usual = searchSlidePlan(chart, note, ticks, play, judge, width, grade, fallback, allowLonger,
-      verify => { spare = verify; }, routes => alternatives.push(...routes.map(candidate => candidate.route)),
+      routes => alternatives.push(...routes.map(candidate => candidate.route)),
       context => { replay = context; });
     const seed = usual.status === 'ready' || fallback?.status !== 'ready' ? usual : fallback;
     const settled = improveSlideClearance(chart, note, ticks, play, judge, width, grade, seed, heads, alternatives, replay);
     const chosen = fallback ? chooseClearerPlan(fallback, settled, heads) : settled;
-    return chosen !== fallback && chosen.route === usual.route && spare ? { ...chosen, spare: spare() } : chosen;
+    if (chosen === fallback || !replay) return chosen;
+    const plan = chosen.status === 'ready' ? spareKeys(chart, note, chosen, width, heads, play, judge, replay) : chosen;
+    if (!plan.distance || grade !== JudgeGrade.JUSTICE_HEAVEN || replay.timing.end >= LONG_SLIDE_SAMPLES) return plan;
+    const holds: NoteData[] = [];
+    const otherSlide = overlapsGround(chart, play, judgeTargetFrame(note.msec), judgeTargetFrame(note.endMsec), range => {
+      const hold = chart.notes[range.noteId];
+      if (hold === note || hold.msec >= note.endMsec || hold.endMsec <= note.msec) return false;
+      if (hold.noteType === 1) holds.push(hold);
+      return hold.noteType === 2;
+    });
+    if (otherSlide || !holds.length) return plan;
+    const from = Math.min(note.msec, ...holds.map(hold => hold.msec));
+    const to = Math.max(note.endMsec, ...holds.map(hold => hold.endMsec));
+    if ((to - from) / SLIDE_SAMPLE_MS >= LONG_SLIDE_SAMPLES) return plan;
+    const borrow = borrowSlideHolds(chart, note, holds, play, judge, width, plan, replay.timing, ticks.length);
+    return borrow ? { ...plan, borrow } : plan;
   }
   const heaven = cached ? prior.plan : planFor(JudgeGrade.JUSTICE_HEAVEN);
   if (!cached) recentHeaven.set(judge, { chart, noteId, width, play, plan: heaven });
@@ -355,7 +452,7 @@ export function buildSlidePlan(chart: ChartData, noteId: number, options: SlideP
 function searchSlidePlan(
   chart: ChartData, note: NoteData, ticks: ReturnType<typeof slidePlanTicks>, play: PlayOptions,
   judge: NonNullable<SlidePlanOptions['judge']>, width: number, target: SlidePlanTarget, heaven: SlidePlan | undefined,
-  allowLonger: boolean, deferSpare: (verify: () => SlidePlan['spare']) => void,
+  allowLonger: boolean,
   offer?: (routes: readonly Candidate[]) => void,
   shareReplay?: (context: SlideReplayContext) => void,
 ): SlidePlan {
@@ -464,13 +561,6 @@ function searchSlidePlan(
   }
 
   function finish(picked: Candidate, status: 'ready' | 'partial', verdict: SlideVerdict | null, tight = true): SlidePlan {
-    let probes = 0;
-    const limit = long ? 0 : Math.max(1, Math.min(6, Math.floor(SPARE_WORK / replayWork)));
-    if (status === 'ready') deferSpare(() => spareKeys(picked.route, route => {
-      if (probes >= limit) return false;
-      probes++;
-      return soloPasses(route) && complete(replay(route));
-    }));
     const spare = picked.route.map(() => ({ left: 0, right: 0 }));
     return { status, target, route: picked.route, verdict: status === 'partial' && verdict ? solo.apply(picked.route, verdict) : verdict, spare, steps: describeSlidePlanSteps(picked.route),
       distance: picked.distance, tight };

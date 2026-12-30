@@ -155,19 +155,22 @@ export function quietSlideCorridor(
       for (const p of pose.neighbors) {
         const still = p === k;
         if (!still && !canMove) continue;
+        const before = (still ? last : depart) + p * 2;
+        if (cost[before] === Infinity && cost[before + 1] === Infinity) continue;
         const from = still ? time : time - stride + 1;
         const previous = poses[p].keys, change = pose.keys ^ previous, added = pose.keys & change;
         const moveJC = change & jc.change[crossing - first], moveOuter = change & outer.change[crossing - first];
         const pressJC = added & jc.press[crossing - first], pressOuter = added & outer.press[crossing - first];
         if (hardSpare && (pressJC || hardSpare === 3 && pressOuter) ||
             hard !== 'none' && hard !== 'truth' && (moveJC || hard !== 'jc' && moveOuter)) continue;
-        const before = (still ? last : depart) + p * 2;
         const risk = (blocked & 1 || pressJC ? jcCost : 0) + (blocked & 2 || pressOuter ? outerCost : 0) +
           (moveJC ? base : 0) + Number(Boolean(moveOuter));
         for (let label = 0; label < 2; label++) {
           const src = before + label;
           if (cost[src] === Infinity || label && cost[before] === cost[src] && age[before] === age[src] &&
               travel[before] === travel[src] && armed[before] === armed[src]) continue;
+          const value = cost[src] + risk;
+          if (value > cost[at] && value > cost[at + 1]) continue;
           let gap = age[src], sensors = armed[src];
           for (let i = from; i <= time; i++) {
             const index = i < crossing ? p : k, keys = poses[index].keys;
@@ -177,7 +180,7 @@ export function quietSlideCorridor(
             if (gap > maxGap) break;
           }
           if (gap > maxGap) continue;
-          const value = cost[src] + risk, distance = travel[src] + (still ? 0 : 8 * base) + Number(margin && gap > 0);
+          const distance = travel[src] + (still ? 0 : 8 * base) + Number(margin && gap > 0);
           for (let variant = 0; variant < 2; variant++) {
             const to = at + variant, old = cost[to];
             const costDiff = value - old, moveDiff = distance - travel[to], gapDiff = gap - age[to];

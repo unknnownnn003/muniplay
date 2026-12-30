@@ -1229,7 +1229,7 @@ export class ChartOverview {
       slide.edit.disabled = true;
       slide.edit.addEventListener('click', () => {
         if (!this.pinned || this.detailCard?.slide !== slide) return;
-        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.plan, justicePlan: slide.justicePlan, target: slide.target, cursorMs: slide.selectionMs(), origin: slide.edit,
+        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.heavenPlan, justicePlan: slide.justicePlan, target: slide.target, cursorMs: slide.selectionMs(), origin: slide.edit,
           onClose: () => { if (this.detailCard?.slide === slide) slide.setEditing(false); } }, play, this.copy);
         if (opened) slide.setEditing(true);
       });

@@ -18,6 +18,10 @@ import {
 export interface SlideJudgeOptions {
   /** Replays the selected input from the beginning of the full chart for comparison. */
   readonly fullReplay?: boolean;
+  /** Check all overlapping ground windows with only the two displayed hands. */
+  readonly twoHands?: boolean;
+  /** Supporting HOLDs remain required even after a contact is shortened or deleted. */
+  readonly holdIds?: readonly number[];
   /** Number of shared helper streams to try, from 1 through 5. */
   readonly maxAttempts?: number;
   /** Minimum grade the helper searches for on affected notes. allJhv still reports Heaven only. */
@@ -149,7 +153,7 @@ function touchesTick(scene: SlideScene, tick: GroundTick, body: GroundNote, from
   return false;
 }
 
-function reportedTicks(scene: SlideScene, helpers?: Uint32Array): number[] {
+function reportedTicks(scene: SlideScene, helpers?: Uint32Array, twoHands = false, holdIds?: readonly number[]): number[] {
   const bodyById = scene.context.notes;
   const direct: number[] = [];
   let earliest = Infinity;
@@ -164,8 +168,8 @@ function reportedTicks(scene: SlideScene, helpers?: Uint32Array): number[] {
     const body = bodyById.get(tick.tick.noteId)!;
     const from = touchStart(scene, tick, body);
     const to = tick.to + (tick.flick || isKeep(tick) ? 0.5 : 0);
-    if (tick.tick.noteId === scene.target.note.id ||
-        (from <= latest && Math.ceil(to * 2) >= earliest * 2 && touchesTick(scene, tick, body, from, to, helpers))) {
+    if (tick.tick.noteId === scene.target.note.id || holdIds?.includes(tick.tick.noteId) ||
+        (from <= latest && Math.ceil(to * 2) >= earliest * 2 && (twoHands || touchesTick(scene, tick, body, from, to, helpers)))) {
       direct.push(i);
     }
   }
@@ -432,9 +436,12 @@ function evaluate(scene: SlideScene, primary: number[], attempts: number) {
       const deadline = isKeep(tick) ? keepDeadline(scene.context.notes.get(tick.tick.noteId)!, tick.to) : -Infinity;
       through = Math.max(through, Math.ceil((Math.max(tick.to, deadline) + 2) * 2));
     }
+    // Unrelated ticks after the replay horizon cannot affect this attempt.
+    const truncated = planned?.trace.carriedKeep && through < scene.helperEnd &&
+      (planned.pending > scene.helperEnd || planned.trace.frame.some((frame, i) =>
+        frame > through && (planned.trace.carriedKeep![i] !== 0 || touched.includes(i))));
     const traces = [
-      !planned || scene.fullEngine || scene.keepWatches.length || through > scene.helperEnd
-        ? replaySlideInput(scene, input, 0, through) : planned.trace,
+      !planned || scene.fullEngine || truncated ? replaySlideInput(scene, input, 0, through) : planned.finish(through),
       replaySlideInput(scene, input, 1, through),
       replaySlideInput(scene, input, 2, through),
     ];
@@ -524,6 +531,12 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
     };
   }
 
+  function fixedHands(scene: SlideScene, indices: number[]) {
+    const traces = [0, 1, 2].map(phase => replaySlideInput(scene, NO_HELPERS, phase, scene.first + scene.fixed.length - 1));
+    const allJhv = indices.every(i => worstTrace(traces, i).grade[i] === JHV);
+    return { indices, traces, allJhv, input: NO_HELPERS };
+  }
+
   function judge(noteId: number, route: SlideRoute, opts?: SlideJudgeOptions): SlideVerdict {
     const target = context.notes.get(noteId);
     if (!target || target.note.noteType !== 2) return EMPTY;
@@ -532,8 +545,15 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
     const routeStart = Math.max(bounds.from, context.firstFrame - PRE_ROLL);
     const routeEnd = Math.min(bounds.to, context.lastFrame + PRE_ROLL);
     const intersects = routeStart <= routeEnd;
-    const start = intersects ? Math.min(target.start, routeStart) : target.start;
-    const finish = Math.max(target.to, target.end, intersects ? routeEnd : target.end);
+    let start = intersects ? Math.min(target.start, routeStart) : target.start;
+    let finish = Math.max(target.to, target.end, intersects ? routeEnd : target.end);
+    const holdIds = opts?.twoHands ? opts.holdIds : undefined;
+    if (holdIds) for (const id of holdIds) {
+      const hold = context.notes.get(id);
+      if (hold?.note.noteType !== 1) return EMPTY;
+      start = Math.min(start, hold.start);
+      finish = Math.max(finish, hold.to, keepDeadline(hold, hold.to));
+    }
     const neighbors = context.query(start - 1, finish + 1);
     let from = start - PRE_ROLL;
     let to = finish + PRE_ROLL;
@@ -601,19 +621,21 @@ export function createSlideJudge(chart: ChartData, playOptions?: Partial<PlayOpt
     const scene: SlideScene = { context, engine: cached.engine, fullEngine: opts?.fullReplay ? fullEngine : undefined,
       first, fixed, notes: relevant, ticks, target, helperNotes, helperTicks, primaryTicks, protectedHeads, warm, before, helperEnd,
       gradeTarget: opts?.target ?? JHV, keepWatches, keepByTick };
-    const indices = reportedTicks(scene);
+    const indices = reportedTicks(scene, undefined, opts?.twoHands, holdIds);
     for (const index of indices) {
       helperNotes.add(ticks[index].tick.noteId);
       helperTicks[index] = 1;
       primaryTicks[index] = 1;
     }
-    addPriorityDuties(scene, indices);
+    // A handoff can add only checkpoints not already covered by the primary replay.
+    if (keepWatches.length && !keepByTick.some((watch, i) => watch >= 0 && !primaryTicks[i])) scene.keepWatches = [];
+    if (!opts?.twoHands) addPriorityDuties(scene, indices);
     const defaultAttempts = indices.some(i => ticks[i].flick !== undefined) ? 5 : 2;
     const requested = opts?.maxAttempts ?? defaultAttempts;
     const work = Math.max(1, size * ticks.length);
     const attempts = Math.max(1, Math.min(5, Number.isFinite(requested) ? Math.floor(requested) : 5,
       Math.floor(MAX_WORK / work)));
-    const chosen = evaluate(scene, indices, helperNotes.size === 1 ? 1 : attempts);
+    const chosen = opts?.twoHands ? fixedHands(scene, indices) : evaluate(scene, indices, helperNotes.size === 1 ? 1 : attempts);
     const slide: SlideTickResult[] = [];
     const nearby: SlideTickResult[] = [];
     const keep = [new Map<number, KeepEvidence>(), new Map<number, KeepEvidence>(), new Map<number, KeepEvidence>()];

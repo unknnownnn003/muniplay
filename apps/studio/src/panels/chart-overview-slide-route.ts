@@ -147,17 +147,25 @@ export function slideDistance(route: SlideRoute): number {
   return distance;
 }
 
+// null permits helpers. A two-hand draft keeps its HOLD duties even after Clear.
+type Revision = { hands: Hands; holdIds: readonly number[] | null };
+
 export class SlideHistory {
-  private readonly before: Hands[] = [];
-  private readonly after: Hands[] = [];
-  constructor(public value: Hands) {}
+  private readonly before: Revision[] = [];
+  private readonly after: Revision[] = [];
+  private current: Revision;
+  constructor(hands: Hands, holdIds: readonly number[] | null = null) {
+    this.current = { hands, holdIds };
+  }
+  get value(): Hands { return this.current.hands; }
+  get holdIds(): readonly number[] | null { return this.current.holdIds; }
   get canUndo(): boolean { return !!this.before.length; }
   get canRedo(): boolean { return !!this.after.length; }
-  commit(next: Hands): void {
-    if (next === this.value) return;
-    this.before.push(this.value);
+  commit(next: Hands, holdIds = this.holdIds): void {
+    if (next === this.value && holdIds === this.holdIds) return;
+    this.before.push(this.current);
     this.after.length = 0;
-    this.value = next;
+    this.current = { hands: next, holdIds };
   }
   shiftTime(deltaMs: number): void {
     if (!deltaMs) return;
@@ -171,18 +179,18 @@ export class SlideHistory {
       shifted.set(route, result);
       return result;
     };
-    const rebase = (hands: Hands): Hands => [shift(hands[0]), shift(hands[1])];
-    this.value = rebase(this.value);
-    for (let i = 0; i < this.before.length; i++) this.before[i] = rebase(this.before[i]);
-    for (let i = 0; i < this.after.length; i++) this.after[i] = rebase(this.after[i]);
+    const rebase = (entry: Revision) => { entry.hands = [shift(entry.hands[0]), shift(entry.hands[1])]; };
+    rebase(this.current);
+    this.before.forEach(rebase);
+    this.after.forEach(rebase);
   }
   undo(): void {
     const next = this.before.pop();
-    if (next) { this.after.push(this.value); this.value = next; }
+    if (next) { this.after.push(this.current); this.current = next; }
   }
   redo(): void {
     const next = this.after.pop();
-    if (next) { this.before.push(this.value); this.value = next; }
+    if (next) { this.before.push(this.current); this.current = next; }
   }
 }
 

@@ -89,6 +89,7 @@ export class SlidePlot {
   private readonly cursor = svg('line', { class: 'overview-slide-playhead', x1: X, x2: slideX(16), y1: 0, y2: 0 });
   private readonly cursorTransform: SVGTransform | undefined;
   private pressed = -1;
+  private rightPressed = 0;
   private from = 0;
   private to = 1;
   private inner = 88;
@@ -493,6 +494,18 @@ export class SlidePlot {
       this.paintHand(this.live[1], rightHand, ms, y);
       return;
     }
+    const right = rightHand ? this.handKeys(rightHand, ms) : 0;
+    const mask = this.handKeys(route, ms) | right;
+    if (mask === this.pressed && right === this.rightPressed) return;
+    for (let i = 0; i < 16; i++) {
+      this.keys[i].toggleAttribute('data-held', !!(mask & (1 << i)));
+      if (right !== this.rightPressed) this.keys[i].toggleAttribute('data-right', !!(right & (1 << i)));
+    }
+    this.pressed = mask;
+    this.rightPressed = right;
+  }
+
+  private handKeys(route: SlideRoute, ms: number): number {
     let mask = 0;
     for (let i = 0; i < route.length; i++) {
       const contact = route[i];
@@ -500,9 +513,7 @@ export class SlidePlot {
       const left = slideEdge(contact, ms);
       mask |= slideContactKeyMask(left, slideEdge(contact, ms, true) - left);
     }
-    if (mask === this.pressed) return;
-    this.pressed = mask;
-    for (let i = 0; i < 16; i++) this.keys[i].toggleAttribute('data-held', !!(mask & (1 << i)));
+    return mask;
   }
 
   private paintHand(rect: SVGRectElement, route: SlideRoute | undefined, ms: number, y: number): void {
