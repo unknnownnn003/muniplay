@@ -4,7 +4,8 @@ import { createSlideJudge, sampleSlideRouteMask } from '../src/analysis/slide-ju
 import { createSlideSoloReplay } from '../src/analysis/slide-plan-alone.js';
 import { chooseClearerPlan } from '../src/analysis/slide-plan-avoid.js';
 import { compareClearance, nearbySlideHeads, slideClearance } from '../src/analysis/slide-plan-clearance.js';
-import { describeSlidePlanSteps, slidePlanDistance } from '../src/analysis/slide-plan-gestures.js';
+import { HAND_SPEED, slideSpeedCheck } from '../src/analysis/slide-plan-clearance-search.js';
+import { describeSlidePlanSteps, shiftSlideBody, slidePlanDistance } from '../src/analysis/slide-plan-gestures.js';
 import { movingDuration, settleStrokes } from '../src/analysis/slide-plan-settle.js';
 import { slidePlanTicks, slideSearchTiming } from '../src/analysis/slide-plan-search.js';
 import type { SlideRoute } from '../src/analysis/slide-route.js';
@@ -19,7 +20,7 @@ function expectReady(plan: SlidePlan): void {
 }
 
 describe('slide plan', () => {
-  it('finds a narrow static grip and replays the whole advertised extension', () => {
+  it('separates verified full coverage from the narrow recommended grip', () => {
     const chart = chartOf(
       'SLD\t1\t0\t4\t2\t96\t5\t2\tSLD',
       'SLD\t1\t96\t5\t2\t96\t4\t2\tSLD',
@@ -37,13 +38,127 @@ describe('slide plan', () => {
       expect(judge.judge(note.id, shifted).allJhv).toBe(true);
     }
     expect(plan.steps).toMatchObject([{ kind: 'hold', fromLane: 5, fromWidth: 1, rows: 3 }]);
+    expect(plan.fullCover).toBe(true);
+    expect(plan.spare).toEqual([{ left: 0, right: 0 }]);
+    const expanded = plan.route.map(contact => ({
+      rows: contact.rows, points: contact.points.map(point => ({ ...point, lane: 0, width: 16 })),
+    }));
+    for (const shift of [-MS_PER_FRAME, 0, MS_PER_FRAME]) {
+      expect(judge.judge(note.id, shiftSlideBody(expanded, shift)!).allJhv).toBe(true);
+    }
+  });
+
+  it('respects the hand limit even when the other head is far outside the search lanes', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t96\t0\t1\tSLD', 'TAP\t1\t48\t15\t1');
+    const judge = createSlideJudge(chart);
+    for (const maxWidth of [1, 3, 5]) {
+      const plan = buildSlidePlan(chart, 0, { judge, maxWidth });
+      expectReady(plan);
+      expect(plan.fullCover).toBeFalsy();
+      expect(plan.spare).toEqual([{ left: 0, right: maxWidth - 1 }]);
+      const expanded = plan.route.map(c => ({ ...c, points: c.points.map(p => ({ ...p, width: p.width + plan.spare[0].right })) }));
+      expect(judge.judge(0, expanded).allJhv).toBe(true);
+    }
+  });
+
+  it('limits the expanded mask at continuous edge crossings between samples', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t192\t8\t1\tSLD', 'TAP\t1\t96\t15\t1');
+    const plan = buildSlidePlan(chart, 0);
+    expectReady(plan);
     const [{ left, right }] = plan.spare;
     expect(left + right).toBeGreaterThan(0);
-    const expanded: SlideRoute = plan.route.map(contact => ({
-      rows: contact.rows,
-      points: contact.points.map(point => ({ ...point, lane: point.lane - left, width: point.width + left + right })),
-    }));
-    expect(judge.judge(note.id, expanded).allJhv).toBe(true);
+    const wide = plan.route.map(c => ({ ...c, points: c.points.map(p => ({
+      ...p, lane: p.lane - left, width: p.width + left + right,
+    })) }));
+    let betweenSamples = false;
+    for (const { points } of wide) {
+      for (let i = 1; i < points.length; i++) {
+        const a = points[i - 1], b = points[i];
+        if (a.toNext !== 'slide') continue;
+        for (const edge of [0, 1]) for (let k = 0.5; k < 16; k++) {
+          const start = a.lane + edge * a.width, end = b.lane + edge * b.width;
+          const t = (k - start) / (end - start);
+          if (!(t >= 0 && t <= 1)) continue;
+          const ms = a.ms + t * (b.ms - a.ms);
+          betweenSamples ||= Math.abs(ms * 0.12 - Math.round(ms * 0.12)) > 0.01;
+          const mask = sampleSlideRouteMask(wide, ms);
+          expect(mask & (mask >>> 10)).toBe(0);
+        }
+      }
+    }
+    expect(betweenSamples).toBe(true);
+  });
+
+  it('finds a three-key extension when four would leave too little room', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t96\t0\t1\tSLD', 'TAP\t1\t48\t5\t2');
+    const plan = buildSlidePlan(chart, 0);
+    expectReady(plan);
+    expect(plan.spare).toEqual([{ left: 0, right: 3 }]);
+  });
+
+  it('rejects an expansion of the retimed stroke that would touch a fourth key', () => {
+    const chart = chartOf('SLD\t1\t0\t4\t1\t96\t7\t1\tSLD', 'TAP\t1\t88\t2\t4');
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, 0, { maxWidth: 3, judge });
+    expectReady(plan);
+    expect(plan.distance).toBe(1);
+    expect(plan.spare).toEqual([{ left: 0, right: 0 }]);
+    const wide = plan.route.map(c => ({ ...c, points: c.points.map(p => ({ ...p, width: p.width + 1 })) }));
+    expect(judge.judge(0, wide).allJhv).toBe(true);
+    const i = wide[0].points.findIndex(p => p.toNext === 'slide');
+    const mask = sampleSlideRouteMask(wide, (wide[0].points[i].ms + wide[0].points[i + 1].ms) / 2);
+    expect(mask & (mask >>> 6)).not.toBe(0);
+  });
+
+  it('keeps two neighboring TAP keys free even if one is enough to score', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t96\t0\t1\tSLD', 'TAP\t1\t48\t1\t2');
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, 0, { judge });
+    const blocked = plan.route.map(c => ({ ...c, points: c.points.map(p => ({ ...p, width: 2 })) }));
+    expect(judge.judge(0, blocked).allJhv).toBe(true);
+    const heads = nearbySlideHeads(chart, chart.notes[0], normalizePlayOptions({}));
+    expect(slideClearance(blocked, heads).jc).toBeGreaterThan(slideClearance(plan.route, heads).jc);
+    expect(plan.fullCover).toBeFalsy();
+    expect(plan.spare).toEqual([{ left: 0, right: 0 }]);
+  });
+
+  it('rejects an otherwise safe extension when releasing a frame late hits a mine', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t96\t0\t1\tSLD', 'MNE\t1\t101\t1\t1');
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, 0, { judge });
+    const wide = plan.route.map(c => ({ ...c, points: c.points.map(p => ({ ...p, width: 2 })) }));
+    for (const shift of [-MS_PER_FRAME, MS_PER_FRAME]) {
+      expect(judge.judge(0, shiftSlideBody(plan.route, shift)!).allJhv).toBe(true);
+    }
+    expect(judge.judge(0, wide).allJhv).toBe(true);
+    expect(judge.judge(0, shiftSlideBody(wide, MS_PER_FRAME)!).nearby).toMatchObject([{ cause: 'mine' }]);
+    expect(plan.fullCover).toBeFalsy();
+    expect(plan.spare).toEqual([{ left: 0, right: 0 }]);
+  });
+
+  it('keeps the margin requirement when an original shifted replay is missing', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t96\t0\t1\tSLD', 'MNE\t1\t101\t1\t1', 'MNE\t1\t104\t0\t1');
+    const real = createSlideJudge(chart);
+    const base = buildSlidePlan(chart, 0, { judge: real });
+    const end = base.route[0].points[1].ms;
+    let missing = 0;
+    const plan = buildSlidePlan(chart, 0, { judge: {
+      judge(id, route, options) {
+        const points = route[0].points;
+        if (points[0].width === 1 && Math.abs(points[1].ms - end) > 1) {
+          missing++;
+          return { slide: [], nearby: [], helpers: [], allJhv: false };
+        }
+        return real.judge(id, route, options);
+      },
+    } });
+    expectReady(plan);
+    expect(missing).toBeGreaterThan(0);
+    for (const delta of [-MS_PER_FRAME, MS_PER_FRAME]) {
+      expect(real.judge(0, shiftSlideBody(plan.route, delta)!).allJhv).toBe(true);
+    }
+    expect(plan.fullCover).toBeFalsy();
+    expect(plan.spare).toEqual([{ left: 0, right: 0 }]);
   });
 
   it('chooses a static grip that leaves the neighboring TAP free', () => {
@@ -156,6 +271,20 @@ describe('slide plan', () => {
     });
     expect(plan.verdict?.slide.slice(1)).not.toHaveLength(0);
     expect(plan.verdict?.slide.slice(1).every(tick => tick.grade === JudgeGrade.JUSTICE_HEAVEN)).toBe(true);
+  });
+
+  it('skips two-hand search for a 147-second SLIDE over a HOLD', () => {
+    const rows = Array.from({ length: 74 }, (_, i) => {
+      const from = i % 2 ? 14 : 0;
+      return `SLD\t${i + 1}\t0\t${from}\t2\t${i === 73 ? 192 : 384}\t${14 - from}\t2\tSLD`;
+    });
+    const chart = chartOf(...rows, 'HLD\t1\t0\t8\t8\t28224');
+    const judge = createSlideJudge(chart);
+    const replay = vi.spyOn(judge, 'judge');
+    const plan = buildSlidePlan(chart, 0, { judge });
+    expect(plan.distance).toBeGreaterThan(0);
+    expect(replay.mock.calls.filter(call => call[2]?.twoHands)).toHaveLength(0);
+    expect(plan.borrow).toBeUndefined();
   });
 
   it('joins a long SLIDE across search segments without dropping contact', () => {
@@ -292,6 +421,183 @@ describe('slide plan', () => {
     expect(played.slide.every(tick => tick.grade >= JudgeGrade.JUSTICE)).toBe(true);
   });
 
+  it('requires the held key and a separate head press for a stationary HOLD alternative', () => {
+    const slide = 'SLD\t1\t0\t4\t1\t384\t5\t1\tSLD';
+    const chart = chartOf(slide, 'HLD\t0\t192\t5\t1\t576');
+    const judge = createSlideJudge(chart);
+    const plan = buildSlidePlan(chart, 0, { judge, maxWidth: 1 });
+    expectReady(plan);
+    expect(plan.distance).toBe(1);
+    const borrowed = plan.borrow!;
+    expectReady(borrowed);
+    expect(borrowed.distance).toBe(0);
+    const [head, support] = borrowed.hands;
+    expect(head[0].points[1].ms - head[0].points[0].ms).toBeLessThan(60);
+    expect(support[0].points.map(p => [p.lane, p.width])).toEqual([[5, 1], [5, 1]]);
+    expect(judge.judge(0, support).slide[0].grade).toBe(JudgeGrade.GUILTY);
+    const full = judge.judge(0, borrowed.route, { fullReplay: true });
+    expect(full.allJhv).toBe(true);
+    expect(full.nearby.map(t => t.tickIndex)).toEqual(chart.judgeTicks.flatMap((t, i) => t.noteId === 1 ? [i] : []));
+    const alone = chartOf(slide);
+    const missed = createSlideJudge(alone).judge(0, borrowed.route, { fullReplay: true });
+    expect(missed.slide[0].grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(missed.slide.slice(1).some(t => t.grade < JudgeGrade.JUSTICE_HEAVEN)).toBe(true);
+    expect(buildSlidePlan(alone, 0, { maxWidth: 1 }).borrow).toBeUndefined();
+  });
+
+  it('uses the HOLD hand even when those same keys would work without a HOLD in the chart', () => {
+    const slide = 'SLD\t1\t0\t4\t1\t384\t5\t1\tSLD';
+    const chart = chartOf(slide, 'HLD\t1\t0\t5\t1\t384');
+    const plan = buildSlidePlan(chart, 0, { maxWidth: 1 });
+    expect(plan.distance).toBeGreaterThan(0);
+    const option = plan.borrow!;
+    expectReady(option);
+    expect(option.verdict.helpers).toEqual([]);
+    expect(createSlideJudge(chartOf(slide)).judge(0, option.route, { twoHands: true }).allJhv).toBe(true);
+    const headOnly = createSlideJudge(chart).judge(0, option.hands[option.headHand], { twoHands: true });
+    expect(headOnly.slide[0].grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(headOnly.slide.slice(1).some(t => t.grade < option.target)).toBe(true);
+  });
+
+  it('keeps a natural HOLD grip on a fast sweep that works without shared arming', () => {
+    const slide = ['SLD\t1\t0\t0\t6\t24\t10\t6\tSLD', 'SLD\t1\t24\t10\t6\t168\t10\t6\tSLD'];
+    const chart = chartOf(...slide, 'HLD\t1\t0\t10\t6\t576');
+    const option = buildSlidePlan(chart, 0).borrow!;
+    expectReady(option);
+    const head = option.hands[option.headHand];
+    const hold = option.hands[1 - option.headHand][0];
+    expect(head[0].points[0].width).toBeGreaterThanOrEqual(3);
+    expect(hold.points.every(p => p.width >= 3 && p.width <= 5 && p.lane >= 10 && p.lane + p.width <= 16)).toBe(true);
+    expect(createSlideJudge(chartOf(...slide)).judge(0, option.route, { twoHands: true }).allJhv).toBe(true);
+    const alone = createSlideJudge(chart).judge(0, head, { twoHands: true });
+    expect(alone.slide.slice(1).some(t => t.grade < option.target)).toBe(true);
+  });
+
+  it('only uses HOLD keys that meet the SLIDE trigger while both notes are active', () => {
+    const slide = 'SLD\t1\t0\t0\t1\t192\t8\t1\tSLD';
+    const ended = chartOf(slide, 'HLD\t1\t0\t8\t1\t48');
+    const separate = chartOf(slide, 'HLD\t1\t0\t15\t1\t192');
+    for (const chart of [ended, separate]) {
+      const plan = buildSlidePlan(chart, 0);
+      expect(plan.distance).toBeGreaterThan(0);
+      expect(plan.borrow).toBeUndefined();
+    }
+    const shared = chartOf(slide, 'HLD\t1\t0\t8\t1\t192');
+    const option = buildSlidePlan(shared, 0).borrow!;
+    expectReady(option);
+    expect(option.hands[1 - option.headHand][0].points.every(p => p.lane === 8 && p.width === 1)).toBe(true);
+  });
+
+  it('prefers a natural grip with both one-frame margins to a wider nominal pass', () => {
+    const slide = 'SLD\t1\t0\t0\t1\t192\t8\t1\tSLD';
+    const hold = 'HLD\t1\t0\t4\t5\t192';
+    const wide = buildSlidePlan(chartOf(slide, hold), 0).borrow!;
+    const chart = chartOf(slide, hold, 'MNE\t1\t196\t8\t1');
+    const judge = createSlideJudge(chart);
+    const check = (hands: readonly SlideRoute[], delta: number) =>
+      judge.judge(0, hands.flatMap(hand => shiftSlideBody(hand, delta)!), { twoHands: true, fullReplay: true }).allJhv;
+    expect(check(wide.hands, 0)).toBe(true);
+    expect(check(wide.hands, MS_PER_FRAME)).toBe(false);
+    const option = buildSlidePlan(chart, 0).borrow!;
+    expectReady(option);
+    expect(option.tight).toBe(false);
+    expect(option.hands.every(hand => hand[0].points[0].width >= 3)).toBe(true);
+    for (const delta of [-MS_PER_FRAME, MS_PER_FRAME]) expect(check(option.hands, delta)).toBe(true);
+  });
+
+  it('marks the remaining HOLD option tight if a late release hits a mine', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t192\t8\t1\tSLD', 'HLD\t1\t0\t8\t1\t192', 'MNE\t1\t196\t8\t1');
+    const option = buildSlidePlan(chart, 0).borrow!;
+    expectReady(option);
+    expect(option.tight).toBe(true);
+    const late = option.hands.flatMap(hand => shiftSlideBody(hand, MS_PER_FRAME)!);
+    expect(createSlideJudge(chart).judge(0, late, { twoHands: true }).nearby.some(t => t.cause === 'mine')).toBe(true);
+  });
+
+  it('rejects a borrowed grip blocking a TAP before the SLIDE starts', () => {
+    const rows = ['SLD\t1\t0\t4\t1\t384\t5\t1\tSLD', 'HLD\t0\t192\t5\t1\t576'];
+    const clear = buildSlidePlan(chartOf(...rows), 0, { maxWidth: 1 });
+    const blocked = chartOf(...rows, 'TAP\t0\t280\t5\t1');
+    const verdict = createSlideJudge(blocked).judge(0, clear.borrow!.route, { fullReplay: true });
+    expect(verdict.nearby.find(t => t.category === 'TAP')?.grade).toBe(JudgeGrade.GUILTY);
+    const plan = buildSlidePlan(blocked, 0, { maxWidth: 1 });
+    expectReady(plan);
+    expect(plan.borrow).toBeUndefined();
+  });
+
+  it('checks distant heads and permits a simultaneous TAP actually struck by the two hands', () => {
+    const rows = ['SLD\t1\t0\t0\t1\t192\t8\t1\tSLD', 'HLD\t1\t0\t4\t5\t192'];
+    const near = chartOf(...rows, 'TAP\t1\t0\t1\t1');
+    const far = chartOf(...rows, 'TAP\t1\t0\t15\t1');
+    const borrowed = buildSlidePlan(near, 0).borrow!;
+    expectReady(borrowed);
+    expect(borrowed.verdict.helpers).toHaveLength(0);
+    expect(borrowed.verdict.nearby.find(t => t.category === 'TAP')?.grade).toBe(JudgeGrade.JUSTICE_HEAVEN);
+    expect(borrowed.hands.every(hand => hand[0].points[0].width >= 3)).toBe(true);
+    const replay = createSlideJudge(far).judge(0, borrowed.route, { twoHands: true, fullReplay: true });
+    expect(replay.nearby.find(t => t.category === 'TAP')?.grade).toBe(JudgeGrade.GUILTY);
+    expect(buildSlidePlan(far, 0).borrow).toBeUndefined();
+  });
+
+  it('will not add a helper to sustain a third, already active HOLD', () => {
+    const rows = ['SLD\t1\t0\t0\t1\t192\t8\t1\tSLD', 'HLD\t1\t0\t4\t5\t192'];
+    const plan = buildSlidePlan(chartOf(...rows), 0);
+    const chart = chartOf(...rows, 'HLD\t0\t192\t15\t1\t384');
+    const replay = createSlideJudge(chart).judge(0, plan.borrow!.route, { twoHands: true, fullReplay: true });
+    expect(replay.helpers).toHaveLength(0);
+    expect(replay.nearby.some(t => t.noteId === 2 && t.grade < JudgeGrade.JUSTICE_HEAVEN)).toBe(true);
+    expect(buildSlidePlan(chart, 0).borrow).toBeUndefined();
+  });
+
+  it('assigns the SLIDE head to the hand on its side of the HOLD', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t192\t8\t1\tSLD', 'HLD\t1\t0\t4\t5\t144');
+    for (const [i, display] of [chart, transformChartMirror(chart)].entries()) {
+      const plan = buildSlidePlan(display, 0).borrow!;
+      expectReady(plan);
+      expect(plan.headHand).toBe(i);
+      expect(plan.hands[0][0].points[0].lane).toBeLessThan(plan.hands[1][0].points[0].lane);
+      expect(plan.extendHold).toBe(true);
+      const support = plan.hands[1 - i][0];
+      const release = { ...support.points[1], ms: display.notes[1].endMsec };
+      const early = plan.route.map(c => c === support ? { ...c, points: [c.points[0], release] } : c);
+      expect(createSlideJudge(display).judge(0, early, { twoHands: true }).slide.some(t => t.grade < plan.target)).toBe(true);
+    }
+  });
+
+  it('lets a later HOLD take over only the last part of a shorter stroke', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t2\t192\t14\t2\tSLD', 'HLD\t1\t96\t9\t4\t96');
+    const plan = buildSlidePlan(chart, 0, { maxWidth: 2 });
+    const borrowed = plan.borrow!;
+    expectReady(borrowed);
+    expect(borrowed.distance).toBeGreaterThan(0);
+    expect(borrowed.distance).toBeLessThan(plan.distance);
+    expect(borrowed.hands[1][0].points[0].ms).toBeGreaterThan(chart.notes[0].msec);
+    expect(borrowed.steps.some(step => step.kind === 'slide')).toBe(true);
+    expect(borrowed.hands.every(slideSpeedCheck([], HAND_SPEED))).toBe(true);
+  });
+
+  it('rejects a relay that changes lanes with no travel time', () => {
+    const chart = chartOf('SLD\t1\t0\t0\t1\t48\t10\t1\tSLD', 'SLD\t1\t48\t10\t1\t48\t0\t1\tSLD',
+      'SLD\t1\t96\t0\t1\t48\t10\t1\tSLD', 'SLD\t1\t144\t10\t1\t48\t0\t1\tSLD',
+      'HLD\t0\t192\t4\t5\t288', 'HLD\t1\t96\t3\t5\t96');
+    const plan = buildSlidePlan(chart, 0);
+    expectReady(plan);
+    expect(plan.borrow).toBeUndefined();
+  });
+
+  it('counts the regrip between successive HOLDs in the savings', () => {
+    const chart = chartOf('SLD\t1\t0\t1\t1\t48\t7\t1\tSLD', 'SLD\t1\t48\t7\t1\t48\t1\t1\tSLD',
+      'SLD\t1\t96\t1\t1\t12\t1\t1\tSLD', 'SLD\t1\t108\t1\t1\t48\t7\t1\tSLD', 'SLD\t1\t156\t7\t1\t48\t1\t1\tSLD',
+      'HLD\t0\t192\t4\t4\t288', 'HLD\t1\t108\t4\t4\t96');
+    const plan = buildSlidePlan(chart, 0, { maxWidth: 4 });
+    const borrowed = plan.borrow!;
+    expectReady(borrowed);
+    expect(borrowed.holdIds).toEqual([1, 2]);
+    expect(borrowed.hands[1]).toHaveLength(2);
+    expect(borrowed.distance).toBe(2);
+    expect(borrowed.distance).toBeLessThan(plan.distance);
+  });
+
   it('finishes a wide detour before a row of TAPs even when it costs over six extra keys', () => {
     const chart = chartOf(
       'SLD\t1\t0\t0\t1\t96\t0\t16\tSLD',
@@ -385,6 +691,15 @@ describe('slide plan', () => {
       expect(compareClearance(slideClearance(candidate.route, heads), slideClearance(original.route, heads))).toBeLessThan(0);
       expect(chooseClearerPlan(original, candidate, heads)).toBe(candidate);
       expect(chooseClearerPlan(candidate, original, heads)).toBe(candidate);
+    }
+  });
+
+  it('offers no HOLD route when the supporting HOLD outlasts the replay limit', () => {
+    const slide = ['SLD\t1\t0\t0\t6\t24\t10\t6\tSLD', 'SLD\t1\t24\t10\t6\t168\t10\t6\tSLD'];
+    for (const [length, offered] of [[384, true], [28224, false]] as const) {
+      const chart = chartOf(`HLD\t1\t0\t10\t6\t${length}`, ...slide);
+      const note = chart.notes.find(n => n.noteType === 2)!;
+      expect(Boolean(buildSlidePlan(chart, note.id).borrow)).toBe(offered);
     }
   });
 

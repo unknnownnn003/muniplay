@@ -150,7 +150,9 @@ export function passesSlideBody(timing: SlideSearchTiming, route: SlideRoute): b
   return missedSlideCheckpoints(timing, route, 1) === 0;
 }
 
-export function missedSlideCheckpoints(timing: SlideSearchTiming, route: SlideRoute, stopAt = Infinity): number {
+export function missedSlideCheckpoints(
+  timing: SlideSearchTiming, route: SlideRoute, stopAt = Infinity, support?: Uint16Array,
+): number {
   const { area, trigger, body, grids, end, limit, lower, first } = timing;
   const masks = new Uint16Array(end + 1);
   for (const { points } of route) {
@@ -177,7 +179,8 @@ export function missedSlideCheckpoints(timing: SlideSearchTiming, route: SlideRo
     for (let i = g === 2 ? 1 : 0; i <= end; i += stride) {
       armed = (armed | ~masks[i]) & trigger[i];
       if (!Number.isNaN(body[i])) {
-        if (armed & masks[i] & area[i]) {
+        // Assume every held support key is armed until replay proves otherwise.
+        if (((armed & masks[i]) | (support?.[i] ?? 0)) & area[i]) {
           seen = true;
           last = body[i];
         }
@@ -216,7 +219,7 @@ export function staticSlideGrips(timing: SlideSearchTiming, width: number, cente
 /** The corridor proposes motions. All recommendations still go through the judgement replay. */
 export function followSlideCorridor(
   timing: SlideSearchTiming, press: number, width: number, center: number, reachWeight: number,
-  forbidden?: Uint16Array, anticipation = 0, restrictions?: SlideJudgeConstraints, bridgeGap = 0,
+  forbidden?: Uint16Array, anticipation = 0, restrictions?: SlideJudgeConstraints, bridgeGap = 0, speedLimit?: number,
 ): SlideRoute | undefined {
   const { area, end, headMask, release } = timing;
   const count = 17 - width;
@@ -267,7 +270,8 @@ export function followSlideCorridor(
       if (next === left) continue;
       if (left >= 0) {
         const distance = Math.abs(next - left);
-        const depart = Math.max(settledAt, i - Math.max(6, Math.min(16, 2 * distance)));
+        const duration = speedLimit ? 0.125 + 2 * distance / speedLimit : Math.max(6, Math.min(16, 2 * distance));
+        const depart = Math.max(settledAt, i - duration);
         if (depart > settledAt) points.push(point(timing, depart, left, width, 'slide'));
         else points[points.length - 1] = { ...points[points.length - 1], toNext: 'slide' };
         settledAt = i - 0.125;

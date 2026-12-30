@@ -85,7 +85,7 @@ export function improveSlideClearance(
     const order = refine ? compareWindowMotion(c, safety) : compareClearance(c, safety);
     if (order > 0) return;
     const proposal: SlidePlan = {
-      ...baseline, route, target, distance: slidePlanDistance(route), steps: describeSlidePlanSteps(route),
+      status: 'ready', verdict: baseline.verdict, route, target, distance: slidePlanDistance(route), steps: describeSlidePlanSteps(route),
       tight: c.jc !== 0, spare: route.map(() => ({ left: 0, right: 0 })),
     };
     const orderPlan = (p: SlidePlan) => order || (refine ? p.distance - best.distance ||

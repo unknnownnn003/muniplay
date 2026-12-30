@@ -246,6 +246,8 @@ export function planSlideInput(scene: SlideScene, attempt: number) {
   const { context, engine, ticks, notes, first, target, fixed } = scene;
   const { options, offset, preset } = context;
   const trace = traceStorage(ticks.length, 0);
+  const watch = !scene.fullEngine && scene.keepWatches.length ? watchKeeps(scene, engine) : undefined;
+  if (watch) trace.carriedKeep = new Uint8Array(ticks.length);
   const samples = scene.helperEnd - first + 1;
   const result: SlideInput = { rows: new Uint32Array(samples), owner: new Int32Array(samples * 32) };
   const input = inputSample();
@@ -303,7 +305,7 @@ export function planSlideInput(scene: SlideScene, attempt: number) {
     const hand = fixed[sample];
     if (scene.warm && sample < 2) {
       setInput(input, half, hand, previous);
-      record(trace, engine, input);
+      record(trace, engine, input, undefined, watch, hand);
       previous60 = previous;
       previous = hand;
       continue;
@@ -483,7 +485,7 @@ export function planSlideInput(scene: SlideScene, attempt: number) {
       result.owner[sample * 32 + sensor] = chosen[sensor];
     }
     setInput(input, half, raw, previous);
-    record(trace, engine, input);
+    record(trace, engine, input, undefined, watch, hand);
     for (let j = firstHead; j < lastHead; j++) {
       const i = heads[j];
       if (ticks[i].flick && engine.getJudgeRangeFlickTapFrame(i) === frame) firstFlickRaw[i] = raw;
@@ -492,5 +494,15 @@ export function planSlideInput(scene: SlideScene, attempt: number) {
     previous = raw;
     previousHelper = helper;
   }
-  return { input: result, trace, extendsContact };
+  // The local engine is already at the end of the helper stream.
+  function finish(through: number): SlideTrace {
+    for (let half = scene.helperEnd + 1; half <= Math.max(through, watch?.through ?? -Infinity); half++) {
+      const hand = fixed[half - first] ?? 0;
+      setInput(input, half, hand, previous);
+      record(trace, engine, input, undefined, watch, hand);
+      previous = hand;
+    }
+    return trace;
+  }
+  return { input: result, trace, extendsContact, pending: watch?.through ?? -Infinity, finish };
 }

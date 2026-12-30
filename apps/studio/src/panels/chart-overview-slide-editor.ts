@@ -165,7 +165,7 @@ export class OverviewSlideEditor {
     this.closeButton = createButton({ className: 'overview-icon overview-close', iconSvg: editorIcon('M4 4l8 8m0-8-8 8'), onClick: () => this.close() });
     this.undoButton = createButton({ className: 'overview-icon', iconSvg: editorIcon('M6 3L3 6l3 3M3 6h6a4 4 0 0 1 0 8H7'), onClick: () => this.historyAction('undo') });
     this.redoButton = createButton({ className: 'overview-icon', iconSvg: editorIcon('M10 3l3 3-3 3m3-3H7a4 4 0 0 0 0 8h2'), onClick: () => this.historyAction('redo') });
-    this.resetButton = createButton({ variant: 'ghost', onClick: () => this.commit([this.activePlan()?.route ?? [], []]) });
+    this.resetButton = createButton({ variant: 'ghost', onClick: () => this.commit(this.suggestedHands(), -1, 0, this.suggestedHoldIds()) });
     this.clearButton = createButton({ variant: 'ghost', onClick: () => this.commit(DRAFT_EMPTY) });
     this.deleteButton = createButton({ onClick: () => this.deleteContact() });
     this.playButton = createButton({ label: copy.slidePlay, className: 'overview-slide-editor-play',
@@ -274,7 +274,7 @@ export class OverviewSlideEditor {
     if (draft && (draft.history.canUndo || draft.history.canRedo)) {
       this.history = draft.history;
       this.history.shiftTime(this.start - draft.start);
-    } else this.history = new SlideHistory([this.activePlan()?.route ?? [], []]);
+    } else this.history = new SlideHistory(this.suggestedHands(), this.suggestedHoldIds());
     drafts.set(state.note.id, { start: this.start, history: this.history });
     for (const contact of [...this.history.value[0], ...this.history.value[1], ...state.plan?.route ?? [], ...state.justicePlan?.route ?? []]) {
       this.from = Math.min(this.from, startOf(contact) - SLIDE_SAMPLE_MS);
@@ -444,8 +444,9 @@ export class OverviewSlideEditor {
     }
     this.undoButton.disabled = !this.history.canUndo;
     this.redoButton.disabled = !this.history.canRedo;
-    const suggested = this.activePlan()?.route;
-    this.resetButton.disabled = !suggested?.length || (this.history.value[0] === suggested && !this.history.value[1].length);
+    const [left, right] = this.suggestedHands();
+    this.resetButton.disabled = !left.length || (this.history.value[0] === left &&
+      (right.length ? this.history.value[1] === right : !this.history.value[1].length));
     this.clearButton.disabled = !this.history.value[0].length && !this.history.value[1].length;
     this.draw();
   }
@@ -481,9 +482,9 @@ export class OverviewSlideEditor {
     this.commit(withHand(this.history.value, this.hand, this.history.value[this.hand].filter((_, i) => i !== this.index)));
   }
 
-  private commit(next: Hands, index = -1, point = 0): void {
+  private commit(next: Hands, index = -1, point = 0, holdIds = this.history.holdIds): void {
     this.stop();
-    this.history.commit(next);
+    this.history.commit(next, holdIds);
     this.index = index;
     this.pointIndex = point;
     this.selectionChanged();
@@ -498,6 +499,16 @@ export class OverviewSlideEditor {
     this.index = -1;
     this.selectionChanged();
     this.requestJudge();
+  }
+
+  private suggestedHoldIds(): readonly number[] | null {
+    const plan = this.activePlan();
+    return plan?.hands ? plan.holdIds ?? [] : null;
+  }
+
+  private suggestedHands(): Hands {
+    const plan = this.activePlan();
+    return plan?.hands ?? [plan?.route ?? [], []];
   }
 
   private activePlan(): SlidePlan | undefined {
@@ -749,8 +760,11 @@ export class OverviewSlideEditor {
     const height = this.plot.root.clientHeight || this.plot.root.getBoundingClientRect().height;
     if (!height) return undefined;
     const pixels = (anchor: number) => Math.abs(this.plot.y(ms) - this.plot.y(anchor)) * height / SLIDE_PLOT_HEIGHT;
-    if (!end) return Math.abs(ms - this.headCentre) <= 4 * MS_PER_FRAME || pixels(this.headCentre) <= radius ?
-      this.activePlan()?.route[0]?.points[0]?.ms ?? this.headCentre : undefined;
+    if (!end) {
+      const plan = this.activePlan();
+      return Math.abs(ms - this.headCentre) <= 4 * MS_PER_FRAME || pixels(this.headCentre) <= radius ?
+        (plan?.hands?.[plan.headHand ?? 0] ?? plan?.route)?.[0]?.points[0]?.ms ?? this.headCentre : undefined;
+    }
     const i = firstIndex(this.releaseTimes, ms, value => value);
     const before = this.releaseTimes[i - 1];
     const after = this.releaseTimes[i];
@@ -829,7 +843,7 @@ export class OverviewSlideEditor {
       this.judging = false;
       if (this.state === state && this.revision.current(next.version)) this.showVerdict(verdict);
       this.flush();
-    }, this.target);
+    }, this.target, this.history.holdIds !== null, this.history.holdIds ?? undefined);
   }
 
   private distanceText(hands: Hands): string {
