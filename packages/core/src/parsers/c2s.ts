@@ -691,9 +691,7 @@ export function parseC2s(text: string, options?: C2sParseOptions): ChartData {
       const width = parseInt(p[4] ?? '1', 10) || 1;
       const len = parseInt(p[5] ?? '0', 10) || 0;
       const endLane = parseInt(p[6] ?? '0', 10) || 0;
-      const endWidth = p[7] === undefined && (tag === 'SLD' || tag === 'SLC')
-        ? width
-        : parseInt(p[7] ?? '1', 10) || 1;
+      const endWidth = p[7] === undefined ? width : parseInt(p[7], 10) || 1;
       const slideMode: SlideMode = p[8] === 'NCL' ? 1 : 0;
       const isEx = tag === 'SXD' || tag === 'SXC';
       const isRelay = tag === 'SLD' || tag === 'SXD';

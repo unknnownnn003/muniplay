@@ -402,3 +402,66 @@ The mix uses the unity-send Phone_1pass path at full headphone level (chu.acf Bu
 
 ### 6.9 Reference Footage
 - The official movies `movie005001..005004` show BASIC autoplay at speed 1.00 of music 2494, 2823, 2821 and 2901. The game picture is the top-left 90% of each frame. They are the reference for the statements marked as footage or measured above.
+
+---
+
+## 7. Chart Revision Analysis
+
+Notation uses media milliseconds rounded to the nearest 0.1 ms, below a
+judgement frame and coarse enough to absorb typical float32 storage noise.
+Rounding is a fixed grid, so even a smaller difference can cross a bin edge.
+Author metadata, record IDs and source resolution are omitted. Field
+fingerprints describe multisets, and the total fingerprint preserves field
+association. Fingerprints are diagnostic and should be checked against the
+canonical data before deduplication.
+
+A revision is `gameplay` when effective targets, input windows, keep
+checkpoints and consumption order, combo or gauge accounting, or music
+alignment change. SDHD 2.50 sends keep checkpoints through
+`0x11f1da0`, `0x11f30d0`, `0x11f36f4`, and the disabled entries are
+consumed at `0xc325f9`, `0xc4e1fa`, `0xc46548`, and `0xc4a771`.
+Compare each owner's enabled and disabled schedule. Compare CUT only on
+intersecting input windows (`0x11f0e85…0x11f0f7e`). Keep the effective
+binary32 frame for judgement (`0xc41400`).
+
+A revision is `none` for ignored fields or identical decoded behavior.
+C2S FLK ignores p5 (`0x11fca79`), a joined EX slide keeps its original
+head direction (`0x11fd681…0x11fd6ae`), and omitted slide tail widths
+inherit the head width (`0x11e64b7`). Compare decoded heights
+(`0x11fda9b`, `0x11fce60`) and ladder colors (`0x1203d60`) before
+assigning visual changes. If unknown ALD colors would affect the parser's
+chain key, the archive comparison decodes them before parsing.
+
+A revision is `visual` for verified display and guide-cue changes with
+equivalent judgement. Timing-grid edits use the effective event table
+(`0x11eeaf0`, `0x11ef100`), independently of the navigation grid.
+Heading or geometry changes whose contact equivalence has only been shown
+at offset zero are `gameplay` (`0xb3e884`, `0xc321c0`). Changes to
+HOLD entrance flow are conservative (`0xb428c0`, `0x11f9950`).
+Same-frame dispatch reorder is conservative (`0xb44580`). Distinct
+dispatch frames can retain the same order when source rows move.
+
+Archive comparisons submit unsupported-record changes, missing BPM
+(`0x11f46db`), and unresolved legacy parent changes as source evidence.
+HHD and HHX are unsupported even though they enter the original keep
+count branch (`0x11fd3d9`, `0x11f6a78[13]`). For unchanged effective
+legacy streams, omitting an unread TargetNote yields the same first
+eligible tail. AIR uses `0xef5625` in 1.25, `0xf70975` in 1.30, and
+`0xfa2888` in 1.35. AHD uses `0xf70b3a` in 1.30 and `0xfa2a0d` in
+1.35. No parent equivalence is inferred for unresolved mixed streams.
+
+The diff pairs identical heads first, then searches a bounded neighborhood
+for edits. Offset votes from matching chords are checked with bounded time
+scans. A shift must explain onsets better than leaving them stationary.
+Segmented shifts are selected in order on both charts. Isolated distant edits can appear as an addition
+and a removal. Navigation regions join onsets and control or shift starts
+separated by at most 500 ms. The ranges use the after clock and include
+individual note tails for display.
+
+The archive comparison command accepts an optional `--pairs` JSONL input.
+Each input row gives `music_id`, `difficulty`, `before_sha` and `after_sha`.
+In this mode it uses the supplied difficulty and row order. A full archive
+scan uses the original filename slot, including early WE files in slot 04.
+Output rows include those four fields, `category`, the two total notation
+fingerprints, and a `summary` with `counts` and `reasons`. Footer combo
+deltas are reported separately from the comparison of parsed judgement.

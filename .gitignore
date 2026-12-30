@@ -37,3 +37,6 @@ apps/studio/public/game-assets/
 # Android packages and signing keys
 *.apk
 *.jks
+
+# Local chart revision analysis
+.out/

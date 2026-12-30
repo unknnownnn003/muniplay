@@ -17,3 +17,9 @@ export * from './analysis/slide-plan.js';
 export * from './analysis/slide-route.js';
 export * from './simulation/judge-ranges.js';
 export * from './analysis/slide-judge.js';
+export { CHART_TIME_QUANTUM_MS, decodeChartAirColor, fingerprintChartNotation, normalizeChartNotation } from './analysis/chart-notation.js';
+export type {
+  ChartFingerprints, ChartNotation, MeterValue, NotationEvent, NotationNote, NotationScroll, ScrollValue,
+} from './analysis/chart-notation.js';
+export * from './analysis/chart-diff.js';
+export * from './analysis/chart-diff-impact.js';
