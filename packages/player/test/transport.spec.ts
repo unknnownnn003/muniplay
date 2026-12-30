@@ -173,17 +173,23 @@ it('gives up or moves a start that still waits for the browser to unlock the aud
   const moved = player.play();
   player.seek(500);
   waiting.shift()!();
-  await moved;
+  await vi.waitFor(() => expect(waiting).toHaveLength(1));
   player.seek(1500);
+  waiting.shift()!();
+  await vi.waitFor(() => expect(waiting).toHaveLength(1));
+  expect(player.getState()).not.toBe('playing');
   unlock();
-  await vi.waitFor(() => expect(audio['playing']).toBe(true));
+  await moved;
+  expect(audio['playing']).toBe(true);
   expect(player.getState()).toBe('playing');
   expect(audio.getMediaMs()).toBeGreaterThanOrEqual(1500);
 
-  void player.play();
-  player.pause();
+  const again = player.play();
   player.seek(100);
+  player.pause();
+  player.seek(200);
   unlock();
-  await Promise.resolve();
+  await again;
   expect(audio['playing']).toBe(false);
+  expect(waiting).toHaveLength(0);
 });

@@ -444,9 +444,9 @@ export class MuniPlayer {
   private lastRafPerfMs = 0;
   private smoothedFps = 60;
   private lastSnapshotEmitPerfMs = 0;
-  /** Set while `play()` waits for the audio. */
-  private pendingStart = 0;
-  private startCount = 0;
+  /** True while `play()` waits for the audio. A seek meanwhile only moves the target. */
+  private audioStarting = false;
+  private startTarget: number | null = null;
   private playGeneration = 0;
   private lastSteppedFrame = -120;
   private wasFinished = false;
@@ -837,11 +837,18 @@ export class MuniPlayer {
   }
 
   private async startAudio(start: () => Promise<void>): Promise<void> {
-    const id = this.pendingStart = ++this.startCount;
+    const gen = this.playGeneration;
+    this.audioStarting = true;
+    this.startTarget = null;
     try {
       await start();
+      while (this.startTarget !== null && gen === this.playGeneration) {
+        const target: number = this.startTarget;
+        this.startTarget = null;
+        await this.audio.play(target);
+      }
     } finally {
-      if (id === this.pendingStart) this.pendingStart = 0;
+      if (gen === this.playGeneration) this.audioStarting = false;
     }
   }
 
@@ -864,8 +871,8 @@ export class MuniPlayer {
   pause(): void {
     if (this.destroyed) return;
     this.playGeneration++;
-    const starting = this.pendingStart > 0;
-    this.pendingStart = 0;
+    const starting = this.audioStarting;
+    this.audioStarting = false;
     if (this.state !== 'playing') {
       // The audio may still be waiting for the browser to unlock it.
       if (starting) this.audio.pause();
@@ -886,7 +893,7 @@ export class MuniPlayer {
     this.resultPractice = false;
     this.previousResultBest = undefined;
     this.playGeneration++;
-    this.pendingStart = 0;
+    this.audioStarting = false;
     this.stopLoop();
     this.openingSkillWindow = undefined;
     this.resetSequence();
@@ -919,12 +926,13 @@ export class MuniPlayer {
     this.resultPractice = true;
     const targetMs = Number.isFinite(ms) ? ms : 0;
     this.inputHub.drainEvents();
-    const resume = this.pendingStart > 0 || (this.interruptMs >= 0 && this.state === 'playing');
+    const resume = this.interruptMs >= 0 && this.state === 'playing';
     this.interruptMs = -1;
     this.hudRenderer?.reset();
     this.resetSequence();
     this.audio.seek(targetMs);
-    if (resume) void this.startAudio(() => this.audio.play(targetMs));
+    if (this.audioStarting) this.startTarget = targetMs;
+    else if (resume) void this.audio.play(targetMs);
     if (this.sim) {
       const targetFrame = targetMs / MS_PER_FRAME;
       this.sim.seek(targetFrame);
