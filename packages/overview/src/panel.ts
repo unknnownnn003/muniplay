@@ -25,6 +25,7 @@ const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
 const DETAIL_GAP = 8;
+const DETAIL_MIN_ROOM = 96;
 const DETAIL_SIDE_MARGIN = 12;
 type OverviewCopy = ReturnType<typeof chartOverviewText>;
 type CopyKey = Exclude<keyof OverviewCopy, 'slideCauses'>;
@@ -1636,6 +1637,23 @@ export class OverviewPanel {
     const { left, right, top, bottom } = anchorBounds;
     if (this.compactDetail) {
       const room = this.height - this.dockInset;
+      // A card about as tall as the picture goes beside the note, on the side with more space.
+      const beside = this.inline && room < DETAIL_MIN_ROOM && this.width >= this.detailWidth + DETAIL_MIN_ROOM;
+      const dockLeft = left + right > this.width;
+      this.detail.classList.toggle('is-docked-left', beside && dockLeft);
+      this.detail.classList.toggle('is-docked-right', beside && !dockLeft);
+      if (beside) {
+        const edge = this.detailWidth + 2 * DETAIL_GAP;
+        const overlap = dockLeft ? Math.max(0, edge - left) : Math.min(0, this.width - edge - right);
+        if (!overlap || right < 0 || left > this.width) return;
+        const oldX = this.x;
+        this.x += overlap;
+        this.constrain();
+        this.cycleX += this.x - oldX;
+        this.updateNoteOutline();
+        this.requestDraw();
+        return;
+      }
       if (bottom > room && top < this.height) {
         const oldY = this.y;
         this.y -= bottom - room;

@@ -347,6 +347,13 @@ describe('chart notation and revisions', () => {
     expect(compare([0, 1, 3, 2], '1.30')).toMatchObject({ legacyParentUnverified: true });
     expect(compare([0, 2, 1, 3], '1.30')).not.toHaveProperty('legacyParentUnverified');
     expect(compare([0, 1, 3, 2], '2.50.00')).not.toHaveProperty('legacyParentUnverified');
+    rows[3] += '\tDEF';
+    const plain = read([0, 2, 1, 3]);
+    rows[3] = rows[3].replace(/\tDEF$/, '');
+    expect(compareRevisionSources(plain, read([0, 1, 3, 2]), ['1.30'], ['1.30']).evidence).toMatchObject({ legacyParentUnverified: true });
+
+    rows.splice(0, 4, 'TAP\t0\t0\t2\t3', 'AHD\t0\t0\t2\t3\tTAP\t96', 'TAP\t0\t96\t2\t3', 'AHD\t0\t96\t2\t3\tTAP\t72');
+    expect(compareRevisionSources(read([0, 1, 2, 3]), read([0, 2, 3, 1]), ['1.30'], ['1.30']).evidence).toMatchObject({ legacyParentUnverified: true });
   });
 
   it('keeps an unrelated rewrite as local additions and removals', () => {

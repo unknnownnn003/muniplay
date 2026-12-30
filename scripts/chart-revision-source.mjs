@@ -48,31 +48,40 @@ export function readComparisonSource(text, decodeColor) {
       columns.push(columns[4]);
     }
     legacy.push(JSON.stringify(columns));
-    addTail(tails, columns, legacy[legacy.length - 1]);
+    addTail(tails, columns);
   }
   return { text: changed ? rows.join('\n') : text, unsupported, bpm, legacy, targets, tails };
 }
 
 /** Collects, in file order, the records that meet at one end position and range: possible parents and what attaches there. */
-function addTail(tails, columns, row) {
+function addTail(tails, columns) {
   const [tag, bar, tick, lane, width] = columns;
   const attached = AIR.has(tag) || AHD.has(tag);
   if (!attached && !GROUND.has(tag)) return;
-  const long = GROUND.has(tag) && !['TAP', 'CHR', 'FLK', 'MNE'].includes(tag);
-  const slide = long && !tag.startsWith('H');
-  const key = [Number(bar) * 384 + Number(tick) + (long ? Number(columns[5]) : 0),
-    Number(slide ? columns[6] : lane), Number(slide ? columns[7] ?? width : width)].join();
-  const tail = tails.get(key) ?? { rows: [], attached: false };
-  tail.rows.push(row);
-  tail.attached ||= attached;
-  tails.set(key, tail);
+  const start = Number(bar) * 384 + Number(tick);
+  const at = [start, Number(lane), Number(width)];
+  const put = (key, parent) => {
+    const tail = tails.get(key.join()) ?? { rows: [], attached: false };
+    // Only what decides who can take whom: defaults and later columns do not matter here.
+    tail.rows.push([tag, ...at, parent].join());
+    tail.attached ||= !parent;
+    tails.set(key.join(), tail);
+  };
+  if (attached) put(at, false);
+  if (AHD.has(tag)) put([start + Number(columns[6]), at[1], at[2]], true);
+  else if (tag.startsWith('H')) put([start + Number(columns[5]), at[1], at[2]], true);
+  else if (/^S[LX]/.test(tag)) put([start + Number(columns[5]), Number(columns[6]), Number(columns[7] ?? width)], true);
+  else if (!attached) put(at, true);
 }
 
 /** Early programs give an AIR to the first free parent in the file, whatever type it names. */
 function parentOrderChanged(a, b) {
   for (const [key, { rows, attached }] of a.tails) {
     const other = b.tails.get(key);
-    if (attached && other && !same(rows, other.rows) && same([...rows].sort(), [...other.rows].sort())) return true;
+    if (!attached || !other?.attached) continue;
+    const before = rows.filter(row => other.rows.includes(row));
+    const after = other.rows.filter(row => rows.includes(row));
+    if (!same(before, after)) return true;
   }
   return false;
 }

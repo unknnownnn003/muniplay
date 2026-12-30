@@ -1814,6 +1814,14 @@
     max-height: calc(100% - 2 * var(--space-1));
     bottom: var(--space-1);
   }
+
+  .overview-detail.is-docked-left {
+    margin-left: var(--space-1);
+  }
+
+  .overview-detail.is-docked-right {
+    margin-right: var(--space-1);
+  }
 }
 
 @media (any-pointer: coarse), (max-width: 720px), (orientation: landscape) and (max-height: 500px) {
