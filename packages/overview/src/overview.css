@@ -33,7 +33,9 @@
 }
 
 .chart-overview[data-inline] > .overview-top .overview-heading > .overview-close,
-.chart-overview[data-untitled] .overview-identity {
+.chart-overview[data-untitled] .overview-identity,
+.chart-overview[data-bare] > .overview-top > .overview-heading,
+.chart-overview[data-bare] > .overview-top > .overview-toolbar {
   display: none;
 }
 
@@ -549,6 +551,15 @@
   height: 2px;
   background: var(--ink-primary);
   pointer-events: none;
+}
+
+/* Beside music the line stands for the judgement line, so an embed gives it more weight. */
+.chart-overview[data-inline] .overview-playhead {
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 2px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(6, 8, 13, 0.7), 0 0 10px 2px var(--studio-accent);
 }
 
 .overview-note-outline {

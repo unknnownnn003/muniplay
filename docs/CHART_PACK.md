@@ -31,29 +31,34 @@ ticks, counts, timing, offsets, and note geometry are preserved.
 The field table is typed against `ChartData`, so a new field does not compile until
 it is either encoded or listed as omitted.
 
-Increment the format version when the record layout or defaults change.
-The format uses no compression or CompressionStream APIs.
+Increment the display format version when the record layout or defaults change.
 
-## Sealed binary v1
+## Sealed binary v2
 
 `deriveChartKey(masterKey, id, revision)` returns the 32-byte key issued to a
 client for one chart revision. It uses HKDF-SHA256 with UTF-8 salt
 `muniplay-chart-key-v1` and UTF-8 `JSON.stringify([id, revision])` as info.
 
-`sealChart(chart, key)` produces the envelope. Its header is ASCII `MCKE`, one
-version byte, and a 32-byte salt computed with HMAC-SHA256 over the display
-binary using the revision key. The AES-256 key is derived from the revision key
-with HKDF-SHA256, the content salt, and UTF-8 info `muniplay-chart-aes-key-v1`.
-The envelope authenticates the complete header as AAD and appends AES-GCM
-ciphertext and a 16-byte tag. The 12-byte IV is all zero. Different display
-binaries derive separate AES keys under the standard HMAC and HKDF collision
-assumptions. Rebuilding identical display data with the same revision key
-produces identical bytes. Changes to the sealed header or AAD require a new
-envelope version and AES key derivation label.
+`sealChart(compressed, key)` accepts the display binary encoded as one raw
+deflate stream (RFC 1951). The Node build uses zlib at level 9. Its envelope
+header is ASCII `MCKE`, the version byte `2`, and a 32-byte salt. The salt is
+HMAC-SHA256 keyed by the revision key over the entire compressed byte sequence,
+which is exactly the plaintext passed to AES-GCM. Different compressions of the
+same display binary therefore derive separate AES keys under the standard HMAC
+and HKDF collision assumptions. The AES-256 key is derived from the revision key
+with HKDF-SHA256, the content salt, and UTF-8 info `muniplay-chart-aes-key-v2`.
 
-`openChart(bytes, key)` authenticates and decodes the envelope. A missing key,
-wrong key, damaged tag, or unsupported version produces an error. Browser
-clients need Web Crypto in a secure context. Cloudflare Workers and Node use the same Web Crypto API.
+The envelope authenticates the complete header as AAD and appends AES-GCM
+ciphertext and a 16-byte tag. The 12-byte IV is all zero. The same compressed
+bytes and revision key produce identical envelopes. A change to the compressor
+can change the compressed bytes. Changes to the sealed header or AAD require a
+new envelope version and AES key derivation label.
+
+`openChart(bytes, key)` authenticates the envelope before inflating and decoding
+the payload. The synchronous inflater reads stored, fixed and dynamic blocks and
+limits output to 64 MiB. It rejects malformed streams, truncation, out-of-bounds
+references and trailing bytes. Browser clients need Web Crypto in a secure context.
+Cloudflare Workers and Node use the same Web Crypto API.
 
 Publish the sealed packs and manifest. Keep the archive, source index, and
 master key server-side. The endpoint makes casual capture of chart contents
@@ -81,15 +86,18 @@ omitted, parsing uses the chart header. Include the slot to reproduce loads
 where MuniPlayer infers the difficulty from a filename.
 
 The public manifest records `id`, `revision`, `path`, `size`, `sha256` of the
-sealed file, and `formatVersion` of the display binary. Each path is the
+sealed file, `formatVersion` of the display binary and `sealVersion` of the
+envelope. Each path is the
 hex SHA-256 of UTF-8 `JSON.stringify([id, revision])` followed by `.mck`.
 A rebuild regenerates bytes, reuses identical files, and writes the manifest
-atomically. Publish changed content with a new revision. Use a new revision or
+atomically. Build v2 into a fresh output directory when replacing v1. Publish
+changed content with a new revision. Use a new revision or
 a new publication directory when rotating the master key. The CLI keeps
 one to three entries in flight and leaves previously published files in place.
 
 A build locks its output folder. The verifier compares display fields, all autoplay judge events on a 60 Hz
-grid, and the overview note marks. It checks manifest sizes and hashes and
+grid, and the overview note marks. It reports both display binary and sealed
+sizes, checks manifest versions, sizes and hashes, and
 scans the output tree and sealed bytes for chart text markers and the master
 key. Pass `--overview-module` to replace the built-in adapter with a file
 exporting `getOverviewMarks(chart)`. A chart longer than one hour counts as an
@@ -103,3 +111,4 @@ to check the published index, apply authorization, and rate-limit callers.
 Return `true` to issue the key, `false` to deny access, or a `Response` such as
 HTTP 429 with `Retry-After`. Decode the response key into a `Uint8Array` and
 pass it to `openChart` with the downloaded bytes.
+The [chart kit guide](./CHART_KIT.md#keys) describes the reference limiter.

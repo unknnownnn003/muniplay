@@ -1,5 +1,6 @@
 import type { ChartData } from '../types.js';
-import { decodeChartPack, encodeChartPack } from './index.js';
+import { inflateRaw } from './inflate.js';
+import { decodeChartPack } from './index.js';
 
 type Hkdf = { name: 'HKDF'; hash: 'SHA-256'; salt: Uint8Array; info: Uint8Array };
 type Gcm = { name: 'AES-GCM'; iv: Uint8Array; additionalData: Uint8Array; tagLength: 128 };
@@ -20,7 +21,7 @@ const runtime = globalThis as typeof globalThis & {
 };
 
 const MAGIC = Uint8Array.of(0x4d, 0x43, 0x4b, 0x45); // MCKE
-export const CHART_SEAL_VERSION = 1;
+export const CHART_SEAL_VERSION = 2;
 const SALT_SIZE = 32;
 const HEADER_SIZE = MAGIC.length + 1 + SALT_SIZE;
 const TAG_SIZE = 16;
@@ -85,14 +86,16 @@ function gcm(header: Uint8Array): Gcm {
   return { name: 'AES-GCM', iv: IV, additionalData: header, tagLength: 128 };
 }
 
-export async function sealChart(chart: ChartData, key: Uint8Array): Promise<Uint8Array> {
+/** Seals a display binary that has already been compressed as raw deflate. */
+export async function sealChart(compressed: Uint8Array, key: Uint8Array): Promise<Uint8Array> {
   checkKey(key, 'Chart key');
+  if (!compressed.length) throw new Error('Missing compressed chart pack');
   const revisionKey = new Uint8Array(key);
   const subtle = subtleCrypto();
-  const plaintext = encodeChartPack(chart);
+  const plaintext = new Uint8Array(compressed);
   const macKey = await subtle.importKey('raw', revisionKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const salt = new Uint8Array(await subtle.sign('HMAC', macKey, plaintext));
-  // A full content salt gives distinct plaintexts distinct AES keys even if the revision is reused.
+  // Hash the exact AES plaintext, since different encoders can compress the same binary differently.
   const header = new Uint8Array(HEADER_SIZE);
   header.set(MAGIC);
   header[MAGIC.length] = CHART_SEAL_VERSION;
@@ -121,5 +124,5 @@ export async function openChart(bytes: Uint8Array, key: Uint8Array): Promise<Cha
   } catch {
     throw new Error('Sealed chart authentication failed: incorrect key or corrupted data');
   }
-  return decodeChartPack(new Uint8Array(plaintext));
+  return decodeChartPack(inflateRaw(new Uint8Array(plaintext)));
 }

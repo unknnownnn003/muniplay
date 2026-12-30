@@ -13,14 +13,18 @@ function chartLevel(chart, versions) {
   return { text, designer };
 }
 
+export const CATALOG_VERSION = 2;
+
 /** The part of the archive index that a browser may see: no file hashes, sources or notes on missing files. */
 export function publicCatalog(index, { published, musicOf }) {
   const songs = [];
+  const details = [];
+  const ids = new Set();
   for (const song of index.songs) {
     const charts = [];
     for (const chart of song.charts) {
       const difficulty = Number(chart.id.slice(-2));
-      const revisions = (chart.revisions ?? []).filter(({ revision }) => published.has(`${chart.id}/${revision}`))
+      const revisions = (chart.revisions ?? []).filter(({ revision }) => published.has(JSON.stringify([chart.id, String(revision)])))
         .map(({ revision, start, category }) => ({
           revision: String(revision), version: start.version, date: start.date ?? null, precision: start.precision ?? null, impact: category ?? null,
         }));
@@ -31,8 +35,15 @@ export function publicCatalog(index, { published, musicOf }) {
     if (!charts.length) continue;
     charts.sort((a, b) => a.difficulty - b.difficulty);
     const id = charts[0].id.slice(0, charts[0].id.lastIndexOf('_'));
+    if (!/^\d{4,}$/.test(id) || ids.has(id)) throw new Error('Invalid or duplicate catalog song ID');
+    ids.add(id);
     const last = song.lifecycle?.[song.lifecycle.length - 1];
-    songs.push({ id, title: song.title, artist: song.artist ?? '', music: musicOf(id), removed: last?.kind === 'removed', charts });
+    const summary = { id, title: song.title, artist: song.artist ?? '', music: musicOf(id), removed: last?.kind === 'removed' };
+    songs.push({
+      ...summary,
+      charts: charts.map(({ id, difficulty, level, revisions }) => ({ id, difficulty, level, revisionCount: revisions.length })),
+    });
+    details.push({ ...summary, charts });
   }
-  return { version: 1, songs };
+  return { catalog: { version: CATALOG_VERSION, songs }, details };
 }

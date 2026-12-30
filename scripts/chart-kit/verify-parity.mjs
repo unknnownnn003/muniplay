@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { MS_PER_FRAME, SimulationEngine } from '@muniplay/core';
+import { encodeChartPack, MS_PER_FRAME, SimulationEngine } from '@muniplay/core';
 
 function displayFields(chart) {
   const {
@@ -15,8 +15,11 @@ function displayFields(chart) {
   };
 }
 
-export function equalDisplayFields(raw, decoded) {
-  return isDeepStrictEqual(displayFields(raw), displayFields(decoded));
+export function compareDisplay(raw, decoded) {
+  return {
+    equal: isDeepStrictEqual(displayFields(raw), displayFields(decoded)),
+    bytes: encodeChartPack(raw).byteLength,
+  };
 }
 
 export function compareAutoplay(raw, decoded) {

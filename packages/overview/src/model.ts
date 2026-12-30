@@ -11,6 +11,7 @@ import { OverviewColumnLayout, type OverviewColumnSpan } from './columns.js';
 import { isAirRange, layoutAirTracks, layoutGroundFills, rangeBands, type OverviewRange } from './ranges.js';
 import { buildOverviewGroups, type GroupZone, type OverviewGroups } from './groups.js';
 import { OverviewRhythm } from './rhythm.js';
+import { DEFAULT_PALETTE } from './theme.js';
 
 export type { OverviewColumnSpan } from './columns.js';
 
@@ -654,6 +655,7 @@ export class OverviewModel {
   showHeaven = false;
   /** Air windows are long and overlap, so they stay hidden unless asked for. A focused note still shows its own. */
   showAir = false;
+  palette = DEFAULT_PALETTE;
   private skin: OverviewNoteSkin = 'flat';
 
   constructor(readonly chart: ChartData, measuresPerColumn: number) {

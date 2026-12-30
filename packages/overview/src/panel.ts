@@ -19,11 +19,15 @@ import { OverviewSlideEditor } from './slide-editor.js';
 import { OverviewSlideService } from './slide-service.js';
 import { OverviewSprites } from './sprites.js';
 import { OverviewStackPicker } from './stack.js';
+import { DEFAULT_PALETTE, applyTheme, themePalette } from './theme.js';
 
-const DEFAULT_LAYERS = { rhythm: true, measures: true, tempo: true, lanes: true, groups: false, density: false, ticks: false, judge: false };
+export const DEFAULT_OVERVIEW_LAYERS: Layers = { rhythm: true, measures: true, tempo: true, lanes: true, groups: false, density: false, ticks: false, judge: false };
 const COMPACT_OVERVIEW = '(max-width: 720px), (orientation: landscape) and (max-height: 500px)';
 const EMPTY_GRID: OverviewGrid = { columnsPerRow: 1, rows: 1, rowHeight: 1, bottomInset: 0, rowPadding: 0, width: 1, height: 1 };
 const ATLAS_EXPORT_WAIT_MS = 5000;
+/** Where the playing column rests while an embed follows the music, and how fast the view glides there. */
+const FOLLOW_REST = 0.35;
+const FOLLOW_EASE = 0.14;
 const DETAIL_GAP = 8;
 const DETAIL_MIN_ROOM = 96;
 const DETAIL_SIDE_MARGIN = 12;
@@ -192,7 +196,7 @@ export class OverviewPanel {
   private readonly difficulty = node('span', 'overview-difficulty');
   private readonly title = node('h2');
   private readonly buttonCopy: Array<{ button: HTMLButtonElement; key: CopyKey; iconOnly: boolean }> = [];
-  private readonly layers = { ...DEFAULT_LAYERS };
+  private readonly layers = { ...DEFAULT_OVERVIEW_LAYERS };
   private readonly layerButtons = {} as Record<Layer, HTMLButtonElement>;
   private readonly sprites = new OverviewSprites();
   private readonly drawArea: DrawArea = {
@@ -242,6 +246,7 @@ export class OverviewPanel {
   private columnsOverridden = false;
   private layoutMode: 'height' | 'whole' = 'height';
   private follow = false;
+  private palette = DEFAULT_PALETTE;
   private fitOnResize = true;
   private frame = 0;
   private mediaMs = 0;
@@ -312,9 +317,8 @@ export class OverviewPanel {
       this.button('zoomIn', () => this.zoom(1.35, this.width / 2, this.height / 2), icon('M4 8h8M8 4v8')),
     );
     this.followButton = this.button('follow', () => {
-      this.follow = !this.follow;
-      this.followButton.setAttribute('aria-pressed', String(this.follow));
-      this.updatePlayhead(true);
+      this.setFollow(!this.follow);
+      this.host.followChanged?.(this.follow, 'button');
     });
     this.followButton.setAttribute('aria-pressed', 'false');
     this.settingsButton = this.button('settings', () => this.openSettings());
@@ -354,18 +358,8 @@ export class OverviewPanel {
     }
     select.value = String(this.measuresPerColumn);
     select.addEventListener('change', () => {
-      const center = this.screenHit(this.width / 2, this.height / 2)?.resTick;
-      this.measuresPerColumn = Number(select.value);
-      this.columnsOverridden = true;
-      if (!this.model) return;
-      this.model.setColumns(this.measuresPerColumn);
-      if (this.fitOnResize) this.fit(this.layoutMode, center);
-      else {
-        this.updateGrid();
-        this.centerAt(center ?? this.currentTick());
-        this.constrain();
-        this.requestViewDraw();
-      }
+      this.setColumns(Number(select.value));
+      this.host.columnsChanged?.(this.measuresPerColumn);
     });
     columns.append(this.columnLabel, select);
 
@@ -404,7 +398,10 @@ export class OverviewPanel {
     this.judgeTools.append(this.airButton, this.heavenButton);
     this.judgeTools.hidden = this.legend.hidden = this.legends.hidden = true;
     for (const layer of LAYERS) {
-      const button = this.button(layer, () => this.setLayer(layer, !this.layers[layer]));
+      const button = this.button(layer, () => {
+        this.setLayer(layer, !this.layers[layer]);
+        this.host.layersChanged?.({ ...this.layers });
+      });
       this.layerButtons[layer] = button;
       button.classList.add('overview-chip');
       button.setAttribute('aria-pressed', String(this.layers[layer]));
@@ -575,6 +572,44 @@ export class OverviewPanel {
       this.requestViewDraw();
       return;
     }
+    this.requestDraw();
+  }
+
+  private defaultColumns(): number {
+    return this.viewport.clientHeight < 480 ? 1 : 2;
+  }
+
+  /** Column length in measures. Null follows the height of the view. */
+  setColumns(chosen: number | null): void {
+    const measures = chosen ?? this.defaultColumns();
+    const center = this.screenHit(this.width / 2, this.height / 2)?.resTick;
+    this.measuresPerColumn = measures;
+    this.columnSelect.value = String(measures);
+    this.columnsOverridden = chosen !== null;
+    if (!this.model) return;
+    this.model.setColumns(measures);
+    if (this.fitOnResize) this.fit(this.layoutMode, center);
+    else {
+      this.updateGrid();
+      this.centerAt(center ?? this.currentTick());
+      this.constrain();
+      this.requestViewDraw();
+    }
+  }
+
+  setFollow(follow: boolean): void {
+    if (this.follow === follow) return;
+    this.follow = follow;
+    this.followButton.setAttribute('aria-pressed', String(follow));
+    if (follow) this.updatePlayhead(true);
+  }
+
+  /** Reads the theme of the host again. */
+  updateTheme(): void {
+    const theme = this.host.getTheme?.();
+    applyTheme(this.element, theme);
+    this.palette = themePalette(theme);
+    if (this.model) this.model.palette = this.palette;
     this.requestDraw();
   }
 
@@ -861,7 +896,7 @@ export class OverviewPanel {
   }
 
   private updateCopy(): void {
-    const copy = this.copy = chartOverviewText(this.host.getLocale());
+    const copy = this.copy = { ...chartOverviewText(this.host.getLocale()), ...this.host.getText?.() };
     this.title.textContent = copy.title;
     const meta = this.host.getMetadata();
     this.showJacket(meta.jacketUrl ?? null);
@@ -942,10 +977,11 @@ export class OverviewPanel {
     this.slideService.reset();
     const chart = this.shownChart();
     if (!this.columnsOverridden) {
-      this.measuresPerColumn = this.viewport.clientHeight < 480 ? 1 : 2;
+      this.measuresPerColumn = this.defaultColumns();
       this.columnSelect.value = String(this.measuresPerColumn);
     }
     this.model = chart?.notes.length ? new OverviewModel(chart, this.measuresPerColumn) : null;
+    if (this.model) this.model.palette = this.palette;
     this.layerButtons.groups.hidden = !this.model?.groups.names.size;
     this.sprites.prepareRibbons(this.model?.ribbons ?? []);
     this.syncSpritePack(true);
@@ -1227,6 +1263,10 @@ export class OverviewPanel {
   }
 
   private pan(dx: number, dy: number): void {
+    if (this.inline && this.follow && (dx || dy)) {
+      this.setFollow(false);
+      this.host.followChanged?.(false, 'pan');
+    }
     const oldX = this.x;
     const oldY = this.y;
     this.x += dx;
@@ -1269,7 +1309,7 @@ export class OverviewPanel {
     const ctx = this.canvas.getContext('2d', this.canvasOptions);
     if (!ctx) return;
     ctx.resetTransform();
-    ctx.fillStyle = '#0b0f17';
+    ctx.fillStyle = this.palette.page;
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
     if (this.model) {
       const rx = this.canvas.width / this.width;
@@ -1328,7 +1368,15 @@ export class OverviewPanel {
     const width = line.width * this.scale;
     if (canFollow && this.follow && !this.pointers.size) {
       const center = left + width / 2;
-      if (center < this.width * 0.12 || center > this.width * 0.88 || top < this.height * 0.12 || top > this.height * 0.88) {
+      const rest = this.width * FOLLOW_REST - center;
+      if (this.inline && this.grid.rows === 1 && Math.abs(rest) < this.width && top > 0 && top < this.height) {
+        // The playing column glides into place, so the eye keeps the line when it moves to the next one.
+        const oldX = this.x;
+        this.x += Math.abs(rest) < 1 || matchMedia('(prefers-reduced-motion: reduce)').matches ? rest : rest * FOLLOW_EASE;
+        this.constrain();
+        left += this.x - oldX;
+        if (oldX !== this.x) this.requestViewDraw();
+      } else if (center < this.width * 0.12 || center > this.width * 0.88 || top < this.height * 0.12 || top > this.height * 0.88) {
         const oldX = this.x;
         const oldY = this.y;
         this.centerAt(tick);

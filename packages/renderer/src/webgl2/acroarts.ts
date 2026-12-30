@@ -495,7 +495,7 @@ export class FlipbookPool {
   private readonly mirrored = new Uint8Array(MAX_FLIPBOOKS);
   private readonly slots = new EffectSlots(MAX_FLIPBOOKS);
 
-  constructor(private readonly sheets: readonly FlipbookSheetMeta[]) {}
+  constructor(private readonly sheets: readonly (FlipbookSheetMeta | undefined)[]) {}
 
   reset(): void {
     this.sheetIndex.fill(-1);
@@ -503,7 +503,9 @@ export class FlipbookPool {
   }
 
   spawn(sheet: number, startFrame: number, x: number, y: number, z: number, mirrored = false): void {
-    const i = this.slots.acquire(startFrame, this.sheets[sheet].sequence.length);
+    const meta = this.sheets[sheet];
+    if (!meta) return;
+    const i = this.slots.acquire(startFrame, meta.sequence.length);
     this.sheetIndex[i] = sheet;
     this.mirrored[i] = mirrored ? 1 : 0;
     this.data[i * 4] = startFrame;
@@ -519,7 +521,7 @@ export class FlipbookPool {
     for (let i = 0; i < MAX_FLIPBOOKS; i++) {
       const layer = this.sheetIndex[i];
       if (layer < 0) continue;
-      const sheet = this.sheets[layer];
+      const sheet = this.sheets[layer]!;
       const o = i * 4;
       const frame = Math.floor(curFrame - this.data[o]);
       if (frame < 0) continue;

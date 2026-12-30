@@ -89,7 +89,7 @@ select {
 
 .btn:hover:not(:disabled) {
   background: var(--deck-elevated);
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: var(--studio-accent-border);
 }
 
 .btn:active:not(:disabled) {
@@ -113,6 +113,6 @@ select {
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--deck-hover);
   color: var(--ink-primary);
 }

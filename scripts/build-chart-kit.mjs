@@ -2,7 +2,8 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { CHART_PACK_VERSION, deriveChartKey, sealChart } from '@muniplay/core';
+import { deflateRawSync } from 'node:zlib';
+import { CHART_PACK_VERSION, CHART_SEAL_VERSION, deriveChartKey, encodeChartPack, sealChart } from '@muniplay/core';
 import {
   KitError, atomicOutput, entryLines, getMasterKey, loadManifest, lockCharts, manifestName, openArchive, processEntries,
   readJobs, reportFailure, sha256, sourceLoader,
@@ -37,7 +38,8 @@ async function main() {
       try {
         const chart = loadChart(entry);
         const key = await deriveChartKey(masterKey, id, revision);
-        const bytes = Buffer.from(await sealChart(chart, key));
+        const compressed = deflateRawSync(encodeChartPack(chart), { level: 9 });
+        const bytes = await sealChart(compressed, key);
         const digest = sha256(bytes);
         if (previous.has(path) && previous.get(path).sha256 !== digest) {
           throw new KitError('published chart changed under the same revision');
@@ -49,7 +51,9 @@ async function main() {
         if (!reused) await atomicOutput(out, path, handle => handle.writeFile(bytes));
         return {
           reused,
-          item: { id, revision, path, size: bytes.length, sha256: digest, formatVersion: CHART_PACK_VERSION },
+          item: {
+            id, revision, path, size: bytes.length, sha256: digest, formatVersion: CHART_PACK_VERSION, sealVersion: CHART_SEAL_VERSION,
+          },
         };
       } catch (error) {
         const reason = error instanceof KitError ? error.message : 'could not encode or write pack';

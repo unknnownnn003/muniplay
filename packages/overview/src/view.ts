@@ -1,13 +1,16 @@
 import { DEFAULT_PLAY_OPTIONS, transformChartMirror, type ChartData, type PlayOptions } from '@muniplay/core';
 import type { CompareSide, OverviewComparison } from './compare.js';
 import type { Layer, Layers } from './draw.js';
+import { EMPTY_METADATA } from './host.js';
 import type {
   OverviewAssets, OverviewHost, OverviewListener, OverviewMetadata, OverviewPosition, OverviewSelection, OverviewSettings,
 } from './host.js';
 import styles from './overview.css?inline';
 import { OverviewPanel } from './panel.js';
 import type { OverviewLocale } from './text.js';
-import theme from './theme.css?inline';
+import type { OverviewText } from './text.js';
+import baseStyles from './theme.css?inline';
+import type { OverviewTheme } from './theme.js';
 
 export interface ChartOverviewOptions {
   chart?: ChartData | null;
@@ -20,6 +23,14 @@ export interface ChartOverviewOptions {
   mirror?: boolean;
   /** Set to false when the page already names the song. Exported pictures always do. */
   showTitle?: boolean;
+  /** Set to false when the page draws its own buttons. Everything they do has a method here. */
+  toolbar?: boolean;
+  /** Colours, font and corners. */
+  theme?: OverviewTheme;
+  /** Wording that replaces the built-in text of the locale. */
+  text?: Partial<OverviewText>;
+  /** Column length in measures. Follows the size of the target when left out. */
+  measuresPerColumn?: number;
   /** Judge offsets and preset for the judgement ranges and SLIDE routes. */
   playOptions?: PlayOptions;
   /** Text at the top right of exported pictures. It never shows on the page. */
@@ -28,13 +39,13 @@ export interface ChartOverviewOptions {
   /** The user asked to go to a time: a click on empty chart, or the button on a card. */
   onSeek?: (ms: number) => void;
   onSettings?: (settings: OverviewSettings) => void;
+  onLayers?: (layers: Layers) => void;
+  onMeasuresPerColumn?: (measures: number) => void;
+  /** Following the playhead was switched, with the button or because the user moved the picture away. */
+  onFollow?: (follow: boolean, by: 'button' | 'pan') => void;
   /** Replaces the browser download of the PNG button. */
   onExport?: (blob: Blob, name: string) => void | Promise<void>;
 }
-
-const EMPTY_METADATA: OverviewMetadata = {
-  title: '', artist: '', designer: '', difficulty: 3, difficultyLabel: '', level: 0, bpmDisplay: '', jacketUrl: null,
-};
 
 function download(name: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
@@ -85,6 +96,14 @@ export class ChartOverviewView {
         else download(name, blob);
       },
       getCredit: () => this.options.credit,
+      getTheme: () => this.options.theme,
+      getText: () => this.options.text,
+      layersChanged: (layers) => this.options.onLayers?.(layers),
+      columnsChanged: (measures) => {
+        this.options.measuresPerColumn = measures;
+        this.options.onMeasuresPerColumn?.(measures);
+      },
+      followChanged: (follow, by) => this.options.onFollow?.(follow, by),
       selected: (selection) => this.options.onSelect?.(selection),
       subscribe: (listener) => {
         this.listeners.add(listener);
@@ -93,9 +112,12 @@ export class ChartOverviewView {
     };
     this.panel = new OverviewPanel(host, true);
     this.panel.element.toggleAttribute('data-untitled', options.showTitle === false);
+    this.panel.element.toggleAttribute('data-bare', options.toolbar === false);
+    this.panel.updateTheme();
+    if (options.measuresPerColumn) this.panel.setColumns(options.measuresPerColumn);
     for (const [layer, on] of Object.entries(options.layers ?? {})) if (on !== undefined) this.panel.setLayer(layer as Layer, on);
     const style = document.createElement('style');
-    style.textContent = theme + styles;
+    style.textContent = baseStyles + styles;
     this.root.attachShadow({ mode: 'open' }).append(style, this.panel.element);
     target.append(this.root);
     this.setChart(options.chart ?? null);
@@ -173,6 +195,14 @@ export class ChartOverviewView {
     this.notify((listener) => listener.settings(this.settings, previous));
   }
 
+  setTheme(theme: OverviewTheme | undefined): void {
+    this.options.theme = theme;
+    this.panel.updateTheme();
+  }
+
+  setMeasuresPerColumn(measures: number | null): void { this.panel.setColumns(measures); }
+  /** Keeps the playhead in view while `setTime` moves it. Moving the picture by hand switches this off. */
+  setFollow(follow: boolean): void { this.panel.setFollow(follow); }
   setLayer(layer: Layer, on: boolean): void { this.panel.setLayer(layer, on); }
   getLayers(): Layers { return { ...this.panel.getLayers() }; }
 

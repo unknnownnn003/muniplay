@@ -1,9 +1,15 @@
-/// <reference types="vite/client" />
 import { JudgeGrade, type ChartData, type PlayOptions, type SlideRoute, type SlideVerdict, type SlidePlan, type SlidePlanTarget } from '@muniplay/core';
-import { slideWorkerSession, type SlideWorkerReply, type SlideWorkerRequest } from './slide-worker.js';
-import WorkerEntry from './slide-worker-entry.ts?worker&inline';
+import type { SlideWorkerReply, SlideWorkerRequest, slideWorkerSession } from './slide-worker.js';
 
 type Job = Exclude<SlideWorkerRequest, { kind: 'init' }>;
+type Engine = typeof import('./slide-engine.js');
+
+/** The planner is as large as the picture itself. It loads with the first request. */
+let engine: Engine | undefined;
+
+export async function loadSlideEngine(): Promise<void> {
+  engine = await import('./slide-engine.js');
+}
 
 export class OverviewSlideService {
   private readonly cache = new Map<number, SlidePlan>();
@@ -56,10 +62,13 @@ export class OverviewSlideService {
     if (cached) { receive(cached); return; }
     this.timer = window.setTimeout(() => {
       this.timer = 0;
+      const { data } = this;
       const computing = this.plans.has(key);
       this.plans.set(key, plan => { if (this.hover === hover) receive(plan); });
       if (computing) return;
       this.send({ kind: 'plan', id: ++this.sequence, noteId, target }, reply => {
+        // A reply for the previous chart must not answer for the same note of the next one.
+        if (this.data !== data) return;
         const plan = reply?.kind === 'plan' ? reply.plan : undefined;
         if (plan) this.cache.set(key, plan);
         const finish = this.plans.get(key);
@@ -77,11 +86,18 @@ export class OverviewSlideService {
   }
 
   private send(job: Job, receive: (reply?: SlideWorkerReply) => void): void {
-    if (!this.data) { receive(); return; }
+    const { data } = this;
+    if (!data) { receive(); return; }
+    if (!engine) {
+      void loadSlideEngine().then(
+        () => { if (this.data === data) this.send(job, receive); else receive(); }, () => receive());
+      return;
+    }
+    const { SlideWorker, slideWorkerSession } = engine;
     if (!this.worker && !this.local) {
       if (typeof Worker !== 'undefined') {
         try {
-          const worker = this.worker = new WorkerEntry();
+          const worker = this.worker = new SlideWorker();
           worker.onmessage = (event: MessageEvent<SlideWorkerReply>) => {
             if (this.worker !== worker) return;
             const callback = this.requests.get(event.data.id);
@@ -104,7 +120,7 @@ export class OverviewSlideService {
       }
       if (!this.worker) {
         this.local = slideWorkerSession();
-        this.local(this.data);
+        this.local(data);
       }
     }
     if (this.worker) {

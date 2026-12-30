@@ -1,5 +1,7 @@
 import { deriveChartKey, isChartPackIdentifier } from '@muniplay/core';
 
+export { createRateLimiter } from './rate-limit.mjs';
+
 function json(body, status, headers = {}) {
   return new Response(JSON.stringify(body), {
     status,

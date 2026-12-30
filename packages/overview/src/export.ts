@@ -9,6 +9,7 @@ import {
 import { MAX_COLUMNS, layoutOverviewColumns, type OverviewColumnSpan } from './columns.js';
 import { OVERVIEW_FONT_FAMILY, type OverviewModel } from './model.js';
 import type { OverviewSprites } from './sprites.js';
+import type { OverviewPalette } from './theme.js';
 
 const TILE = 1024;
 const ASPECT = 1.88;
@@ -20,7 +21,7 @@ const creditRows = (compact: boolean, credit?: string) => compact && credit ? CR
 const headerRows = (compact: boolean) => compact ? 11 : 8.1;
 const tickLegendRows = (compact: boolean, showTicks: boolean) => showTicks ? (compact ? 2.5 : 1.3) : 0;
 const compareRows = (compact: boolean, comparison?: ComparisonOverlay) => comparison ? (compact ? 3 : 1.6) : 0;
-const headerHeight = (width: number, showTicks: boolean, credit?: string, comparison?: ComparisonOverlay) => {
+export const headerHeight = (width: number, showTicks: boolean, credit?: string, comparison?: ComparisonOverlay) => {
   const compact = width < COMPACT_WIDTH;
   return Math.ceil(headerUnit(width) * (creditRows(compact, credit) + headerRows(compact) +
     tickLegendRows(compact, showTicks) + compareRows(compact, comparison)));
@@ -100,7 +101,7 @@ function drawFittedText(ctx: CanvasRenderingContext2D, text: string, x: number, 
   ctx.fillText(`${characters.slice(0, low).join('').trimEnd()}…`, x, y);
 }
 
-function drawGradeLegend(ctx: CanvasRenderingContext2D, showHeaven: boolean, right: number, y: number, unit: number): void {
+function drawGradeLegend(ctx: CanvasRenderingContext2D, palette: OverviewPalette, showHeaven: boolean, right: number, y: number, unit: number): void {
   ctx.font = `600 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
   ctx.textAlign = 'right';
   const swatch = unit * 0.65;
@@ -108,7 +109,7 @@ function drawGradeLegend(ctx: CanvasRenderingContext2D, showHeaven: boolean, rig
     const grade = GRADES[i];
     if (grade === 'heaven' && !showHeaven) continue;
     const label = GRADE_LABELS[i];
-    ctx.fillStyle = '#a4b1c6';
+    ctx.fillStyle = palette.textMuted;
     ctx.fillText(label, right, y);
     const left = right - ctx.measureText(label).width - unit * 0.4 - swatch;
     ctx.fillStyle = gradeFill(grade);
@@ -120,7 +121,7 @@ function drawGradeLegend(ctx: CanvasRenderingContext2D, showHeaven: boolean, rig
   }
 }
 
-function drawTickLegend(ctx: CanvasRenderingContext2D, copy: OverviewText, left: number, right: number,
+function drawTickLegend(ctx: CanvasRenderingContext2D, palette: OverviewPalette, copy: OverviewText, left: number, right: number,
   unit: number, compact: boolean): void {
   const captionFont = `600 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
   const size = unit * 0.65;
@@ -131,7 +132,7 @@ function drawTickLegend(ctx: CanvasRenderingContext2D, copy: OverviewText, left:
   fillTickIcon(ctx, left, y, size, false);
   const captionX = left + size + gap;
   ctx.font = captionFont;
-  ctx.fillStyle = '#a4b1c6';
+  ctx.fillStyle = palette.textMuted;
   ctx.fillText(copy.tickOnce, captionX, y);
 
   const totalX = compact ? left : captionX + ctx.measureText(copy.tickOnce).width + unit * 1.4;
@@ -143,7 +144,7 @@ function drawTickLegend(ctx: CanvasRenderingContext2D, copy: OverviewText, left:
   ctx.fillText(TICK_LEGEND_TOTAL, numberX, y);
   const textX = numberX + ctx.measureText(TICK_LEGEND_TOTAL).width + gap;
   ctx.font = captionFont;
-  ctx.fillStyle = '#a4b1c6';
+  ctx.fillStyle = palette.textMuted;
   ctx.fillText(copy.tickTotalWithEnds, textX, y, right - textX);
 
   const idleX = compact ? captionX + ctx.measureText(copy.tickOnce).width + unit * 1.4
@@ -166,17 +167,17 @@ function drawTickLegend(ctx: CanvasRenderingContext2D, copy: OverviewText, left:
   ctx.fillStyle = '#7fe3f5';
   ctx.fillRect(idleX, y - size * 0.6, edge, size * 1.2);
   ctx.fillRect(idleX + size - edge, y - size * 0.6, edge, size * 1.2);
-  ctx.fillStyle = '#a4b1c6';
+  ctx.fillStyle = palette.textMuted;
   const idleText = idleX + size + gap;
   ctx.fillText(copy.tickIdle, idleText, y, Math.max(1, right - idleText));
 }
 
-function drawCompareLegend(ctx: CanvasRenderingContext2D, comparison: ComparisonOverlay, copy: OverviewText, left: number, right: number,
+function drawCompareLegend(ctx: CanvasRenderingContext2D, palette: OverviewPalette, comparison: ComparisonOverlay, copy: OverviewText, left: number, right: number,
   y: number, unit: number, compact: boolean): void {
   const { diff, labels } = comparison;
   ctx.textAlign = 'left';
   ctx.font = `600 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
-  ctx.fillStyle = '#eef2f9';
+  ctx.fillStyle = palette.text;
   const revisions = labels.join(' → ');
   drawFittedText(ctx, revisions, left, y, right - left);
   let x = left;
@@ -193,7 +194,7 @@ function drawCompareLegend(ctx: CanvasRenderingContext2D, comparison: Comparison
       ctx.setLineDash([]);
       x += size + unit * 0.4;
     }
-    ctx.fillStyle = '#a4b1c6';
+    ctx.fillStyle = palette.textMuted;
     drawFittedText(ctx, text, x, y, right - x);
     x += ctx.measureText(text).width + unit * 1.2;
   }
@@ -209,6 +210,7 @@ function drawJacket(ctx: CanvasRenderingContext2D, image: HTMLImageElement, x: n
 function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, layers: Layers,
   meta: OverviewMetadata, copy: OverviewText, width: number, height: number,
   jacket: HTMLImageElement | null, credit?: string): void {
+  const { palette } = model;
   const unit = headerUnit(width);
   const compact = width < COMPACT_WIDTH;
   const pad = unit * 1.45;
@@ -219,15 +221,15 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
   const creditWidth = split - left;
   const statsWidth = right - split - unit;
 
-  ctx.fillStyle = '#121824';
+  ctx.fillStyle = palette.surface;
   ctx.fillRect(0, 0, width, height);
-  ctx.fillStyle = '#475368';
+  ctx.fillStyle = palette.rule;
   ctx.fillRect(pad, height - unit * 0.11, width - 2 * pad, unit * 0.11);
   ctx.textBaseline = 'middle';
   let difficultyRight = right;
   if (credit) {
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#a4b1c6';
+    ctx.fillStyle = palette.textMuted;
     ctx.font = `500 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
     ctx.fillText(credit, right, unit * (compact ? 1.2 : 2.5), right - pad);
     if (compact) ctx.translate(0, unit * CREDIT_ROW);
@@ -241,21 +243,21 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
   const titleWidth = compact ? right - left
     : credit ? Math.min(creditWidth, difficultyRight - ctx.measureText(difficulty).width - unit * 1.4 - left) : creditWidth;
   ctx.textAlign = 'left';
-  ctx.fillStyle = '#eef2f9';
+  ctx.fillStyle = palette.text;
   ctx.font = `700 ${unit * 2.85}px ${OVERVIEW_FONT_FAMILY}`;
   drawFittedText(ctx, meta.title.trim() || '—', left, unit * 2.5, titleWidth);
 
-  ctx.fillStyle = '#a4b1c6';
+  ctx.fillStyle = palette.textMuted;
   ctx.font = `500 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
   drawFittedText(ctx, `${copy.artist} · ${meta.artist.trim() || '—'}`, left, unit * 4.9, creditWidth);
   drawFittedText(ctx, `${copy.designer} · ${meta.designer.trim() || '—'}`, left, unit * 6.4, creditWidth);
 
   ctx.textAlign = 'right';
-  ctx.fillStyle = '#eef2f9';
+  ctx.fillStyle = palette.text;
   ctx.font = difficultyFont;
   drawFittedText(ctx, difficulty, difficultyRight, unit * (compact ? 4.9 : 2.5), compact || !credit ? statsWidth : difficultyRight - left);
 
-  ctx.fillStyle = '#a4b1c6';
+  ctx.fillStyle = palette.textMuted;
   ctx.font = `500 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
   const bpm = `BPM ${meta.bpmDisplay.trim() || '—'}`;
   const count = `${copy.count} ${model.chart.judgeCounts.all}`;
@@ -267,25 +269,24 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
     drawFittedText(ctx, bpm, right - countWidth - unit * 1.4, unit * 4.2, statsWidth - countWidth - unit * 1.4);
     ctx.fillText(count, right, unit * 4.2);
   }
-  if (layers.judge) drawGradeLegend(ctx, model.showHeaven, right, unit * (compact ? 9.5 : 6.4), unit);
-  if (layers.ticks) drawTickLegend(ctx, copy, pad, right, unit, compact);
+  if (layers.judge) drawGradeLegend(ctx, palette, model.showHeaven, right, unit * (compact ? 9.5 : 6.4), unit);
+  if (layers.ticks) drawTickLegend(ctx, palette, copy, pad, right, unit, compact);
   if (model.comparison) {
-    drawCompareLegend(ctx, model.comparison, copy, pad, right,
+    drawCompareLegend(ctx, palette, model.comparison, copy, pad, right,
       unit * (headerRows(compact) + tickLegendRows(compact, layers.ticks) + 0.4), unit, compact);
   }
 }
 
-export function exportChartOverview(
-  model: OverviewModel,
-  layers: Layers,
-  meta: OverviewMetadata,
-  copy: OverviewText,
-  sprites: OverviewSprites,
-  jacket: HTMLImageElement | null = null,
-  credit?: string,
-): Promise<Blob> {
-  const { grid, bitmap, header, columns } = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
-    window.matchMedia('(pointer: coarse)').matches, layers.ticks, credit);
+export interface OverviewPicture {
+  readonly meta: OverviewMetadata;
+  readonly copy: OverviewText;
+  readonly jacket?: HTMLImageElement | null;
+  readonly credit?: string;
+}
+
+/** Paints planned columns onto a canvas of their own. Without a `picture` heading the plan has to leave none. */
+export function paintChartOverview(model: OverviewModel, layers: Layers, sprites: OverviewSprites,
+  { grid, bitmap, header, columns }: ReturnType<typeof planOverviewPng>, picture?: OverviewPicture): HTMLCanvasElement {
   const output = document.createElement('canvas');
   output.width = bitmap.width;
   output.height = bitmap.height;
@@ -293,7 +294,7 @@ export function exportChartOverview(
   const tile = document.createElement('canvas');
   tile.width = tile.height = TILE;
   const paint = tile.getContext('2d', { alpha: false });
-  if (!ctx || !paint) return Promise.reject(new Error('Canvas unavailable'));
+  if (!ctx || !paint) throw new Error('Canvas unavailable');
   const { scale } = bitmap;
   const chartTop = Math.min(bitmap.height, Math.ceil(header * scale));
   const viewColumns = model.columns;
@@ -304,7 +305,7 @@ export function exportChartOverview(
         const w = Math.min(TILE, bitmap.width - x);
         const h = Math.min(TILE, bitmap.height - y);
         paint.setTransform(1, 0, 0, 1, 0, 0);
-        paint.fillStyle = '#0b0f17';
+        paint.fillStyle = model.palette.page;
         paint.fillRect(0, 0, w, h);
         paint.setTransform(scale, 0, 0, scale, -x, chartTop - y);
         drawOverview(paint, model, layers, grid, {
@@ -319,8 +320,26 @@ export function exportChartOverview(
     model.columns = viewColumns;
   }
   tile.width = tile.height = 1;
-  ctx.scale(scale, scale);
-  drawPngHeader(ctx, model, layers, meta, copy, grid.width, chartTop / scale, jacket, credit);
+  if (picture) {
+    ctx.scale(scale, scale);
+    drawPngHeader(ctx, model, layers, picture.meta, picture.copy, grid.width, chartTop / scale, picture.jacket ?? null, picture.credit);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  return output;
+}
+
+export async function exportChartOverview(
+  model: OverviewModel,
+  layers: Layers,
+  meta: OverviewMetadata,
+  copy: OverviewText,
+  sprites: OverviewSprites,
+  jacket: HTMLImageElement | null = null,
+  credit?: string,
+): Promise<Blob> {
+  const plan = planOverviewPng(model, (navigator as Navigator & { deviceMemory?: number }).deviceMemory,
+    window.matchMedia('(pointer: coarse)').matches, layers.ticks, credit);
+  const output = paintChartOverview(model, layers, sprites, plan, { meta, copy, jacket, credit });
   return new Promise((resolve, reject) => output.toBlob((blob) => {
     output.width = output.height = 1;
     if (blob) resolve(blob);

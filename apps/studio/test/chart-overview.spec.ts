@@ -7,7 +7,7 @@ import {
 import type { MuniPlayer, MuniPlayerEventMap } from '@muniplay/player';
 import * as renderer from '@muniplay/renderer';
 import type { GameAssetPack } from '@muniplay/renderer';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import {
   COLUMN_WIDTH, FIELD_LEFT, FIELD_WIDTH, INSET, TICK_HEIGHT, drawOverview, gradeFill, gradeInk, hitOverview, overviewGrid, playheadBounds, prioritizeOverviewRibbonBakes,
 } from '@muniplay/overview/draw.js';
@@ -22,7 +22,7 @@ import { OverviewSlideGuide } from '@muniplay/overview/slide-guide.js';
 import type { SlidePlan, SlidePlanStep } from '@muniplay/core';
 import { SlidePlot, slideX } from '@muniplay/overview/slide-plot.js';
 import { drawSlideContact, replaceSlideContact, slideMediaOffset, SlideHistory } from '@muniplay/overview/slide-route.js';
-import { OverviewSlideService } from '@muniplay/overview/slide-service.js';
+import { OverviewSlideService, loadSlideEngine } from '@muniplay/overview/slide-service.js';
 import { formatOverviewFraction } from '@muniplay/overview/rhythm.js';
 import { LANE_WIDTH, NOTE_COLORS, OverviewSprites, markColor, overviewSpriteFamily } from '@muniplay/overview/sprites.js';
 import { overviewDetail } from '@muniplay/overview/detail.js';
@@ -31,6 +31,8 @@ import { chartOverviewText } from '@muniplay/overview';
 import type { StudioLocale } from '../src/i18n/index.js';
 import { StudioStore } from '../src/store.js';
 import * as fileSave from '../src/ui/save-file.js';
+
+beforeAll(loadSlideEngine);
 
 afterEach(() => {
   document.body.replaceChildren();

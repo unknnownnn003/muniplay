@@ -12,7 +12,7 @@ export async function loadOverviewAssets(baseUrl: string): Promise<OverviewAsset
   try {
     const manifest = await read<GameAssetManifest>('manifest.json');
     const [notesAtlas, ribbons] = await Promise.all([
-      read<NotesAtlasMetadata>(manifest.atlases.notes.metadata), read<RibbonLayerMap>(manifest.ribbons.metadata),
+      read<NotesAtlasMetadata>((manifest.atlases.picture ?? manifest.atlases.notes).metadata), read<RibbonLayerMap>(manifest.ribbons.metadata),
     ]);
     return { baseUrl: base, manifest, notesAtlas, ribbons };
   } catch {

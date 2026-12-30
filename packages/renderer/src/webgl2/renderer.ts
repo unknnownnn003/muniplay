@@ -1177,13 +1177,13 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
 
     // 3. Native flipbooks stack complete frames vertically. Legacy packs use square sheets.
     const sheets = pack.flipbooks.sheets;
-    const first = sheets[pack.flipbookOrder[0]];
+    const first = pack.flipbookOrder.map((name) => sheets[name]).find((sheet) => sheet !== undefined);
     const side = first?.width ?? FLIPBOOK_SIZE;
     const fbCount = Math.min(FLIPBOOK_COUNT, pack.flipbookImages.length);
     let depth = FLIPBOOK_COUNT;
     for (let i = 0; i < fbCount; i++) {
       const sheet = sheets[pack.flipbookOrder[i]];
-      if (sheet.firstLayer !== undefined) depth = Math.max(depth, sheet.firstLayer + sheet.height / side);
+      if (sheet?.firstLayer !== undefined) depth = Math.max(depth, sheet.firstLayer + sheet.height / side);
     }
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texFlipbookArray);
     gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, side, side, depth, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -1191,8 +1191,8 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, side);
     for (let i = 0; i < fbCount; i++) {
       const img = pack.flipbookImages[i];
-      if (!img) continue;
       const sheet = sheets[pack.flipbookOrder[i]];
+      if (!img || !sheet) continue;
       const layers = sheet.firstLayer === undefined ? 1 : sheet.height / side;
       gl.texSubImage3D(
         gl.TEXTURE_2D_ARRAY, 0, 0, 0, sheet.firstLayer ?? i, side, side, layers,
@@ -1998,13 +1998,15 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       // Keep the textured wall in the same premultiplied pass even without a counter.
       this.batch.reset();
       this.batch.append(this.fieldInfoBatcher, Material.GLYPH);
-      this.batch.wall(wallZ);
-      this.bindArcade(wallZ, wallEnabled);
-      gl.uniform1f(this.uArcade.uClipWall, 1);
-      this.uploadArcade(this.fieldUploads[plainBackdrop ? this.fieldUploadIndex : 0]);
-      if (plainBackdrop) this.fieldUploadIndex = (this.fieldUploadIndex + 1) % this.fieldUploads.length;
-      gl.drawElements(gl.TRIANGLES, this.batch.indexCount, gl.UNSIGNED_INT, 0);
-      drawCalls++;
+      if (!pack.manifest?.hideFieldWallAtLevelZero || opts.fieldWallLevel > 0) this.batch.wall(wallZ);
+      if (this.batch.indexCount > 0) {
+        this.bindArcade(wallZ, wallEnabled);
+        gl.uniform1f(this.uArcade.uClipWall, 1);
+        this.uploadArcade(this.fieldUploads[plainBackdrop ? this.fieldUploadIndex : 0]);
+        if (plainBackdrop) this.fieldUploadIndex = (this.fieldUploadIndex + 1) % this.fieldUploads.length;
+        gl.drawElements(gl.TRIANGLES, this.batch.indexCount, gl.UNSIGNED_INT, 0);
+        drawCalls++;
+      }
     } else {
       this.fieldInfoBatcher.emitFieldInfo(state.fieldInfoMode ?? 'COMBO', state.snapshot, opts.trackSkipBestScore);
       drawCalls += this.drawGlyphBatch(this.fieldInfoBatcher, wallZ, wallEnabled, 1.0, this.glyphTexture);

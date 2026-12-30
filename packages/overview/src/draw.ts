@@ -777,6 +777,7 @@ function drawRhythm(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
   const fieldEdge = right * scale;
   const labelX = fieldEdge + 5;
   const labelWidth = gutter - 6;
+  const { palette } = model;
   const { moments } = model.rhythm;
   ctx.textAlign = 'left';
   ctx.font = LABEL_FONT;
@@ -786,14 +787,14 @@ function drawRhythm(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
     const label = moments[i];
     const changed = label.text !== '' && label.text !== moments[i - 1]?.text;
     const y = tickY(base, tick) * scale;
-    ctx.fillStyle = changed ? '#a4b1c6' : '#6d7c94';
+    ctx.fillStyle = changed ? palette.textMuted : palette.textFaint;
     ctx.fillRect(fieldEdge + 1, y - 0.5, Math.min(gutter - 2, changed ? 3 : 2), 1);
     if (!label.text || INSET * scale < LABEL_HEIGHT / 2 || labelWidth < label.minWidth) continue;
     const previous = moments[changed ? label.previousChange : i - 1]?.resTick ?? -Infinity;
     if (previous >= column.startTick && (tick - previous) * TICK_HEIGHT * scale < LABEL_HEIGHT) continue;
     const nextChange = moments[label.nextChange]?.resTick ?? Infinity;
     if (!changed && nextChange < column.endTick && (nextChange - tick) * TICK_HEIGHT * scale < LABEL_HEIGHT) continue;
-    ctx.fillStyle = changed ? '#eef2f9' : '#6d7c94';
+    ctx.fillStyle = changed ? palette.text : palette.textFaint;
     ctx.fillText(label.text, labelX, y, labelWidth);
   }
 }
@@ -807,11 +808,12 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
   const labelWidth = gutter - (showDensity ? 26 : 4.5);
   if (labelWidth < 5.5 || INSET * scale < LABEL_HEIGHT / 2) return;
   const bars = model.layout.measures;
+  const { palette } = model;
   const { showBar } = model.columnLayout;
   ctx.textAlign = 'right';
   if (layers.measures) {
     ctx.font = BAR_NUMBER_FONT;
-    ctx.fillStyle = '#eef2f9';
+    ctx.fillStyle = palette.text;
     if (column.continuation && column.startTick >= low && column.startTick <= high &&
       column.continuation.length * 5.5 <= labelWidth) {
       ctx.fillText(column.continuation, right, tickY(base, column.startTick) * scale,
@@ -828,7 +830,7 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
     }
   }
   ctx.font = LABEL_FONT;
-  ctx.fillStyle = '#a4b1c6';
+  ctx.fillStyle = palette.textMuted;
   if (showDensity) {
     for (let j = startBar; j < column.endMeasure; j++) {
       const { startTick } = bars[j];

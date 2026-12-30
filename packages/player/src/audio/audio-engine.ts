@@ -6,6 +6,7 @@ import {
   type SeCueBufferEntry,
   type SeCueSlot,
   type SePresetId,
+  type SeSampleTrim,
   SynthSeBank,
   getCueGainFromOptions,
   getCueOptionGain,
@@ -30,7 +31,7 @@ export interface LoopRange {
   readonly endMs: number;
 }
 
-export interface SePackManifestCueEntry {
+export interface SePackManifestCueEntry extends SeSampleTrim {
   file?: string;
   url?: string;
   source?: string;
@@ -508,6 +509,7 @@ export class AudioEngine {
       const resp = await fetch(manifestUrl);
       if (!resp.ok) return false;
       const data = (await resp.json()) as SePackManifest | null;
+      if (this.disposed) return false;
       if (!data || typeof data !== 'object') return false;
 
       const toPack = (cues: SePackManifestCues): CustomSePackSource => {
@@ -524,6 +526,11 @@ export class AudioEngine {
             loopEndSec: entry.loopEndSec,
             gain: entry.gain,
             releaseSec: entry.releaseSec,
+            originalSampleCount: entry.originalSampleCount,
+            sourceSampleRate: entry.sourceSampleRate,
+            encoderDelaySamples: entry.encoderDelaySamples,
+            encoderPaddingSamples: entry.encoderPaddingSamples,
+            loopPaddingSamples: entry.loopPaddingSamples,
           };
         }
         return pack;
@@ -998,6 +1005,7 @@ export class AudioEngine {
   // ---------------------------------------------------------------------------
 
   private ensureAudioContext(): AudioContext | null {
+    if (this.disposed) return null;
     if (this.ctx) return this.ctx;
     const Ctor =
       typeof AudioContext !== 'undefined'

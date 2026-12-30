@@ -1,8 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { handleKeyRequest } from './key-endpoint.js';
-
-const WINDOW_MS = 60_000;
+import { createRateLimiter, handleKeyRequest } from './key-endpoint.js';
 
 function masterKey() {
   const value = process.env.MUNIPLAY_CHART_MASTER_KEY ?? '';
@@ -11,23 +9,22 @@ function masterKey() {
   return key;
 }
 
-/** Issues keys of published revisions only, at most `perMinute` in each fixed minute. A site counts per user or address instead. */
-export async function createKeyHandler(root, { perMinute = 120 } = {}) {
+/** Issues keys of published revisions, with a rate limit per socket address. */
+export async function createKeyHandler(root, options) {
   const manifest = JSON.parse(await readFile(join(root, 'charts/manifest.json'), 'utf8'));
-  const published = new Set(manifest.map(({ id, revision }) => `${id}/${revision}`));
+  const published = new Set(manifest.map(({ id, revision }) => JSON.stringify([id, revision])));
   const key = masterKey();
-  let since = 0;
-  let count = 0;
-  return (request) => handleKeyRequest(request, {
+  const limit = createRateLimiter(options);
+  return (request, address) => handleKeyRequest(request, {
     masterKey: key,
     authorize({ id, revision }) {
-      if (!published.has(`${id}/${revision}`)) return false;
-      const now = Date.now();
-      if (now - since >= WINDOW_MS) { since = now; count = 0; }
-      if (++count <= perMinute) return true;
-      return new Response(JSON.stringify({ error: 'Too many requests' }), {
-        status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': String(Math.ceil((since + WINDOW_MS - now) / 1000)) },
-      });
+      const retryAfter = limit(address);
+      if (retryAfter) {
+        return new Response(JSON.stringify({ error: 'Too many requests' }), {
+          status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) },
+        });
+      }
+      return published.has(JSON.stringify([id, revision]));
     },
   });
 }

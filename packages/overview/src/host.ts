@@ -1,7 +1,9 @@
 import type { ChartData, PlayOptions } from '@muniplay/core';
 import type { GameAssetPack } from '@muniplay/renderer';
 import type { MarkKind } from './model.js';
-import type { OverviewLocale } from './text.js';
+import type { Layers } from './draw.js';
+import type { OverviewLocale, OverviewText } from './text.js';
+import type { OverviewTheme } from './theme.js';
 
 export type OverviewNoteSkin = 'flat' | 'official';
 
@@ -19,6 +21,10 @@ export interface OverviewMetadata {
   readonly bpmDisplay: string;
   readonly jacketUrl?: string | null;
 }
+
+export const EMPTY_METADATA: OverviewMetadata = {
+  title: '', artist: '', designer: '', difficulty: 3, difficultyLabel: '', level: 0, bpmDisplay: '', jacketUrl: null,
+};
 
 export interface OverviewSettings {
   readonly skin: OverviewNoteSkin;
@@ -73,6 +79,14 @@ export interface OverviewHost {
   exportCancelled?(message: string): void;
   /** Credit line of the exported picture. */
   getCredit?(): string | undefined;
+  getTheme?(): OverviewTheme | undefined;
+  /** Wording that replaces the built-in text. */
+  getText?(): Partial<OverviewText> | undefined;
+  /** The user switched a layer, or the length of the columns. */
+  layersChanged?(layers: Layers): void;
+  columnsChanged?(measures: number): void;
+  /** Following was switched, or the user moved the picture away while it was on. */
+  followChanged?(follow: boolean, by: 'button' | 'pan'): void;
   /** The note whose card is pinned, or null. */
   selected?(selection: OverviewSelection | null): void;
   subscribe(listener: OverviewListener): () => void;

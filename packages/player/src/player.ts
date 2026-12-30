@@ -444,6 +444,9 @@ export class MuniPlayer {
   private lastRafPerfMs = 0;
   private smoothedFps = 60;
   private lastSnapshotEmitPerfMs = 0;
+  /** Set while `play()` waits for the audio. */
+  private pendingStart = 0;
+  private startCount = 0;
   private playGeneration = 0;
   private lastSteppedFrame = -120;
   private wasFinished = false;
@@ -812,11 +815,11 @@ export class MuniPlayer {
       this.lastSteppedFrame = -120;
       this.wasFinished = false;
       this.hudRenderer?.reset();
-      await this.startSong();
+      await this.startAudio(() => this.startSong());
     } else if (this.state === 'ready' && this.audio.getMediaMs() === 0) {
-      await this.startSong();
+      await this.startAudio(() => this.startSong());
     } else if (this.interruptMs < 0) {
-      await this.audio.play();
+      await this.startAudio(() => this.audio.play());
     }
 
     if (this.destroyed || gen !== this.playGeneration) return;
@@ -831,6 +834,15 @@ export class MuniPlayer {
     this.startCuePending = this.afterCuePending = this.resultPlayed = false;
     this.resultAt = Infinity;
     this.interruptSnapshot = null;
+  }
+
+  private async startAudio(start: () => Promise<void>): Promise<void> {
+    const id = this.pendingStart = ++this.startCount;
+    try {
+      await start();
+    } finally {
+      if (id === this.pendingStart) this.pendingStart = 0;
+    }
   }
 
   private startSong(): Promise<void> {
@@ -852,7 +864,12 @@ export class MuniPlayer {
   pause(): void {
     if (this.destroyed) return;
     this.playGeneration++;
-    if (this.state !== 'playing') return;
+    if (this.state !== 'playing') {
+      // The audio may still be waiting for the browser to unlock it.
+      if (this.pendingStart) this.audio.pause();
+      this.pendingStart = 0;
+      return;
+    }
     const curMs = this.audio.pause();
     this.stopLoop();
     this.releaseInput();
@@ -868,6 +885,7 @@ export class MuniPlayer {
     this.resultPractice = false;
     this.previousResultBest = undefined;
     this.playGeneration++;
+    this.pendingStart = 0;
     this.stopLoop();
     this.openingSkillWindow = undefined;
     this.resetSequence();
@@ -900,7 +918,7 @@ export class MuniPlayer {
     this.resultPractice = true;
     const targetMs = Number.isFinite(ms) ? ms : 0;
     this.inputHub.drainEvents();
-    const resume = this.interruptMs >= 0 && this.state === 'playing';
+    const resume = this.state === 'playing' ? this.interruptMs >= 0 : this.pendingStart > 0;
     this.interruptMs = -1;
     this.hudRenderer?.reset();
     this.resetSequence();

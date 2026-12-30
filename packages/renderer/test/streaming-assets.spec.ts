@@ -9,7 +9,8 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 
-it('releases uploaded images, preserves failed loads, and redecodes successful evicted stages and field images', async () => {
+it.each(['files', 'bundle', 'missing bundle'])('releases and reloads streamed images with ribbons from %s', async (ribbonSource) => {
+  const bundleRibbons = ribbonSource === 'bundle';
   const paths: string[] = [];
   const names = ['tap_atk', 'tap_jcr', 'tap_jus', 'flick_jus', 'flick_atk', 'flick_jcr'];
   const json: Record<string, unknown> = {
@@ -28,18 +29,25 @@ it('releases uploaded images, preserves failed loads, and redecodes successful e
       },
     },
     'hud.json': { avatarSprites: [[0, 0, 208, 208], [2800, 2500, 208, 208]] },
-    'notes.json': {}, 'ribbons.json': { layers: [], layerCount: 0 }, 'fx.json': {}, 'glyphs.json': {},
+    'notes.json': {}, 'fx.json': {}, 'glyphs.json': {},
+    'ribbons.json': {
+      layerCount: 1,
+      layers: [{ layerIndex: 0, file: 'ribbon.webp', byteRange: [1, 3] }],
+      ...(ribbonSource === 'files' ? {} : { bundle: 'ribbons.bin' }),
+    },
     'uvc.json': {}, 'flipbooks.json': { sheets: Object.fromEntries(names.map(name => [name, { file: name + '.png' }])) },
   };
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     const path = url.slice(url.lastIndexOf('/') + 1);
     paths.push(path);
     return {
-      ok: path !== 'missing.png', json: async () => json[path], blob: async () => path,
+      ok: path !== 'missing.png' && (path !== 'ribbons.bin' || bundleRibbons), json: async () => json[path],
+      blob: async () => path === 'ribbons.bin' ? new Blob(['xrby']) : path,
     };
   }));
-  const decoded = new Map<string, { width: number; height: number; close: ReturnType<typeof vi.fn> }>();
-  vi.stubGlobal('createImageBitmap', vi.fn(async (path: string) => {
+  const decoded = new Map<unknown, { width: number; height: number; close: ReturnType<typeof vi.fn> }>();
+  vi.stubGlobal('createImageBitmap', vi.fn(async (source: unknown) => {
+    const path = source instanceof Blob ? await source.text() : source;
     const bitmap = path === 'avatar.png'
       ? { width: 3072, height: 2760, close: vi.fn() } : { width: 64, height: 64, close: vi.fn() };
     decoded.set(path, bitmap);
@@ -53,6 +61,9 @@ it('releases uploaded images, preserves failed loads, and redecodes successful e
   const pack = (await loadGameAssetPack('/pack', { preloadHudClips: false, streamWebGL: true }))!;
   expect(paths).not.toContain('clips.png');
   expect(paths).not.toContain('a.png');
+  expect(paths).toContain(bundleRibbons ? 'ribbons.bin' : 'ribbon.webp');
+  if (bundleRibbons) expect(paths).not.toContain('ribbon.webp');
+  expect(pack.ribbonImages[0]).toBe(decoded.get(bundleRibbons ? 'rb' : 'ribbon.webp'));
   expect(pack.hudTextures.playing_00).toBeInstanceOf(OffscreenCanvas);
   expect(decoded.get('playing.png')!.close).toHaveBeenCalledTimes(1);
   expect(getHudAvatarAtlas(pack)?.pages).toHaveLength(2);

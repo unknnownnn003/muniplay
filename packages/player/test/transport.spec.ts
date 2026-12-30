@@ -155,3 +155,27 @@ it('remembers which row was free just before the first input after seek', async 
   expect(replay.expectedCounts.jhv).toBeGreaterThan(0);
   expect(player.verifyReplay(replay)?.valid).toBe(true);
 });
+
+it('gives up or moves a start that still waits for the browser to unlock the audio', async () => {
+  await setup();
+  const audio = player.getAudioEngine();
+  const waiting: Array<() => void> = [];
+  const unlock = () => { for (const done of waiting.splice(0)) done(); };
+  vi.spyOn(audio, 'unlock').mockImplementation(() => new Promise((done) => { waiting.push(() => done(null)); }));
+  const paused = player.play();
+  player.pause();
+  player.seek(500);
+  unlock();
+  await paused;
+  expect(audio['playing']).toBe(false);
+  expect(player.getState()).not.toBe('playing');
+
+  const moved = player.play();
+  player.seek(1500);
+  unlock();
+  await moved;
+  await Promise.resolve();
+  expect(audio['playing']).toBe(true);
+  expect(player.getState()).toBe('playing');
+  expect(audio.getMediaMs()).toBeGreaterThanOrEqual(1500);
+});

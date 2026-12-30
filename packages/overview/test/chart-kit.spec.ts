@@ -55,7 +55,7 @@ it('answers ranges so that listening can seek', async () => {
 
 it('keeps hashes and unpublished revisions out of the public catalogue', () => {
   const start = { version: 'STAR', date: '2017-08-24', precision: 'version', sequence: 1 };
-  const catalog = publicCatalog({
+  const { catalog, details } = publicCatalog({
     versions: [{ name: 'STAR' }, { name: 'NEW' }],
     songs: [
       { title: 'Kept', artist: 'A', lifecycle: [{ kind: 'released' }, { kind: 'removed' }], charts: [
@@ -65,10 +65,11 @@ it('keeps hashes and unpublished revisions out of the public catalogue', () => {
       ] },
       { title: 'Without files', charts: [{ id: '0002_03', revisions: [] }] },
     ],
-  }, { published: new Set(['0001_03/1', '0001_03/2', '0001_05/1']), musicOf: (id: string) => id });
-  expect(JSON.stringify(catalog)).not.toContain('secret');
+  }, { published: new Set([['0001_03', '1'], ['0001_03', '2'], ['0001_05', '1']].map((key) => JSON.stringify(key))), musicOf: (id: string) => id });
+  expect(JSON.stringify([catalog, details])).not.toContain('secret');
   expect(catalog.songs).toHaveLength(1);
   expect(catalog.songs[0]).toMatchObject({ id: '0001', music: '0001', removed: true });
-  expect(catalog.songs[0].charts.map(({ id, level, revisions }: { id: string; level: string; revisions: unknown[] }) => [id, level, revisions.length]))
+  expect(catalog.songs[0].charts.map(({ id, level, revisionCount }: { id: string; level: string; revisionCount: number }) => [id, level, revisionCount]))
     .toEqual([['0001_03', '14', 2], ['0001_05', '狂 ☆☆☆', 1]]);
+  expect(details[0].charts[0].revisions).toHaveLength(2);
 });

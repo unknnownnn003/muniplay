@@ -4,12 +4,12 @@ import { opendir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { CHART_PACK_VERSION, deriveChartKey, openChart } from '@muniplay/core';
+import { CHART_PACK_VERSION, CHART_SEAL_VERSION, deriveChartKey, openChart } from '@muniplay/core';
 import {
   KitError, entryLines, getMasterKey, loadManifest, openArchive, processEntries,
   readJobs, reportFailure, sha256, sourceLoader,
 } from './chart-kit/kit-io.mjs';
-import { compareAutoplay, equalDisplayFields } from './chart-kit/verify-parity.mjs';
+import { compareAutoplay, compareDisplay } from './chart-kit/verify-parity.mjs';
 
 function leakPatterns(key) {
   return [
@@ -29,7 +29,7 @@ function containsLeak(bytes, patterns) {
 
 async function scanDirectory(root, patterns) {
   const overlap = Math.max(...patterns.map(pattern => pattern.length)) - 1;
-  const scan = { scannedFiles: 0, filesWithLeaks: 0, unexpectedEntries: 0 };
+  const scan = { scannedFiles: 0, sealedFiles: 0, filesWithLeaks: 0, unexpectedEntries: 0 };
   async function walk(dir) {
     for await (const entry of await opendir(dir)) {
       const path = join(dir, entry.name);
@@ -37,6 +37,7 @@ async function scanDirectory(root, patterns) {
         await walk(path);
       } else if (entry.isFile()) {
         scan.scannedFiles++;
+        if (entry.name.endsWith('.mck')) scan.sealedFiles++;
         let tail = Buffer.alloc(0);
         let found = /\.c2s$/i.test(entry.name);
         if (!found) {
@@ -84,7 +85,7 @@ async function main() {
   const { getOverviewMarks } = await import(module.href);
   if (typeof getOverviewMarks !== 'function') throw new KitError('Overview module must export getOverviewMarks(chart)');
   const summary = {
-    count: 0, totalBytes: 0, autoplayEvents: 0, differentCharts: 0,
+    count: 0, totalBytes: 0, displayBytes: 0, autoplayEvents: 0, differentCharts: 0,
     manifestDifferences: 0, chartDifferences: 0, autoplayDifferences: 0, overviewDifferences: 0,
     sealedLeaks: 0, unreadableCharts: 0,
   };
@@ -95,7 +96,8 @@ async function main() {
       const { path, id, revision } = entry;
       const item = manifest.get(path);
       manifest.delete(path);
-      if (!item || item.id !== id || item.revision !== revision || item.formatVersion !== CHART_PACK_VERSION) {
+      if (!item || item.id !== id || item.revision !== revision || item.formatVersion !== CHART_PACK_VERSION
+        || item.sealVersion !== CHART_SEAL_VERSION) {
         return { manifestDifferences: 1 };
       }
       const stats = {};
@@ -107,7 +109,9 @@ async function main() {
         const key = await deriveChartKey(masterKey, id, revision);
         const decoded = await openChart(bytes, key);
         const raw = loadChart(entry);
-        stats.chartDifferences = Number(!equalDisplayFields(raw, decoded));
+        const display = compareDisplay(raw, decoded);
+        stats.chartDifferences = Number(!display.equal);
+        stats.displayBytes = display.bytes;
         const autoplay = compareAutoplay(raw, decoded);
         stats.autoplayDifferences = Number(!autoplay.equal);
         stats.autoplayEvents = autoplay.events;
@@ -131,14 +135,17 @@ async function main() {
   }
 
   const scan = await scanDirectory(out, patterns);
+  // Left behind by a build that failed, or by an older set of charts.
+  const unlistedFiles = scan.sealedFiles - summary.count;
   console.log(JSON.stringify({
     ...summary,
     unlistedManifestEntries: manifest.size,
+    unlistedFiles,
     ...scan,
     averageBytes: summary.count ? summary.totalBytes / summary.count : 0,
     seconds: (performance.now() - start) / 1000,
   }));
-  if (summary.differentCharts || manifest.size || scan.filesWithLeaks || scan.unexpectedEntries) process.exitCode = 1;
+  if (summary.differentCharts || manifest.size || unlistedFiles || scan.filesWithLeaks || scan.unexpectedEntries) process.exitCode = 1;
 }
 
 main().catch(reportFailure);

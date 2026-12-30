@@ -1,4 +1,4 @@
-const MAX_PACK_BYTES = 64 * 1024 * 1024;
+export const MAX_PACK_BYTES = 64 * 1024 * 1024;
 
 export class PackWriter {
   private bytes = new Uint8Array(1024);

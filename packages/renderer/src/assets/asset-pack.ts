@@ -285,32 +285,38 @@ function resolveNoteRectForWidth(
 type FieldImageMetadata = Pick<GameAssetPack, 'baseUrl' | 'manifest' | 'notesAtlas' | 'ribbons' |
   'flipbooks' | 'fxSprites' | 'arcadeGlyphs'>;
 
+async function loadRibbonImages(baseUrl: string, ribbons: RibbonLayerMap): Promise<AssetImageSource[]> {
+  const layers = [...ribbons.layers].sort((a, b) => a.layerIndex - b.layerIndex);
+  // Every layer also has a file of its own, which covers a bundle that is missing or damaged.
+  const bundle = ribbons.bundle && typeof createImageBitmap === 'function' ? await fetch(resolveAssetUrl(baseUrl, ribbons.bundle))
+    .then((response) => response.ok ? response.blob() : null).catch(() => null) : null;
+
+  const images = new Array<AssetImageSource>(ribbons.layerCount);
+  await Promise.all(layers.map(async ({ layerIndex, file, byteRange }) => {
+    const packed = bundle && byteRange
+      ? await createImageBitmap(bundle.slice(...byteRange, 'image/webp'), { premultiplyAlpha: 'none' }).catch(() => null) : null;
+    images[layerIndex] = packed ?? await loadAssetImage(resolveAssetUrl(baseUrl, file));
+  }));
+  return images;
+}
+
 async function loadFieldImages(info: FieldImageMetadata) {
   const { baseUrl: normalizedBase, manifest, notesAtlas, ribbons, flipbooks, fxSprites, arcadeGlyphs } = info;
-  const sortedRibbonLayers = [...ribbons.layers].sort((a, b) => a.layerIndex - b.layerIndex);
 
   const [
     notesAtlasImage,
-    ribbonLoadedPairs,
+    ribbonImages,
     flipbookImages,
     fxSpritesImage,
     arcadeGlyphsImage,
     fieldWallLoaded,
   ] = await Promise.all([
     loadAssetImage(resolveAssetUrl(normalizedBase, notesAtlas.image || manifest.atlases.notes.image)),
-    Promise.all(
-      sortedRibbonLayers.map(async (layer) => ({
-        layerIndex: layer.layerIndex,
-        image: await loadAssetImage(resolveAssetUrl(normalizedBase, layer.file)),
-      })),
-    ),
+    loadRibbonImages(normalizedBase, ribbons),
     Promise.all(
       FLIPBOOK_SHEET_ORDER.map((sheetName) => {
         const sheet = flipbooks.sheets[sheetName];
-        if (!sheet) {
-          throw new Error(`Missing flipbook sheet metadata: ${sheetName}`);
-        }
-        return loadAssetImage(resolveAssetUrl(normalizedBase, sheet.file));
+        return sheet && loadAssetImage(resolveAssetUrl(normalizedBase, sheet.file));
       }),
     ),
     loadAssetImage(resolveAssetUrl(normalizedBase, fxSprites.image || manifest.fxSprites.image)),
@@ -327,12 +333,6 @@ async function loadFieldImages(info: FieldImageMetadata) {
       }),
     ),
   ]);
-
-  const ribbonImages = new Array<AssetImageSource>(ribbons.layerCount);
-  for (let i = 0; i < ribbonLoadedPairs.length; i++) {
-    const pair = ribbonLoadedPairs[i];
-    ribbonImages[pair.layerIndex] = pair.image;
-  }
 
   const fieldWallImages = {} as Record<FieldWallId, AssetImageSource>;
   for (let i = 0; i < fieldWallLoaded.length; i++) {
@@ -364,7 +364,7 @@ export function releaseUploadedFieldImages(pack: GameAssetPack): void {
   if (!state || state.uploaded) return;
   state.uploaded = true;
   for (const image of [pack.notesAtlasImage, pack.fxSpritesImage, pack.arcadeGlyphsImage,
-    ...pack.ribbonImages, ...pack.flipbookImages]) releaseImage(image);
+    ...pack.ribbonImages, ...pack.flipbookImages]) if (image) releaseImage(image);
 }
 
 export function reloadUploadedFieldImages(pack: GameAssetPack): Promise<void> | undefined {

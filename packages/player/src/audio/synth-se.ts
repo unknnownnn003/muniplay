@@ -74,7 +74,19 @@ export const SE_PRESETS: readonly SePresetMetadata[] = Object.freeze([
 
 export type SeCueRawSource = AudioBuffer | ArrayBuffer | string;
 
-export interface StructuredSeCueSource {
+export interface SeSampleTrim {
+  /** Original PCM frames per channel, measured at sourceSampleRate. */
+  originalSampleCount?: number;
+  sourceSampleRate?: number;
+  /** Leading MP3 padding, including decoder latency, in source frames. */
+  encoderDelaySamples?: number;
+  /** End padding left by an MP3 decoder that does not trim. */
+  encoderPaddingSamples?: number;
+  /** PCM frames added on each side of a loop before encoding. */
+  loopPaddingSamples?: number;
+}
+
+export interface StructuredSeCueSource extends SeSampleTrim {
   source: SeCueRawSource;
   loopStartSec?: number;
   loopEndSec?: number;
@@ -330,6 +342,33 @@ export function cueTracks(raw: SeCueRawSource): number {
   }
 }
 
+function trimDecodedCue(ctx: BaseAudioContext, buffer: AudioBuffer, cue: SeSampleTrim): AudioBuffer {
+  const { originalSampleCount = 0, sourceSampleRate = 0, encoderDelaySamples = 0,
+    encoderPaddingSamples = 0, loopPaddingSamples = 0 } = cue;
+  if (!Number.isSafeInteger(originalSampleCount) || originalSampleCount <= 0 ||
+      !Number.isFinite(sourceSampleRate) || sourceSampleRate <= 0) return buffer;
+
+  const ratio = buffer.sampleRate / sourceSampleRate;
+  const frames = Math.round(originalSampleCount * ratio);
+  if (buffer.length <= frames) return buffer;
+
+  const loopPad = Math.round(loopPaddingSamples * ratio);
+  // Decoders cut both ends, the start alone, or nothing. The closest expected length tells which,
+  // however the browser rounded while resampling.
+  const whole = originalSampleCount + 2 * loopPaddingSamples;
+  const miss = (padding: number) => Math.abs(buffer.length - (whole + padding) * ratio);
+  const cut = Math.min(miss(0), miss(encoderPaddingSamples));
+  const kept = Math.min(miss(encoderDelaySamples + encoderPaddingSamples), miss(encoderDelaySamples));
+  const start = loopPad + (kept < cut ? Math.round(encoderDelaySamples * ratio) : 0);
+  if (!Number.isSafeInteger(start) || start < 0 || frames < 1 || start + frames > buffer.length) return buffer;
+
+  const trimmed = ctx.createBuffer(buffer.numberOfChannels, frames, buffer.sampleRate);
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    trimmed.getChannelData(ch).set(buffer.getChannelData(ch).subarray(start, start + frames));
+  }
+  return trimmed;
+}
+
 async function decodeSePack(
   pack: CustomSePackSource,
   ctx?: BaseAudioContext | null,
@@ -368,6 +407,7 @@ async function decodeSePack(
         }
         buffer = await pending;
       }
+      if (ctx) buffer = trimDecodedCue(ctx, buffer, cue);
       if (slot === 'holdLoop' && !pack.tapLoopAction && ctx && cue.gain !== undefined &&
           typeof raw === 'string' && /(?:^|\/)se_touch_hold_loop\.audio\.json(?:[?#]|$)/.test(raw)) {
         loaded.set('tapLoopAction', tapLoopAction(ctx, buffer, cue.gain));

@@ -1,0 +1,931 @@
+import { PLAY_OPTION_SPEED_TABLE, type ChartData } from '@muniplay/core';
+import {
+  ChartOverviewView, DEFAULT_OVERVIEW_LAYERS, applyTheme, loadOverviewAssets, type Layers, type OverviewAssets, type OverviewLocale, type OverviewMetadata,
+  type OverviewText, type OverviewTheme,
+} from '@muniplay/overview';
+import type { MuniPlayerElement } from '@muniplay/player';
+import baseStyles from '../../../packages/overview/src/theme.css?inline';
+import { ChartRequestError, chartId, keyFrom, loadChart, loadSong, type ChartRevision, type ChartSource, type Song, type SongChart } from './chart.js';
+import {
+  DEFAULT_VIEWER_SETTINGS, FIELD_INFO, FIELD_WALLS, GUIDE_LINES, playOptionsOf, readViewerSettings, type ViewerSettings,
+} from './viewer-settings.js';
+import { fill, viewerText, type ViewerText } from './viewer-text.js';
+import styles from './viewer.css?inline';
+
+export type ViewerView = 'chart' | 'preview';
+
+export interface ChartViewerOptions {
+  /** Folder of the kit, with `assets/`, `charts/` and `songs/`. */
+  baseUrl: string;
+  /** Address of the key endpoint. */
+  keyUrl: string;
+  /** Address of the music of a song, or null without music. */
+  musicUrl(song: Song): string | null;
+  /** Square picture of a song for the exported image. Another origin has to allow it with CORS headers. */
+  jacketUrl?(song: Song): string | null;
+  locale?: OverviewLocale;
+  theme?: OverviewTheme;
+  /** Set to false when the page names the song itself. */
+  showTitle?: boolean;
+  /** Set to false to hide the zoom, layer and export buttons of the picture. `getOverview()` has a method for each. */
+  toolbar?: boolean;
+  /** Wording that replaces the text of the locale. */
+  text?: Partial<ViewerText>;
+  overviewText?: Partial<OverviewText>;
+  /** Text at the top right of exported pictures. */
+  credit?: string;
+  /** Settings from an earlier visit. Bad or missing values fall back to the defaults. */
+  settings?: unknown;
+  /** The user changed a setting. Store the object and hand it back as `settings` next time. */
+  onSettings?(settings: ViewerSettings): void;
+  /** Another chart, version or view is open, for the address bar or a heading of the page. */
+  onChange?(state: ViewerState): void;
+  onExport?(blob: Blob, name: string): void | Promise<void>;
+}
+
+export interface ViewerTarget {
+  /** `0063_03`. Or give the song and the difficulty. */
+  id?: string;
+  musicId?: number | string;
+  /** 0 BASIC to 4 ULTIMA, 5 WORLD'S END. The nearest one opens when the song has no such chart. */
+  difficulty?: number;
+  /** The newest one when left out. */
+  revision?: string;
+  compare?: boolean;
+  mirror?: boolean;
+  view?: ViewerView;
+  ms?: number;
+}
+
+export interface ViewerState {
+  readonly song: Song;
+  readonly chart: SongChart;
+  readonly revision: ChartRevision;
+  readonly compare: boolean;
+  readonly mirror: boolean;
+  readonly view: ViewerView;
+}
+
+const DIFFICULTIES = ['BASIC', 'ADVANCED', 'EXPERT', 'MASTER', 'ULTIMA', "WORLD'S END"];
+const SHORT_DIFFICULTIES = ['BAS', 'ADV', 'EXP', 'MAS', 'ULT', 'WE'];
+const SETTINGS_ICON = 'M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8ZM8 1.6v1.7m0 9.4v1.7M1.6 8h1.7m9.4 0h1.7M3.5 3.5l1.2 1.2m6.6 6.6 1.2 1.2m0-9-1.2 1.2m-6.6 6.6-1.2 1.2';
+const PLAY_ICON = 'M5 3.2v9.6L12.6 8Z';
+const PAUSE_ICON = 'M5.2 3.4v9.2M10.8 3.4v9.2';
+const CLOSE_ICON = 'M4 4l8 8m0-8-8 8';
+
+type Attributes = Record<string, string | boolean>;
+
+function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', attributes: Attributes = {}): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  for (const [name, value] of Object.entries(attributes)) {
+    if (value === true) element.setAttribute(name, '');
+    else if (value !== false) element.setAttribute(name, value);
+  }
+  return element;
+}
+
+function icon(path: string, filled = false): string {
+  return `<svg width="16" height="16" viewBox="0 0 16 16" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.6"
+    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${path}"/></svg>`;
+}
+
+const clock = (ms: number) => {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+};
+
+/** What the user opens a chart with: the picture, the preview, the comparison of versions, playback and settings. */
+export class ChartViewer {
+  private readonly root = make('div');
+  private readonly element = make('section', 'chart-overview viewer');
+  private readonly title = make('h2', 'title');
+  private readonly artist = make('p', 'artist');
+  private readonly difficulties = make('div', 'group difficulties', { role: 'group' });
+  private readonly revisions = make('select', 'btn revisions');
+  private readonly compareButton = make('button', 'btn', { type: 'button', 'aria-pressed': 'false' });
+  private readonly mirrorButton = make('button', 'btn', { type: 'button', 'aria-pressed': 'false' });
+  private readonly views = make('div', 'group views', { role: 'group' });
+  private readonly note = make('div', 'note', { role: 'status', hidden: true });
+  private readonly noteText = make('span');
+  private readonly retry = make('button', 'btn', { type: 'button' });
+  private readonly body = make('div', 'body');
+  private readonly chartStage = make('div', 'stage', { hidden: true });
+  private readonly previewStage = make('div', 'stage preview', { hidden: true });
+  private readonly playButton = make('button', 'btn play', { type: 'button' });
+  private readonly seekBar = make('input', 'seek', { type: 'range', min: '0', max: '1', step: 'any', value: '0' });
+  private readonly time = make('span', 'time');
+  private readonly settingsButton = make('button', 'btn icon', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' });
+  private readonly sheet = make('div', 'sheet', { role: 'dialog', hidden: true, tabindex: '-1' });
+  private readonly source: ChartSource;
+  private readonly text: ViewerText;
+  private readonly locale: OverviewLocale;
+  private settings: ViewerSettings;
+  private state: { song: Song; chart: SongChart; revision: ChartRevision } | null = null;
+  private data: ChartData | null = null;
+  private compare = false;
+  private mirror = false;
+  private view: ViewerView = 'chart';
+  private job = new AbortController();
+  private previewJob = new AbortController();
+  /** What each part has to say. A message about the chart covers those of the views. */
+  private readonly notes: Partial<Record<'load' | ViewerView, { message: string; again?: () => void }>> = {};
+  /** Chart, revision and comparison of the picture, and chart and revision of `data`. */
+  private shown = '';
+  private dataKey = '';
+  private overview: ChartOverviewView | null = null;
+  private assets: Promise<OverviewAssets | null> | null = null;
+
+  private readonly audio = new Audio();
+  private readonly silence = { ms: 0, since: 0, running: false };
+  private audioUsable = false;
+  private playing = false;
+  /** Playback waits for the preview to load. */
+  private resume = false;
+  /** Grows with every start and stop, so that late answers of the browser are recognised. */
+  private playRequest = 0;
+  private frame = 0;
+  private ms = 0;
+  private smooth = { ms: 0, at: 0 };
+  private player: MuniPlayerElement | null = null;
+  private playerLoad: Promise<void> | null = null;
+  private playerChart = '';
+  /** Address of the music in the player. Undefined when unknown. */
+  private playerMusic: string | null | undefined;
+  private destroyed = false;
+  private settingsTimer = 0;
+  private pendingSettings: ViewerSettings | null = null;
+
+  constructor(target: HTMLElement, private readonly options: ChartViewerOptions) {
+    this.locale = options.locale ?? 'zh-CN';
+    this.text = { ...viewerText(this.locale), ...options.text };
+    this.settings = readViewerSettings(options.settings);
+    this.source = { baseUrl: `${options.baseUrl.replace(/\/+$/, '')}/charts`, getKey: keyFrom(options.keyUrl) };
+    this.audio.preload = 'none';
+    this.applyPlayback();
+    this.build();
+    this.listen();
+    applyTheme(this.element, options.theme);
+    const style = document.createElement('style');
+    style.textContent = baseStyles + styles;
+    this.root.attachShadow({ mode: 'open' }).append(style, this.element);
+    target.append(this.root);
+  }
+
+  /* Public */
+
+  /** Opens a chart directly. Resolves to false when it does not exist or did not load. */
+  async open(target: ViewerTarget): Promise<boolean> {
+    const songId = target.id?.split('_')[0] ?? target.musicId;
+    if (songId === undefined) throw new TypeError('Give the id of a chart or the id of a song');
+    const wanted = target.id ? Number(target.id.split('_')[1]) : target.difficulty ?? 3;
+    const signal = this.start();
+    const again = () => void this.open(target);
+    this.say('load', this.text.loadingChart);
+    // The key and the file of a known version need not wait for the song.
+    if (target.revision) void loadChart(this.source, target.id ?? chartId(songId, wanted), target.revision, signal).catch(() => {});
+    this.assets ??= loadOverviewAssets(`${this.options.baseUrl.replace(/\/+$/, '')}/assets`);
+    let song = this.state?.song;
+    try {
+      if (!song || Number(song.id) !== Number(songId)) song = await loadSong(this.options.baseUrl, songId, signal);
+    } catch (error) {
+      if (!signal.aborted) this.fail(error, again);
+      return false;
+    }
+    if (signal.aborted) return false;
+    const { charts } = song;
+    const chart = charts.find(({ difficulty }) => difficulty === wanted) ??
+      [...charts].sort((a, b) => Math.abs(a.difficulty - wanted) - Math.abs(b.difficulty - wanted) || b.difficulty - a.difficulty)[0];
+    if (song !== this.state?.song) this.useSong(song);
+    this.compare = !!target.compare;
+    if (target.mirror !== undefined) this.setMirror(target.mirror);
+    if (target.view) this.switchView(target.view);
+    return this.show(song, chart, target.revision, target.ms);
+  }
+
+  getState(): ViewerState | null {
+    return this.state && { ...this.state, compare: this.compare, mirror: this.mirror, view: this.view };
+  }
+
+  getSettings(): ViewerSettings { return { ...this.settings, layers: { ...this.settings.layers } }; }
+
+  /** Replaces settings, for example when those of the account arrive late. Does not call `onSettings`. */
+  setSettings(change: Partial<ViewerSettings>): void {
+    const old = this.settings;
+    const settings = this.settings = readViewerSettings({ ...old, ...change });
+    this.applyPlayback();
+    this.renderSettings();
+    const { overview } = this;
+    if (!overview) return;
+    overview.setSettings({ skin: settings.skin, showHeaven: settings.showHeaven, showAir: settings.showAir });
+    for (const [layer, on] of Object.entries({ ...DEFAULT_OVERVIEW_LAYERS, ...settings.layers })) overview.setLayer(layer as keyof Layers, on);
+    if (settings.follow !== old.follow) overview.setFollow(settings.follow);
+    if (settings.measuresPerColumn !== old.measuresPerColumn) overview.setMeasuresPerColumn(settings.measuresPerColumn);
+  }
+
+  setTheme(theme: OverviewTheme | undefined): void {
+    this.options.theme = theme;
+    applyTheme(this.element, theme);
+    this.overview?.setTheme(theme);
+  }
+
+  setView(view: ViewerView): void {
+    if (this.view === view) return;
+    this.switchView(view);
+    this.changed();
+    if (!this.data) return;
+    if (view === 'chart') this.seek(this.ms);
+    this.goOn();
+  }
+
+  /** Stops the old view. `resume` remembers that it was playing. */
+  private switchView(view: ViewerView): void {
+    if (this.view === view) return;
+    const playing = this.playing || this.resume;
+    this.pause();
+    this.resume = playing;
+    this.previewJob.abort();
+    this.view = view;
+    this.renderNote();
+    this.syncView();
+  }
+
+  /** Hands the chart to the view on screen and plays it there if it was playing before. */
+  private goOn(): Promise<void> | void {
+    const playing = this.playing || this.resume;
+    if (this.view === 'preview') return this.openPreview(playing);
+    this.resume = false;
+    if (playing) this.play();
+  }
+
+  private setMirror(on: boolean): void {
+    this.mirror = on;
+    this.mirrorButton.setAttribute('aria-pressed', String(on));
+    this.overview?.setMirror(on);
+    this.player?.setPlayOptions({ mirror: on });
+  }
+
+  play(): void {
+    if (!this.data || this.playing) return;
+    if (this.view === 'preview') {
+      if (!this.player || this.playerChart !== this.dataKey) {
+        this.resume = true;
+        return;
+      }
+      const request = ++this.playRequest;
+      this.setPlaying(true);
+      void this.player.play().catch(() => { if (request === this.playRequest) this.setPlaying(false); });
+      return;
+    }
+    if (this.ms >= this.duration() - 50) this.seek(0);
+    this.overview?.setFollow(this.settings.follow);
+    this.setPlaying(true);
+    this.startMusic();
+  }
+
+  /** The chart can be longer than its music. Past the end a clock without sound takes over. */
+  private get silentHere(): boolean {
+    return !this.audioUsable || this.ms >= this.audio.duration * 1000 - 20;
+  }
+
+  private startMusic(): void {
+    const request = ++this.playRequest;
+    if (this.silentHere) {
+      this.startSilence();
+      this.audio.pause();
+      return;
+    }
+    this.silence.running = false;
+    void this.audio.play().catch(() => {
+      if (request !== this.playRequest || this.silence.running) return;
+      // The music is missing, not the permission to play: go on without it.
+      if (this.audio.error) this.startSilence();
+      else this.setPlaying(false);
+    });
+  }
+
+  pause(): void {
+    this.playRequest++;
+    this.resume = false;
+    if (this.silence.running) this.ms = this.now();
+    this.silence.running = false;
+    this.audio.pause();
+    this.player?.pause();
+    this.setPlaying(false);
+  }
+
+  seek(ms: number): void {
+    const at = Math.max(0, Math.min(this.duration(), ms));
+    this.ms = at;
+    if (this.view === 'chart') {
+      this.smooth = { ms: at, at: performance.now() };
+      if (this.audioUsable) this.audio.currentTime = at / 1000;
+      if (this.playing && (this.silence.running || this.silentHere)) this.startMusic();
+    } else if (this.player && this.playerChart) this.player.seek(at);
+    this.syncTime();
+  }
+
+  exportPng(signal?: AbortSignal): Promise<Blob | null> {
+    return this.overview ? this.overview.exportPng(signal) : Promise.resolve(null);
+  }
+
+  /** The picture, for bookmarks and anything else its own methods offer. Null before the first chart. */
+  getOverview(): ChartOverviewView | null { return this.overview; }
+
+  destroy(): void {
+    this.destroyed = true;
+    if (this.settingsTimer) {
+      window.clearTimeout(this.settingsTimer);
+      this.reportSettings();
+    }
+    this.job.abort();
+    this.previewJob.abort();
+    this.pause();
+    this.audio.removeAttribute('src');
+    this.audio.load();
+    this.overview?.destroy();
+    this.player?.remove();
+    this.root.remove();
+  }
+
+  /* Structure */
+
+  private build(): void {
+    const { text } = this;
+    const head = make('header', 'head');
+    const song = make('div', 'song');
+    song.append(this.title, this.artist);
+    song.hidden = this.options.showTitle === false;
+    this.revisions.setAttribute('aria-label', text.revision);
+    this.compareButton.textContent = text.compare;
+    this.mirrorButton.textContent = text.mirror;
+    for (const view of ['chart', 'preview'] as const) {
+      const button = make('button', 'btn', { type: 'button', 'data-view': view });
+      button.textContent = text[view];
+      button.addEventListener('click', () => this.setView(view));
+      this.views.append(button);
+    }
+    // Starts the big downloads while the pointer is still on its way.
+    this.views.lastElementChild!.addEventListener('pointerenter', () => { if (this.data) void this.loadPlayer().catch(() => {}); }, { once: true });
+    const picks = make('div', 'picks');
+    picks.append(this.difficulties, this.revisions, this.compareButton, this.mirrorButton);
+    head.append(song, picks, this.views);
+    this.retry.textContent = text.retry;
+    this.retry.hidden = true;
+    this.note.append(this.noteText, this.retry);
+    const { body } = this;
+    body.append(this.chartStage, this.previewStage, this.sheet);
+    const transport = make('footer', 'transport');
+    this.seekBar.setAttribute('aria-label', text.position);
+    this.settingsButton.innerHTML = icon(SETTINGS_ICON);
+    this.settingsButton.title = text.settings;
+    this.settingsButton.setAttribute('aria-label', text.settings);
+    transport.append(this.playButton, this.seekBar, this.time, this.settingsButton);
+    this.element.append(head, this.note, body, transport);
+    this.setPlaying(false);
+    this.syncView();
+    this.syncTime();
+  }
+
+  private listen(): void {
+    this.retry.addEventListener('click', () => this.currentNote()?.again?.());
+    this.revisions.addEventListener('change', () => {
+      if (this.state) void this.show(this.state.song, this.state.chart, this.revisions.value);
+    });
+    this.compareButton.addEventListener('click', () => {
+      if (!this.state) return;
+      this.compare = !this.compare;
+      const { song, chart, revision } = this.state;
+      void this.show(song, chart, revision.revision);
+    });
+    this.mirrorButton.addEventListener('click', () => {
+      this.setMirror(!this.mirror);
+      this.changed();
+    });
+    this.playButton.addEventListener('click', () => (this.playing ? this.pause() : this.play()));
+    this.seekBar.addEventListener('input', () => this.seek(Number(this.seekBar.value)));
+    this.settingsButton.addEventListener('click', () => this.toggleSettings(this.sheet.hidden));
+    this.sheet.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      // Closes the settings and leaves a dialog around the viewer open.
+      event.preventDefault();
+      event.stopPropagation();
+      this.toggleSettings(false);
+    });
+    this.element.addEventListener('keydown', (event) => {
+      if (event.key !== ' ' || event.defaultPrevented) return;
+      if ((event.composedPath()[0] as HTMLElement).closest('button, input, select, a, canvas')) return;
+      event.preventDefault();
+      this.playButton.click();
+    });
+    this.audio.addEventListener('error', () => {
+      if (!this.audio.getAttribute('src')) return;
+      this.audioUsable = false;
+      this.say('chart', this.text.musicFailed);
+      if (this.playing && this.view === 'chart') this.startSilence();
+      this.syncTime();
+    });
+    this.audio.addEventListener('ended', () => {
+      if (this.view !== 'chart' || !this.playing) return;
+      // Notes can go on after the music.
+      if (this.ms < (this.data?.finalMsec ?? 0)) this.startSilence();
+      else this.pause();
+    });
+    this.audio.addEventListener('durationchange', () => this.syncTime());
+    this.audio.addEventListener('pause', () => {
+      // A headset or the system can pause the music on its own.
+      const { audio } = this;
+      if (this.playing && this.view === 'chart' && this.audioUsable && !this.silence.running && audio.paused && !audio.ended) this.pause();
+    });
+  }
+
+  /* Charts */
+
+  /** Ends what is still loading. */
+  private start(): AbortSignal {
+    this.job.abort();
+    this.job = new AbortController();
+    return this.job.signal;
+  }
+
+  private currentNote() {
+    return this.notes.load ?? this.notes[this.view];
+  }
+
+  private say(part: 'load' | ViewerView, message: string, again?: () => void): void {
+    this.notes[part] = message ? { message, again } : undefined;
+    this.renderNote();
+  }
+
+  private renderNote(): void {
+    const note = this.currentNote();
+    this.note.hidden = !note;
+    this.noteText.textContent = note?.message ?? '';
+    this.retry.hidden = !note?.again;
+  }
+
+  private fail(error: unknown, again: () => void): void {
+    const { text } = this;
+    let message = error instanceof TypeError ? text.failed : text.broken;
+    if (error instanceof ChartRequestError) {
+      const wait = Number(error.retryAfter);
+      message = error.status === 404 ? text.missing : text.failed;
+      if (error.status === 429) message = wait > 0 && wait <= 90 ? fill(text.busy, { seconds: wait }) : text.busySoon;
+    } else if (error instanceof Error && /failed with 404$/.test(error.message)) message = text.missing;
+    this.clear();
+    this.say('load', message, message === text.missing ? undefined : again);
+  }
+
+  /** Takes the chart away. The old picture must not stand under a new heading. */
+  private clear(): void {
+    this.pause();
+    this.previewJob.abort();
+    this.data = null;
+    this.shown = this.dataKey = '';
+    this.syncView();
+  }
+
+  private useSong(song: Song): void {
+    this.clear();
+    this.title.textContent = this.title.title = song.title;
+    this.artist.textContent = song.artist;
+    this.difficulties.replaceChildren(...song.charts.map((chart) => {
+      const button = make('button', 'btn', { type: 'button', 'data-difficulty': String(chart.difficulty) });
+      const long = make('span', 'long');
+      const short = make('span', 'short');
+      long.textContent = DIFFICULTIES[chart.difficulty];
+      short.textContent = SHORT_DIFFICULTIES[chart.difficulty];
+      button.append(long, short, ` ${chart.level}`);
+      button.addEventListener('click', () => {
+        if (this.state) void this.show(song, chart);
+      });
+      return button;
+    }));
+    const music = this.options.musicUrl(song);
+    this.audioUsable = !!music;
+    if (music) this.audio.src = music;
+    else this.audio.removeAttribute('src');
+    this.say('chart', music ? '' : this.text.noMusic);
+    this.say('preview', '');
+    this.ms = 0;
+    this.syncTime();
+  }
+
+  private revisionName({ version, date, precision }: ChartRevision): string {
+    const { text } = this;
+    if (!date) return `${version} · ${text.dateUnknown}`;
+    if (precision === 'version') return fill(text.launched, { version, date });
+    return `${version} · ${precision === 'not_after' ? fill(text.notAfter, { date }) : date}`;
+  }
+
+  private metadata(song: Song, chart: SongChart, data: ChartData): Partial<OverviewMetadata> {
+    const bpms = data.bpmTable.map(({ bpm }) => +bpm.toFixed(2));
+    const low = Math.min(...bpms);
+    const high = Math.max(...bpms);
+    return {
+      title: song.title, artist: song.artist, designer: chart.designer, difficulty: chart.difficulty,
+      difficultyLabel: DIFFICULTIES[chart.difficulty], levelDisplay: chart.level,
+      bpmDisplay: bpms.length ? low === high ? String(low) : `${low}–${high}` : '',
+      jacketUrl: this.options.jacketUrl?.(song) ?? null,
+    };
+  }
+
+  private async show(song: Song, chart: SongChart, wanted?: string, ms?: number): Promise<boolean> {
+    const { revisions } = chart;
+    const revision = revisions.find((item) => item.revision === wanted) ?? revisions[revisions.length - 1];
+    const signal = this.start();
+    const previous = revisions[revisions.indexOf(revision) - 1];
+    this.state = { song, chart, revision };
+    this.syncPicks(!!previous);
+    this.changed();
+    const before = this.compare ? previous : undefined;
+    const key = `${chart.id}/${revision.revision}/${before?.revision ?? ''}`;
+    const keepPlace = this.shown.startsWith(`${chart.id}/`);
+    if (this.shown !== key) {
+      this.say('load', this.text.loadingChart);
+      try {
+        const [data, old] = await Promise.all([
+          loadChart(this.source, chart.id, revision.revision, signal),
+          before && loadChart(this.source, chart.id, before.revision, signal),
+        ]);
+        if (signal.aborted) return false;
+        // The old chart played on until here. Go on from where the user has taken it.
+        const playing = this.playing || this.resume;
+        this.pause();
+        this.resume = playing;
+        this.data = data;
+        this.dataKey = `${chart.id}/${revision.revision}`;
+        this.shown = key;
+        this.showPicture(data, this.metadata(song, chart, data));
+        if (old) {
+          this.overview!.setComparison({ before: old, after: data, beforeLabel: this.revisionName(before!), afterLabel: this.revisionName(revision) });
+        }
+      } catch (error) {
+        if (!signal.aborted) this.fail(error, () => void this.show(song, chart, wanted, ms));
+        return false;
+      }
+    }
+    this.say('load', '');
+    this.syncView();
+    this.seek(ms ?? this.ms);
+    if (ms !== undefined || keepPlace) this.overview!.showTime(this.ms);
+    await this.goOn();
+    return !signal.aborted;
+  }
+
+  private showPicture(data: ChartData, metadata: Partial<OverviewMetadata>): void {
+    if (this.overview) {
+      this.overview.setMirror(this.mirror);
+      this.overview.setChart(data, metadata);
+      return;
+    }
+    const { settings, options } = this;
+    this.chartStage.hidden = this.view !== 'chart';
+    this.overview = new ChartOverviewView(this.chartStage, {
+      chart: data, metadata, locale: this.locale, theme: options.theme, credit: options.credit, showTitle: false, mirror: this.mirror,
+      toolbar: options.toolbar, text: options.overviewText,
+      settings: { skin: settings.skin, showHeaven: settings.showHeaven, showAir: settings.showAir },
+      layers: settings.layers, measuresPerColumn: settings.measuresPerColumn ?? undefined,
+      onExport: options.onExport && ((blob, name) => options.onExport!(blob, name)),
+      onSeek: (ms) => this.seek(ms),
+      onSettings: ({ skin, showHeaven, showAir }) => this.change({ skin, showHeaven, showAir }),
+      onLayers: (layers) => this.change({ layers }),
+      onMeasuresPerColumn: (measuresPerColumn) => this.change({ measuresPerColumn }),
+      onFollow: (follow, by) => { if (by === 'button') this.change({ follow }); },
+    });
+    this.overview.setFollow(settings.follow);
+    void this.assets?.then((assets) => { if (!this.destroyed) this.overview?.setAssets(assets); });
+  }
+
+  private syncPicks(hasPrevious: boolean): void {
+    const { chart, revision } = this.state!;
+    for (const button of this.difficulties.children) {
+      button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.difficulty === String(chart.difficulty)));
+    }
+    this.revisions.replaceChildren(...[...chart.revisions].reverse().map((item) => {
+      const option = make('option');
+      option.value = item.revision;
+      option.textContent = this.revisionName(item) + (item.impact === 'visual' ? this.text.visualOnly : '');
+      return option;
+    }));
+    this.revisions.value = revision.revision;
+    this.revisions.hidden = this.compareButton.hidden = chart.revisions.length < 2;
+    this.compareButton.disabled = !hasPrevious;
+    this.compareButton.setAttribute('aria-pressed', String(this.compare && hasPrevious));
+    this.mirrorButton.setAttribute('aria-pressed', String(this.mirror));
+  }
+
+  private syncView(): void {
+    const ready = !!this.data;
+    this.chartStage.hidden = !ready || this.view !== 'chart';
+    this.previewStage.hidden = !ready || this.view !== 'preview';
+    for (const button of this.views.children) button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.view === this.view));
+    this.seekBar.disabled = !ready;
+    this.playButton.disabled = !ready || (this.view === 'preview' && this.playerChart !== this.dataKey);
+  }
+
+  private changed(): void {
+    const state = this.getState();
+    if (state) this.options.onChange?.(state);
+  }
+
+  /* Preview */
+
+  /** One player for the viewer, however often the user switches while it loads. */
+  private loadPlayer(): Promise<void> {
+    this.playerLoad ??= this.createPlayer().catch((error) => {
+      this.playerLoad = null;
+      throw error;
+    });
+    return this.playerLoad;
+  }
+
+  private async createPlayer(): Promise<void> {
+    const base = `${this.options.baseUrl.replace(/\/+$/, '')}/assets`;
+    const { loadGameAssetPack } = await import('./player.js');
+    const pack = await loadGameAssetPack(base, { streamWebGL: true });
+    if (this.destroyed) return;
+    const element = document.createElement('muni-player') as MuniPlayerElement;
+    element.setAttribute('mode', 'autoplay');
+    element.setLocale(this.locale === 'en' ? 'en' : 'zh-CN');
+    // A hidden stage has no size to draw at.
+    this.previewStage.append(element);
+    if (pack) {
+      element.setAssetPack(pack);
+      // The art of the arcade HUD is not part of the kit.
+      element.setArcadeHudVisible(false);
+      element.setStageId(Object.keys(pack.stages)[0] ?? null);
+      if (pack.manifest.seManifest) void element.loadSePackManifest(`${base}/${pack.manifest.seManifest}`);
+    }
+    const player = element.player!;
+    player.setAutoResult(false);
+    player.on('snapshot', ({ curMs }) => {
+      if (this.view !== 'preview' || this.playerChart === '') return;
+      this.ms = Math.max(0, curMs);
+      this.syncTime();
+    });
+    player.on('pause', () => { if (this.view === 'preview') this.setPlaying(false); });
+    player.on('ended', () => { if (this.view === 'preview') this.setPlaying(false); });
+    this.player = element;
+    this.applyPlayback();
+  }
+
+  /** Brings the chart into the player. Another call, a new chart or leaving the preview ends it. */
+  private async openPreview(playing: boolean): Promise<void> {
+    const { text } = this;
+    this.previewJob.abort();
+    const { signal } = this.previewJob = new AbortController();
+    const again = () => void this.openPreview(false);
+    this.resume = playing;
+    this.syncView();
+    if (!this.player) this.say('preview', text.loadingPlayer);
+    try {
+      await this.loadPlayer();
+    } catch {
+      if (!signal.aborted) this.say('preview', text.playerFailed, again);
+      return;
+    }
+    const { player, data, dataKey, state } = this;
+    if (signal.aborted || !player || !data || !state) return;
+    if (this.playerChart !== dataKey) {
+      const core = player.player!;
+      const music = this.options.musicUrl(state.song);
+      const fresh = music !== this.playerMusic;
+      this.playerChart = '';
+      this.syncView();
+      this.say('preview', music && fresh ? text.loadingMusic : '');
+      let message = music ? '' : text.noMusic;
+      try {
+        if (fresh) this.playerMusic = undefined;
+        try {
+          await core.load(data, fresh ? music : undefined, signal);
+          this.playerMusic = music;
+        } catch (error) {
+          if (signal.aborted || !music || !fresh) throw error;
+          await core.load(data, null, signal);
+          message = text.musicFailed;
+        }
+      } catch {
+        if (!signal.aborted) this.say('preview', text.broken, again);
+        return;
+      }
+      if (signal.aborted) return;
+      this.playerChart = dataKey;
+      this.say('preview', message);
+      this.syncView();
+    }
+    player.seek(this.ms);
+    if (!this.resume) return;
+    this.resume = false;
+    this.play();
+  }
+
+  /* Playback */
+
+  private duration(): number {
+    const music = this.audioUsable && Number.isFinite(this.audio.duration) ? this.audio.duration * 1000 : 0;
+    return Math.max(music, this.data?.finalMsec ?? 0, 1);
+  }
+
+  private startSilence(): void {
+    this.silence.ms = this.ms;
+    this.silence.since = performance.now();
+    this.silence.running = true;
+  }
+
+  private now(): number {
+    if (this.silence.running) return this.silence.ms + performance.now() - this.silence.since;
+    // Some browsers move `currentTime` in steps, which would make the line stutter.
+    const at = performance.now();
+    const actual = this.audio.currentTime * 1000;
+    const { smooth } = this;
+    const expected = smooth.ms + (this.audio.paused || this.audio.readyState < 3 ? 0 : at - smooth.at);
+    const drift = actual - expected;
+    smooth.ms = Math.abs(drift) > 80 ? actual : expected + drift * 0.08;
+    smooth.at = at;
+    return smooth.ms;
+  }
+
+  private readonly tick = (): void => {
+    this.frame = 0;
+    if (!this.playing || this.view !== 'chart') return;
+    this.ms = this.now();
+    if (this.ms >= this.duration()) {
+      this.pause();
+      return;
+    }
+    this.syncTime();
+    this.frame = requestAnimationFrame(this.tick);
+  };
+
+  private setPlaying(playing: boolean): void {
+    this.playing = playing;
+    const label = playing ? this.text.pause : this.text.play;
+    this.playButton.innerHTML = icon(playing ? PAUSE_ICON : PLAY_ICON, !playing);
+    this.playButton.title = label;
+    this.playButton.setAttribute('aria-label', label);
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    if (!playing || this.view !== 'chart') return;
+    this.smooth = { ms: this.ms, at: performance.now() };
+    this.frame = requestAnimationFrame(this.tick);
+  }
+
+  private syncTime(): void {
+    const duration = this.duration();
+    this.seekBar.max = String(duration);
+    this.seekBar.value = String(this.ms);
+    const text = `${clock(this.ms)} / ${clock(duration)}`;
+    if (this.time.textContent !== text) {
+      this.time.textContent = text;
+      this.seekBar.setAttribute('aria-valuetext', text);
+    }
+    if (this.view === 'chart') this.overview?.setTime(this.ms);
+  }
+
+  /* Settings */
+
+  private change(change: Partial<ViewerSettings>): void {
+    this.settings = { ...this.settings, ...change };
+    this.applyPlayback();
+    this.pendingSettings = this.getSettings();
+    // A slider sends dozens of values on its way. The page hears about the last one.
+    window.clearTimeout(this.settingsTimer);
+    this.settingsTimer = window.setTimeout(this.reportSettings, 250);
+  }
+
+  private readonly reportSettings = (): void => {
+    this.settingsTimer = 0;
+    if (this.pendingSettings) this.options.onSettings?.(this.pendingSettings);
+    this.pendingSettings = null;
+  };
+
+  private applyPlayback(): void {
+    const { settings, player } = this;
+    this.audio.volume = settings.musicVolume;
+    if (!player) return;
+    player.setPlayOptions({ ...playOptionsOf(settings), mirror: this.mirror });
+    player.setFieldWallId(settings.fieldWallId);
+    player.setNoteThickness(Math.round((1 + settings.noteThickness * 0.05) * 100) / 100);
+    player.setFieldInfoMode(settings.fieldInfo);
+    const audio = player.player!.getAudioEngine();
+    audio.setBgmVolume(settings.musicVolume);
+    audio.setMasterSeVolume(settings.seVolume);
+  }
+
+  private toggleSettings(open: boolean): void {
+    if (open) this.renderSettings();
+    this.sheet.hidden = !open;
+    this.body.toggleAttribute('data-settings', open);
+    this.settingsButton.setAttribute('aria-expanded', String(open));
+    if (open) this.sheet.focus({ preventScroll: true });
+    else this.settingsButton.focus({ preventScroll: true });
+  }
+
+  private renderSettings(): void {
+    const { text, settings } = this;
+    const scroll = this.sheet.querySelector('.sheet-body')?.scrollTop ?? 0;
+    const heading = make('div', 'sheet-head');
+    const title = make('h3');
+    title.textContent = text.settings;
+    title.id = 'viewer-settings-title';
+    this.sheet.setAttribute('aria-labelledby', title.id);
+    const reset = make('button', 'btn btn-ghost', { type: 'button' });
+    reset.textContent = text.reset;
+    reset.addEventListener('click', () => {
+      const { follow, measuresPerColumn, skin, showHeaven, showAir, layers } = this.settings;
+      this.change({ ...DEFAULT_VIEWER_SETTINGS, follow, measuresPerColumn, skin, showHeaven, showAir, layers });
+      this.renderSettings();
+      this.sheet.querySelector<HTMLElement>('.btn-ghost')!.focus();
+    });
+    const close = make('button', 'btn icon', { type: 'button', title: text.close, 'aria-label': text.close });
+    close.innerHTML = icon(CLOSE_ICON);
+    close.addEventListener('click', () => this.toggleSettings(false));
+    heading.append(title, reset, close);
+    const body = make('div', 'sheet-body');
+    const section = (name: string, ...rows: HTMLElement[]) => {
+      const group = make('fieldset');
+      const legend = make('legend');
+      legend.textContent = name;
+      group.append(legend, ...rows);
+      body.append(group);
+    };
+    const slider = (label: string, value: number, [min, max]: readonly [number, number], show: (value: number) => string,
+      use: (value: number) => Partial<ViewerSettings>) => {
+      const row = make('label', 'row');
+      const name = make('span');
+      name.textContent = label;
+      const input = make('input', '', { type: 'range', min: String(min), max: String(max), step: '1' });
+      input.value = String(value);
+      const output = make('output');
+      const sync = () => {
+        output.textContent = show(Number(input.value));
+        input.setAttribute('aria-valuetext', output.textContent);
+      };
+      input.addEventListener('input', () => {
+        sync();
+        this.change(use(Number(input.value)));
+      });
+      sync();
+      row.append(name, input, output);
+      return row;
+    };
+    const choice = <T extends string | number>(label: string, value: T, choices: readonly T[], names: readonly string[],
+      use: (value: T) => Partial<ViewerSettings>) => {
+      const row = make('div', 'row');
+      const name = make('span');
+      name.textContent = label;
+      const group = make('div', 'group', { role: 'group', 'aria-label': label });
+      choices.forEach((item, i) => {
+        const button = make('button', 'btn', { type: 'button', 'aria-pressed': String(item === value) });
+        button.textContent = names[i];
+        button.addEventListener('click', () => {
+          for (const other of group.children) other.setAttribute('aria-pressed', String(other === button));
+          this.change(use(item));
+        });
+        group.append(button);
+      });
+      row.append(name, group);
+      return row;
+    };
+    const toggle = (label: string, value: boolean, use: (value: boolean) => Partial<ViewerSettings>) => {
+      const row = make('label', 'row');
+      const name = make('span');
+      name.textContent = label;
+      const input = make('input', 'switch', { type: 'checkbox', role: 'switch' });
+      input.checked = value;
+      input.addEventListener('change', () => this.change(use(input.checked)));
+      row.append(name, input);
+      return row;
+    };
+    const speeds = PLAY_OPTION_SPEED_TABLE;
+    const number = (value: number) => String(value);
+    const signed = (value: number) => (value > 0 ? `+${value}` : String(value));
+    const percent = (value: number) => `${value}%`;
+    const orOff = (value: number) => (value ? String(value) : text.off);
+    section(text.field,
+      slider(text.speed, Math.max(0, speeds.findIndex(({ display }) => display === settings.speed)), [0, speeds.length - 1],
+        (index) => speeds[index].label, (index) => ({ speed: speeds[index].display })),
+      slider(text.wall, settings.fieldWallLevel, [0, 16], orOff, (fieldWallLevel) => ({ fieldWallLevel })),
+      choice(text.wallStyle, settings.fieldWallId, FIELD_WALLS, text.walls, (fieldWallId) => ({ fieldWallId })),
+      slider(text.brightness, settings.fieldColorLevel, [-5, 0], signed, (fieldColorLevel) => ({ fieldColorLevel })),
+      choice(text.guides, settings.guideLineDivision, GUIDE_LINES, GUIDE_LINES.map(orOff), (guideLineDivision) => ({ guideLineDivision })),
+      slider(text.thickness, settings.noteThickness, [-10, 10], signed, (noteThickness) => ({ noteThickness })));
+    section(text.judge,
+      toggle(text.judgeText, settings.judgeText, (judgeText) => ({ judgeText })),
+      choice(text.judgePos, settings.judgePosIndex, [0, 1, 2, 3], text.positions, (judgePosIndex) => ({ judgePosIndex })),
+      toggle(text.heaven, settings.showJusticeHeaven, (showJusticeHeaven) => ({ showJusticeHeaven })),
+      choice(text.info, settings.fieldInfo, FIELD_INFO, text.infos, (fieldInfo) => ({ fieldInfo })));
+    section(text.sound,
+      slider(text.music, Math.round(settings.musicVolume * 100), [0, 100], percent, (value) => ({ musicVolume: value / 100 })),
+      slider(text.se, Math.round(settings.seVolume * 100), [0, 100], percent, (value) => ({ seVolume: value / 100 })),
+      ...(['guideSe', 'tapSe', 'exTapSe', 'slideHoldSe', 'airSe', 'flickSe'] as const).map((key) =>
+        slider(text[key], settings[`${key}Volume`], [0, 10], number, (value) => ({ [`${key}Volume`]: value }))));
+    this.sheet.replaceChildren(heading, body);
+    body.scrollTop = scroll;
+  }
+}
+
+export * from './chart.js';
+export type { ViewerText } from './viewer-text.js';
+export { DEFAULT_VIEWER_SETTINGS, readViewerSettings, type ViewerSettings } from './viewer-settings.js';

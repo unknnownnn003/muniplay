@@ -73,6 +73,8 @@ export interface RibbonLayerEntry {
   name: string;
   layerIndex: number;
   file: string;
+  /** Offsets into the optional ribbon bundle, with an exclusive end. */
+  byteRange?: [number, number];
   source: string;
   origWidth: number;
   origHeight: number;
@@ -95,6 +97,8 @@ export interface RibbonLayerMap {
   layerHeight: number;
   layerCount: number;
   layers: RibbonLayerEntry[];
+  /** Concatenated WebP images. Each layer also has a standalone file. */
+  bundle?: string;
   byName: Record<string, number>;
   airLadderColorV: Record<string, AirLadderColorEntry>;
 }
@@ -113,7 +117,7 @@ export interface FlipbookSheetMeta {
 }
 
 export interface FlipbooksMetadata {
-  sheets: Record<FlipbookSheetName, FlipbookSheetMeta> & Record<string, FlipbookSheetMeta>;
+  sheets: Partial<Record<FlipbookSheetName, FlipbookSheetMeta>>;
 }
 
 export interface FxSpriteRect {
@@ -684,6 +688,8 @@ export interface GameAssetManifest {
       uniqueTextures: number;
       entryCount: number;
     };
+    /** A smaller set of the note art for the chart picture alone. */
+    picture?: { image: string; metadata: string };
   };
   ribbons: {
     metadata: string;
@@ -712,6 +718,8 @@ export interface GameAssetManifest {
     names: string[];
   };
   fieldWalls: Record<FieldWallId, FieldWallManifestEntry>;
+  /** Preview packs with no HUD hide the level-zero wall panel. */
+  hideFieldWallAtLevelZero?: boolean;
   stages: Record<string, StageManifestEntry>;
   /** Preferred fallback when the requested stage is outside this pack. */
   fallbackStageId?: string;
@@ -747,8 +755,8 @@ export interface GameAssetPack {
   readonly flipbooks: FlipbooksMetadata;
   /** Canonical sheet order matching `flipbookImages[0..5]`. */
   readonly flipbookOrder: readonly FlipbookSheetName[];
-  /** All 6 flipbook images ordered 0..5: tap_atk, tap_jcr, tap_jus, flick_jus, flick_atk, flick_jcr. */
-  readonly flipbookImages: AssetImageSource[];
+  /** Images in canonical sheet order, with gaps for omitted sheets. */
+  readonly flipbookImages: (AssetImageSource | undefined)[];
   readonly fxSprites: FxSpritesMetadata;
   readonly fxSpritesImage: AssetImageSource;
   readonly arcadeGlyphs: ArcadeGlyphsMetadata;
