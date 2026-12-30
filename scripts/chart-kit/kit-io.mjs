@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { open, readFile, rename, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -163,6 +163,21 @@ export async function lockOutput(dir) {
     throw new KitError('Another build holds this output folder. If none is running, delete .build-lock in it.');
   }
   return () => rm(path, { force: true });
+}
+
+/** Locks what a chart build writes to. The `charts` folder of a kit shares the lock of the kit and takes its version file away. */
+export async function lockCharts(out) {
+  const dir = resolve(out);
+  if (basename(dir) !== 'charts') return lockOutput(dir);
+  const kit = dirname(dir);
+  const unlock = await lockOutput(kit);
+  try {
+    await rm(join(kit, 'VERSION.json'), { force: true });
+  } catch (error) {
+    await unlock();
+    throw error;
+  }
+  return unlock;
 }
 
 export async function atomicOutput(dir, filename, write) {

@@ -15,7 +15,7 @@ export interface ChartSource {
 /** The default key request: `GET <endpoint>?id=…&revision=…`, answered with `{ "key": "<base64url>" }`. */
 export function keyFrom(endpoint: string): ChartSource['getKey'] {
   return async (id, revision, signal) => {
-    const url = new URL(endpoint, typeof document === 'undefined' ? location.href : document.baseURI);
+    const url = new URL(endpoint, globalThis.document?.baseURI ?? globalThis.location?.href);
     url.searchParams.set('id', id);
     url.searchParams.set('revision', revision);
     const response = await fetch(url.href, { signal, cache: 'no-store' });

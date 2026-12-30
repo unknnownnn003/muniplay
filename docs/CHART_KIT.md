@@ -13,7 +13,9 @@ an autoplay preview, and sealed chart files with a reference key endpoint.
 | `demo/` | Song search, chart picture, comparison, preview and listening. |
 | `VERSION.json` | Version, commit, sizes and SHA-256 of every file. Sealed charts have theirs in `charts/manifest.json`. |
 
-The output folder is a build result. Publish a finished copy of it: while a build runs, `VERSION.json` is missing.
+The output folder is a build result. Both build steps lock it and cannot run at the same time.
+Sealing charts removes `VERSION.json`, and assembling writes it back at the very end. During assembly the
+old file stays until the new parts are ready, so publish a copy taken after `assemble-kit.mjs` has succeeded.
 Upload each kit under its own folder, because sealed charts are cached for a year and revision numbers
 may change when older charts are added.
 

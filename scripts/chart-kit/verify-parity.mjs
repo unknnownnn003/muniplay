@@ -22,23 +22,23 @@ export function equalDisplayFields(raw, decoded) {
 export function compareAutoplay(raw, decoded) {
   const a = new SimulationEngine(raw, { mode: 'autoplay' });
   const b = new SimulationEngine(decoded, { mode: 'autoplay' });
-  let start = -120;
+  let first = 0;
   let end = 0;
   for (const chart of [raw, decoded]) {
     end = Math.max(end, chart.finalMsec / MS_PER_FRAME);
     for (const tick of chart.judgeTicks) {
-      start = Math.min(start, tick.frame - 120);
+      first = Math.min(first, tick.frame);
       end = Math.max(end, tick.frame);
     }
   }
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end > 3_600 * 60) {
+  if (!Number.isFinite(first) || !Number.isFinite(end) || end - first > 3_600 * 60) {
     return { equal: false, events: 0 };
   }
 
   let equal = true;
   let events = 0;
   let decodedEvents = 0;
-  for (let frame = Math.floor(start); frame <= Math.ceil(end) + 120; frame++) {
+  for (let frame = Math.floor(first) - 120; frame <= Math.ceil(end) + 120; frame++) {
     const left = a.step(frame).judgeEvents;
     const right = b.step(frame).judgeEvents;
     events += left.length;

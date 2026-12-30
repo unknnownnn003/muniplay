@@ -3,7 +3,7 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { extname, join, posix, resolve, sep } from 'node:path';
+import { extname, join, posix, relative, resolve } from 'node:path';
 import { Readable, pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -50,7 +50,7 @@ export function createKitServer({ root, music, handleKey }) {
       let file;
       if (song && music) file = join(music, `${song[1]}.mp3`);
       else if (PUBLIC.test(path)) file = join(base, path.endsWith('/') ? `${path}index.html` : path);
-      if (!file || (!song && !file.startsWith(base + sep))) return void fail(404);
+      if (!file || (!song && relative(base, file).startsWith('..'))) return void fail(404);
       const info = await stat(file).catch(() => null);
       if (!info?.isFile()) return void fail(404);
       const range = byteRange(request.method === 'GET' ? request.headers.range : undefined, info.size);

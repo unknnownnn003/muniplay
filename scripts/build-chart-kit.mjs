@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { CHART_PACK_VERSION, deriveChartKey, sealChart } from '@muniplay/core';
 import {
-  KitError, atomicOutput, entryLines, getMasterKey, loadManifest, lockOutput, manifestName, openArchive, processEntries,
+  KitError, atomicOutput, entryLines, getMasterKey, loadManifest, lockCharts, manifestName, openArchive, processEntries,
   readJobs, reportFailure, sha256, sourceLoader,
 } from './chart-kit/kit-io.mjs';
 
@@ -25,7 +25,7 @@ async function main() {
   const jobs = readJobs(values.jobs);
   const masterKey = getMasterKey();
   await mkdir(out, { recursive: true });
-  const unlock = await lockOutput(out);
+  const unlock = await lockCharts(out);
   let archive;
   try {
     archive = openArchive(db);
