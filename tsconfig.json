@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/core" },
     { "path": "./packages/renderer" },
+    { "path": "./packages/overview" },
     { "path": "./packages/player" },
     { "path": "./packages/agent" },
     { "path": "./apps/studio" }

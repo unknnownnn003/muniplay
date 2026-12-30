@@ -1,12 +1,13 @@
-import { copyCanvasImage, createSurface, getNoteAtlasRect, isSwappedAirColor, type CanvasSurface, type GameAssetPack, type NoteAtlasRect } from '@muniplay/renderer';
+import { copyCanvasImage, createSurface, getNoteAtlasRect, isSwappedAirColor, type CanvasSurface, type NoteAtlasRect } from '@muniplay/renderer';
+import type { OverviewAssets } from './host.js';
 import {
   AIR_ARROW_HEIGHT, AIR_CHEVRON_RISE as CHEVRON_RISE, AIR_CHEVRON_THICKNESS as CHEVRON_THICKNESS,
   ARROW_TILT_X, ARROW_TILT_Y, CRUSH_FRAME, LANE_WIDTH, arcadeArrowBodySpan,
   arrowDown, arrowMirrored, arrowTilted, isAirAction, nominalMarkHeight,
   type MarkKind, type OverviewMark, type OverviewRibbon,
-} from './chart-overview-model.js';
-import { atlasTextureReader, meshParts, projectArrow, type OverviewContext } from './chart-overview-mesh.js';
-import { OverviewRibbonSkin } from './chart-overview-ribbon-skin.js';
+} from './model.js';
+import { atlasTextureReader, meshParts, projectArrow, type OverviewContext } from './mesh.js';
+import { OverviewRibbonSkin } from './ribbon-skin.js';
 
 export { LANE_WIDTH };
 export const SPRITE_PIXEL_RATIO = 2;
@@ -274,7 +275,7 @@ function bakeRibbonProfile(kind: 'HOLD' | 'SLIDE'): CanvasSurface | null {
 
 export class OverviewSprites {
   readonly ribbonSkin = new OverviewRibbonSkin();
-  private readonly assetSprites = new WeakMap<GameAssetPack, Map<string, OverviewSprite>>();
+  private readonly assetSprites = new WeakMap<OverviewAssets, Map<string, OverviewSprite>>();
   private activeCache: Map<string, OverviewSprite> | undefined;
   private readonly byMark = new Map<OverviewMark, OverviewSprite>();
   private readonly byFrame = new Map<OverviewMark, OverviewSprite>();
@@ -289,7 +290,7 @@ export class OverviewSprites {
     return this.byMark.size > 0 || this.byFrame.size > 0;
   }
 
-  prepare(marks: readonly OverviewMark[], pack: GameAssetPack, atlas: CanvasSurface | null): boolean {
+  prepare(marks: readonly OverviewMark[], pack: OverviewAssets, atlas: CanvasSurface | null): boolean {
     this.clearNotes();
     this.usePack(pack);
     let official = this.activeCache;
@@ -434,7 +435,7 @@ export class OverviewSprites {
     this.byFrame.clear();
   }
 
-  usePack(pack: GameAssetPack | null): void {
+  usePack(pack: OverviewAssets | null): void {
     const cache = pack ? this.assetSprites.get(pack) : undefined;
     if (this.activeCache === cache) return;
     this.clearNotes();

@@ -1,8 +1,8 @@
 import { JudgeGrade, slideContactKeyMask, type ChartData, type SlideTickResult } from '@muniplay/core';
-import type { chartOverviewText } from '../i18n/index.js';
-import { firstIndex } from './chart-overview-model.js';
-import { slideEdge } from './chart-overview-slide-route.js';
-import { GRADE_LABELS } from './chart-overview-draw.js';
+import type { chartOverviewText } from './text.js';
+import { firstIndex } from './model.js';
+import { slideEdge } from './slide-route.js';
+import { GRADE_LABELS } from './draw.js';
 import type { SlideHoldPlan, SlidePlanStep } from '@muniplay/core';
 
 type Copy = ReturnType<typeof chartOverviewText>;

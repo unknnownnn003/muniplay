@@ -1,4 +1,4 @@
-import { firstIndex } from './chart-overview-model.js';
+import { firstIndex } from './model.js';
 
 /** A start-time index that also finds long spans entering the window from below. */
 export class SlideTimeIndex<T> {

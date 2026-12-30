@@ -1,8 +1,8 @@
-import type { chartOverviewText } from '../i18n/index.js';
-import { createButton, setButtonLabel } from '../ui/primitives.js';
-import { isOverviewBody, sameOverviewNote, type OverviewHitStack } from './chart-overview-hit-stack.js';
-import type { OverviewMark } from './chart-overview-model.js';
-import { airRibbonColor, markColor } from './chart-overview-sprites.js';
+import type { chartOverviewText } from './text.js';
+import { createButton, setButtonLabel } from './dom.js';
+import { isOverviewBody, sameOverviewNote, type OverviewHitStack } from './hit-stack.js';
+import type { OverviewMark } from './model.js';
+import { airRibbonColor, markColor } from './sprites.js';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 

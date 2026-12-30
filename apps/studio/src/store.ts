@@ -27,11 +27,11 @@ import {
   type SePresetId,
 } from '@muniplay/player';
 import { DEFAULT_PLAYER_NAME, normalizePlayerName, type ArcadeHudFrameTheme, type FieldWallId } from '@muniplay/renderer';
+import type { OverviewNoteSkin } from '@muniplay/overview';
 import type { StudioLocale } from './i18n/index.js';
 
 export type DrawerTab = 'options' | 'charts' | 'analytics' | 'input';
 export type StudioQuality = PlayerQuality | 'minimal';
-export type OverviewNoteSkin = 'flat' | 'official';
 export { DEFAULT_TOUCH_JUDGEMENT, type TouchJudgementOptions, type TouchJudgementScheme } from '@muniplay/player';
 
 function normalizeTouchJudgement(options?: Partial<TouchJudgementOptions>): TouchJudgementOptions {

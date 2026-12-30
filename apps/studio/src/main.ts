@@ -1,5 +1,6 @@
 import './styles/tokens.css';
 import './styles/studio.css';
+import '@muniplay/overview/overview.css';
 
 import {
   CAMERA_MOTION_0,

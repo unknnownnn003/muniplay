@@ -1,6 +1,6 @@
 import { formatNoteFraction, noteFraction, type ChartLayout, type NoteFraction } from '@muniplay/core';
-import type { BeatScale } from './chart-overview-bpm.js';
-import type { OverviewAxis } from './chart-overview-axis.js';
+import type { BeatScale } from './bpm.js';
+import type { OverviewAxis } from './axis.js';
 
 const CHORD_MS = 4;
 const EPSILON = 1e-6;

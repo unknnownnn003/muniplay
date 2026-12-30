@@ -1,5 +1,5 @@
 import { layoutChartColumns, type ChartColumn, type ChartLayout } from '@muniplay/core';
-import type { OverviewAxis } from './chart-overview-axis.js';
+import type { OverviewAxis } from './axis.js';
 
 export interface OverviewColumnSpan extends ChartColumn {
   readonly contextStart: number;

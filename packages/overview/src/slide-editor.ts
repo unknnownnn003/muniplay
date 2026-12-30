@@ -1,19 +1,19 @@
 import { buildJudgeRanges, MS_PER_FRAME, type ChartData, type NoteData, type PlayOptions, type SlideContact, type SlideContactPoint,
   JudgeGrade, type SlidePlan, type SlideRoute, type SlideRows, type SlideTickResult, type SlideVerdict, type SlidePlanTarget } from '@muniplay/core';
-import type { chartOverviewText } from '../i18n/index.js';
-import { createButton, setButtonLabel } from '../ui/primitives.js';
-import { gradeInk, GRADES } from './chart-overview-draw.js';
-import { slideFailureLine, slideResultPoint, slideGrade, slideMissText, slideRelativeTime } from './chart-overview-slide-copy.js';
-import { SlidePlot, slideLaneAtX, slidePlaybackMs, SLIDE_PLOT_HEIGHT, SLIDE_PLOT_WIDTH } from './chart-overview-slide-plot.js';
+import type { chartOverviewText } from './text.js';
+import { closeModal, createButton, setButtonLabel, showModal } from './dom.js';
+import { gradeInk, GRADES } from './draw.js';
+import { slideFailureLine, slideResultPoint, slideGrade, slideMissText, slideRelativeTime } from './slide-copy.js';
+import { SlidePlot, slideLaneAtX, slidePlaybackMs, SLIDE_PLOT_HEIGHT, SLIDE_PLOT_WIDTH } from './slide-plot.js';
 import {
   drawSlideContact, joinHands, replaceSlideContact, slideClamp, slideDistance, slideEdge, slideMediaOffset, SlideHistory, SlideRevision,
   SLIDE_SAMPLE_MS, snapSlideTime, withHand, type Hand, type Hands, type SlideStrokePoint,
-} from './chart-overview-slide-route.js';
-import { firstIndex } from './chart-overview-model.js';
-import { meetsSlideTarget } from './chart-overview-slide-target.js';
-import { SlideTimeScrollbar } from './chart-overview-slide-scrollbar.js';
-import { SlideTimeIndex } from './chart-overview-slide-time-index.js';
-import type { OverviewSlideService } from './chart-overview-slide-service.js';
+} from './slide-route.js';
+import { firstIndex } from './model.js';
+import { meetsSlideTarget } from './slide-target.js';
+import { SlideTimeScrollbar } from './slide-scrollbar.js';
+import { SlideTimeIndex } from './slide-time-index.js';
+import type { OverviewSlideService } from './slide-service.js';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 type Edit = 'draw' | 'move' | 'left' | 'right' | 'start' | 'end' | 'point';
@@ -307,8 +307,7 @@ export class OverviewSlideEditor {
     this.setTimeView(this.zoomed ? this.cursorMs : this.from);
     this.selectionChanged();
     this.resultSection.scrollTop = 0;
-    if (this.element.showModal) this.element.showModal();
-    else this.element.setAttribute('open', '');
+    showModal(this.element);
     this.plot.observeSize(() => this.updateTimeView(this.viewFrom));
     this.title.focus();
     this.openHistory();
@@ -331,8 +330,7 @@ export class OverviewSlideEditor {
     this.state = undefined;
     this.plot.unobserveSize();
     document.removeEventListener('visibilitychange', this.visibility);
-    if (this.element.close) this.element.close();
-    else this.element.removeAttribute('open');
+    closeModal(this.element);
     if (state.origin.isConnected) state.origin.focus();
     state.onClose();
     const ownsEntry = this.historyId && window.history.state?.[historyKey]?.id === this.historyId;

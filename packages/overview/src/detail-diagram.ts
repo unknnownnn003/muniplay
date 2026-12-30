@@ -1,6 +1,6 @@
 import { SPACE } from '@muniplay/core';
-import type { chartOverviewText } from '../i18n/index.js';
-import type { OverviewMark, OverviewModel } from './chart-overview-model.js';
+import type { chartOverviewText } from './text.js';
+import type { OverviewMark, OverviewModel } from './model.js';
 
 type OverviewCopy = ReturnType<typeof chartOverviewText>;
 type LongNote = NonNullable<OverviewMark['longJudgements']>;

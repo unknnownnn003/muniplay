@@ -32,9 +32,12 @@ Enforce unidirectional workspace dependencies and zero-bloat constraints:
 3. **`@muniplay/player`** (`packages/player`):
    - Depends on `@muniplay/core` and `@muniplay/renderer`.
    - Framework-agnostic imperative `MuniPlayer` SDK, `<muni-player>` Shadow DOM Custom Element (wired to `WebGL2FieldRenderer` by default), `PllAudioClock`, procedural `SynthSeBank`, and `InputHub` + hardware controller subpaths.
-4. **`packages/agent`** (prototype, not published):
+4. **`@muniplay/overview`** (`packages/overview`):
+   - Depends on `@muniplay/core` and `@muniplay/renderer`; never on the player or Studio.
+   - Chart picture with SLIDE advice, revision comparison and PNG export: `ChartOverviewView` embeds it in any page through a shadow root, and Studio mounts the same `OverviewPanel`.
+5. **`packages/agent`** (prototype, not published):
    - Depends only on `@muniplay/core`. Headless environment, human-like baseline player and JSON Lines bridge for AI players.
-5. **`@muniplay/studio`** (`apps/studio`):
+6. **`@muniplay/studio`** (`apps/studio`):
    - Pure TypeScript workbench dogfooding `<muni-player>` (no React or VDOM framework), 3 built-in showcase demos + stereo DSP synthesizer, and Playwright WebGL2 E2E tests.
 
 ## Hot-Path Performance Invariants

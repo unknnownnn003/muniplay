@@ -671,7 +671,7 @@ export async function loadStageBackdropImage(
  * Steady-state lookups hit a per-atlas flat width cache (zero per-frame heap allocations).
  */
 export function getNoteAtlasRect(
-  pack: GameAssetPack,
+  pack: Pick<GameAssetPack, 'notesAtlas'>,
   familyPrefix: string,
   laneWidth: number,
 ): NoteAtlasRect | null {

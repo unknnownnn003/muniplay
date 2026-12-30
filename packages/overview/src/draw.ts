@@ -4,15 +4,16 @@ import {
   TICK_HEIGHT, TICK_ICON_GAP, TICK_ICON_SIZE, TICK_TOTAL_DIGIT_WIDTH, arrowSpan, atMeasureEnd, atTick, firstIndex,
   isAirAction, isAirMark, markAnchor, nominalMarkHeight, ribbonWidth,
   type OverviewColumn, type OverviewColumnSpan, type OverviewMark, type OverviewModel, type OverviewRibbon, type OverviewRung,
-} from './chart-overview-model.js';
+} from './model.js';
 import {
   airLineColor, airRibbonColor, arrowContains, arrowPath, markColor, spriteContains, spriteSourceTop, type OverviewSprite, type OverviewSprites,
-} from './chart-overview-sprites.js';
-import { GRADES, GRADE_LABELS, isAirRange, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
-import { FIELD_INK, GROUND_RIBBON_OPACITY, type OverviewRibbonSkin, type RibbonStamp } from './chart-overview-ribbon-skin.js';
-import { drawGroupMembers, drawGroupZones } from './chart-overview-groups.js';
-import { drawMine } from './chart-overview-mine.js';
-import type { OverviewHitStack } from './chart-overview-hit-stack.js';
+} from './sprites.js';
+import { GRADES, GRADE_LABELS, isAirRange, rangeBands, type OverviewRange } from './ranges.js';
+import { FIELD_INK, GROUND_RIBBON_OPACITY, type OverviewRibbonSkin, type RibbonStamp } from './ribbon-skin.js';
+import { drawGroupMembers, drawGroupZones } from './groups.js';
+import { drawMine } from './mine.js';
+import type { ComparisonOverlay } from './compare.js';
+import type { OverviewHitStack } from './hit-stack.js';
 
 export { GRADES, GRADE_LABELS, TICK_HEIGHT };
 
@@ -82,6 +83,7 @@ export interface DrawArea {
   pixelOffsetY?: number;
   queueSpriteHeights?: boolean;
   focusedMark?: OverviewMark;
+  comparison?: ComparisonOverlay;
 }
 
 /** Lays the columns out in one row, or in as many rows as best fill the given aspect ratio. */
@@ -1146,6 +1148,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
         drawGroupMembers(ctx, groups, chart, column.marks, firstIndex(column.marks, Math.max(startTick, low), atTick),
           Math.min(endTick, high), x, tickBase, LANE_WIDTH, TICK_HEIGHT, view.scale);
       }
+      view.comparison?.draw(ctx, column, x, tickBase, FIELD_WIDTH, view.scale);
       if (layers.rhythm || layers.measures || layers.tempo || layers.density) {
         ctx.save();
         ctx.scale(inverseScale, inverseScale);

@@ -1,6 +1,6 @@
 import { type ChartData } from '@muniplay/core';
-import type { OverviewAxis } from './chart-overview-axis.js';
-import type { OverviewMark } from './chart-overview-model.js';
+import type { OverviewAxis } from './axis.js';
+import type { OverviewMark } from './model.js';
 
 /** Notes that scroll on a timeline of their own. Notes always sit at their judged time, so only membership is shown. */
 export interface OverviewGroups {

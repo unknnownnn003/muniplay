@@ -1,11 +1,11 @@
 import { JudgeGrade, type NoteData, type PlayOptions, type SlidePlan, type SlidePlanTarget } from '@muniplay/core';
-import type { chartOverviewText } from '../i18n/index.js';
-import { firstIndex, type OverviewModel } from './chart-overview-model.js';
-import { SLIDE_STEP_LIMIT, slideFailureLine, slideHandInstructions, slideInstructions, slideRange } from './chart-overview-slide-copy.js';
-import { slideAlternative } from './chart-overview-slide-target.js';
-import { SlidePlot, slidePlaybackMs } from './chart-overview-slide-plot.js';
+import type { chartOverviewText } from './text.js';
+import { firstIndex, type OverviewModel } from './model.js';
+import { SLIDE_STEP_LIMIT, slideFailureLine, slideHandInstructions, slideInstructions, slideRange } from './slide-copy.js';
+import { slideAlternative } from './slide-target.js';
+import { SlidePlot, slidePlaybackMs } from './slide-plot.js';
 
-import { slideMediaOffset } from './chart-overview-slide-route.js';
+import { slideMediaOffset } from './slide-route.js';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 const EMPTY_ROUTE = [] as const;

@@ -8,7 +8,8 @@ import {
   type AirLadderJudgeWindow,
   type JudgePresetName,
 } from '@muniplay/core';
-import { chartOverviewText, JUDGE_RANGE_COPY } from '../i18n/index.js';
+import { chartOverviewText } from '@muniplay/overview';
+import { JUDGE_RANGE_COPY } from '../i18n/index.js';
 
 export const JUDGE_RANGE_TYPES = ['ground', 'flick', 'air', 'mine'] as const;
 type RangeType = typeof JUDGE_RANGE_TYPES[number];

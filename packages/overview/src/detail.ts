@@ -1,12 +1,12 @@
 import { JUDGE_RANGE_BOUNDS, JudgeRangeKind, SPACE, formatNoteFraction, noteFraction } from '@muniplay/core';
-import type { chartOverviewText } from '../i18n/index.js';
-import { gradeInk, GRADE_LABELS, GRADES } from './chart-overview-draw.js';
-import { detailDiagram } from './chart-overview-detail-diagram.js';
-import { markTimeline } from './chart-overview-groups.js';
-import { atMeasureEnd, atTick, firstIndex, type OverviewModel, type OverviewMark } from './chart-overview-model.js';
-import { formatOverviewFraction } from './chart-overview-rhythm.js';
-import { OverviewSlideGuide } from './chart-overview-slide-guide.js';
-import { markColor } from './chart-overview-sprites.js';
+import type { chartOverviewText } from './text.js';
+import { gradeInk, GRADE_LABELS, GRADES } from './draw.js';
+import { detailDiagram } from './detail-diagram.js';
+import { markTimeline } from './groups.js';
+import { atMeasureEnd, atTick, firstIndex, type OverviewModel, type OverviewMark } from './model.js';
+import { formatOverviewFraction } from './rhythm.js';
+import { OverviewSlideGuide } from './slide-guide.js';
+import { markColor } from './sprites.js';
 
 type OverviewCopy = ReturnType<typeof chartOverviewText>;
 

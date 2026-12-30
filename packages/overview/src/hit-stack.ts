@@ -1,4 +1,4 @@
-import type { OverviewMark, OverviewRibbon } from './chart-overview-model.js';
+import type { OverviewMark, OverviewRibbon } from './model.js';
 
 type BodyMark = { -readonly [K in keyof OverviewMark]: OverviewMark[K] };
 

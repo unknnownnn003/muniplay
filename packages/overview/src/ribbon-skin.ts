@@ -1,6 +1,7 @@
-import { createSurface, type CanvasSurface, type GameAssetPack, type RibbonLayerEntry } from '@muniplay/renderer';
-import { LANE_WIDTH, TICK_HEIGHT, ribbonWidth, type OverviewRibbon } from './chart-overview-model.js';
-import { readTexture, type OverviewContext } from './chart-overview-mesh.js';
+import { createSurface, type CanvasSurface, type RibbonLayerEntry } from '@muniplay/renderer';
+import type { OverviewAssets } from './host.js';
+import { LANE_WIDTH, TICK_HEIGHT, ribbonWidth, type OverviewRibbon } from './model.js';
+import { readTexture, type OverviewContext } from './mesh.js';
 
 export const FIELD_INK = '#1b2637';
 export const GROUND_RIBBON_OPACITY = 0.8;
@@ -289,7 +290,7 @@ export class OverviewRibbonSkin {
   private scratch?: ImageData;
   private hold?: CanvasSurface;
 
-  missing(pack: GameAssetPack, ribbons: readonly OverviewRibbon[]): RibbonLayerEntry[] {
+  missing(pack: OverviewAssets, ribbons: readonly OverviewRibbon[]): RibbonLayerEntry[] {
     if (!pack.ribbons?.layers) return [];
     const used = new Set<string>();
     for (const ribbon of ribbons) {

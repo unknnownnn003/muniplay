@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { JudgeGrade, type ChartData, type PlayOptions, type SlideRoute, type SlideVerdict, type SlidePlan, type SlidePlanTarget } from '@muniplay/core';
-import { slideWorkerSession, type SlideWorkerReply, type SlideWorkerRequest } from './chart-overview-slide-worker.js';
-import WorkerEntry from './chart-overview-slide-worker-entry.ts?worker&inline';
+import { slideWorkerSession, type SlideWorkerReply, type SlideWorkerRequest } from './slide-worker.js';
+import WorkerEntry from './slide-worker-entry.ts?worker&inline';
 
 type Job = Exclude<SlideWorkerRequest, { kind: 'init' }>;
 

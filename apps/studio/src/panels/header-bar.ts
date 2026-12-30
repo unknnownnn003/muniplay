@@ -1,6 +1,7 @@
 import type { SimulationMode, SimulationSnapshot } from '@muniplay/core';
 import type { OfficialChartMeta } from '@muniplay/renderer';
-import { chartOverviewText, type StudioLocale, t } from '../i18n/index.js';
+import { chartOverviewText } from '@muniplay/overview';
+import { type StudioLocale, t } from '../i18n/index.js';
 import { formatChartLevel } from '../official-charts.js';
 import type { SongPackControls } from '../song-pack/controls.js';
 import { LibraryJackets, librarySearch, searchLibrary } from '../song-pack/gallery.js';

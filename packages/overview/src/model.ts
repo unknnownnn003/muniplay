@@ -3,15 +3,16 @@ import {
   type AirDirection, type BpmChange, type ChartData, type ChartLayout, type JudgeRangeTable, type NoteData,
   type PlayOptions,
 } from '@muniplay/core';
-import type { OverviewNoteSkin } from '../store.js';
-import { OverviewAxis } from './chart-overview-axis.js';
-import { BeatScale, overviewBpmSegments } from './chart-overview-bpm.js';
-import { OverviewColumnLayout, type OverviewColumnSpan } from './chart-overview-columns.js';
-import { isAirRange, layoutAirTracks, layoutGroundFills, rangeBands, type OverviewRange } from './chart-overview-ranges.js';
-import { buildOverviewGroups, type GroupZone, type OverviewGroups } from './chart-overview-groups.js';
-import { OverviewRhythm } from './chart-overview-rhythm.js';
+import type { OverviewNoteSkin } from './host.js';
+import { OverviewAxis } from './axis.js';
+import { BeatScale, overviewBpmSegments } from './bpm.js';
+import type { ComparisonOverlay } from './compare.js';
+import { OverviewColumnLayout, type OverviewColumnSpan } from './columns.js';
+import { isAirRange, layoutAirTracks, layoutGroundFills, rangeBands, type OverviewRange } from './ranges.js';
+import { buildOverviewGroups, type GroupZone, type OverviewGroups } from './groups.js';
+import { OverviewRhythm } from './rhythm.js';
 
-export type { OverviewColumnSpan } from './chart-overview-columns.js';
+export type { OverviewColumnSpan } from './columns.js';
 
 export type MarkKind = 'TAP' | 'EXTAP' | 'FLICK' | 'HOLD' | 'SLIDE' | 'AIR' | 'AIR_HOLD' | 'AIR_SLIDE' | 'AIR_CRUSH' | 'MINE';
 export const TICK_HEIGHT = 1.5;
@@ -645,6 +646,8 @@ export class OverviewModel {
   private options: Pick<PlayOptions, 'judgePreset' | 'offsetB'> | null = null;
   columns: OverviewColumn[] = [];
   measuresPerColumn = 0;
+  /** Marks of the change when this chart is one side of a comparison. */
+  comparison?: ComparisonOverlay;
   ranges: JudgeRangeTable | null = null;
   rangeTicks = new Float64Array(0);
   /** Heaven scores the same as Critical, so it is drawn as Critical unless asked for. */

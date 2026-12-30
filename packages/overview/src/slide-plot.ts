@@ -2,13 +2,13 @@ import {
   buildChartLayout, buildJudgeRanges, chartTickAtMs, JUDGE_RANGE_BOUNDS, MS_PER_FRAME, resTickToMsec, slideContactKeyMask,
   type ChartData, type JudgeTick, type NoteData, type PlayOptions, type SlideContact, type SlideRoute, type SlideVerdict,
 } from '@muniplay/core';
-import { detailSvg as svg } from './chart-overview-detail-diagram.js';
-import { gradeInk, GRADES } from './chart-overview-draw.js';
-import { firstIndex } from './chart-overview-model.js';
-import { NOTE_COLORS } from './chart-overview-sprites.js';
-import { slideGrade } from './chart-overview-slide-copy.js';
-import { slideEdge } from './chart-overview-slide-route.js';
-import { SlideTimeIndex } from './chart-overview-slide-time-index.js';
+import { detailSvg as svg } from './detail-diagram.js';
+import { gradeInk, GRADES } from './draw.js';
+import { firstIndex } from './model.js';
+import { NOTE_COLORS } from './sprites.js';
+import { slideGrade } from './slide-copy.js';
+import { slideEdge } from './slide-route.js';
+import { SlideTimeIndex } from './slide-time-index.js';
 
 const X = 4;
 const W = 9.5;

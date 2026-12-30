@@ -1,5 +1,5 @@
 import { copyCanvasImage, type CanvasSurface, type NoteModelPartData, type NotesAtlasMetadata } from '@muniplay/renderer';
-import { AIR_CHEVRON_RISE, AIR_CHEVRON_THICKNESS } from './chart-overview-model.js';
+import { AIR_CHEVRON_RISE, AIR_CHEVRON_THICKNESS } from './model.js';
 
 export type OverviewContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 type TextureRect = NoteModelPartData['rect'];

@@ -1,4 +1,4 @@
-import { slideClamp } from './chart-overview-slide-route.js';
+import { slideClamp } from './slide-route.js';
 
 export class SlideTimeScrollbar {
   readonly element = document.createElement('div');

@@ -1,5 +1,5 @@
 import { JUDGE_RANGE_BOUNDS, JudgeRangeKind, type JudgeRangeTable } from '@muniplay/core';
-import type { OverviewAxis } from './chart-overview-axis.js';
+import type { OverviewAxis } from './axis.js';
 
 export const GRADES = ['miss', 'attack', 'justice', 'critical', 'heaven'] as const;
 export const GRADE_LABELS = ['MISS', 'ATTACK', 'JUSTICE', 'JC', 'JHV'] as const;

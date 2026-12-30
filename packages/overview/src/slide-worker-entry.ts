@@ -1,4 +1,4 @@
-import { slideWorkerSession, type SlideWorkerRequest } from './chart-overview-slide-worker.js';
+import { slideWorkerSession, type SlideWorkerRequest } from './slide-worker.js';
 
 const run = slideWorkerSession();
 self.onmessage = (event: MessageEvent<SlideWorkerRequest>) => {
