@@ -1601,6 +1601,7 @@ export class OverviewPanel {
   private measureDetail(): void {
     this.detailSizeDirty = false;
     this.detailStack.revealSelection();
+    this.detailWidth = this.detail.offsetWidth;
     if (this.compactDetail) {
       const hint = this.detailScrollHint;
       hint.hidden = !this.pinned || this.detailBody.scrollHeight <= this.detailBody.clientHeight + hint.offsetHeight + 1;
@@ -1609,7 +1610,6 @@ export class OverviewPanel {
     } else {
       this.detailScrollHint.hidden = true;
       this.limitDetailHeight(Infinity);
-      this.detailWidth = this.detail.offsetWidth;
       this.detailHeight = this.detail.offsetHeight;
     }
   }
