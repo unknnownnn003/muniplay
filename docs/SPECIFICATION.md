@@ -64,6 +64,14 @@ The runtime reads the footer into +0x174 (0x11fbb05–0x11fbb24), then clears an
    - `PROGJUDGE_AER` (`0.999`) disables keep ticks where `tick96 + floor(f32(interval * PROGJUDGE_AER)) >= endTick96` on Air-attached ground Holds/Slides and non-action-ending `AHX`/`ASC` tails (`0x11f3a32`, `0x11f3c69`). Disabled entries still roll the keep peak forward when consumed (`0xc325f9`, `0xc3269f`, `0xc4e1fa`, `0xc46548`, `0xc4a771`).
    - `TUTORIAL > 0` disables ground keep ticks on Air-attached notes and keep ticks strictly inside timeline-0 `SFL = 0` stops. The stop test uses timeline 0 even inside SLA zones. Both ground and air keep lists retain disabled checkpoints for gap tracking (`0x11f3c7e..0x11f3d03`).
 
+### Legacy C2S records
+
+- SDBT short `SLD` and `SLC` rows end with the destination lane. They inherit the start width at the destination. Later files write the destination width explicitly, followed by an optional slide mode. The inherited width is used for both slide chaining and AIR attachment.
+- The archive uses tab-separated UTF-8, sometimes with a BOM. The early two-field `VERSION` header can carry `0.00.00` in its first field and a distinct editor version in its second. `ChartHeader.version` retains the first field. Symbolic `DIFFICULT` values `UNKNOWN` and `XX` leave the numeric fallback available for a caller-supplied slot.
+- Short `CHR` rows default to `UP`. Short AIR, air-hold and early `ALD` rows default to color `DEF`. `STP` supplies a zero-speed interval on timeline 0 with the given length in resolution ticks. The legacy `SXD` mode `HLD` has the ordinary slide fallback. The audit also reports non-default `ALD` geometry modes, which the parser does not consume.
+- Run `node scripts/verify-chart-archive.mjs --db <sqlite> [--jobs <1-3>] [--out <new-json-file>]` after building Core. The read-only audit steps autoplay from before the first judgement through the tail and reports unknown records, invalid fields and footer discrepancies by blob hash. It tallies both distinct blobs and file references per release.
+- `T_REC_*` counts source records. The archived footers exclude `AHX`, `ASC` and `ALD` from `T_REC_AHD`. They count `SLC` and `SXC` in `T_REC_SLD` from editor version 1.11 onward. The audit checks `T_NOTE_*` against parsed notes and `T_JUDGE_*` against the existing judge counts. Fields without a comparison, including `T_PROG_*`, are marked in the report.
+
 ---
 
 ## 4. Judgement Windows, State Machines, Scoring & Clear Gauge
