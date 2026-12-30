@@ -59,11 +59,13 @@ function addTail(tails, columns) {
   const attached = AIR.has(tag) || AHD.has(tag);
   if (!attached && !GROUND.has(tag)) return;
   const start = Number(bar) * 384 + Number(tick);
+  // Leaning left or right does not change how an AIR is judged, up or down does.
+  const kind = AIR.has(tag) ? tag.startsWith('AD') ? 'down' : 'up' : tag;
   const at = [start, Number(lane), Number(width)];
   const put = (key, parent) => {
     const tail = tails.get(key.join()) ?? { rows: [], attached: false };
     // Only what decides who can take whom: defaults and later columns do not matter here.
-    tail.rows.push([tag, ...at, AHD.has(tag) ? Number(columns[6]) : 0, parent].join());
+    tail.rows.push([kind, ...at, AHD.has(tag) ? Number(columns[6]) : 0, parent].join());
     tail.attached ||= !parent;
     tails.set(key.join(), tail);
   };

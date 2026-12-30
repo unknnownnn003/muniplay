@@ -356,6 +356,13 @@ describe('chart notation and revisions', () => {
     rows.forEach((row, at) => { rows[at] = row.replaceAll(' ', '\t'); });
     expect(compareRevisionSources(read([0, 1, 2, 3]), read([0, 1, 3, 2]), ['1.30'], ['1.30']).evidence).toMatchObject({ legacyParentUnverified: true });
 
+    rows.splice(0, 4, 'HLD 0 0 2 3 48', 'TAP 0 48 2 3', 'AIR 0 48 2 3 TAP', 'ADW 0 48 2 3 HLD');
+    rows.forEach((row, at) => { rows[at] = row.replaceAll(' ', '\t'); });
+    const upFirst = read([0, 1, 2, 3]);
+    rows[3] = rows[3].replace('ADW', 'ADL');
+    expect(compareRevisionSources(upFirst, read([0, 1, 3, 2]), ['1.30'], ['1.30']).evidence).toMatchObject({ legacyParentUnverified: true });
+    expect(compareRevisionSources(upFirst, read([0, 1, 2, 3]), ['1.30'], ['1.30']).evidence).not.toHaveProperty('legacyParentUnverified');
+
     rows.splice(0, 4, 'TAP\t0\t0\t2\t3', 'AHD\t0\t0\t2\t3\tTAP\t96', 'TAP\t0\t96\t2\t3', 'AHD\t0\t96\t2\t3\tTAP\t72');
     expect(compareRevisionSources(read([0, 1, 2, 3]), read([0, 2, 3, 1]), ['1.30'], ['1.30']).evidence).toMatchObject({ legacyParentUnverified: true });
   });
