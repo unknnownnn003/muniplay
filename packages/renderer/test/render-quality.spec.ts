@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { DEFAULT_PLAY_OPTIONS, type JudgeEvent, type SimulationSnapshot } from '@muniplay/core';
-import { WebGL2FieldRenderer, type RenderFrameState } from '../src/index.js';
+import { Canvas2DFallbackRenderer, WebGL2FieldRenderer, type RenderFrameState } from '../src/index.js';
 import { GpuTimer } from '../src/webgl2/gpu-timer.js';
 import { StageSceneRenderer } from '../src/webgl2/stage-scene.js';
 
@@ -243,5 +243,23 @@ it('draws no backdrop for a pack that says it has no stage', () => {
   };
   expect(backdrops({})).toBe(1);
   expect(backdrops({ noStage: { notesFieldLine: 'white' } })).toBe(0);
+  renderer.dispose();
+});
+
+it('draws no backdrop without a stage in the Canvas2D fallback either', () => {
+  const createLinearGradient = vi.fn(() => ({ addColorStop: () => {} }));
+  const ctx = new Proxy({ createLinearGradient }, {
+    get: (target, key) => Reflect.get(target, key) ?? (() => {}),
+    set: () => true,
+  });
+  const canvas = { width: 1280, height: 720, getContext: () => ctx } as unknown as HTMLCanvasElement;
+  const renderer = new Canvas2DFallbackRenderer({ canvas });
+  const gradients = (manifest: object) => {
+    Object.assign(renderer, { assetPack: { manifest } });
+    createLinearGradient.mockClear();
+    renderer.render(frameAt(500, 'high'));
+    return createLinearGradient.mock.calls.length;
+  };
+  expect(gradients({}) - gradients({ noStage: { notesFieldLine: 'white' } })).toBe(1);
   renderer.dispose();
 });

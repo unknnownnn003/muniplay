@@ -575,7 +575,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     const canDrawImage = typeof (ctx as CanvasRenderingContext2D).drawImage === 'function';
     const stageImg = this.stageBackdrop;
     const quality = state.quality ?? this.qualityPlan;
-    if (quality === 'low' || quality === 'minimal') {
+    if (quality === 'low' || quality === 'minimal' || pack?.manifest?.noStage) {
       // The canvas already has a solid background.
     } else if (stageImg && canDrawImage) {
       ctx.drawImage(stageImg, vp.x, vp.y, vp.width, vp.height);
