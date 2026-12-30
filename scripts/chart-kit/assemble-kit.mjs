@@ -14,6 +14,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { publicCatalog } from './catalog.mjs';
+import { LOCK_NAME, atomicOutput, lockOutput } from './kit-io.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const REPO = resolve(HERE, '../..');
@@ -102,13 +103,16 @@ async function copyTypes(out) {
   await rm(temporary, { recursive: true });
 }
 
-async function main() {
+async function readOptions() {
   const { values } = parseArgs({ options: {
     index: { type: 'string' }, assets: { type: 'string' }, out: { type: 'string' }, music: { type: 'string' }, 'music-map': { type: 'string' },
   } });
   const { index, assets, out, music } = values;
   if (!index || !assets || !out) throw new Error('Usage: assemble-kit.mjs --index <json> --assets <dir> --out <dir> [--music <dir>] [--music-map <json>]');
-  const kit = resolve(out);
+  return { index, assets, music, kit: resolve(out), musicMap: values['music-map'] };
+}
+
+async function assemble({ index, assets, music, kit, musicMap }) {
   const packed = await readJson(join(kit, 'charts/manifest.json'));
   // Everything is finished aside first. A failed run leaves the previous kit as it was.
   const next = join(kit, '.next');
@@ -125,7 +129,7 @@ async function main() {
   await copyFile(join(REPO, 'docs/CHART_KIT.md'), join(next, 'README.md'));
 
   const available = music ? new Set((await readdir(music)).filter((name) => name.endsWith('.mp3')).map((name) => name.slice(0, -4))) : new Set();
-  const map = values['music-map'] ? await readJson(values['music-map']) : {};
+  const map = musicMap ? await readJson(musicMap) : {};
   const catalog = publicCatalog(await readJson(index), {
     published: new Set(packed.map(({ id, revision }) => `${id}/${revision}`)),
     musicOf: (id) => [map[id], id].find((name) => available.has(name)) ?? null,
@@ -143,6 +147,7 @@ async function main() {
   const files = {};
   const sizes = {};
   for (const file of await listFiles(kit)) {
+    if (file === LOCK_NAME) continue;
     const { size } = await stat(join(kit, file));
     const part = file.includes('/') ? file.slice(0, file.indexOf('/')) : file;
     sizes[part] = (sizes[part] ?? 0) + size;
@@ -151,8 +156,15 @@ async function main() {
   }
   const { version } = await readJson(join(REPO, 'package.json'));
   const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: REPO, encoding: 'utf8' }).trim();
-  await writeFile(join(kit, 'VERSION.json'), `${JSON.stringify({ version, commit, songs: catalog.songs.length, charts: packed.length, sizes, files }, null, 2)}\n`);
+  const summary = { version, commit, songs: catalog.songs.length, charts: packed.length, sizes, files };
+  await atomicOutput(kit, 'VERSION.json', (handle) => handle.writeFile(`${JSON.stringify(summary, null, 2)}\n`));
   console.log(JSON.stringify({ songs: catalog.songs.length, revisions: packed.length, sizes }));
 }
 
-await main();
+const options = await readOptions();
+const unlock = await lockOutput(options.kit);
+try {
+  await assemble(options);
+} finally {
+  await unlock();
+}

@@ -13,6 +13,10 @@ an autoplay preview, and sealed chart files with a reference key endpoint.
 | `demo/` | Song search, chart picture, comparison, preview and listening. |
 | `VERSION.json` | Version, commit, sizes and SHA-256 of every file. Sealed charts have theirs in `charts/manifest.json`. |
 
+The output folder is a build result. Publish a finished copy of it: while a build runs, `VERSION.json` is missing.
+Upload each kit under its own folder, because sealed charts are cached for a year and revision numbers
+may change when older charts are added.
+
 ## Run the demo
 
 ```sh

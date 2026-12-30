@@ -31,7 +31,7 @@ export function compareAutoplay(raw, decoded) {
       end = Math.max(end, tick.frame);
     }
   }
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end - start > 3_600 * 60) {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end > 3_600 * 60) {
     return { equal: false, events: 0 };
   }
 

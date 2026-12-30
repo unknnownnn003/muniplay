@@ -51,7 +51,7 @@ export function createKitServer({ root, music, handleKey }) {
       if (!file) return void fail(404);
       const info = await stat(file).catch(() => null);
       if (!info?.isFile()) return void fail(404);
-      const range = byteRange(request.headers.range, info.size);
+      const range = byteRange(request.method === 'GET' ? request.headers.range : undefined, info.size);
       if (!range) return void response.writeHead(416, { ...headers, 'Content-Range': `bytes */${info.size}` }).end();
       response.writeHead(range.partial ? 206 : 200, {
         ...headers, 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream', 'Accept-Ranges': 'bytes',

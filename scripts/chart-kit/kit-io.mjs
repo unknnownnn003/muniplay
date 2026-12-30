@@ -9,6 +9,7 @@ import { inflateSync } from 'node:zlib';
 import { isChartPackIdentifier, parseC2s } from '@muniplay/core';
 
 export const manifestName = 'manifest.json';
+export const LOCK_NAME = '.build-lock';
 const masterKeyVariable = 'MUNIPLAY_CHART_MASTER_KEY';
 const shaPattern = /^[a-f0-9]{64}$/;
 const maxSourceBytes = 64 * 1024 * 1024;
@@ -154,7 +155,7 @@ export async function* processEntries(entries, jobs, processEntry) {
 
 /** Holds the output folder, so that two builds cannot publish packs that disagree with the manifest. */
 export async function lockOutput(dir) {
-  const path = join(dir, '.build-lock');
+  const path = join(dir, LOCK_NAME);
   try {
     await (await open(path, 'wx')).close();
   } catch (error) {
