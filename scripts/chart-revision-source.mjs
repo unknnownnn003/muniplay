@@ -63,7 +63,7 @@ function addTail(tails, columns) {
   const put = (key, parent) => {
     const tail = tails.get(key.join()) ?? { rows: [], attached: false };
     // Only what decides who can take whom: defaults and later columns do not matter here.
-    tail.rows.push([tag, ...at, parent].join());
+    tail.rows.push([tag, ...at, AHD.has(tag) ? Number(columns[6]) : 0, parent].join());
     tail.attached ||= !parent;
     tails.set(key.join(), tail);
   };
