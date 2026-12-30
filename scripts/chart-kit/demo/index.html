@@ -7,20 +7,7 @@
   <link rel="stylesheet" href="demo.css">
 </head>
 <body>
-  <header class="bar">
-    <button type="button" id="pick" aria-haspopup="dialog" aria-expanded="false">选歌</button>
-    <p id="hint">选一首歌，看它的谱面</p>
-  </header>
   <main id="viewer"></main>
-  <dialog id="songs" aria-label="选歌">
-    <div class="songs-search">
-      <input type="search" id="query" placeholder="搜索曲名、曲师或编号" autocomplete="off" aria-label="搜索歌曲">
-      <button type="button" id="songs-close">关闭</button>
-      <label class="songs-filter"><input type="checkbox" id="changed"> 只看改过谱面的歌</label>
-    </div>
-    <ul class="songs-list" id="list" aria-label="歌曲"></ul>
-    <p class="songs-count" id="count" role="status"></p>
-  </dialog>
   <script type="module" src="demo.js"></script>
 </body>
 </html>

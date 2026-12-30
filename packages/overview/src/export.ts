@@ -15,7 +15,7 @@ const TILE = 1024;
 const ASPECT = 1.88;
 const COMPACT_WIDTH = 760;
 const headerUnit = (width: number) => Math.max(11, width / 80);
-/** A narrow picture has no room beside the title, so its credit takes a row of its own. */
+/** The credit stands below the BPM. In a narrow picture nothing is free there, so it takes a row of its own. */
 const CREDIT_ROW = 1.5;
 const creditRows = (compact: boolean, credit?: string) => compact && credit ? CREDIT_ROW : 0;
 const headerRows = (compact: boolean) => compact ? 11 : 8.1;
@@ -226,26 +226,12 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
   ctx.fillStyle = palette.rule;
   ctx.fillRect(pad, height - unit * 0.11, width - 2 * pad, unit * 0.11);
   ctx.textBaseline = 'middle';
-  let difficultyRight = right;
-  if (credit) {
-    ctx.textAlign = 'right';
-    ctx.fillStyle = palette.textMuted;
-    ctx.font = `500 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
-    ctx.fillText(credit, right, unit * (compact ? 1.2 : 2.5), right - pad);
-    if (compact) ctx.translate(0, unit * CREDIT_ROW);
-    else difficultyRight -= ctx.measureText(credit).width + unit * 1.4;
-  }
   if (jacket) drawJacket(ctx, jacket, pad, unit * (compact ? 1.6 : 1), art);
   const difficulty = `${meta.difficultyLabel} ${meta.levelDisplay ?? (meta.level || '')}`.trim() || `${copy.difficulty} —`;
-  const difficultyFont = `700 ${unit * 1.34}px ${OVERVIEW_FONT_FAMILY}`;
-  ctx.font = difficultyFont;
-  // Beside a credit the title gives way first.
-  const titleWidth = compact ? right - left
-    : credit ? Math.min(creditWidth, difficultyRight - ctx.measureText(difficulty).width - unit * 1.4 - left) : creditWidth;
   ctx.textAlign = 'left';
   ctx.fillStyle = palette.text;
   ctx.font = `700 ${unit * 2.85}px ${OVERVIEW_FONT_FAMILY}`;
-  drawFittedText(ctx, meta.title.trim() || '—', left, unit * 2.5, titleWidth);
+  drawFittedText(ctx, meta.title.trim() || '—', left, unit * 2.5, compact ? right - left : creditWidth);
 
   ctx.fillStyle = palette.textMuted;
   ctx.font = `500 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
@@ -254,8 +240,8 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
 
   ctx.textAlign = 'right';
   ctx.fillStyle = palette.text;
-  ctx.font = difficultyFont;
-  drawFittedText(ctx, difficulty, difficultyRight, unit * (compact ? 4.9 : 2.5), compact || !credit ? statsWidth : difficultyRight - left);
+  ctx.font = `700 ${unit * 1.34}px ${OVERVIEW_FONT_FAMILY}`;
+  drawFittedText(ctx, difficulty, right, unit * (compact ? 4.9 : 2.5), statsWidth);
 
   ctx.fillStyle = palette.textMuted;
   ctx.font = `500 ${unit}px ${OVERVIEW_FONT_FAMILY}`;
@@ -266,10 +252,17 @@ function drawPngHeader(ctx: CanvasRenderingContext2D, model: OverviewModel, laye
     drawFittedText(ctx, count, right, unit * 7.9, statsWidth);
   } else {
     const countWidth = ctx.measureText(count).width;
-    drawFittedText(ctx, bpm, right - countWidth - unit * 1.4, unit * 4.2, statsWidth - countWidth - unit * 1.4);
-    ctx.fillText(count, right, unit * 4.2);
+    // With a credit the rows line up with those of the artist and the designer, unless the grades need room too.
+    const y = unit * (!credit ? 4.2 : layers.judge ? 4 : 4.9);
+    drawFittedText(ctx, bpm, right - countWidth - unit * 1.4, y, statsWidth - countWidth - unit * 1.4);
+    ctx.fillText(count, right, y);
   }
-  if (layers.judge) drawGradeLegend(ctx, palette, model.showHeaven, right, unit * (compact ? 9.5 : 6.4), unit);
+  if (credit) {
+    ctx.font = `500 ${unit * 0.9}px ${OVERVIEW_FONT_FAMILY}`;
+    ctx.fillText(credit, right, unit * (compact ? 9.4 : layers.judge ? 5.45 : 6.4), compact ? right - pad : statsWidth);
+    if (compact) ctx.translate(0, unit * CREDIT_ROW);
+  }
+  if (layers.judge) drawGradeLegend(ctx, palette, model.showHeaven, right, unit * (compact ? 9.5 : credit ? 6.95 : 6.4), unit);
   if (layers.ticks) drawTickLegend(ctx, palette, copy, pad, right, unit, compact);
   if (model.comparison) {
     drawCompareLegend(ctx, palette, model.comparison, copy, pad, right,

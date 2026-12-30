@@ -9,6 +9,8 @@ import { ChartRequestError, chartId, keyFrom, loadChart, loadSong, type ChartRev
 import {
   DEFAULT_VIEWER_SETTINGS, FIELD_INFO, FIELD_WALLS, GUIDE_LINES, playOptionsOf, readViewerSettings, type ViewerSettings,
 } from './viewer-settings.js';
+import { SongList, type SongListOptions } from './song-list.js';
+import { createStepper, readNumber, type StepperOptions } from './stepper.js';
 import { fill, viewerText, type ViewerText } from './viewer-text.js';
 import styles from './viewer.css?inline';
 
@@ -32,8 +34,10 @@ export interface ChartViewerOptions {
   /** Wording that replaces the text of the locale. */
   text?: Partial<ViewerText>;
   overviewText?: Partial<OverviewText>;
-  /** Text at the top right of exported pictures. */
+  /** Text on the right of the heading of exported pictures, below the BPM. */
   credit?: string;
+  /** Shows a button that lists the songs. Leave it out when the page has a search of its own and calls `open()`. */
+  songList?: SongListOptions | boolean;
   /** Settings from an earlier visit. Bad or missing values fall back to the defaults. */
   settings?: unknown;
   /** The user changed a setting. Store the object and hand it back as `settings` next time. */
@@ -68,7 +72,7 @@ export interface ViewerState {
 
 const DIFFICULTIES = ['BASIC', 'ADVANCED', 'EXPERT', 'MASTER', 'ULTIMA', "WORLD'S END"];
 const SHORT_DIFFICULTIES = ['BAS', 'ADV', 'EXP', 'MAS', 'ULT', 'WE'];
-const SETTINGS_ICON = 'M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8ZM8 1.6v1.7m0 9.4v1.7M1.6 8h1.7m9.4 0h1.7M3.5 3.5l1.2 1.2m6.6 6.6 1.2 1.2m0-9-1.2 1.2m-6.6 6.6-1.2 1.2';
+const SETTINGS_ICON = 'M6.81 3.04L6.94 0.98L9.06 0.98L9.19 3.04L10.67 3.65L12.21 2.29L13.71 3.79L12.35 5.33L12.96 6.81L15.02 6.94L15.02 9.06L12.96 9.19L12.35 10.67L13.71 12.21L12.21 13.71L10.67 12.35L9.19 12.96L9.06 15.02L6.94 15.02L6.81 12.96L5.33 12.35L3.79 13.71L2.29 12.21L3.65 10.67L3.04 9.19L0.98 9.06L0.98 6.94L3.04 6.81L3.65 5.33L2.29 3.79L3.79 2.29L5.33 3.65ZM8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8Z';
 const PLAY_ICON = 'M5 3.2v9.6L12.6 8Z';
 const PAUSE_ICON = 'M5.2 3.4v9.2M10.8 3.4v9.2';
 const CLOSE_ICON = 'M4 4l8 8m0-8-8 8';
@@ -86,8 +90,20 @@ function make<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', att
 }
 
 function icon(path: string, filled = false): string {
-  return `<svg width="16" height="16" viewBox="0 0 16 16" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.6"
+  return `<svg width="16" height="16" viewBox="0 0 16 16" fill="${filled ? 'currentColor' : 'none'}" fill-rule="evenodd" stroke="currentColor" stroke-width="${filled ? 0.8 : 1.6}"
     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${path}"/></svg>`;
+}
+
+/** The step of the game nearest to a typed speed. */
+function speedIndex(typed: string): number | null {
+  if (/^s(?:onic)?$/i.test(typed)) return PLAY_OPTION_SPEED_TABLE.length - 1;
+  const speed = readNumber(typed);
+  if (speed === null) return null;
+  let best = 0;
+  PLAY_OPTION_SPEED_TABLE.forEach(({ display }, i) => {
+    if (typeof display === 'number' && Math.abs(display - speed) < Math.abs(Number(PLAY_OPTION_SPEED_TABLE[best].display) - speed)) best = i;
+  });
+  return best;
 }
 
 const clock = (ms: number) => {
@@ -102,6 +118,7 @@ export class ChartViewer {
   private readonly title = make('h2', 'title');
   private readonly artist = make('p', 'artist');
   private readonly difficulties = make('div', 'group difficulties', { role: 'group' });
+  private readonly picks = make('div', 'picks', { hidden: true });
   private readonly revisions = make('select', 'btn revisions');
   private readonly compareButton = make('button', 'btn', { type: 'button', 'aria-pressed': 'false' });
   private readonly mirrorButton = make('button', 'btn', { type: 'button', 'aria-pressed': 'false' });
@@ -117,6 +134,8 @@ export class ChartViewer {
   private readonly time = make('span', 'time');
   private readonly settingsButton = make('button', 'btn icon', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' });
   private readonly sheet = make('div', 'sheet', { role: 'dialog', hidden: true, tabindex: '-1' });
+  private readonly pickButton = make('button', 'btn pick', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' });
+  private readonly songList: SongList | null;
   private readonly source: ChartSource;
   private readonly text: ViewerText;
   private readonly locale: OverviewLocale;
@@ -161,6 +180,9 @@ export class ChartViewer {
     this.text = { ...viewerText(this.locale), ...options.text };
     this.settings = readViewerSettings(options.settings);
     this.source = { baseUrl: `${options.baseUrl.replace(/\/+$/, '')}/charts`, getKey: keyFrom(options.keyUrl) };
+    const { songList } = options;
+    this.songList = songList ? new SongList(options.baseUrl, this.text, songList === true ? {} : songList,
+      () => this.state?.song.id, (musicId, difficulty) => void this.open({ musicId, difficulty })) : null;
     this.audio.preload = 'none';
     this.applyPlayback();
     this.build();
@@ -201,6 +223,13 @@ export class ChartViewer {
     if (target.mirror !== undefined) this.setMirror(target.mirror);
     if (target.view) this.switchView(target.view);
     return this.show(song, chart, target.revision, target.ms);
+  }
+
+  /** Opens the list of songs, for a page that starts without a chart. Needs the `songList` option. */
+  openSongList(): void {
+    if (!this.songList) return;
+    void this.songList.open();
+    this.pickButton.setAttribute('aria-expanded', 'true');
   }
 
   getState(): ViewerState | null {
@@ -343,6 +372,7 @@ export class ChartViewer {
     this.pause();
     this.audio.removeAttribute('src');
     this.audio.load();
+    this.songList?.destroy();
     this.overview?.destroy();
     this.player?.remove();
     this.root.remove();
@@ -367,9 +397,19 @@ export class ChartViewer {
     }
     // Starts the big downloads while the pointer is still on its way.
     this.views.lastElementChild!.addEventListener('pointerenter', () => { if (this.data) void this.loadPlayer().catch(() => {}); }, { once: true });
-    const picks = make('div', 'picks');
+    const { picks } = this;
     picks.append(this.difficulties, this.revisions, this.compareButton, this.mirrorButton);
     head.append(song, picks, this.views);
+    if (this.songList) {
+      const { dialog } = this.songList;
+      const pick = this.pickButton;
+      pick.textContent = text.songs;
+      pick.addEventListener('click', () => this.openSongList());
+      dialog.addEventListener('close', () => pick.setAttribute('aria-expanded', 'false'));
+      head.prepend(pick);
+      this.element.append(dialog);
+      this.title.textContent = text.songsHint;
+    }
     this.retry.textContent = text.retry;
     this.retry.hidden = true;
     this.note.append(this.noteText, this.retry);
@@ -377,11 +417,11 @@ export class ChartViewer {
     body.append(this.chartStage, this.previewStage, this.sheet);
     const transport = make('footer', 'transport');
     this.seekBar.setAttribute('aria-label', text.position);
-    this.settingsButton.innerHTML = icon(SETTINGS_ICON);
+    this.settingsButton.innerHTML = icon(SETTINGS_ICON, true);
     this.settingsButton.title = text.settings;
     this.settingsButton.setAttribute('aria-label', text.settings);
     transport.append(this.playButton, this.seekBar, this.time, this.settingsButton);
-    this.element.append(head, this.note, body, transport);
+    this.element.prepend(head, this.note, body, transport);
     this.setPlaying(false);
     this.syncView();
     this.syncTime();
@@ -487,6 +527,7 @@ export class ChartViewer {
   }
 
   private useSong(song: Song): void {
+    this.picks.hidden = false;
     this.clear();
     this.title.textContent = this.title.title = song.title;
     this.artist.textContent = song.artist;
@@ -789,7 +830,7 @@ export class ChartViewer {
     this.settings = { ...this.settings, ...change };
     this.applyPlayback();
     this.pendingSettings = this.getSettings();
-    // A slider sends dozens of values on its way. The page hears about the last one.
+    // Holding a button sends dozens of values on its way. The page hears about the last one.
     window.clearTimeout(this.settingsTimer);
     this.settingsTimer = window.setTimeout(this.reportSettings, 250);
   }
@@ -850,24 +891,14 @@ export class ChartViewer {
       group.append(legend, ...rows);
       body.append(group);
     };
-    const slider = (label: string, value: number, [min, max]: readonly [number, number], show: (value: number) => string,
-      use: (value: number) => Partial<ViewerSettings>) => {
-      const row = make('label', 'row');
+    const stepper = (label: string, value: number, [min, max]: readonly [number, number], show: (value: number) => string,
+      use: (value: number) => Partial<ViewerSettings>, more: Partial<StepperOptions> = {}) => {
+      const row = make('div', 'row');
       const name = make('span');
       name.textContent = label;
-      const input = make('input', '', { type: 'range', min: String(min), max: String(max), step: '1' });
-      input.value = String(value);
-      const output = make('output');
-      const sync = () => {
-        output.textContent = show(Number(input.value));
-        input.setAttribute('aria-valuetext', output.textContent);
-      };
-      input.addEventListener('input', () => {
-        sync();
-        this.change(use(Number(input.value)));
-      });
-      sync();
-      row.append(name, input, output);
+      row.append(name, createStepper({
+        label, value, min, max, less: text.less, more: text.more, show, change: (next) => this.change(use(next)), ...more,
+      }));
       return row;
     };
     const choice = <T extends string | number>(label: string, value: T, choices: readonly T[], names: readonly string[],
@@ -904,28 +935,29 @@ export class ChartViewer {
     const percent = (value: number) => `${value}%`;
     const orOff = (value: number) => (value ? String(value) : text.off);
     section(text.field,
-      slider(text.speed, Math.max(0, speeds.findIndex(({ display }) => display === settings.speed)), [0, speeds.length - 1],
-        (index) => speeds[index].label, (index) => ({ speed: speeds[index].display })),
-      slider(text.wall, settings.fieldWallLevel, [0, 16], orOff, (fieldWallLevel) => ({ fieldWallLevel })),
+      stepper(text.speed, Math.max(0, speeds.findIndex(({ display }) => display === settings.speed)), [0, speeds.length - 1],
+        (index) => speeds[index].label, (index) => ({ speed: speeds[index].display }), { parse: speedIndex }),
+      stepper(text.wall, settings.fieldWallLevel, [0, 16], orOff, (fieldWallLevel) => ({ fieldWallLevel })),
       choice(text.wallStyle, settings.fieldWallId, FIELD_WALLS, text.walls, (fieldWallId) => ({ fieldWallId })),
-      slider(text.brightness, settings.fieldColorLevel, [-5, 0], signed, (fieldColorLevel) => ({ fieldColorLevel })),
+      stepper(text.brightness, settings.fieldColorLevel, [-5, 0], signed, (fieldColorLevel) => ({ fieldColorLevel })),
       choice(text.guides, settings.guideLineDivision, GUIDE_LINES, GUIDE_LINES.map(orOff), (guideLineDivision) => ({ guideLineDivision })),
-      slider(text.thickness, settings.noteThickness, [-10, 10], signed, (noteThickness) => ({ noteThickness })));
+      stepper(text.thickness, settings.noteThickness, [-10, 10], signed, (noteThickness) => ({ noteThickness })));
     section(text.judge,
       toggle(text.judgeText, settings.judgeText, (judgeText) => ({ judgeText })),
       choice(text.judgePos, settings.judgePosIndex, [0, 1, 2, 3], text.positions, (judgePosIndex) => ({ judgePosIndex })),
       toggle(text.heaven, settings.showJusticeHeaven, (showJusticeHeaven) => ({ showJusticeHeaven })),
       choice(text.info, settings.fieldInfo, FIELD_INFO, text.infos, (fieldInfo) => ({ fieldInfo })));
     section(text.sound,
-      slider(text.music, Math.round(settings.musicVolume * 100), [0, 100], percent, (value) => ({ musicVolume: value / 100 })),
-      slider(text.se, Math.round(settings.seVolume * 100), [0, 100], percent, (value) => ({ seVolume: value / 100 })),
+      stepper(text.music, Math.round(settings.musicVolume * 100), [0, 100], percent, (value) => ({ musicVolume: value / 100 }), { step: 5 }),
+      stepper(text.se, Math.round(settings.seVolume * 100), [0, 100], percent, (value) => ({ seVolume: value / 100 }), { step: 5 }),
       ...(['guideSe', 'tapSe', 'exTapSe', 'slideHoldSe', 'airSe', 'flickSe'] as const).map((key) =>
-        slider(text[key], settings[`${key}Volume`], [0, 10], number, (value) => ({ [`${key}Volume`]: value }))));
+        stepper(text[key], settings[`${key}Volume`], [0, 10], number, (value) => ({ [`${key}Volume`]: value }))));
     this.sheet.replaceChildren(heading, body);
     body.scrollTop = scroll;
   }
 }
 
 export * from './chart.js';
+export type { SongHit, SongListOptions } from './song-list.js';
 export type { ViewerText } from './viewer-text.js';
 export { DEFAULT_VIEWER_SETTINGS, readViewerSettings, type ViewerSettings } from './viewer-settings.js';

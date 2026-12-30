@@ -11,7 +11,7 @@ an autoplay preview, and sealed chart files with a reference key endpoint.
 | `catalog.json` | Song and difficulty list for search, with a revision count for each difficulty. |
 | `songs/<id>.json` | One song with the designers and revisions of its charts. |
 | `server/` | `key-endpoint.js` for the site, and `serve.mjs` to run the demo. |
-| `demo/` | The viewer with a song search. |
+| `demo/` | The viewer with its song list. |
 | `VERSION.json` | Version, commit, sizes and SHA-256 of every file. Sealed charts have theirs in `charts/manifest.json`. |
 
 The output folder is a build result. Both build steps lock it and cannot run at the same time.
@@ -60,6 +60,7 @@ await viewer.open({ musicId: 63, difficulty: 3 });
 | `open({ musicId, difficulty })` or `open({ id: '0063_03' })` | Direct link to a chart. Also takes `revision`, `compare`, `mirror`, `view: 'preview'` and `ms`. Loads one song record, not the catalogue. |
 | `settings`, `onSettings`, `setSettings` | What the user chose, as plain JSON. Store it with the account and hand it back. Unknown or bad values become defaults, so old data stays safe. |
 | `showTitle: false` | The page names the song itself. |
+| `songList`, `openSongList()` | A button and a dialog for picking a song, see below. Leave it out when the page has a search of its own and calls `open()`. |
 | `toolbar: false` | Hides the buttons of the picture. `getOverview()` returns the view, whose methods do the same. |
 | `text`, `overviewText` | Replace single phrases. |
 | `theme`, `setTheme` | `accent`, `background`, `surface`, `raised`, `hover`, `line`, `text`, `textMuted`, `textFaint`, `fontFamily`, `radius`, `colorScheme`. The lanes keep their colour, because the note art is made for it. |
@@ -67,7 +68,18 @@ await viewer.open({ musicId: 63, difficulty: 3 });
 | `onExport(blob, name)` | Takes the exported picture instead of a download. |
 | `play`, `pause`, `seek`, `setView`, `destroy` | Control from the page. Pause the viewer when another player starts. |
 
-Opening a chart downloads about 0.5 MB. The first preview adds about 3.7 MB of art and sounds, which the browser
+`songList: true` searches title, artist and number. A site with a better search answers itself, and can add jackets:
+
+```js
+songList: {
+  // Numbers of songs in the order to show, or { id, difficulty, detail } to open one chart and say why it matched.
+  search: async (query, songs, signal) => (await siteSearch(query, signal)).map((hit) => ({ id: hit.songId, difficulty: hit.difficulty, detail: hit.alias })),
+  jacketUrl: (song) => `/jacket/${Number(song.id)}?size=small`,
+},
+text: { songQuery: 'Search title, alias or note designer' },
+```
+
+Opening a chart downloads about 0.5 MB. The first preview adds about 3.5 MB of art and sounds, which the browser
 then keeps, and the music.
 
 ## Pictures without a view
@@ -120,7 +132,7 @@ The target element needs a height. The view lives in its own shadow root, so pag
 | `selectNote(id \| null)` | Open or close the card of a note, with the SLIDE routes. |
 | `timeToPosition(ms)`, `positionToTime(measure, beat)`, `positionAtPoint(x, y)` | Convert for bookmarks. Store the time in milliseconds: it survives a change of layout. |
 | `setComparison({ before, after, beforeLabel, afterLabel })`, `setCompareSide`, `showRegion(index)`, `getComparison()` | Compare two revisions. `null` returns to the chart. |
-| `exportPng(signal?)` | The whole chart as a PNG with the layers on screen and the credit line at the top right. |
+| `exportPng(signal?)` | The whole chart as a PNG with the layers on screen and the credit line below the BPM. |
 | `destroy()` | Remove the view and its listeners. |
 
 `credit` appears only in exported pictures. A jacket from another origin needs CORS headers for the export.
