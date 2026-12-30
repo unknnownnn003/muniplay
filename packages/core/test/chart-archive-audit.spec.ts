@@ -62,7 +62,7 @@ for (const [row, footer, code] of [
 }
 
 test('fails an empty audit and reports duplicate singleton footer line numbers', () => {
-  assert.equal(audit(t).status, 1);
+  assert.equal(audit().status, 1);
   const { status, detail } = audit(['TAP\t0\t0\t0\t3', 'T_JUDGE_ALL\t2', 'T_JUDGE_ALL\t1']);
   assert.equal(status, 1);
   assert.deepEqual(detail.issues, [{ code: 'duplicate-footer', tag: 'T_JUDGE_ALL', firstLine: 2, line: 3 }]);
