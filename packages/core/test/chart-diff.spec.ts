@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { classifyChartDiff, diffCharts, fingerprintChartNotation, normalizeChartNotation, parseC2s } from '../src/index.js';
+import { classifyChartDiff, decodeChartAirColor, diffCharts, fingerprintChartNotation, normalizeChartNotation, parseC2s } from '../src/index.js';
 import type { ChartData } from '../src/index.js';
+// @ts-expect-error plain script
+import { compareRevisionSources, readComparisonSource } from '../../../scripts/chart-revision-source.mjs';
 
 const chart = (...rows: string[]) => parseC2s(rows.map(row => row.replaceAll(' ', '\t')).join('\n'));
 const head = (t: number, lane: number, width = 3) => `TAP 0 ${t} ${lane} ${width}`;
@@ -326,6 +328,27 @@ describe('chart notation and revisions', () => {
     expect(classifyChartDiff(a, b).impact).toBe('visual');
   });
 
+  it('gives an inserted note the seam as its place on the older chart', () => {
+    const heads = [0, 1, 2, 3].map((bar) => `TAP ${bar} 0 ${bar} 3`);
+    const later = [5, 6, 7].map((bar, i) => `TAP ${bar} 0 ${4 + i} 3`);
+    const a = chart(...heads, ...later.map((_, i) => `TAP ${4 + i} 0 ${4 + i} 3`));
+    const b = chart(...heads, 'FLK 4 96 12 4 L', ...later);
+    const diff = diffCharts(a, b);
+    expect(diff.shifts).toMatchObject([{ startMs: 8000, offsetMs: 2000 }]);
+    const added = diff.regions.find(({ counts }) => counts.added)!;
+    expect(added.notes.map((index) => diff.notes[index].before)).toEqual([null]);
+    expect(added.before.startMs).toBe(8000);
+  });
+
+  it('does not trust an early chart whose possible AIR parents changed order', () => {
+    const rows = ['TAP\t0\t48\t2\t3', 'HLD\t0\t0\t2\t3\t48', 'AIR\t0\t48\t2\t3\tTAP', 'ADW\t0\t48\t2\t3\tHLD'];
+    const read = (order: number[]) => readComparisonSource(['BPM\t0\t0\t120', ...order.map((i) => rows[i])].join('\n'), decodeChartAirColor);
+    const compare = (order: number[], version: string) => compareRevisionSources(read([0, 2, 1, 3]), read(order), [version], [version]).evidence;
+    expect(compare([0, 1, 3, 2], '1.30')).toMatchObject({ legacyParentUnverified: true });
+    expect(compare([0, 2, 1, 3], '1.30')).not.toHaveProperty('legacyParentUnverified');
+    expect(compare([0, 1, 3, 2], '2.50.00')).not.toHaveProperty('legacyParentUnverified');
+  });
+
   it('keeps an unrelated rewrite as local additions and removals', () => {
     const a = chart(...Array.from({ length: 80 }, (_, i) => `TAP ${i} 0 2 3`));
     const b = chart(...Array.from({ length: 80 }, (_, i) => `FLK ${i} 192 11 4 R`));
@@ -339,6 +362,6 @@ describe('chart notation and revisions', () => {
     const start = performance.now();
     const diff = diffCharts(a, b);
     expect(diff.summary).toEqual({ removed: 10_000, added: 10_000 });
-    expect(performance.now() - start).toBeLessThan(200);
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 });

@@ -422,8 +422,7 @@ function unshiftTime(shifts: readonly ChartShift[], time: number): number {
     if (time >= startMs + offsetMs && time <= endMs + offsetMs) return notationTime(time - offsetMs);
   }
   // Inserted time has no place of its own: use the seam.
-  const seam = shifts.find(({ startMs, endMs }) => time >= startMs && time <= endMs);
-  return seam ? seam.offsetMs > 0 ? seam.startMs : seam.endMs : time;
+  return shifts.find(({ startMs, offsetMs }) => time >= startMs && time < startMs + offsetMs)?.startMs ?? time;
 }
 
 function groupRegions(entries: RegionEntry[], shifts: readonly ChartShift[]): Pick<ChartDiff, 'regions' | 'summary'> {

@@ -8,6 +8,7 @@ const AIR = new Set(['AIR', 'AUL', 'AUR', 'ADL', 'ADR', 'ADW']);
 const AHD = new Set(['AHD', 'AHX']);
 const CONFIRMED_AIR = new Set(['1.25', '1.30', '1.35']);
 const CONFIRMED_AHD = new Set(['1.30', '1.35']);
+const GROUND = new Set(['TAP', 'CHR', 'FLK', 'MNE', 'HLD', 'HXD', 'SLD', 'SXD', 'SLC', 'SXC']);
 const META = new Set(['VERSION', 'CREATOR', 'RESOLUTION']);
 
 export function readComparisonSource(text, decodeColor) {
@@ -15,6 +16,7 @@ export function readComparisonSource(text, decodeColor) {
   const unsupported = [];
   const legacy = [];
   const targets = new Map();
+  const tails = new Map();
   let bpm = false;
   let changed = false;
   for (let i = 0; i < rows.length; i++) {
@@ -46,8 +48,33 @@ export function readComparisonSource(text, decodeColor) {
       columns.push(columns[4]);
     }
     legacy.push(JSON.stringify(columns));
+    addTail(tails, columns, legacy[legacy.length - 1]);
   }
-  return { text: changed ? rows.join('\n') : text, unsupported, bpm, legacy, targets };
+  return { text: changed ? rows.join('\n') : text, unsupported, bpm, legacy, targets, tails };
+}
+
+/** Collects, in file order, the records that meet at one end position and range: possible parents and what attaches there. */
+function addTail(tails, columns, row) {
+  const [tag, bar, tick, lane, width] = columns;
+  const attached = AIR.has(tag) || AHD.has(tag);
+  if (!attached && !GROUND.has(tag)) return;
+  const long = GROUND.has(tag) && !['TAP', 'CHR', 'FLK', 'MNE'].includes(tag);
+  const slide = long && !tag.startsWith('H');
+  const key = [Number(bar) * 384 + Number(tick) + (long ? Number(columns[5]) : 0),
+    Number(slide ? columns[6] : lane), Number(slide ? columns[7] ?? width : width)].join();
+  const tail = tails.get(key) ?? { rows: [], attached: false };
+  tail.rows.push(row);
+  tail.attached ||= attached;
+  tails.set(key, tail);
+}
+
+/** Early programs give an AIR to the first free parent in the file, whatever type it names. */
+function parentOrderChanged(a, b) {
+  for (const [key, { rows, attached }] of a.tails) {
+    const other = b.tails.get(key);
+    if (attached && other && !same(rows, other.rows) && same([...rows].sort(), [...other.rows].sort())) return true;
+  }
+  return false;
 }
 
 function same(a, b) {
@@ -73,6 +100,7 @@ export function compareRevisionSources(a, b, beforeVersions, afterVersions) {
       if (values[i] !== after[i]) { rewrites.push(tag); break; }
     }
   }
+  if (parentOrderChanged(a, b)) return { evidence: { ...evidence, legacyParentUnverified: true }, legacyParent: 'unverified' };
   if (!rewrites.length) return { evidence };
   const confirmed = rewrites.every(tag => {
     const builds = AIR.has(tag) ? CONFIRMED_AIR : tag === 'AHD' ? CONFIRMED_AHD : null;
