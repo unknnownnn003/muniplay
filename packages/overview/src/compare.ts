@@ -1,5 +1,5 @@
 import {
-  diffCharts, type ChartChangeKind, type ChartChangeRegion, type ChartData, type ChartDiff, type ChartNoteChange, type NoteData,
+  CHART_TIME_QUANTUM_MS, chartShiftAt, diffCharts, type ChartChangeKind, type ChartChangeRegion, type ChartData, type ChartDiff, type ChartNoteChange, type NoteData,
 } from '@muniplay/core';
 import type { OverviewAxis } from './axis.js';
 import type { OverviewColumnSpan } from './columns.js';
@@ -47,6 +47,24 @@ interface Band {
   readonly to: number;
 }
 
+/** Regions use the clock of the newer chart. This gives the same place on the older one. */
+function beforeTime(diff: ChartDiff, ms: number): number {
+  for (const { startMs, endMs, offsetMs } of diff.shifts) {
+    const time = ms - offsetMs;
+    if (time >= startMs - CHART_TIME_QUANTUM_MS && time <= endMs + CHART_TIME_QUANTUM_MS) return time;
+  }
+  // Time that was inserted has no place of its own: point at the seam.
+  const seam = diff.shifts.find(({ startMs, endMs }) => ms >= startMs && ms <= endMs);
+  return seam ? seam.offsetMs > 0 ? seam.startMs : seam.endMs : ms;
+}
+
+/** Start and end of a region on the chart that a side shows. */
+export function regionSpan(diff: ChartDiff, { startMs, endMs }: ChartChangeRegion, side: CompareSide): readonly [number, number] {
+  if (side !== 'before') return [startMs, endMs];
+  const start = beforeTime(diff, startMs);
+  return [start, Math.max(start, beforeTime(diff, endMs))];
+}
+
 export function changeTone(change: ChartNoteChange): ChangeTone {
   return change.before ? change.after ? 'changed' : 'removed' : 'added';
 }
@@ -70,21 +88,26 @@ export class ComparisonOverlay {
 
   constructor(before: ChartData, after: ChartData, readonly diff: ChartDiff, side: CompareSide, axis: OverviewAxis,
     /** Names of the older and the newer chart for the exported picture. */
-    readonly labels: readonly [string, string]) {
+    public labels: readonly [string, string]) {
     const now = (ms: number) => axis.atMs(ms);
     // On the newer chart an old note belongs where the shift took its surroundings.
-    const moved = (ms: number) => {
-      if (side === 'before') return axis.atMs(ms);
-      const shift = diff.shifts.find(({ startMs, endMs }) => ms >= startMs && ms <= endMs);
-      return axis.atMs(ms + (shift?.offsetMs ?? 0));
+    const moved = (note: NoteData) => {
+      const offset = side === 'before' ? 0 : chartShiftAt(diff, note.msec);
+      return (ms: number) => axis.atMs(ms + offset);
     };
     for (const change of diff.notes) {
       const tone = changeTone(change);
       const long = tone !== 'changed' || change.changes.some((kind) => kind === 'length' || kind === 'shape' || kind === 'time');
-      if (change.before && side !== 'after') this.add(before.notes[change.before.index], moved, tone, true, long);
+      if (change.before && side !== 'after') {
+        const note = before.notes[change.before.index];
+        this.add(note, moved(note), tone, true, long);
+      }
       if (change.after && side !== 'before') this.add(after.notes[change.after.index], now, tone, false, long);
     }
-    for (const region of diff.regions) this.bands.push({ region, from: now(region.startMs), to: now(region.endMs) });
+    for (const region of diff.regions) {
+      const [start, end] = regionSpan(diff, region, side);
+      this.bands.push({ region, from: now(start), to: now(end) });
+    }
   }
 
   private add(note: NoteData, at: (ms: number) => number, tone: ChangeTone, old: boolean, long: boolean): void {
@@ -166,8 +189,8 @@ export function describeCounts(counts: ChartDiff['summary'], notes: readonly Cha
 
 export function regionNotes(diff: ChartDiff, region: ChartChangeRegion): ChartNoteChange[] {
   return diff.notes.filter(({ before, after }) => {
-    const start = Math.min(before?.startMs ?? Infinity, after?.startMs ?? Infinity);
-    return start >= region.startMs && start <= region.endMs;
+    const start = Math.min(before ? before.startMs + chartShiftAt(diff, before.startMs) : Infinity, after?.startMs ?? Infinity);
+    return start >= region.startMs - CHART_TIME_QUANTUM_MS && start <= region.endMs + CHART_TIME_QUANTUM_MS;
   });
 }
 

@@ -96,7 +96,6 @@ export class ChartOverviewView {
     for (const [layer, on] of Object.entries(options.layers ?? {})) if (on !== undefined) this.panel.setLayer(layer as Layer, on);
     const style = document.createElement('style');
     style.textContent = theme + styles;
-    this.root.style.height = '100%';
     this.root.attachShadow({ mode: 'open' }).append(style, this.panel.element);
     target.append(this.root);
     this.setChart(options.chart ?? null);
@@ -124,10 +123,15 @@ export class ChartOverviewView {
    */
   setComparison(comparison: OverviewComparison | null, side: CompareSide = 'both'): void {
     this.comparison = comparison;
+    this.panel.setComparison(this.shownComparison(), side);
+  }
+
+  private shownComparison(): OverviewComparison | null {
+    const { comparison } = this;
     // Lanes differ in a mirrored chart, so its difference is computed again.
-    this.panel.setComparison(comparison && this.options.mirror ? {
+    return comparison && this.options.mirror ? {
       ...comparison, before: transformChartMirror(comparison.before), after: transformChartMirror(comparison.after), diff: undefined,
-    } : comparison, side);
+    } : comparison;
   }
 
   setCompareSide(side: CompareSide): void { this.panel.setCompareSide(side); }
@@ -155,19 +159,12 @@ export class ChartOverviewView {
     this.notify((listener) => listener.options());
   }
 
-  /** Mirrors the chart and stays at the same place. */
+  /** Mirrors the chart. Place and zoom stay. */
   setMirror(mirror: boolean): void {
     if (!!this.options.mirror === mirror) return;
-    const center = this.panel.centerTime();
     this.options.mirror = mirror;
-    const { comparison } = this;
-    const { side, region } = this.panel.getComparison() ?? { side: 'both', region: -1 };
-    this.setChart(this.source);
-    if (comparison) {
-      this.setComparison(comparison, side);
-      this.panel.showRegion(region);
-    }
-    if (center !== null) this.panel.showTime(center);
+    this.chart = this.source && mirror ? transformChartMirror(this.source) : this.source;
+    this.panel.mirrored(this.shownComparison());
   }
 
   setSettings(change: Partial<OverviewSettings>): void {

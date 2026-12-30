@@ -302,7 +302,16 @@ button[aria-pressed='true'] {
 }
 
 @media (orientation: landscape) and (max-height: 500px) {
-  .listen input { width: 100px; }
+  :root { --control: 34px; }
+
+  .song-head,
+  .bar { padding: 4px 8px; }
+
+  .song-name p,
+  .long,
   .field span { display: none; }
+  .short { display: inline; }
+  .tabs button { padding: 0 10px; }
+  .listen input { width: 100px; }
   .field select { max-width: 230px; }
 }

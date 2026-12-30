@@ -11,7 +11,7 @@ function masterKey() {
   return key;
 }
 
-/** Issues keys of published revisions only, at most `perMinute` a minute. A site counts per user or address instead. */
+/** Issues keys of published revisions only, at most `perMinute` in each fixed minute. A site counts per user or address instead. */
 export async function createKeyHandler(root, { perMinute = 120 } = {}) {
   const manifest = JSON.parse(await readFile(join(root, 'charts/manifest.json'), 'utf8'));
   const published = new Set(manifest.map(({ id, revision }) => `${id}/${revision}`));
@@ -23,7 +23,7 @@ export async function createKeyHandler(root, { perMinute = 120 } = {}) {
     authorize({ id, revision }) {
       if (!published.has(`${id}/${revision}`)) return false;
       const now = Date.now();
-      if (now - since > WINDOW_MS) { since = now; count = 0; }
+      if (now - since >= WINDOW_MS) { since = now; count = 0; }
       if (++count <= perMinute) return true;
       return new Response(JSON.stringify({ error: 'Too many requests' }), {
         status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': String(Math.ceil((since + WINDOW_MS - now) / 1000)) },

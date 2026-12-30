@@ -12,7 +12,10 @@ const state = { song: null, chart: null, revision: null, compare: false, mirror:
 let catalog = [];
 let overview = null;
 let player = null;
+let playerReady = null;
 let playerChart = null;
+/** What the picture shows: chart, revision and whether it compares. */
+let shown = null;
 let assets = null;
 let job = new AbortController();
 
@@ -120,82 +123,115 @@ function openChart(chart, revision) {
 async function show() {
   job.abort();
   const { signal } = job = new AbortController();
-  const { song, chart, revision } = state;
+  const { chart, revision } = state;
   const previous = chart.revisions[chart.revisions.indexOf(revision) - 1];
   const compare = state.compare && !!previous;
   $('compare').disabled = !previous;
   $('compare').setAttribute('aria-pressed', String(compare));
   history.replaceState(null, '', `#${chart.id}/${revision.revision}${compare ? '/compare' : ''}${state.view === 'preview' ? '?preview' : ''}`);
-  note('正在加载谱面…');
+  const key = `${chart.id}/${revision.revision}/${compare}`;
   try {
-    const [data, before] = await Promise.all([
-      loadChart(source, chart.id, revision.revision, signal),
-      compare ? loadChart(source, chart.id, previous.revision, signal) : null,
-    ]);
+    // Changing the view alone keeps the place and the open card.
+    if (shown !== key) await showChart(key, compare ? previous : null, signal);
     if (signal.aborted) return;
-    state.data = data;
-    note('');
-    overview ??= new ChartOverviewView($('chart'), {
-      locale: 'zh-CN', credit: CREDIT, showTitle: false, onSeek: (ms) => player?.seek(ms), assets,
-    });
-    overview.setMirror(state.mirror);
-    overview.setChart(data, metadata());
-    if (before) overview.setComparison({ before, after: data, beforeLabel: revisionName(previous), afterLabel: revisionName(revision) });
-    if (state.view === 'preview') await preview(song, signal);
+    showStage(true);
+    if (state.view === 'preview') await preview(signal);
   } catch (error) {
     if (signal.aborted) return;
+    // The old picture must not stand under the new heading.
+    shown = null;
+    player?.pause();
+    showStage(false);
     note(explain(error));
   }
 }
 
+async function showChart(key, previous, signal) {
+  const { chart, revision } = state;
+  note('正在加载谱面…');
+  const [data, before] = await Promise.all([
+    loadChart(source, chart.id, revision.revision, signal),
+    previous && loadChart(source, chart.id, previous.revision, signal),
+  ]);
+  if (signal.aborted) return;
+  state.data = data;
+  shown = key;
+  note('');
+  $('chart').hidden = false;
+  overview ??= new ChartOverviewView($('chart'), { locale: 'zh-CN', credit: CREDIT, showTitle: false, onSeek: seek, assets });
+  overview.setMirror(state.mirror);
+  overview.setChart(data, metadata());
+  if (before) overview.setComparison({ before, after: data, beforeLabel: revisionName(previous), afterLabel: revisionName(revision) });
+}
+
+function showStage(ready) {
+  $('chart').hidden = !ready || state.view !== 'chart';
+  $('preview').hidden = !ready || state.view !== 'preview';
+}
+
+/** Listening and the preview both continue from the chosen time. */
+function seek(ms) {
+  if (state.song.music) audio.currentTime = ms / 1000;
+  player?.seek(ms);
+}
+
 /* Preview */
 
-async function preview(song, signal) {
+async function createPlayer() {
+  const { loadGameAssetPack } = await import('../sdk/player.js');
+  const pack = await loadGameAssetPack('../assets', { streamWebGL: true });
+  const element = document.createElement('muni-player');
+  element.setAttribute('controls', '');
+  element.setAttribute('mode', 'autoplay');
+  element.setLocale('zh-CN');
+  $('preview').append(element);
+  if (pack) {
+    element.setAssetPack(pack);
+    // The art of the arcade HUD is not part of the kit.
+    element.setArcadeHudVisible(false);
+    element.setStageId(Object.keys(pack.stages)[0] ?? null);
+    if (pack.manifest.seManifest) void element.player?.loadSePackManifest(`../assets/${pack.manifest.seManifest}`);
+  }
+  element.player.on('snapshot', ({ curMs }) => { if (state.view === 'preview') overview?.setTime(curMs); });
+  player = element;
+}
+
+async function preview(signal) {
   if (!player) {
     note('正在加载播放器…');
-    const { loadGameAssetPack } = await import('../sdk/player.js');
-    const element = document.createElement('muni-player');
-    element.setAttribute('controls', '');
-    element.setAttribute('mode', 'autoplay');
-    element.setLocale('zh-CN');
-    $('preview').append(element);
-    const pack = await loadGameAssetPack('../assets', { streamWebGL: true });
-    if (pack) {
-      element.setAssetPack(pack);
-      // The art of the arcade HUD is not part of the kit.
-      element.setArcadeHudVisible(false);
-      element.setStageId(Object.keys(pack.stages)[0] ?? null);
-      if (pack.manifest.seManifest) void element.player?.loadSePackManifest(`../assets/${pack.manifest.seManifest}`);
-    }
-    player = element;
-    player.player.on('snapshot', ({ curMs }) => overview?.setTime(curMs));
-  }
-  const key = `${state.chart.id}/${state.revision.revision}/${state.mirror}`;
-  if (playerChart === key) return note('');
-  note('正在加载音乐…');
-  const { data } = state;
-  const chart = state.mirror ? transformChartMirror(data) : data;
-  try {
-    await player.load(chart, song.music ? musicUrl(song) : null);
-  } catch (error) {
+    // One player for the page, however often the user switches while it loads.
+    playerReady ??= createPlayer().catch((error) => {
+      playerReady = null;
+      throw error;
+    });
+    await playerReady;
     if (signal.aborted) return;
-    await player.load(chart, null);
-    playerChart = key;
-    return note('音乐加载失败，预览没有声音。');
+  }
+  const { song, chart, revision, mirror, data } = state;
+  const key = `${chart.id}/${revision.revision}/${mirror}`;
+  if (playerChart === key) return note('');
+  playerChart = null;
+  note('正在加载音乐…');
+  const playable = mirror ? transformChartMirror(data) : data;
+  let message = song.music ? '' : '这首歌没有音乐文件，预览没有声音。';
+  try {
+    await player.load(playable, song.music ? musicUrl(song) : null);
+  } catch {
+    if (signal.aborted) return;
+    await player.load(playable, null);
+    message = '音乐加载失败，预览没有声音。';
   }
   if (signal.aborted) return;
   playerChart = key;
-  note(song.music ? '' : '这首歌没有音乐文件，预览没有声音。');
+  note(message);
 }
 
 function setView(view) {
   state.view = view;
   for (const button of $('views').children) button.setAttribute('aria-pressed', String(button.dataset.view === view));
-  $('chart').hidden = view !== 'chart';
-  $('preview').hidden = view !== 'preview';
   if (view === 'preview') audio.pause();
   else player?.pause();
-  if (state.data) void show();
+  if (state.chart) void show();
 }
 
 /* Listening */
@@ -214,12 +250,20 @@ function setListen(song) {
   syncListen();
 }
 
+/** The playhead of the picture follows the music. */
+function followListen() {
+  if (audio.paused) return;
+  overview?.setTime(audio.currentTime * 1000);
+  requestAnimationFrame(followListen);
+}
+
 function syncListen() {
   $('listen-play').textContent = audio.paused ? '试听' : '暂停';
   $('listen-play').setAttribute('aria-label', audio.paused ? '试听整首' : '暂停试听');
 }
 
 for (const type of ['play', 'pause', 'ended']) audio.addEventListener(type, syncListen);
+audio.addEventListener('play', followListen);
 audio.addEventListener('loadedmetadata', () => { $('listen-seek').max = audio.duration; });
 audio.addEventListener('timeupdate', () => {
   if (!$('listen-seek').matches(':active')) $('listen-seek').value = audio.currentTime;

@@ -1,4 +1,12 @@
 /* The Studio tokens and base controls that the panel relies on, scoped so that an embed brings them along. */
+
+/* Inherited text styles of the page cross into a shadow tree, and page rules for `div` would win without !important. */
+:host {
+  all: initial !important;
+  display: block !important;
+  height: 100% !important;
+}
+
 .chart-overview {
   --stage-abyss: #0b0f17;
   --rail-slate: #121824;

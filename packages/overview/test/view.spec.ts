@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { parseC2s, transformChartMirror, type ChartData } from '@muniplay/core';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { ComparisonOverlay, comparisonDiff, describeCounts, describeRegion } from '../src/compare.js';
+import { ComparisonOverlay, comparisonDiff, describeCounts, describeRegion, regionSpan } from '../src/compare.js';
 import { planOverviewPng } from '../src/export.js';
 import { OverviewModel } from '../src/model.js';
 import { chartOverviewText } from '../src/text.js';
@@ -111,10 +111,14 @@ it('reports the selected note and closes its card with Escape', () => {
 
 it('mirrors the chart in place', () => {
   const { view } = mount();
+  view.zoomBy(3);
   view.showTime(4000);
   const center = view.centerTime()!;
+  const span = () => view.positionAtPoint(500, 500)!.ms - view.positionAtPoint(500, 100)!.ms;
+  const before = span();
   view.setMirror(true);
   expect(view.centerTime()).toBeCloseTo(center);
+  expect(span()).toBeCloseTo(before);
   view.setMirror(false);
   expect(view.centerTime()).toBeCloseTo(center);
 });
@@ -212,6 +216,24 @@ it('places a removed note where a shift moved its surroundings', () => {
   overlay.draw(ctx as CanvasRenderingContext2D, { ...model.columns[0], startTick: 0, endTick: model.layout.endTick } as never, 0, 0, 144, 1);
   const missing = model.axis.atMs(before.notes[20].msec + 2000) * 1.5;
   expect(rects.some((y) => Math.abs(y + missing) < 0.01)).toBe(true);
+});
+
+it('keeps regions beside their notes on both sides of a shift', () => {
+  const run = (from: number, lane: number) => Array.from({ length: 40 }, (_, i) =>
+    `TAP\t${from + (i >> 1)}\t${(i & 1) * 192}\t${i === 20 ? lane : (i * 5) % 12}\t4`);
+  const before = chartOf(...run(1, 0), 'HLD\t20\t288\t0\t2\t768');
+  const after = chartOf(...run(3, 9), 'HLD\t22\t288\t2\t2\t768');
+  const diff = comparisonDiff({ before, after });
+  expect(diff.shifts).toHaveLength(1);
+  const region = diff.regions.find(({ counts }) => counts.lane)!;
+  expect(describeRegion(diff, region, chartOverviewText('zh-CN')).map(({ text }) => text).join()).toContain('轨道 1');
+  expect(regionSpan(diff, region, 'both')[0]).toBeCloseTo(after.notes[20].msec, 0);
+  expect(regionSpan(diff, region, 'before')[0]).toBeCloseTo(before.notes[20].msec, 0);
+  // The hold starts inside the shift. Its tail moves with its head.
+  const { axis } = new OverviewModel(after, 2);
+  const shapes = new ComparisonOverlay(before, after, diff, 'both', axis, ['a', 'b'])['shapes'];
+  const old = shapes.filter((shape) => shape.old && shape.to > shape.from);
+  for (const shape of old) expect(shape.to - shape.from).toBeCloseTo(768);
 });
 
 it('reserves room for the comparison in the exported header', () => {

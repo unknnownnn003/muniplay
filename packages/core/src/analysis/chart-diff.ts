@@ -225,6 +225,11 @@ function shiftOffsetAt(shifts: readonly ChartShift[], time: number): number {
   return shift && time >= shift.startMs ? shift.offsetMs : 0;
 }
 
+/** How far the surroundings of a moment of the older chart moved. */
+export function chartShiftAt(diff: Pick<ChartDiff, 'shifts'>, beforeMs: number): number {
+  return shiftOffsetAt(diff.shifts, notationTime(beforeMs));
+}
+
 function shiftTime(shifts: readonly ChartShift[], time: number): number {
   return notationTime(time + shiftOffsetAt(shifts, time));
 }

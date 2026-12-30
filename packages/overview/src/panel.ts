@@ -3,7 +3,7 @@ import { copyCanvasImage, loadCanvasImage, type CanvasSurface } from '@muniplay/
 import { chartOverviewText } from './text.js';
 import type { OverviewAssets, OverviewHost, OverviewListener, OverviewPosition, OverviewSelection } from './host.js';
 import {
-  CHANGE_INK, ComparisonOverlay, comparisonDiff, describeCounts, describeRegion, type ChangePart, type CompareSide, type OverviewComparison,
+  CHANGE_INK, ComparisonOverlay, comparisonDiff, describeCounts, describeRegion, regionSpan, type ChangePart, type CompareSide, type OverviewComparison,
 } from './compare.js';
 import { closeModal, createButton, loadImage, setButtonLabel, showModal } from './dom.js';
 import {
@@ -647,12 +647,21 @@ export class OverviewPanel {
 
   /** Compares two revisions, or returns to the chart of the host. */
   setComparison(comparison: OverviewComparison | null, side: CompareSide = 'both'): void {
+    this.replaceComparison(comparison, side, -1, false);
+  }
+
+  /** The host mirrored its chart and the comparison. The view, the side and the region stay. */
+  mirrored(comparison: OverviewComparison | null): void {
+    this.replaceComparison(comparison, this.compareSide, this.regionIndex, true);
+  }
+
+  private replaceComparison(comparison: OverviewComparison | null, side: CompareSide, region: number, keepView: boolean): void {
     this.comparison = comparison;
     this.comparisonData = comparison && comparisonDiff(comparison);
     this.compareSide = side;
-    this.regionIndex = -1;
+    this.regionIndex = region;
     if (!this.isOpen) return;
-    this.refreshChart();
+    this.refreshChart(keepView);
     this.updateCompareBar();
   }
 
@@ -669,11 +678,13 @@ export class OverviewPanel {
 
   /** Goes to a region of change, counted from zero. */
   showRegion(index: number): void {
-    const region = this.comparisonData?.regions[index];
+    const diff = this.comparisonData;
+    const region = diff?.regions[index];
     if (!region) return;
     this.regionIndex = index;
     if (this.model?.comparison) this.model.comparison.focused = index;
-    this.showTime((region.startMs + Math.min(region.endMs, region.startMs + 4000)) / 2);
+    const [start, end] = regionSpan(diff!, region, this.compareSide);
+    this.showTime((start + Math.min(end, start + 4000)) / 2);
     this.requestDraw();
     this.updateCompareBar();
   }
@@ -704,10 +715,15 @@ export class OverviewPanel {
     this.compareBar.append(this.compareSides, this.compareSummary, this.compareSteps);
   }
 
+  private compareLabels({ beforeLabel, afterLabel }: OverviewComparison): readonly [string, string] {
+    return [beforeLabel || this.copy.compareBefore, afterLabel || this.copy.compareAfter];
+  }
+
   private updateCompareBar(): void {
     const { comparison, comparisonData: diff, copy } = this;
     this.compareBar.hidden = !comparison;
     if (!comparison || !diff) return;
+    if (this.model?.comparison) this.model.comparison.labels = this.compareLabels(comparison);
     this.compareSides.setAttribute('aria-label', copy.compare);
     for (const { side, button } of this.compareButtons) {
       const label = side === 'both' ? '' : side === 'before' ? comparison.beforeLabel : comparison.afterLabel;
@@ -742,8 +758,9 @@ export class OverviewPanel {
       ? copy.compareCount.replace('{index}', String(this.regionIndex + 1)).replace('{count}', String(count))
       : copy.compareTotal.replace('{count}', String(count));
     if (!region) { this.compareRegion.replaceChildren(); return; }
-    const from = this.timeToPosition(region.startMs)?.measure;
-    const to = this.timeToPosition(region.endMs)?.measure;
+    const [start, end] = regionSpan(diff, region, this.compareSide);
+    const from = this.timeToPosition(start)?.measure;
+    const to = this.timeToPosition(end)?.measure;
     const place = from === to ? copy.compareMeasure.replace('{measure}', String(from))
       : copy.compareMeasures.replace('{from}', String(from)).replace('{to}', String(to));
     write(this.compareRegion, [{ text: place }, ...describeRegion(diff, region, copy)]);
@@ -944,9 +961,9 @@ export class OverviewPanel {
     if (this.layers.judge) this.updateRanges();
     this.renderDetail();
     if (this.model && this.comparison && this.comparisonData) {
-      const { before, after, beforeLabel, afterLabel } = this.comparison;
+      const { before, after } = this.comparison;
       this.model.comparison = new ComparisonOverlay(before, after, this.comparisonData, this.compareSide, this.model.axis,
-        [beforeLabel || this.copy.compareBefore, afterLabel || this.copy.compareAfter]);
+        this.compareLabels(this.comparison));
       this.model.comparison.focused = this.regionIndex;
     }
     this.fitOnResize = true;

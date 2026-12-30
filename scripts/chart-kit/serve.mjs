@@ -3,8 +3,8 @@
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { extname, join, posix, resolve } from 'node:path';
-import { Readable } from 'node:stream';
+import { extname, join, posix, resolve, sep } from 'node:path';
+import { Readable, pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -37,6 +37,8 @@ export function createKitServer({ root, music, handleKey }) {
       const url = new URL(request.url, 'http://localhost');
       // Resolve encoded dot segments before the public folders are checked.
       const path = posix.normalize(decodeURIComponent(url.pathname));
+      // Windows would read a backslash as a separator.
+      if (/[\\\0]/.test(path)) return void fail(404);
       if (path === '/') return void response.writeHead(302, { ...headers, Location: '/demo/' }).end();
       if (path === '/api/chart-key') {
         const reply = await handleKey(new Request(url, { method: request.method }));
@@ -48,7 +50,7 @@ export function createKitServer({ root, music, handleKey }) {
       let file;
       if (song && music) file = join(music, `${song[1]}.mp3`);
       else if (PUBLIC.test(path)) file = join(base, path.endsWith('/') ? `${path}index.html` : path);
-      if (!file) return void fail(404);
+      if (!file || (!song && !file.startsWith(base + sep))) return void fail(404);
       const info = await stat(file).catch(() => null);
       if (!info?.isFile()) return void fail(404);
       const range = byteRange(request.method === 'GET' ? request.headers.range : undefined, info.size);
@@ -57,10 +59,11 @@ export function createKitServer({ root, music, handleKey }) {
         ...headers, 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream', 'Accept-Ranges': 'bytes',
         'Content-Length': range.end - range.start + 1,
         ...(range.partial ? { 'Content-Range': `bytes ${range.start}-${range.end}/${info.size}` } : {}),
-        'Cache-Control': extname(file) === '.mck' ? 'public, max-age=31536000, immutable' : 'no-cache',
+        'Cache-Control': 'no-cache',
       });
       if (request.method === 'HEAD' || !info.size) return void response.end();
-      createReadStream(file, { start: range.start, end: range.end }).on('error', () => response.destroy()).pipe(response);
+      // Closes the file too when the browser drops the request, as it does while seeking.
+      pipeline(createReadStream(file, { start: range.start, end: range.end }), response, () => {});
     } catch {
       if (response.headersSent) response.destroy();
       else fail(400);

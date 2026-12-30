@@ -89,7 +89,7 @@ the server has to answer `Range` requests with `206`.
 
 `key-endpoint.js` exports `handleKeyRequest(request, { masterKey, authorize })` for a Worker or Node. `authorize` decides
 who may open a revision and how often. `server/keys.mjs` shows the check against the manifest and a rate limit.
-Sealed files never change under the same revision and can be cached for a year. Key responses must not be cached.
+Sealed files never change inside one published kit folder and can be cached there for a year. Key responses must not be cached.
 [The format and its limits](https://github.com/unknnownnn003/muniplay/blob/main/docs/CHART_PACK.md) are described in the MuniPlay repository.
 
 ## Build
