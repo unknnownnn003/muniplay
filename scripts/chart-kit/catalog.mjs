@@ -32,7 +32,7 @@ export function publicCatalog(index, { published, musicOf }) {
     charts.sort((a, b) => a.difficulty - b.difficulty);
     const id = charts[0].id.slice(0, charts[0].id.lastIndexOf('_'));
     const last = song.lifecycle?.[song.lifecycle.length - 1];
-    songs.push({ id, title: song.title, artist: song.artist ?? '', music: musicOf(id), removed: last?.type === 'removed', charts });
+    songs.push({ id, title: song.title, artist: song.artist ?? '', music: musicOf(id), removed: last?.kind === 'removed', charts });
   }
   return { version: 1, songs };
 }

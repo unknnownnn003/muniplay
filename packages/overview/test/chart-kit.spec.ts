@@ -58,7 +58,7 @@ it('keeps hashes and unpublished revisions out of the public catalogue', () => {
   const catalog = publicCatalog({
     versions: [{ name: 'STAR' }, { name: 'NEW' }],
     songs: [
-      { title: 'Kept', artist: 'A', lifecycle: [{ type: 'released' }, { type: 'removed' }], charts: [
+      { title: 'Kept', artist: 'A', lifecycle: [{ kind: 'released' }, { kind: 'removed' }], charts: [
         { id: '0001_05', levels: { NEW: { tag: '狂', stars: 3, designer: 'D' } }, revisions: [{ revision: 1, sha: 'x', start }] },
         { id: '0001_03', levels: { STAR: { constant_hundredths: 1370 }, NEW: { constant_hundredths: 1410 } },
           revisions: [{ revision: 1, sha: 'secret', start }, { revision: 2, sha: 'secret', start, category: 'gameplay' }, { revision: 3, sha: 'secret', start }] },

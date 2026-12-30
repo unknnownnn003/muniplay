@@ -214,7 +214,8 @@ button[aria-pressed='true'] {
 .tabs button:last-child { border-radius: 0 6px 6px 0; }
 .tabs button:only-child { border-radius: 6px; }
 .tabs button[aria-pressed='true'] { position: relative; }
-.tabs-view { margin-left: auto; }
+
+.short { display: none; }
 
 .field {
   display: flex;
@@ -284,6 +285,9 @@ button[aria-pressed='true'] {
 
 @media (max-width: 720px) and (orientation: portrait) {
   .listen { order: 1; width: 100%; }
+  .long,
+  .field span { display: none; }
+  .short { display: inline; }
   .listen input { flex: 1; width: 0; }
 
   .bar {
@@ -294,11 +298,11 @@ button[aria-pressed='true'] {
   #difficulties { grid-column: 1 / -1; overflow-x: auto; }
   #difficulties button { flex: 1; padding: 0 6px; }
   .field select { flex: 1; width: 0; }
-  .tabs-view { grid-column: 1 / -1; margin: 0; }
-  .tabs-view button { flex: 1; }
+  .toggle { padding: 0 9px; }
 }
 
 @media (orientation: landscape) and (max-height: 500px) {
   .listen input { width: 100px; }
-  .field select { max-width: 160px; }
+  .field span { display: none; }
+  .field select { max-width: 230px; }
 }
