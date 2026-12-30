@@ -15,6 +15,8 @@ export interface StepperOptions {
 
 const HOLD_DELAY = 400;
 const HOLD_INTERVAL = 70;
+/** A finger that starts to scroll cancels the pointer. */
+const ENDS = ['pointerup', 'pointercancel'] as const;
 
 /** Reads a number that stands alone, with or without a percent sign. */
 export function readNumber(typed: string): number | null {
@@ -71,7 +73,10 @@ export function createStepper(options: StepperOptions): HTMLElement {
   for (const [element, sign] of [[less, -1], [more, 1]] as const) {
     let timer = 0;
     let held = false;
-    const release = () => window.clearTimeout(timer);
+    const release = () => {
+      window.clearTimeout(timer);
+      for (const type of ENDS) window.removeEventListener(type, release);
+    };
     const repeat = () => {
       // New settings from outside replace the row, and closing hides it, while the finger is still down.
       if (!element.isConnected || element.closest('[hidden]')) return;
@@ -83,10 +88,11 @@ export function createStepper(options: StepperOptions): HTMLElement {
       if (event.button !== 0) return;
       held = false;
       release();
+      // The window hears of the end even when the page hides the button meanwhile.
+      for (const type of ENDS) window.addEventListener(type, release);
       timer = window.setTimeout(repeat, HOLD_DELAY);
     });
-    // A finger that starts to scroll cancels the pointer.
-    for (const type of ['pointerup', 'pointercancel', 'pointerleave'] as const) element.addEventListener(type, release);
+    element.addEventListener('pointerleave', release);
     element.addEventListener('contextmenu', (event) => event.preventDefault());
     element.addEventListener('click', () => {
       if (!held) move(sign);

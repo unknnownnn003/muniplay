@@ -46,7 +46,10 @@ export class SongList {
   private readonly words = new Map<CatalogSong, string>();
   private lines: readonly Line[] = [];
   private loading = false;
+  private readonly life = new AbortController();
   private job = new AbortController();
+  /** The search on screen or on its way. */
+  private answer: { readonly query: string; readonly done: Promise<boolean> } | null = null;
   private timer = 0;
 
   constructor(private readonly baseUrl: string, private readonly text: ViewerText, private readonly options: SongListOptions,
@@ -67,8 +70,8 @@ export class SongList {
     const top = element('div', 'songs-search');
     top.append(query, close, filter);
     dialog.append(top, list, count);
-    close.addEventListener('click', () => dialog.close());
-    dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+    close.addEventListener('click', () => this.close());
+    dialog.addEventListener('click', (event) => { if (event.target === dialog) this.close(); });
     query.addEventListener('input', () => {
       this.cancel();
       list.scrollTop = 0;
@@ -79,10 +82,11 @@ export class SongList {
       if (event.key !== 'Enter' || event.isComposing) return;
       event.preventDefault();
       // The list can still show the answer to an earlier query.
-      void this.find().then((found) => { if (found) list.querySelector('button')?.click(); });
+      void this.find().then((found) => { if (found && dialog.open) list.querySelector('button')?.click(); });
     });
     changed.addEventListener('change', () => this.render());
-    dialog.addEventListener('close', () => this.cancel());
+    // The browser reports a close late: the list can be open again by then.
+    dialog.addEventListener('close', () => { if (!dialog.open) this.cancel(); });
   }
 
   async open(): Promise<void> {
@@ -95,7 +99,7 @@ export class SongList {
     this.loading = true;
     this.count.textContent = this.text.songsLoading;
     try {
-      const { songs } = await loadCatalog(this.baseUrl);
+      const { songs } = await loadCatalog(this.baseUrl, this.life.signal);
       for (const song of songs) {
         this.byId.set(Number(song.id), song);
         this.words.set(song, fold([song.id, song.title, song.artist].join('\n')));
@@ -111,22 +115,36 @@ export class SongList {
   }
 
   destroy(): void {
-    this.dialog.close();
+    this.close();
+    this.life.abort();
+  }
+
+  private close(): void {
     this.cancel();
+    this.dialog.close();
   }
 
   private cancel(): void {
     window.clearTimeout(this.timer);
     this.job.abort();
+    this.answer = null;
   }
 
   /** Resolves to true when the list shows what the search field asks for. */
-  private async find(): Promise<boolean> {
-    const { songs, options } = this;
-    if (!songs || !this.dialog.open) return false;
-    this.cancel();
-    const { signal } = this.job = new AbortController();
+  private find(): Promise<boolean> {
+    const { songs } = this;
+    if (!songs || !this.dialog.open) return Promise.resolve(false);
     const query = this.query.value.trim();
+    if (this.answer?.query === query) return this.answer.done;
+    this.cancel();
+    this.job = new AbortController();
+    const done = this.search(query, songs, this.job.signal);
+    this.answer = { query, done };
+    return done;
+  }
+
+  private async search(query: string, songs: readonly CatalogSong[], signal: AbortSignal): Promise<boolean> {
+    const { options } = this;
     let lines: Line[] | null = null;
     if (query && options.search) {
       try {
@@ -158,7 +176,7 @@ export class SongList {
       button.append(words);
       if (song.id === current) button.setAttribute('aria-current', 'true');
       button.addEventListener('click', () => {
-        this.dialog.close();
+        this.close();
         this.pick(song.id, difficulty ?? 3);
       });
       const item = document.createElement('li');

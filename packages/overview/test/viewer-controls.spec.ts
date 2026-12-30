@@ -99,6 +99,25 @@ it('opens what the field asks for with Enter, not an earlier answer', async () =
   expect(search).toHaveBeenCalledTimes(2);
 });
 
+it('opens the first line on screen without asking again, and nothing after a close', async () => {
+  const search = vi.fn(async () => ['0063']);
+  const { list, pick, type } = await openList({ search });
+  const enter = () => list.dialog.querySelector('.songs-query')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+  await type('beta');
+  enter();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(pick).toHaveBeenCalledTimes(1);
+  await list.open();
+  const input = list.dialog.querySelector<HTMLInputElement>('.songs-query')!;
+  input.value = 'other';
+  input.dispatchEvent(new Event('input'));
+  enter();
+  list.dialog.close();
+  await vi.advanceTimersByTimeAsync(300);
+  expect(pick).toHaveBeenCalledTimes(1);
+});
+
 it('asks nothing once it is closed or gone', async () => {
   const search = vi.fn(() => []);
   const list = new SongList('/kit', viewerText('zh-CN'), { search }, () => undefined, vi.fn());
@@ -146,11 +165,11 @@ it('repeats while a button is held and stops when the finger scrolls away', () =
   const press = () => less.dispatchEvent(new MouseEvent('pointerdown', { button: 0 }));
   press();
   vi.advanceTimersByTime(400 + 70 * 2);
-  less.dispatchEvent(new Event('pointerup'));
+  window.dispatchEvent(new Event('pointerup'));
   less.click();
   expect(input.value).toBe('35%');
   press();
-  less.dispatchEvent(new Event('pointercancel'));
+  window.dispatchEvent(new Event('pointercancel'));
   vi.advanceTimersByTime(2000);
   expect(input.value).toBe('35%');
   press();

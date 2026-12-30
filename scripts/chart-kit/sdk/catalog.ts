@@ -60,8 +60,8 @@ async function loadJson<T>(baseUrl: string, path: string, signal?: AbortSignal):
   return response.json() as Promise<T>;
 }
 
-export async function loadCatalog(baseUrl: string): Promise<Catalog> {
-  const catalog = await loadJson<Catalog>(baseUrl, 'catalog.json');
+export async function loadCatalog(baseUrl: string, signal?: AbortSignal): Promise<Catalog> {
+  const catalog = await loadJson<Catalog>(baseUrl, 'catalog.json', signal);
   if (catalog.version !== 2) throw new Error('Unsupported chart catalog version');
   return catalog;
 }

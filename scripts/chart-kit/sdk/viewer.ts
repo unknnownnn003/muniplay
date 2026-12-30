@@ -405,7 +405,7 @@ export class ChartViewer {
       const pick = this.pickButton;
       pick.textContent = text.songs;
       pick.addEventListener('click', () => this.openSongList());
-      dialog.addEventListener('close', () => pick.setAttribute('aria-expanded', 'false'));
+      dialog.addEventListener('close', () => pick.setAttribute('aria-expanded', String(dialog.open)));
       head.prepend(pick);
       this.element.append(dialog);
       this.title.textContent = text.songsHint;
