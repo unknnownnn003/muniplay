@@ -103,6 +103,8 @@ The player and Studio run without game assets, using procedural geometry and syn
 ></muni-player>
 ```
 
+Canvas touch defaults to **Stroke**. Tap a lane to hit a note and swipe up or down for AIR. AIR holds continue after you lift your finger. For **Classic** AIR bands, set `touch-stroke="false"` on `<muni-player>` or choose **Input → Touch → Classic** in Studio. Removing the attribute restores the default.
+
 ### 2. Imperative TypeScript / JavaScript SDK
 
 ```ts
@@ -131,6 +133,8 @@ player.on('judge', (ev) => {
   console.log(ev.grade, ev.fastLate, ev.deltaMs);
 });
 ```
+
+`MuniPlayer` and `InputHub` accept `touchStroke: false` for Classic, `true` for Stroke, or a tuning object such as `{ minTravelMm: 3.5, coverageMm: 1 }`. Canvas adapters inherit the hub default. To switch live, use `player.setTouchStrokeOptions(false)` or `element.touchStroke = false`. The separate touch deck keeps its AIR strips. Keyboard and controller inputs keep their native sampling.
 
 ### 3. Headless Simulation & Deterministic Replay Verification (`@muniplay/core`)
 

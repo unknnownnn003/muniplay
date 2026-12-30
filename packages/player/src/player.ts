@@ -45,6 +45,7 @@ import {
   KeyboardAdapter,
   type KeyboardBindingConfig,
   type TouchContactStats,
+  type TouchStrokeConfig,
 } from './input/index.js';
 import {
   type ArcadeHudFrameState,
@@ -70,6 +71,7 @@ import {
   normalizeJudgeRangeConfig,
   normalizeTouchAirOptions,
   unprojectCameraRay,
+  TOUCH_JUDGE_Y,
   computeOpticalViewport,
   createFieldRendererSync,
 } from './renderer-bridge.js';
@@ -183,6 +185,8 @@ export interface MuniPlayerOptions {
   /** Optional surface for touch diagnostics, with no gameplay output. */
   canvasTouchTestSurface?: HTMLElement;
   touchAirOptions?: Partial<TouchAirOptions>;
+  /** Canvas touch defaults to Stroke. Pass false for Classic AIR bands. */
+  touchStroke?: TouchStrokeConfig;
   /** Optional 2D overlay canvas locked to the 16:9 optical viewport for `ArcadeHudRenderer`. */
   hudCanvas?: HTMLCanvasElement;
   /** Optional pre-created 2D HUD renderer instance (useful for custom overlays or testing). */
@@ -226,6 +230,7 @@ export interface MuniPlayerEventMap {
   snapshot: SimulationSnapshot;
   optionschange: PlayOptions;
   touchcontactschange: TouchContactStats;
+  touchstroke: undefined;
   modechange: { mode: SimulationMode };
   contextlost: undefined;
   contextrestored: { backend: 'webgl2' | 'canvas2d' };
@@ -355,8 +360,14 @@ export class MuniPlayer {
   private hudRenderer: IArcadeHudRenderer | null = null;
   private readonly audio: AudioEngine;
   private readonly inputHub: InputHub;
+  private readonly queuedInputs = new Array<FrameInputEvent>(InputHub.DEFAULT_QUEUE_LENGTH);
+  private readonly heldInput: FrameInputEvent = {
+    frame: 0, touch: { groundMask: 0, lanesMask: 0, pressMask: 0, pointers: undefined, strokeBaseMask: undefined },
+    air: { irMask: 0, touchStroke: undefined },
+  };
   private readonly pointerAdapter: CanvasPointerAdapter | null;
   private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
+  private touchStrokeOptions: TouchStrokeConfig;
   private touchViewport = computeOpticalViewport(1, 1);
   private readonly touchHit: TouchUnprojection = { rawLane: 0, lane: -1, row: 0, airZone: 0 };
   private readonly keyboardAdapter: KeyboardAdapter | null;
@@ -604,15 +615,24 @@ export class MuniPlayer {
 
     this.setTouchAirOptions(options?.touchAirOptions ?? {});
     this.inputHub = new InputHub({
+      touchStroke: options?.touchStroke,
       perfTimeToFrame: (ts) => this.audio.perfTimeToFrame(ts),
+      onQueueInput: count => this.sim?.reserveInputSamples(count),
     });
+    this.touchStrokeOptions = this.inputHub.defaultTouchStroke;
 
     if (options?.enableCanvasPointer !== false) {
       this.pointerAdapter = new CanvasPointerAdapter(this.canvas, this.inputHub, {
         unprojectPointer: (nx, ny) => this.renderer.unprojectPointer(nx, ny),
         touchSurface: options?.canvasTouchSurface,
         touchTestSurface: options?.canvasTouchTestSurface,
+        unprojectTouchFixed: nx => {
+          const vp = this.touchViewport;
+          return unprojectCameraRay((nx * this.canvas.width - vp.x) / vp.width,
+            TOUCH_JUDGE_Y, vp.aspect, true, this.touchHit);
+        },
         onTouchContactsChange: stats => this.emit('touchcontactschange', stats),
+        onTouchStroke: () => this.emit('touchstroke', undefined),
         unprojectTouch: (nx, ny) => {
           const vp = this.touchViewport;
           const x = (nx * this.canvas.width - vp.x) / vp.width;
@@ -1403,6 +1423,16 @@ export class MuniPlayer {
     return this.touchAirOptions;
   }
 
+  /** Replace the stroke settings, or pass false to use touch AIR bands. */
+  setTouchStrokeOptions(options: TouchStrokeConfig): void {
+    this.touchStrokeOptions = options;
+    this.pointerAdapter?.setTouchStrokeOptions(options);
+  }
+
+  getTouchStrokeOptions(): TouchStrokeConfig {
+    return this.touchStrokeOptions;
+  }
+
   /** Live touch totals for the lifetime of this player. */
   getTouchContactStats(): TouchContactStats {
     return this.pointerAdapter?.getTouchContactStats() ?? EMPTY_TOUCH_CONTACT_STATS;
@@ -1728,7 +1758,7 @@ export class MuniPlayer {
 
     if (this.interruptMs >= 0 && this.interruptSnapshot && this.sim) {
       this.interruptMs += Math.max(0, dt);
-      this.inputHub.drainEvents();
+      this.inputHub.drainEventsInto(this.queuedInputs);
       if (!this.resultPlayed && this.interruptMs / MS_PER_FRAME >= resultDelay(this.interruptSnapshot)) {
         this.resultPlayed = true;
         this.audio.playCue('resultFailed', this.playOptions);
@@ -1749,15 +1779,15 @@ export class MuniPlayer {
 
       // Drain sub-frame timestamped events in play mode, then step steady-state curFrame
       if (this.mode === 'play') {
-        const queued = this.inputHub.drainEvents(curFrame);
-        for (let i = 0; i < queued.length; i++) {
-          const ev = queued[i];
+        const queued = this.inputHub.drainEventsInto(this.queuedInputs, curFrame);
+        for (let i = 0; i < queued; i++) {
+          const ev = this.queuedInputs[i];
           const clampedFrame = Math.max(this.lastSteppedFrame, Math.min(curFrame, ev.frame));
           const subRes = this.sim.step(clampedFrame, ev);
           this.lastSteppedFrame = clampedFrame;
           this.handleStepResult(subRes.judgeEvents, subRes.seEvents, clampedFrame);
         }
-        const frameInput = this.inputHub.sampleCurrentState(curFrame);
+        const frameInput = this.inputHub.sampleInto(curFrame, this.heldInput);
         const res = this.sim.step(curFrame, frameInput);
         this.lastSteppedFrame = curFrame;
         this.handleStepResult(res.judgeEvents, res.seEvents, curFrame);

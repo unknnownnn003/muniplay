@@ -6,6 +6,7 @@ import {
   type ChartData,
   type ChartFormat,
   type FrameInputEvent,
+  JudgeGrade,
   MS_PER_FRAME,
   type PlayOptions,
   type ReplayData,
@@ -17,6 +18,7 @@ import {
 import {
   type AudioSourceInput,
   type CustomSePackSource,
+  DEFAULT_TOUCH_JUDGEMENT,
   type JudgeHistoryEntry,
   type MuniPlayer,
   type MuniPlayerElement,
@@ -89,6 +91,8 @@ import {
 import {
   type ActiveChartMetadata,
   type DrawerTab,
+  type StudioState,
+  type TouchJudgementOptions,
   StudioStore,
   lastStudioChart,
   noteThicknessStepToMultiplier,
@@ -304,6 +308,10 @@ function bootstrapStudio(): void {
   if (touch?.matches) playerEl.setAttribute('fixed-frame', '');
   playerEl.canvasTouchSurface = stageViewport;
   playerEl.setTouchAirOptions(initialState.touchAirOptions);
+  const applyTouchJudgement = ({ scheme, coverageMm, minTravelMm, cssPxPerMm }: TouchJudgementOptions) => {
+    playerEl.setTouchStrokeOptions(scheme === 'stroke' ? { coverageMm, minTravelMm, cssPxPerMm } : false);
+  };
+  applyTouchJudgement(initialState.touchJudgement);
   playerEl.setAttribute('mode', initialState.mode);
   playerEl.setAttribute('quality', initialState.quality);
   playerEl.setAttribute('field-info', initialState.fieldInfoMode);
@@ -340,6 +348,12 @@ function bootstrapStudio(): void {
   const airBands = Array.from({ length: 6 }, () => document.createElement('div'));
   airPreview.append(...airBands);
   let airPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  let strokeFlashTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearStrokeFlash = () => {
+    clearTimeout(strokeFlashTimer);
+    strokeFlashTimer = undefined;
+    delete airPreview.dataset.stroke;
+  };
   const previewTouchAir = (mode: 'show' | 'hide' | 'flash') => {
     clearTimeout(airPreviewTimer);
     if (mode !== 'hide') {
@@ -551,8 +565,11 @@ function bootstrapStudio(): void {
         const pair = lanes[`Digit${i + 1}`]?.lanes;
         return pair?.length === 2 && pair[0] === 2 * i && pair[1] === 2 * i + 1;
       }).every(Boolean);
-      manualHint.textContent = t(state.locale, touch?.matches
-        ? state.touchDeckVisible ? 'shellManualDeck' : 'shellManualTouch'
+      const stroke = state.touchJudgement.scheme === 'stroke';
+      const touchHint = state.touchDeckVisible
+        ? stroke ? 'shellManualStrokeDeck' : 'shellManualDeck'
+        : stroke ? 'shellManualStroke' : 'shellManualTouch';
+      manualHint.textContent = t(state.locale, touch?.matches ? touchHint
         : defaultKeys ? 'shellManualKeys' : 'shellManualInput');
     }
   }
@@ -1313,13 +1330,34 @@ function bootstrapStudio(): void {
     applyPlayerLocale(player, playerEl, locale);
   };
 
+  function syncTouchMarker(state: StudioState): void {
+    const tab = drawerTabBtns.get('input')!;
+    const options = state.touchJudgement;
+    const changed = options.scheme !== DEFAULT_TOUCH_JUDGEMENT.scheme ||
+      options.minTravelMm !== DEFAULT_TOUCH_JUDGEMENT.minTravelMm || options.coverageMm !== undefined;
+    tab.dataset.modified = String(changed);
+    if (changed) tab.setAttribute('aria-label', t(state.locale, 'optCategoryModified', { name: t(state.locale, 'tabInput') }));
+    else tab.removeAttribute('aria-label');
+  }
+
   applyShellLocale(initialState.locale);
+  syncTouchMarker(initialState);
 
   // Wire optical touch deck & hardware controllers into MuniPlayer's InputHub
   bottomDock.attachInputHub(player.getInputHub());
   controllerPanel.attachInputHub(player.getInputHub());
   player.on('touchcontactschange', stats => {
     if (inputVisible) controllerPanel.updateTouchStats(stats);
+  });
+  player.on('touchstroke', () => {
+    if (player.getMode() === 'replay' || player.isResultVisible()) return;
+    clearTimeout(strokeFlashTimer);
+    airPreview.dataset.stroke = 'true';
+    strokeFlashTimer = setTimeout(clearStrokeFlash, 100);
+  });
+  player.on('judge', hit => {
+    if (strokeFlashTimer !== undefined && hit.grade !== JudgeGrade.GUILTY &&
+        (hit.noteKind === 'AIR' || hit.noteKind === 'AIR_ACTION' || hit.noteKind === 'AIR_CRUSH_TICK')) clearStrokeFlash();
   });
 
   const syncPausePosition = () => {
@@ -1466,7 +1504,13 @@ function bootstrapStudio(): void {
       const telemetry: StudioTelemetry = player.getTelemetry();
       optionsPanel.setQualityPending(!!telemetry.qualityPending);
     }
+    if (next.touchJudgement !== prev.touchJudgement || next.locale !== prev.locale) syncTouchMarker(next);
     if (next.touchAirOptions !== prev.touchAirOptions) playerEl.setTouchAirOptions(next.touchAirOptions);
+    if (next.touchJudgement !== prev.touchJudgement) {
+      applyTouchJudgement(next.touchJudgement);
+      clearStrokeFlash();
+      if (next.touchJudgement.scheme === 'stroke') previewTouchAir('hide');
+    }
 
     if (next.locale !== prev.locale) {
       applyShellLocale(next.locale);

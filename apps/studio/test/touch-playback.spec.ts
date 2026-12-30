@@ -233,6 +233,42 @@ it('fits legacy touch layouts and suspends Studio UI work during phone and table
 
 });
 
+it('matches manual touch hints and the input marker to the selected scheme', async () => {
+  vi.resetModules();
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query === '(pointer: coarse)', addEventListener() {},
+  }));
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 404 }));
+  vi.spyOn(navigator, 'language', 'get').mockReturnValue('zh-CN');
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  document.body.innerHTML = '<div id="app" class="studio-shell"></div>';
+  await import('../src/main.js');
+  const studio = window.__MUNIPLAY__!;
+  await studio.readyPromise;
+  studio.store.setMode('play');
+  const hint = document.querySelector<HTMLElement>('.stage-manual-hint')!;
+  const inputTab = document.querySelector<HTMLElement>('[data-testid="drawer-tab-input"]')!;
+  expect(hint.hidden).toBe(false);
+  expect(hint.textContent).toContain('上下轻划');
+  expect(inputTab.dataset.modified).toBe('false');
+  expect(studio.player.getTouchStrokeOptions()).toMatchObject({ minTravelMm: 3 });
+  studio.store.setTouchDeckVisible(true);
+  expect(hint.textContent).toContain('轻划');
+  expect(hint.textContent).toContain('两侧');
+  studio.store.setTouchJudgement({ scheme: 'classic' });
+  expect(inputTab.dataset.modified).toBe('true');
+  expect(studio.player.getTouchStrokeOptions()).toBe(false);
+  expect(hint.textContent).toBe('点按滑条击键，在两侧滑动触发 AIR。');
+  studio.store.setTouchDeckVisible(false);
+  expect(hint.textContent).toBe('点按轨道击键，向上滑触发 AIR。');
+  studio.store.setTouchJudgement({ scheme: 'stroke' });
+  expect(inputTab.dataset.modified).toBe('false');
+  studio.store.setLocale('en');
+  expect(hint.textContent).toContain('Swipe up or down');
+  studio.store.setTouchJudgement({ scheme: 'classic' });
+  expect(hint.textContent).toBe('Tap the lanes. Slide up for AIR.');
+});
+
 it('keeps loading visible and waits for a chart selected during startup', async () => {
   vi.resetModules();
   vi.spyOn(navigator, 'language', 'get').mockReturnValue('en-GB');

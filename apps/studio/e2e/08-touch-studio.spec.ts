@@ -1,4 +1,5 @@
-import { SPACE } from '@muniplay/core';
+import { JudgeGrade, SPACE } from '@muniplay/core';
+import { DEFAULT_TOUCH_AIR_OPTIONS, getTouchAirBeamY } from '@muniplay/player';
 import { createCameraMatrices, projectWorldToScreen } from '@muniplay/renderer';
 import { expect, test } from '@playwright/test';
 
@@ -132,6 +133,9 @@ test.describe('landscape controls', () => {
     const defaults = await settings();
     await page.getByTestId('drawer-trigger-options').tap();
     await page.getByTestId('drawer-tab-input').tap();
+    const scheme = page.getByTestId('opt-touch-scheme');
+    await expect(scheme).toHaveValue('stroke');
+    await scheme.selectOption('classic');
     const slider = page.getByTestId('opt-touch-air-range');
     await slider.scrollIntoViewIfNeeded();
     const box = (await slider.boundingBox())!;
@@ -155,8 +159,99 @@ test.describe('landscape controls', () => {
     expect(await settings()).toEqual(saved);
     await page.getByTestId('drawer-trigger-options').tap();
     await page.getByTestId('drawer-tab-input').tap();
+    await expect(scheme).toHaveValue('classic');
     await page.getByTestId('opt-touch-air-reset').tap();
     expect(await settings()).toEqual(defaults);
+    await page.getByTestId('opt-touch-scheme-reset').tap();
+    await expect(scheme).toHaveValue('stroke');
+    await expect(slider).toBeHidden();
+  });
+
+  test('judges a CDP touch stroke by default and switches to Classic beams', async ({ page }) => {
+    await page.route('**/game-assets/manifest.json', route => route.fulfill({ status: 404 }));
+    await page.goto('/');
+    const airFrame = await page.evaluate(async () => {
+      const studio = window.__MUNIPLAY__!;
+      await studio.readyPromise;
+      studio.setMode('play');
+      const chart = await studio.player.load({
+        text: 'BPM\t0\t0\t120\nTAP\t1\t0\t8\t1\nAIR\t1\t0\t8\t1\tTAP\tDEF\nTAP\t2\t0\t8\t1',
+        format: 'c2s', filename: 'touch-trial.c2s',
+      }, null);
+      return chart.judgeTicks.find(tick => tick.category === 'AIR')!.frame;
+    });
+    const drawer = page.getByTestId('drawer-trigger-options');
+    const scheme = page.getByTestId('opt-touch-scheme');
+    await drawer.tap();
+    await page.getByTestId('opt-search').fill('轻划');
+    await page.getByTestId('opt-input-touch').tap();
+    await expect(page.getByTestId('drawer-tab-input')).toHaveAttribute('aria-selected', 'true');
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getTouchStrokeOptions())).toMatchObject({ minTravelMm: 3 });
+    await expect(scheme).toHaveValue('stroke');
+    await expect(page.getByTestId('opt-touch-travel')).toBeVisible();
+    await expect(page.getByTestId('opt-touch-air-start')).toBeHidden();
+    await page.getByTestId('opt-touch-calibrate').press('Space');
+    const calibration = page.getByRole('dialog', { name: '校准屏幕尺寸' });
+    await expect(calibration).toBeVisible();
+    const bar = (await calibration.locator('.touch-calibration-bar').boundingBox())!;
+    expect(bar.x).toBeGreaterThanOrEqual(0);
+    expect(bar.x + bar.width).toBeLessThanOrEqual(844);
+    await page.getByTestId('opt-touch-calibration-width').press('ArrowLeft');
+    await page.getByTestId('opt-touch-calibration-save').press('Space');
+    await expect(calibration).toBeHidden();
+    await expect(page.getByText('已校准', { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.store.getState().touchJudgement.cssPxPerMm)).toBeGreaterThan(0);
+    await page.keyboard.press('Escape');
+
+    const field = () => page.getByTestId('stage-frame').boundingBox();
+    const point = (box: NonNullable<Awaited<ReturnType<typeof field>>>) => {
+      const camera = createCameraMatrices();
+      const pos = projectWorldToScreen(SPACE.FIELD_X_MIN + 8.5 * SPACE.LANE_WIDTH,
+        0, SPACE.Z_JUDGE, box.width, box.height, camera.viewProj);
+      return { x: box.x + pos.x, y: box.y + pos.y };
+    };
+    const setInputFrame = (frame: number) => page.evaluate(frame => {
+      // Keep durations real: a stroke is judged over the interval it covers.
+      const origin = performance.now();
+      window.__MUNIPLAY__!.player.getInputHub().setPerfTimeToFrame(ms => frame + (ms - origin) * 0.06);
+    }, frame);
+    const step = (frame: number) => page.evaluate(frame => {
+      const { player } = window.__MUNIPLAY__!;
+      const hub = player.getInputHub();
+      for (const sample of hub.drainEvents(frame)) player.stepFrame(sample.frame, sample, false);
+      player.stepFrame(frame, hub.sampleCurrentState(frame));
+    }, frame);
+    const client = await page.context().newCDPSession(page);
+    const start = point((await field())!);
+    await step(airFrame - 8);
+    await setInputFrame(airFrame - 2);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] });
+    await setInputFrame(airFrame - 0.25);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...start, y: start.y - 40 }] });
+    await step(airFrame + 1);
+    await setInputFrame(airFrame + 2);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await step(airFrame + 2);
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getJudgeHistory()))
+      .toContainEqual(expect.objectContaining({ noteKind: 'AIR', grade: JudgeGrade.JUSTICE_HEAVEN }));
+
+    await drawer.tap();
+    await page.getByTestId('drawer-tab-input').tap();
+    await scheme.selectOption('classic');
+    await expect(scheme).toHaveValue('classic');
+    await expect(page.getByTestId('opt-touch-travel')).toBeHidden();
+    await expect(page.getByTestId('opt-touch-air-start')).toBeVisible();
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getTouchStrokeOptions())).toBe(false);
+    await page.keyboard.press('Escape');
+    const classicField = (await field())!;
+    const classicStart = point(classicField);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [classicStart] });
+    await client.send('Input.dispatchTouchEvent', {
+      type: 'touchMove', touchPoints: [{ ...classicStart,
+        y: classicField.y + getTouchAirBeamY(DEFAULT_TOUCH_AIR_OPTIONS, 6) * classicField.height - 2 }],
+    });
+    expect(await page.evaluate(() => window.__MUNIPLAY__!.player.getInputHub().getAirMask())).toBe(63);
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   });
 
   test('scrolls options, starts from the demo picker, pauses, and reaches result actions', async ({ page }) => {

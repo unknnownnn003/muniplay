@@ -13,6 +13,7 @@ import type {
   PitchMode,
   SePresetId,
 } from './audio/index.js';
+import { DEFAULT_TOUCH_STROKE, type TouchStrokeConfig } from './input/touch-stroke.js';
 import { VirtualTouchDeckAdapter } from './input/touch-deck.js';
 import {
   type ChartSourceInput,
@@ -61,6 +62,7 @@ export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
   'playback-rate',
   'controls',
   'touch-deck',
+  'touch-stroke',
 ] as const);
 
 export type MuniPlayerAttributeName = (typeof MUNI_PLAYER_OBSERVED_ATTRIBUTES)[number];
@@ -321,7 +323,18 @@ export class MuniPlayerElement extends BaseHTMLElement {
   canvasTouchSurface?: HTMLElement;
   /** Optional diagnostics surface. Set before connecting the element. */
   canvasTouchTestSurface?: HTMLElement;
+  private touchStrokeOptions: TouchStrokeConfig = DEFAULT_TOUCH_STROKE;
   private touchAirOptions = DEFAULT_TOUCH_AIR_OPTIONS;
+
+  /** Pass false for Classic or undefined to restore the default. */
+  get touchStroke(): TouchStrokeConfig {
+    return this.playerInstance?.getTouchStrokeOptions() ?? this.touchStrokeOptions;
+  }
+
+  set touchStroke(options: TouchStrokeConfig | undefined) {
+    this.touchStrokeOptions = options ?? DEFAULT_TOUCH_STROKE;
+    this.playerInstance?.setTouchStrokeOptions(this.touchStrokeOptions);
+  }
 
   constructor() {
     super();
@@ -531,6 +544,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
     newValue: string | null,
   ): void {
     if (oldValue === newValue) return;
+    if (name === 'touch-stroke') {
+      this.touchStroke = newValue === null ? undefined
+        : newValue.trim().toLowerCase() !== 'classic' && parseBooleanAttr(newValue);
+      return;
+    }
     if (name === 'quality') {
       this.quality = isPlayerQuality(newValue) ? newValue : 'high';
       this.playerInstance?.setQuality(this.quality);
@@ -724,6 +742,14 @@ export class MuniPlayerElement extends BaseHTMLElement {
     return this.playerInstance?.getTouchAirOptions() ?? this.touchAirOptions;
   }
 
+  setTouchStrokeOptions(options: TouchStrokeConfig): void {
+    this.touchStroke = options;
+  }
+
+  getTouchStrokeOptions(): TouchStrokeConfig {
+    return this.touchStroke;
+  }
+
   setArcadeHudVisible(visible: boolean): void {
     this.pendingArcadeHudVisible = Boolean(visible);
     this.playerInstance?.setArcadeHudVisible(this.pendingArcadeHudVisible);
@@ -851,6 +877,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
       canvasTouchSurface: this.canvasTouchSurface,
       canvasTouchTestSurface: this.canvasTouchTestSurface,
       touchAirOptions: this.touchAirOptions,
+      touchStroke: this.touchStroke,
       assetPack: this.pendingAssetPack,
       arcadeHudVisible: this.pendingArcadeHudVisible,
       hudSongInfo: this.pendingHudSongInfo,
@@ -919,6 +946,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     forward('snapshot');
     forward('optionschange');
     forward('touchcontactschange');
+    forward('touchstroke');
     forward('modechange');
     forward('contextlost');
     forward('contextrestored');

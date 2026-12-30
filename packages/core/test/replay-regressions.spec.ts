@@ -86,6 +86,17 @@ it('stops verification at recorded skill death', () => {
   expect(verifySerializedReplay(taps, serializeReplay(replay)).valid).toBe(true);
 });
 
+it.each([
+  ['TAP\t1\t0\t4\t1', 126],
+  ['FLK\t1\t0\t4\t1\tR', 125],
+])('keeps the no-input finish frame across a tail seek for %s', (note, finishFrame) => {
+  const e = new SimulationEngine(chart(note), { mode: 'play' });
+  for (let frame = 0; frame <= finishFrame; frame++) e.step(frame);
+  expect(e.getSnapshot()).toMatchObject({ finishFrame, counts: { mis: 1 } });
+  expect(e.seek(finishFrame + 66)).toMatchObject({ finishFrame, finished: true, judgedCount: 0 });
+  expect(e.exportReplay().inputs).toHaveLength(0);
+});
+
 it('keeps the final AIR deadline open and restores its age on a later unscored seek', () => {
   const c = chart('TAP\t1\t0\t0\t4\nAIR\t1\t0\t0\t4\tTAP\tDEF');
   const e = new SimulationEngine(c, { mode: 'play' });

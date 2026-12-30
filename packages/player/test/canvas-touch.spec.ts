@@ -18,7 +18,7 @@ function project(lane: number, y = 0, z = SPACE.Z_JUDGE) {
   return [p.x + left, p.y] as const;
 }
 
-function setup(notes: string[] = []) {
+function setup(notes: string[] = [], scheme: 'classic' | 'default' = 'classic') {
   const surface = document.createElement('div');
   const canvas = document.createElement('canvas');
   const testSurface = document.createElement('div');
@@ -27,6 +27,7 @@ function setup(notes: string[] = []) {
   surface.append(button);
   canvas.getBoundingClientRect = () => ({ left, top: 0, width, height }) as DOMRect;
   const player = new MuniPlayer(canvas, {
+    touchStroke: scheme === 'classic' ? false : undefined,
     fixedFrame: true, canvasTouchSurface: surface, canvasTouchTestSurface: testSurface, enableKeyboard: false,
   });
   const hub = player.getInputHub();
@@ -72,6 +73,67 @@ it('maps the judge line and ground below and keeps the start lane on a vertical 
   pointer('pointercancel', project(10.5, 30), 2);
   expect(hub.getLanesMask()).toBe(0);
   expect(hub.getAirMask()).toBe(0);
+  player.destroy();
+});
+
+it('defaults to Stroke for a downward AIR gesture and leaves idle samples untouched', () => {
+  const { player, hub, pointer, step, judgements } = setup([
+    'TAP\t1\t0\t8\t1', 'AIR\t1\t0\t8\t1\tTAP\tDEF',
+  ], 'default');
+  expect(player.getTouchStrokeOptions()).toBe(true);
+  expect(hub.sampleCurrentState(117).air).toEqual({ irMask: 0 });
+  const start = project(8.5);
+  const end = [start[0], start[1] + 35] as const;
+  step(119, () => pointer('pointerdown', start));
+  step(120, () => pointer('pointermove', end));
+  step(121, () => pointer('pointerup', end));
+  expect(judgements).toContainEqual(['AIR', JudgeGrade.JUSTICE_HEAVEN, undefined]);
+  expect(hub.sampleCurrentState(122).air.touchStroke).toBeUndefined();
+  player.destroy();
+});
+
+it('preserves a held Classic contact when AIR bands change', () => {
+  const { player, hub, pointer } = setup();
+  expect(player.getTouchStrokeOptions()).toBe(false);
+  pointer('pointerdown', project(5.5));
+  player.setTouchAirOptions({ startPercent: 7 });
+  expect(hub.drainEvents().map(event => event.touch.pressMask)).toEqual([1 << 5]);
+  const held = hub.sampleCurrentState(1);
+  expect(held.air.touchStroke).toBeUndefined();
+  expect(held.touch.lanesMask).toBe(1 << 5);
+  player.destroy();
+});
+
+it('releases only touch contacts when changing schemes and applies the new stroke distance', () => {
+  const { player, hub, pointer, step } = setup();
+  const start = project(8.5);
+  const move = [start[0], start[1] - 20] as const;
+  const recognized = vi.fn();
+  player.on('touchstroke', recognized);
+  hub.setSlotState('keyboard', 1, 1, undefined, 0);
+  pointer('pointerdown', project(3.5), 2, 'mouse');
+  pointer('pointerdown', start);
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3) | (1 << 8));
+
+  player.setTouchStrokeOptions({ coverageMm: 0, cssPxPerMm: 5, minTravelMm: 6 });
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3));
+  expect(hub.getAirMask()).toBe(1);
+  expect(hub.drainEvents().some(ev => ev.touch.pressMask & (1 << 8))).toBe(true);
+  step(1, () => pointer('pointermove', move));
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3));
+  step(2, () => pointer('pointerup', move));
+  step(3, () => pointer('pointerdown', start));
+  step(4, () => pointer('pointermove', move));
+  expect(recognized).not.toHaveBeenCalled();
+
+  player.setTouchStrokeOptions({ coverageMm: 0, cssPxPerMm: 5, minTravelMm: 3 });
+  step(5, () => pointer('pointerup', move));
+  step(6, () => pointer('pointerdown', start));
+  step(7, () => pointer('pointermove', move));
+  expect(recognized).toHaveBeenCalledTimes(1);
+  player.setTouchStrokeOptions(false);
+  expect(hub.getLanesMask()).toBe(1 | (1 << 3));
+  expect(hub.getAirMask()).toBe(1);
   player.destroy();
 });
 

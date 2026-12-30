@@ -25,7 +25,18 @@ export interface I18nDictionary {
   readonly inpTouchTestTitle: string;
   readonly inpTouchTestPrompt: string;
   readonly inpTouchTestStats: string;
-  readonly optTouchAirTitle: string;
+  readonly optTouchJudgement: string;
+  readonly optTouchStroke: string;
+  readonly optTouchClassic: string;
+  readonly optTouchStrokeHelp: string;
+  readonly optTouchCoverage: string;
+  readonly optTouchTravel: string;
+  readonly optTouchCalibrate: string;
+  readonly optTouchEstimatedScale: string;
+  readonly optTouchCalibratedScale: string;
+  readonly optTouchCalibrationHelp: string;
+  readonly optTouchCalibrationWidth: string;
+  readonly optTouchCalibrationSave: string;
   readonly optTouchAirStart: string;
   readonly optTouchAirRange: string;
   readonly optTouchAirReset: string;
@@ -38,6 +49,8 @@ export interface I18nDictionary {
   readonly shellManualInput: string;
   readonly shellManualTouch: string;
   readonly shellManualDeck: string;
+  readonly shellManualStroke: string;
+  readonly shellManualStrokeDeck: string;
   readonly shellPlayfield: string;
   readonly dropOverlayTitle: string;
 
@@ -404,7 +417,6 @@ export interface I18nDictionary {
   readonly inpSecDeckTitle: string;
   readonly inpTouchDeckLabel: string;
   readonly inpPollingRateLabel: string;
-  readonly inpTouchHint: string;
   readonly inpDiagnostics: string;
   readonly inpSecKbTitle: string;
   readonly inpRemapIdle: string;
@@ -477,7 +489,18 @@ export const ZH_CN_DICT: I18nDictionary = {
   inpTouchTestTitle: '触点自检',
   inpTouchTestPrompt: '同时按住多根手指',
   inpTouchTestStats: '当前 {current} · 最多 {peak} · 中断 {interruptions} 次',
-  optTouchAirTitle: '触摸 AIR',
+  optTouchJudgement: '触控判定',
+  optTouchStroke: '轻划',
+  optTouchClassic: '经典',
+  optTouchStrokeHelp: '向上或向下轻划触发 AIR，长条自动保持。',
+  optTouchCoverage: '每侧加宽',
+  optTouchTravel: 'AIR 轻划距离',
+  optTouchCalibrate: '校准屏幕尺寸',
+  optTouchEstimatedScale: '自动估算',
+  optTouchCalibratedScale: '已校准',
+  optTouchCalibrationHelp: '横放银行卡，调节横条，让两端与卡片长边对齐。',
+  optTouchCalibrationWidth: '横条长度',
+  optTouchCalibrationSave: '保存',
   optTouchAirStart: 'AIR 起始高度',
   optTouchAirRange: 'AIR 判定范围',
   optTouchAirReset: '恢复 AIR 默认值',
@@ -490,6 +513,8 @@ export const ZH_CN_DICT: I18nDictionary = {
   shellManualInput: '在「输入」查看当前键位。',
   shellManualTouch: '点按轨道击键，向上滑触发 AIR。',
   shellManualDeck: '点按滑条击键，在两侧滑动触发 AIR。',
+  shellManualStroke: '点按轨道击键，上下轻划触发 AIR。',
+  shellManualStrokeDeck: '点按滑条击键。AIR 可在轨道上下轻划，或滑动两侧。',
   shellPlayfield: '游玩区',
   dropOverlayTitle: '松开以导入文件',
 
@@ -773,7 +798,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optIndividualSe: '各类音效',
   optResetItem: '恢复默认',
   optResetNamed: '恢复默认 · {name}',
-  optResetAllConfirm: '恢复游玩、判定、画面、声音和装扮的默认设置？玩家名也会恢复默认。',
+  optResetAllConfirm: '恢复游玩、判定、画面、声音和装扮的默认设置？触控判定和玩家名也会重置，屏幕校准保留。',
   sliderResetTitle: '双击滑块或数值恢复默认值',
 
   // Charts Drawer (Loader Panel)
@@ -856,7 +881,6 @@ export const ZH_CN_DICT: I18nDictionary = {
   inpSecDeckTitle: '触摸',
   inpTouchDeckLabel: '屏幕滑条',
   inpPollingRateLabel: '输入轮询率',
-  inpTouchHint: '点按轨道击键，向上滑触发 AIR。',
   inpDiagnostics: '输入诊断',
   inpSecKbTitle: '键盘',
   inpRemapIdle: '选一个位置或 AIR 动作改键。',
@@ -929,7 +953,18 @@ export const EN_DICT: I18nDictionary = {
   inpTouchTestTitle: 'Touch test',
   inpTouchTestPrompt: 'Hold several fingers here',
   inpTouchTestStats: 'Active {current} · Peak {peak} · Interruptions {interruptions}',
-  optTouchAirTitle: 'Touch AIR',
+  optTouchJudgement: 'Touch judgement',
+  optTouchStroke: 'Stroke',
+  optTouchClassic: 'Classic',
+  optTouchStrokeHelp: 'Swipe up or down for AIR. AIR holds stay active after you lift your finger.',
+  optTouchCoverage: 'Extra width per side',
+  optTouchTravel: 'AIR stroke distance',
+  optTouchCalibrate: 'Calibrate screen size',
+  optTouchEstimatedScale: 'Automatic',
+  optTouchCalibratedScale: 'Calibrated',
+  optTouchCalibrationHelp: 'Place a bank card horizontally on the screen. Adjust the bar to match the long edge.',
+  optTouchCalibrationWidth: 'Bar length',
+  optTouchCalibrationSave: 'Save',
   optTouchAirStart: 'AIR start height',
   optTouchAirRange: 'AIR range',
   optTouchAirReset: 'Reset AIR settings',
@@ -942,6 +977,8 @@ export const EN_DICT: I18nDictionary = {
   shellManualInput: 'See Input for your key bindings.',
   shellManualTouch: 'Tap the lanes. Slide up for AIR.',
   shellManualDeck: 'Tap the slider. Slide on either side for AIR.',
+  shellManualStroke: 'Tap the lanes. Swipe up or down for AIR.',
+  shellManualStrokeDeck: 'Tap the slider. For AIR, swipe up or down on the lanes or slide on either side.',
   shellPlayfield: 'Playfield',
   dropOverlayTitle: 'Drop to import files',
 
@@ -1225,7 +1262,7 @@ export const EN_DICT: I18nDictionary = {
   optIndividualSe: 'Individual sound levels',
   optResetItem: 'Reset',
   optResetNamed: 'Reset {name} to default',
-  optResetAllConfirm: 'Reset Play, Timing, Display, Sound and Profile to defaults? This includes your player name.',
+  optResetAllConfirm: 'Reset Play, Timing, Display, Sound, Profile and touch judgement? This resets your player name and keeps screen calibration.',
   sliderResetTitle: 'Double-click to reset to default',
 
   // Charts Drawer (Loader Panel)
@@ -1308,7 +1345,6 @@ export const EN_DICT: I18nDictionary = {
   inpSecDeckTitle: 'Touch',
   inpTouchDeckLabel: 'On-screen slider',
   inpPollingRateLabel: 'Input polling rate',
-  inpTouchHint: 'Tap the lanes to hit notes. Slide up for AIR.',
   inpDiagnostics: 'Input diagnostics',
   inpSecKbTitle: 'Keyboard',
   inpRemapIdle: 'Select a lane or AIR action to change its key.',

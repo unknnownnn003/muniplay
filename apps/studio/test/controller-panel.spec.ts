@@ -81,6 +81,7 @@ it('keeps the full binding map on cancel and on unconfirmed key collisions', () 
 it('puts touch first on coarse pointers and moves both AIR controls into that section', () => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }));
   const { panel, find, store } = setup();
+  store.setTouchJudgement({ scheme: 'classic' });
   const touch = find('touch-test-surface').closest('section');
   expect(panel.element.firstElementChild).toBe(touch);
   const range = find<HTMLInputElement>('opt-touch-air-range');
@@ -92,6 +93,65 @@ it('puts touch first on coarse pointers and moves both AIR controls into that se
   expect(store.getState().touchAirOptions.rangePercent).toBeCloseTo(options.rangePercent + 1);
   find('opt-touch-air-reset').click();
   expect(store.getState().touchAirOptions).toEqual(options);
+});
+
+it('switches touch controls in Input and resets each stroke option independently', () => {
+  const { find, store } = setup();
+  const scheme = find<HTMLSelectElement>('opt-touch-scheme');
+  const visible = (id: string) => !find(id).closest('[hidden]');
+  expect(scheme.closest('section')).toBe(find('touch-test-surface').closest('section'));
+  expect(Array.from(scheme.options, option => option.value)).toEqual(['stroke', 'classic']);
+  expect(scheme.value).toBe('stroke');
+  expect(scheme.dataset.modified).toBe('false');
+  expect(visible('opt-touch-scheme-reset')).toBe(false);
+  scheme.value = 'classic';
+  scheme.dispatchEvent(new Event('change'));
+  expect(scheme.dataset.modified).toBe('true');
+  expect(visible('opt-touch-scheme-reset')).toBe(true);
+  expect(visible('opt-touch-air-range')).toBe(true);
+  expect(visible('opt-touch-travel')).toBe(false);
+  expect(visible('opt-touch-calibrate')).toBe(false);
+  find('opt-touch-scheme-reset').click();
+  expect(scheme.value).toBe('stroke');
+  expect(scheme.dataset.modified).toBe('false');
+  expect(visible('opt-touch-air-range')).toBe(false);
+  expect(visible('opt-touch-travel')).toBe(true);
+  expect(visible('opt-touch-calibrate')).toBe(true);
+
+  const coverage = find<HTMLInputElement>('opt-touch-coverage');
+  const initial = coverage.value;
+  coverage.value = '0';
+  coverage.dispatchEvent(new Event('input'));
+  const travel = find<HTMLInputElement>('opt-touch-travel');
+  travel.value = '5';
+  travel.dispatchEvent(new Event('input'));
+  const track = find('opt-touch-judgement').querySelector('.touch-calibration-track')!;
+  Object.defineProperty(track, 'clientWidth', { value: 600 });
+  find('opt-touch-calibrate').click();
+  const dialog = document.querySelector('dialog[open]')!;
+  const length = dialog.querySelector<HTMLInputElement>('[data-testid="opt-touch-calibration-width"]')!;
+  length.value = '428';
+  length.dispatchEvent(new Event('input'));
+  expect(track.firstElementChild?.getAttribute('style')).toContain('428px');
+  dialog.querySelector<HTMLButtonElement>('[data-testid="opt-touch-calibration-save"]')!.click();
+  expect(dialog.hasAttribute('open')).toBe(false);
+  expect(new StudioStore().getState().touchJudgement).toEqual({
+    scheme: 'stroke', minTravelMm: 5, coverageMm: 0, cssPxPerMm: 5,
+  });
+  store.setLocale('en');
+  expect(scheme.selectedOptions[0].textContent).toBe('Stroke');
+  expect(find('opt-touch-judgement').textContent).toContain('Calibrated');
+  find('opt-touch-calibrate-reset').click();
+  expect(store.getState().touchJudgement.cssPxPerMm).toBeUndefined();
+  expect(visible('opt-touch-calibrate-reset')).toBe(false);
+  find('opt-touch-coverage-reset').click();
+  expect(coverage.value).toBe(initial);
+  expect(store.getState().touchJudgement.coverageMm).toBeUndefined();
+  expect(travel.value).toBe('5');
+  find('opt-touch-travel-reset').click();
+  expect(travel.value).toBe('3');
+  expect(scheme.value).toBe('stroke');
+  expect(visible('opt-touch-scheme-reset')).toBe(false);
 });
 
 it('retries a failed HID open, distinguishes cancellation and clears the connection on unplug', async () => {

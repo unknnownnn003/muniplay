@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { SimulationEngine, parseC2s, serializeReplay, verifySerializedReplay } from '@muniplay/core';
+import { MS_PER_FRAME, SimulationEngine, parseC2s, serializeReplay, verifySerializedReplay } from '@muniplay/core';
 import { WebGL2FieldRenderer, type GameAssetPack, type IFieldRenderer } from '@muniplay/renderer';
 import { MuniPlayer } from '../src/player.js';
 
@@ -91,6 +91,24 @@ it('reserves the complete quarter-speed 120 Hz recording before step', async () 
   }
   expect(storage.length).toBe(capacity);
   expect(player.exportReplay()!.inputs).toHaveLength(19_200);
+});
+
+it('reserves dense input on arrival and records every event before the steady poll', async () => {
+  const hub = await setup();
+  player.setMode('play');
+  const storage = player.getSimulationEngine()!['recordedInputs'];
+  const initial = storage.length;
+  for (let frame = 110; frame < 122; frame++) {
+    for (let i = 0; i < 200; i++) hub.setSlotState('keys', i % 2, 0, undefined, frame + i / 200);
+    const reserved = storage.length;
+    tick((frame + 1) * MS_PER_FRAME);
+    expect(storage.length).toBe(reserved);
+  }
+  expect(storage.length).toBeGreaterThan(initial);
+  const replay = player.exportReplay()!;
+  expect(replay.inputs).toHaveLength(12 * 201);
+  expect(replay.inputs.filter(input => input.touch.pressMask === 1)).toHaveLength(1200);
+  expect(replay.inputs[200]).toMatchObject({ frame: 111, touch: { lanesMask: 1, pressMask: 0 } });
 });
 
 it('restores a hit tap on a 50 ms rewind', async () => {

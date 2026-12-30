@@ -13,6 +13,8 @@ import {
   DEFAULT_KEYBOARD_BINDINGS,
   DEFAULT_JUDGE_RANGE_CONFIG,
   DEFAULT_TOUCH_AIR_OPTIONS,
+  DEFAULT_TOUCH_JUDGEMENT,
+  type TouchJudgementOptions,
   normalizeTouchAirOptions,
   normalizeJudgeRangeConfig,
   type JudgeRangeConfig,
@@ -30,6 +32,21 @@ import type { StudioLocale } from './i18n/index.js';
 export type DrawerTab = 'options' | 'charts' | 'analytics' | 'input';
 export type StudioQuality = PlayerQuality | 'minimal';
 export type OverviewNoteSkin = 'flat' | 'official';
+export { DEFAULT_TOUCH_JUDGEMENT, type TouchJudgementOptions, type TouchJudgementScheme } from '@muniplay/player';
+
+function normalizeTouchJudgement(options?: Partial<TouchJudgementOptions>): TouchJudgementOptions {
+  const coverage = options?.coverageMm;
+  const travel = options?.minTravelMm;
+  const scale = options?.cssPxPerMm;
+  return {
+    scheme: options?.scheme === 'classic' || options?.scheme === 'stroke' ? options.scheme : DEFAULT_TOUCH_JUDGEMENT.scheme,
+    coverageMm: typeof coverage === 'number' && Number.isFinite(coverage)
+      ? Math.max(0, Math.min(4, Math.round(coverage * 2) / 2)) : undefined,
+    minTravelMm: typeof travel === 'number' && Number.isFinite(travel)
+      ? Math.max(2, Math.min(6, Math.round(travel * 2) / 2)) : DEFAULT_TOUCH_JUDGEMENT.minTravelMm,
+    cssPxPerMm: typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : undefined,
+  };
+}
 
 export type { JudgeTierDetail, JudgeDetailMatrix } from '@muniplay/core';
 
@@ -83,6 +100,7 @@ export interface StudioState {
   readonly pitchMode: PitchMode;
   readonly touchDeckVisible: boolean;
   readonly touchAirOptions: TouchAirOptions;
+  readonly touchJudgement: TouchJudgementOptions;
   readonly keyboardBindings: KeyboardBindingConfig;
   readonly brokenithmUrl: string;
   readonly activeDrawerTab: DrawerTab | null;
@@ -129,6 +147,7 @@ interface PersistedPreferences {
   touchDeckVisible?: boolean;
   touchDeckChoice?: boolean;
   touchAirOptions?: Partial<TouchAirOptions>;
+  touchJudgement?: Partial<TouchJudgementOptions>;
   keyboardBindings?: KeyboardBindingConfig;
   brokenithmUrl?: string;
   skillId?: string;
@@ -276,6 +295,7 @@ function savePersisted(state: StudioState): void {
       sePreset: state.sePreset,
       touchDeckChoice: state.touchDeckVisible,
       touchAirOptions: state.touchAirOptions,
+      touchJudgement: state.touchJudgement,
       keyboardBindings: state.keyboardBindings,
       brokenithmUrl: state.brokenithmUrl,
       skillId: state.skillId,
@@ -391,6 +411,7 @@ export class StudioStore {
       // Versions up to 0.1.2 saved the old default on touch devices along with every other setting.
       touchDeckVisible: saved.touchDeckChoice ?? (defaultTouchDeckVisible ? saved.touchDeckVisible ?? true : false),
       touchAirOptions: normalizeTouchAirOptions(saved.touchAirOptions),
+      touchJudgement: normalizeTouchJudgement(saved.touchJudgement),
       keyboardBindings,
       brokenithmUrl: saved.brokenithmUrl || 'ws://localhost:1606',
       activeDrawerTab: null,
@@ -503,6 +524,7 @@ export class StudioStore {
         masterSeVolume: 0.85,
         sePreset: 'A',
         touchAirOptions: preserveInput ? this.state.touchAirOptions : DEFAULT_TOUCH_AIR_OPTIONS,
+        touchJudgement: { ...DEFAULT_TOUCH_JUDGEMENT, cssPxPerMm: this.state.touchJudgement.cssPxPerMm },
         skillId: '000000',
         skillGrade: 1,
         characterId: '000000',
@@ -612,6 +634,14 @@ export class StudioStore {
   setTouchAirOptions(options: Partial<TouchAirOptions>): void {
     const touchAirOptions = normalizeTouchAirOptions({ ...this.state.touchAirOptions, ...options });
     this.commit({ ...this.state, touchAirOptions }, true);
+  }
+
+  setTouchJudgement(options: Partial<TouchJudgementOptions>): void {
+    const prev = this.state.touchJudgement;
+    const touchJudgement = normalizeTouchJudgement({ ...prev, ...options });
+    if (touchJudgement.scheme === prev.scheme && touchJudgement.coverageMm === prev.coverageMm &&
+        touchJudgement.minTravelMm === prev.minTravelMm && touchJudgement.cssPxPerMm === prev.cssPxPerMm) return;
+    this.commit({ ...this.state, touchJudgement }, true);
   }
 
   setTouchDeckVisible(touchDeckVisible: boolean): void {

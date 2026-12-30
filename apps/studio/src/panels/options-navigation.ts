@@ -14,9 +14,13 @@ const TITLES: Record<Category, I18nKey> = {
 };
 
 type InputSection = 'keyboard' | 'touch' | 'hardware';
-const INPUT_RESULTS: ReadonlyArray<{ target: InputSection; title: I18nKey; aliases: string }> = [
+const INPUT_RESULTS: ReadonlyArray<{ target: InputSection; title: I18nKey; aliases: string; copy?: readonly I18nKey[] }> = [
   { target: 'keyboard', title: 'inpSecKbTitle', aliases: '键位 改键 按键绑定 jianwei jw gaijian gj remap keybind key mapping' },
-  { target: 'touch', title: 'inpSecDeckTitle', aliases: '触摸 air 触点自检 屏幕滑条 chumo cm touch air swipe multitouch' },
+  {
+    target: 'touch', title: 'inpSecDeckTitle', aliases: '触屏 触控 划动 覆盖 宽度 chumo cm chukong swipe multitouch calibration',
+    copy: ['inpTouchTestTitle', 'inpTouchDeckLabel', 'optTouchJudgement', 'optTouchClassic', 'optTouchStroke',
+      'optTouchCoverage', 'optTouchTravel', 'optTouchCalibrate', 'optTouchAirStart', 'optTouchAirRange'],
+  },
   { target: 'hardware', title: 'inpSecHwTitle', aliases: '手台 shoutai st controller tasoller 源控 yuancon brokenithm sega openithm hid usb serial' },
 ];
 
@@ -108,6 +112,10 @@ export class OptionsNavigation {
   private readonly clearButton: HTMLButtonElement;
   private readonly inputResults = createSection('');
   private readonly inputLinks;
+  private readonly inputIndex = INPUT_RESULTS.map(result => {
+    const keys = [result.title, ...(result.copy ?? [])];
+    return normalize([result.aliases, ...keys.map(key => t('zh-CN', key)), ...keys.map(key => t('en', key))].join(' '));
+  });
   private readonly sections = new Map<Category, ReturnType<typeof createSection>>();
   private readonly settings = new Map<Category, RegisteredSetting[]>();
   private readonly groups = new Map<HTMLElement, boolean>();
@@ -281,8 +289,7 @@ export class OptionsNavigation {
     }
     let inputFound = false;
     this.inputLinks.forEach((link, i) => {
-      const result = INPUT_RESULTS[i];
-      const visible = searching && matches(terms, normalize([t('zh-CN', result.title), t('en', result.title), result.aliases].join(' ')));
+      const visible = searching && matches(terms, this.inputIndex[i]);
       link.hidden = !visible;
       inputFound ||= visible;
     });

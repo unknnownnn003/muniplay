@@ -107,6 +107,28 @@ describe('InputHub', () => {
 });
 
 describe('CanvasPointerAdapter', () => {
+  it.each([undefined, false])('inherits the hub touch preference (%s) without changing native events', touchStroke => {
+    const hub = new InputHub({ touchStroke, perfTimeToFrame: () => 4 });
+    const canvas = document.createElement('canvas');
+    canvas.getBoundingClientRect = () => new DOMRect(0, 0, 160, 100);
+    const adapter = new CanvasPointerAdapter(canvas, hub, {
+      unprojectPointer: () => ({ rawLane: 4.5, lane: 4, row: 1, airZone: 0 }),
+    });
+    adapter.attach();
+    for (const source of ['keyboard', 'controller']) {
+      hub.setSlotState(source, 1, 3, undefined, 1);
+      hub.setSlotState(source, 0, 0, undefined, 2);
+      expect(hub.drainEvents().map(e => e.air)).toStrictEqual([{ irMask: 3 }, { irMask: 0 }]);
+      expect(hub.sampleCurrentState(3).air).toStrictEqual({ irMask: 0 });
+    }
+    canvas.dispatchEvent(makePointerEvent('pointerdown', { clientX: 45, clientY: 80 }));
+    canvas.dispatchEvent(makePointerEvent('pointermove', { clientX: 45, clientY: 45 }));
+    const sample = hub.sampleFrameInput(4);
+    expect(sample.air.strokeFrom !== undefined).toBe(touchStroke !== false);
+    expect(sample.touch.pressMask).toBe(1 << 4);
+    adapter.dispose();
+  });
+
   it('rasterizes swept-segment lanes on rapid swipes and activates Air IR on upward drag', () => {
     const hub = new InputHub();
     const canvas = document.createElement('canvas');
@@ -611,7 +633,7 @@ describe('AIR input through the timestamped player path', () => {
     const adapter = source === 'keyboard' ? new KeyboardAdapter(hub, { target: pad })
       : source === 'deck' ? new VirtualTouchDeckAdapter(pad, hub, { airElement: pad })
       : source === 'canvas' ? new CanvasPointerAdapter(pad, hub, {
-          unprojectPointer: () => ({ rawLane: 4, lane: 4, row: 1, airZone: 6 }),
+          touchStroke: false, unprojectPointer: () => ({ rawLane: 4, lane: 4, row: 1, airZone: 6 }),
         }) : null;
     adapter?.attach();
     const grades: Array<[string, number]> = [];

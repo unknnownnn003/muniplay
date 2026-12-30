@@ -8,6 +8,7 @@ import { createButton, createSection, createSegmented, createSlider, createSwitc
 import { InputHardware } from './input-hardware.js';
 import { InputKeyboard } from './input-keyboard.js';
 import { addSettingReset } from './options-navigation.js';
+import { createTouchJudgementPanel } from './touch-judgement.js';
 
 type AirPreview = 'show' | 'hide' | 'flash';
 
@@ -15,10 +16,10 @@ export class ControllerPanel {
   readonly element = document.createElement('div');
   readonly touchTestSurface = document.createElement('div');
   private readonly touch = createSection('');
-  private readonly touchHint = document.createElement('div');
+  private readonly judgement;
   private readonly testTitle = document.createElement('div');
   private readonly stats = document.createElement('div');
-  private readonly airTitle = document.createElement('div');
+  private readonly classic = document.createElement('div');
   private readonly rateLabel = document.createElement('span');
   private readonly airStart;
   private readonly airRange;
@@ -46,8 +47,8 @@ export class ControllerPanel {
     this.touchTestSurface.dataset.testid = 'touch-test-surface';
     this.stats.className = 'ctrl-desc mono';
     this.stats.dataset.testid = 'touch-test-stats';
-    this.touchHint.className = 'ctrl-desc';
-    this.testTitle.className = this.airTitle.className = 'ctrl-label';
+    this.testTitle.className = 'ctrl-label';
+    this.judgement = createTouchJudgementPanel(store);
 
     const deck = document.createElement('div');
     deck.className = 'setting-item';
@@ -96,8 +97,9 @@ export class ControllerPanel {
         this.previewAir?.('flash');
       },
     });
-    this.touch.section.append(this.touchHint, deck, this.testTitle, this.touchTestSurface, this.stats,
-      this.airTitle, this.airStart.row, this.airRange.row, this.resetAir);
+    this.classic.className = 'option-subgroup';
+    this.classic.append(this.airStart.row, this.airRange.row, this.resetAir);
+    this.touch.section.append(this.judgement.element, this.classic, deck, this.testTitle, this.touchTestSurface, this.stats);
 
     const rateRow = document.createElement('div');
     rateRow.className = 'ctrl-row';
@@ -148,10 +150,10 @@ export class ControllerPanel {
       this.applyLocale();
     }
     const visible = state.activeDrawerTab === 'input' && !state.theaterMode;
-    if (!visible) {
-      this.keyboard.cancel();
-      this.endDrag();
-    }
+    if (!visible) this.keyboard.cancel();
+    this.judgement.syncState(state);
+    this.classic.hidden = state.touchJudgement.scheme !== 'classic';
+    if (!visible || this.classic.hidden) this.endDrag();
     this.keyboard.sync(this.locale);
     this.hardware.sync(state, visible);
     this.touchDeck.setChecked(state.touchDeckVisible);
@@ -182,17 +184,16 @@ export class ControllerPanel {
   dispose(): void {
     this.keyboard.cancel();
     this.endDrag();
+    this.judgement.close();
     this.hardware.dispose();
   }
 
   private applyLocale(): void {
     const loc = this.locale;
     this.touch.titleEl.textContent = t(loc, 'inpSecDeckTitle');
-    this.touchHint.textContent = t(loc, 'inpTouchHint');
     this.testTitle.textContent = t(loc, 'inpTouchTestTitle');
     this.touchTestSurface.textContent = t(loc, 'inpTouchTestPrompt');
     this.updateTouchStats(this.touchStats);
-    this.airTitle.textContent = t(loc, 'optTouchAirTitle');
     this.airStart.slider.setLabel(t(loc, 'optTouchAirStart'), t(loc, 'sliderResetTitle'));
     this.airRange.slider.setLabel(t(loc, 'optTouchAirRange'), t(loc, 'sliderResetTitle'));
     setButtonLabel(this.resetAir, t(loc, 'optTouchAirReset'));

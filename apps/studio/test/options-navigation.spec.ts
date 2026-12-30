@@ -94,6 +94,14 @@ it('searches folded sound settings and takes input searches to the corresponding
   expect(visible('opt-flick-se')).toBe(false);
   search('');
   expect(details.open).toBe(false);
+  for (const query of ['触控判定', '轻划', '校准', 'AIR 起始高度', 'stroke', 'calibrate screen', 'extra width', 'classic']) {
+    search(query);
+    expect(visible('opt-input-touch'), query).toBe(true);
+  }
+  find('opt-input-touch').click();
+  expect(store.getState().activeDrawerTab).toBe('input');
+  expect(onOpenInput).toHaveBeenCalledWith('touch');
+  store.setDrawerTab('options');
   search('改键');
   find('opt-input-keyboard').click();
   expect(store.getState().activeDrawerTab).toBe('input');
@@ -151,10 +159,11 @@ it('gates dependent options and clamps the displayed skill level without rewriti
   expect([slider.value, slider.max]).toEqual(['12', '20']);
 });
 
-it('confirms the settings reset and preserves input settings', () => {
+it('confirms the settings reset and preserves hardware settings, Classic bands and calibration', () => {
   const { store, find, category } = setup();
   store.setPlayOptions({ speed: 9, inputRateHz: 120 });
   store.setTouchAirOptions({ rangePercent: 15 });
+  store.setTouchJudgement({ scheme: 'classic', minTravelMm: 5, coverageMm: 0, cssPxPerMm: 4 });
   const touch = store.getState().touchAirOptions;
   expect(category('play').dataset.modified).toBe('true');
   store.setDrawerTab('options');
@@ -164,10 +173,12 @@ it('confirms the settings reset and preserves input settings', () => {
   expect(document.activeElement).toBe(find('opt-reset-confirm-cancel'));
   find('opt-reset-confirm-cancel').click();
   expect(store.getState().playOptions.speed).toBe(9);
+  expect(store.getState().touchJudgement.scheme).toBe('classic');
   expect(document.activeElement).toBe(find('opt-reset-all'));
   find('opt-reset-all').click();
   find('opt-reset-confirm-apply').click();
   expect(store.getState().playOptions).toMatchObject({ speed: 6, inputRateHz: 120 });
   expect(store.getState().touchAirOptions).toEqual(touch);
+  expect(new StudioStore().getState().touchJudgement).toEqual({ scheme: 'stroke', minTravelMm: 3, cssPxPerMm: 4 });
   expect(category('play').dataset.modified).toBe('false');
 });
