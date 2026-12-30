@@ -13,5 +13,7 @@ export * from './simulation/result.js';
 export * from './simulation/engine.js';
 export * from './simulation/replay.js';
 export * from './analysis/chart-layout.js';
-export * from './analysis/slide-guide.js';
+export * from './analysis/slide-plan.js';
+export * from './analysis/slide-route.js';
 export * from './simulation/judge-ranges.js';
+export * from './analysis/slide-judge.js';

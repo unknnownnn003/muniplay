@@ -1,343 +1,291 @@
-import { MS_PER_FRAME, SPACE, type NoteData, type PlayOptions, type SlideGuide } from '@muniplay/core';
+import { JudgeGrade, type NoteData, type PlayOptions, type SlidePlan, type SlidePlanTarget } from '@muniplay/core';
 import type { chartOverviewText } from '../i18n/index.js';
-import {
-  detailSvg, SLIDE_DIAGRAM_BOTTOM, SLIDE_DIAGRAM_LANE, SLIDE_DIAGRAM_TOP, SLIDE_DIAGRAM_WIDTH, slideDiagramX,
-} from './chart-overview-detail-diagram.js';
-import { SLIDE_DEMO_SAMPLE_MS, type SlideDemo } from './chart-overview-slide-demo.js';
-import type { OverviewMark } from './chart-overview-model.js';
-import { describeSlideGuide, type SlideStepMark } from './chart-overview-slide-steps.js';
+import { firstIndex, type OverviewModel } from './chart-overview-model.js';
+import { slideFailureLine, slideInstructions, slideRange } from './chart-overview-slide-copy.js';
+import { slideAlternative } from './chart-overview-slide-target.js';
+import { SlidePlot, slidePlaybackMs } from './chart-overview-slide-plot.js';
+
+import { slideMediaOffset } from './chart-overview-slide-route.js';
 
 type Copy = ReturnType<typeof chartOverviewText>;
-type LongNote = NonNullable<OverviewMark['longJudgements']>;
-const KEY_STATES = ['idle', 'held', 'open', 'counting', 'wait', 'held-wait'];
-const PLAY_DELAY = 400;
-
-function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  node.className = className;
-  if (text) node.textContent = text;
-  return node;
-}
-
-function attachTranslation(root: SVGSVGElement, element: SVGGraphicsElement): SVGTransform | undefined {
-  const transform = root.createSVGTransform?.();
-  return transform && element.transform.baseVal.appendItem(transform);
-}
-
-function handLaneAt(hand: SlideGuide['hand'], ms: number): number {
-  let lo = 0;
-  let hi = hand.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (hand[mid].ms <= ms) lo = mid + 1;
-    else hi = mid;
-  }
-  const a = hand[lo - 1];
-  const b = hand[lo];
-  if (!a || !b || (a.toNext === 'move' && ms > a.ms)) return NaN;
-  return a.toNext === 'slide' ? a.lane + (b.lane - a.lane) * (ms - a.ms) / (b.ms - a.ms) : a.lane;
-}
+const EMPTY_ROUTE = [] as const;
 
 export class OverviewSlideGuide {
-  readonly intro = element('div', 'overview-slide-intro');
-  readonly figure = element('div', 'overview-slide-figure');
-  readonly rule: HTMLElement;
-  private readonly conclusion: HTMLElement;
-  private readonly speed = element('span', 'overview-slide-speed');
-  private readonly overlay = detailSvg('g', { 'aria-hidden': 'true' });
-  private readonly keyboard = detailSvg('svg', {
-    class: 'overview-slide-keys', viewBox: `0 0 ${SLIDE_DIAGRAM_WIDTH} 16`, preserveAspectRatio: 'none', 'aria-hidden': 'true',
-  });
-  private readonly legend = element('div', 'overview-slide-legend');
-  private readonly cells: SVGRectElement[] = [];
-  private readonly previousStates = new Uint8Array(SPACE.LANE_COUNT);
-  private readonly cursorShift: SVGTransform | undefined;
-  private readonly handShift: SVGTransform | undefined;
-  private readonly hand = detailSvg('rect', { class: 'overview-slide-hand', x: 0, y: -3.4, rx: 2, height: 6.8 });
-  private readonly cursor = detailSvg('line', {
-    class: 'overview-slide-playhead', x1: slideDiagramX(0), x2: slideDiagramX(SPACE.LANE_COUNT), y1: 0, y2: 0,
-  });
+  readonly intro = document.createElement('div');
+  readonly figure = document.createElement('div');
+  readonly edit: HTMLButtonElement;
+  plan?: SlidePlan;
+  justicePlan?: SlidePlan;
+  target: SlidePlanTarget = JudgeGrade.JUSTICE_HEAVEN;
+  private readonly choice = document.createElement('button');
+  private readonly localWindow: boolean;
+  private wording: ReturnType<typeof slideInstructions> = [];
+  private centre = NaN;
+  private pinned = false;
+  private received = false;
+  private readonly plot = new SlidePlot(true);
+  private readonly conclusion = document.createElement('div');
+  private readonly spare = document.createElement('div');
+  private readonly nearby = document.createElement('div');
+  private readonly steps: HTMLElement[] = [];
+  private stepTimes: number[] = [];
+  private current = -1;
   private readonly motion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
-  private readonly stepText: HTMLElement[] = [];
-  private readonly badges: SVGGElement[] = [];
-  private marks: readonly SlideStepMark[] = [];
-  private currentStep = -1;
-  private demo?: SlideDemo;
-  private attached = false;
+  private active = false;
+  private offset = 0;
   private selected: number;
-  private selectedAt = Date.now();
-  private chartStart: number;
-  private chartEnd: number;
-  private firstMs = 0;
-  private duration = 1;
-  private speedFactor = 1;
+  private from: number;
+  private to: number;
   private ms = 0;
-  private previousKeys = -2;
-  private handVisible = true;
   private frame = 0;
   private timer = 0;
   private lastFrame = NaN;
 
-  constructor(private readonly copy: Copy, private readonly long: LongNote, private readonly root: SVGSVGElement,
-    private readonly chartRoute?: SVGGElement) {
-    this.selected = long.startPosition;
-    this.chartStart = long.note.msec;
-    this.chartEnd = long.note.endMsec;
-    this.rule = element('div', 'overview-slide-rule', copy.slideRule);
-    this.rule.hidden = true;
-    this.conclusion = element('div', 'overview-slide-conclusion', copy.slideLoading);
-    this.intro.append(this.conclusion, element('div', 'overview-slide-tight', copy.slideTight));
-
-    this.cursorShift = attachTranslation(root, this.cursor);
-    this.handShift = attachTranslation(root, this.hand);
-    for (let i = 0; i < SPACE.LANE_COUNT; i++) {
-      const leadingGap = i % 4 === 0 ? 1.1 : 0.65;
-      const trailingGap = i % 4 === 3 ? 1.1 : 0.65;
-      const key = detailSvg('rect', {
-        x: slideDiagramX(i) + leadingGap, y: 1, rx: 1.2, width: SLIDE_DIAGRAM_LANE - leadingGap - trailingGap, height: 14,
-        'data-state': 'idle',
-      });
-      this.cells.push(key);
-      this.keyboard.append(key);
-    }
-    for (const [state, label] of [['held', copy.slideKeyHeld], ['open', copy.slideKeyOpen], ['wait', copy.slideKeyWait]]) {
-      const item = element('span', 'overview-slide-legend-item', label);
-      item.prepend(element('i', `overview-slide-swatch is-${state}`));
-      this.legend.append(item);
-    }
-    this.figure.append(root, this.speed, this.keyboard, this.legend);
+  constructor(private readonly copy: Copy, private readonly model: OverviewModel, private readonly note: NoteData) {
+    this.selected = model.axis.toPosition(note.resTick);
+    this.localWindow = note.endMsec - note.msec > 4000;
+    this.choice.type = 'button';
+    this.choice.className = 'overview-slide-alternative';
+    this.choice.disabled = true;
+    this.choice.hidden = true;
+    this.choice.setAttribute('aria-pressed', 'false');
+    this.choice.addEventListener('click', () => {
+      if (!this.pinned || !this.justicePlan) return;
+      this.target = this.target === JudgeGrade.JUSTICE ? JudgeGrade.JUSTICE_HEAVEN : JudgeGrade.JUSTICE;
+      this.choice.setAttribute('aria-pressed', String(this.target === JudgeGrade.JUSTICE));
+      this.present();
+      this.refreshMotion();
+    });
+    this.from = note.msec;
+    this.to = note.endMsec;
+    this.plot.root.setAttribute('role', 'img');
+    this.plot.root.setAttribute('aria-label', copy.detailRouteDiagram);
+    this.figure.className = 'overview-slide-figure';
+    this.figure.append(this.plot.root);
+    this.conclusion.setAttribute('aria-live', 'polite');
+    this.intro.className = 'overview-slide-intro';
+    this.conclusion.className = 'overview-slide-conclusion';
+    this.conclusion.textContent = copy.slideLoading;
+    this.spare.className = this.nearby.className = 'overview-slide-caption';
+    const alternativeSlot = document.createElement('div');
+    alternativeSlot.className = 'overview-slide-alternative-slot';
+    alternativeSlot.append(this.choice);
+    this.intro.append(this.conclusion, this.spare, this.nearby, alternativeSlot);
+    this.edit = document.createElement('button');
+    this.edit.type = 'button';
+    this.edit.className = 'btn overview-slide-edit-open';
+    this.edit.textContent = copy.slideEdit;
+    this.edit.setAttribute('aria-haspopup', 'dialog');
+    this.edit.hidden = true;
+    this.figure.addEventListener('pointermove', (event) => {
+      if (event.pointerType !== 'mouse' || !this.activePlan()?.route.length) return;
+      const bounds = this.plot.root.getBoundingClientRect();
+      this.stop();
+      this.paint(this.plot.ms((event.clientY - bounds.top) / Math.max(1, bounds.height) * 100));
+      this.resume();
+    });
   }
 
   attach(play: PlayOptions): void {
-    this.attached = true;
-    const offset = (Math.fround(play.offsetB) + (play.applyOffsetA ? Math.fround(play.offsetA) : 0)) * MS_PER_FRAME;
-    this.chartStart = this.long.note.msec + offset;
-    this.chartEnd = this.long.note.endMsec + offset;
-    document.addEventListener('visibilitychange', this.visibility);
-    if (this.motion?.addEventListener) this.motion.addEventListener('change', this.preference);
-    else this.motion?.addListener?.(this.preference);
+    this.plot.configure(this.model.chart, play, this.model.source);
+    this.active = true;
+    this.offset = slideMediaOffset(play);
+    document.addEventListener('visibilitychange', this.refreshMotion);
+    if (this.motion?.addEventListener) this.motion.addEventListener('change', this.refreshMotion);
+    else this.motion?.addListener?.(this.refreshMotion);
+    this.draw(this.selectionMs());
   }
 
   detach(): void {
-    this.attached = false;
+    this.active = false;
     this.stop();
-    document.removeEventListener('visibilitychange', this.visibility);
-    if (this.motion?.removeEventListener) this.motion.removeEventListener('change', this.preference);
-    else this.motion?.removeListener?.(this.preference);
+    document.removeEventListener('visibilitychange', this.refreshMotion);
+    if (this.motion?.removeEventListener) this.motion.removeEventListener('change', this.refreshMotion);
+    else this.motion?.removeListener?.(this.refreshMotion);
   }
 
-  positionOn(note: NoteData): number | undefined {
-    return note === this.long.note ? this.selected : undefined;
+  setEditing(editing: boolean): void {
+    this.active = !editing;
+    this.refreshMotion();
   }
 
-  select(position: number, pointerMoved = false): void {
-    if (!pointerMoved && position === this.selected) return;
+  selectionMs(): number { return this.model.axis.toMs(this.selected) + this.offset; }
+
+  positionOn(note: NoteData): number | undefined { return note === this.note ? this.selected : undefined; }
+
+  select(position: number, moved = false): void {
+    if (position === this.selected && !moved) return;
     this.selected = position;
-    this.selectedAt = Date.now();
-    this.stop();
-    if (this.demo) {
-      this.paint(this.selectedMs());
-      this.resume();
+    this.refreshMotion();
+  }
+
+  setPinned(pinned: boolean): void {
+    this.pinned = pinned;
+    this.edit.hidden = !pinned;
+    this.choice.disabled = !pinned || !this.justicePlan;
+    if (!pinned && this.target === JudgeGrade.JUSTICE) {
+      this.target = JudgeGrade.JUSTICE_HEAVEN;
+      this.choice.setAttribute('aria-pressed', 'false');
+      this.present();
     }
   }
 
-  readonly receive = (demo: SlideDemo): void => {
-    if (!this.attached) return;
-    const { guide } = demo;
-    const { lines, marks, chain } = describeSlideGuide(guide, this.copy, this.long.idleTicks > 0);
-    this.marks = marks;
+  private activePlan(): SlidePlan | undefined {
+    return this.target === JudgeGrade.JUSTICE ? this.justicePlan : this.plan;
+  }
+
+  receive(plan?: SlidePlan): void {
+    this.received = true;
+    this.plan = plan;
+    this.present();
+    this.refreshMotion();
+  }
+
+  receiveJustice(plan?: SlidePlan): void {
+    const alternative = slideAlternative(this.plan, plan);
+    this.justicePlan = alternative;
+    this.choice.hidden = !alternative;
+    this.choice.disabled = !this.pinned || !alternative;
+    if (!alternative || !this.plan) return;
+    const wording = slideInstructions(alternative.steps, this.copy);
+    const saved = +(this.plan.distance - alternative.distance).toFixed(1);
+    const detail = wording.length === 1 ? wording[0].text :
+      saved > 0 ? this.copy.slideJusticeLess.replace('{value}', String(saved)) : this.copy.slideJusticeOther;
+    this.choice.textContent = this.copy.slideJusticeOffer.replace('{path}', detail);
+    this.choice.title = this.choice.textContent;
+  }
+
+  private updateSteps(): void {
+    if (!this.received) return;
     this.conclusion.replaceChildren();
-    this.conclusion.classList.toggle('overview-slide-chain', !!chain);
-    lines.forEach((line, i) => {
-      const text = element(chain ? 'span' : 'div', 'overview-slide-step', line);
-      this.stepText.push(text);
-      if (chain) {
-        const link = element('span', 'overview-slide-link');
-        if (i) link.append(' → ');
-        link.append(text);
-        this.conclusion.append(link);
-      } else this.conclusion.append(text);
-    });
-    if (guide.status !== 'ready') return;
-    this.demo = demo;
-    const end = Math.max(this.chartEnd, guide.hand[guide.hand.length - 1].ms);
-    this.firstMs = Math.min(this.chartStart, guide.hand[0].ms);
-    this.duration = Math.max(1, end - this.firstMs);
-    this.speedFactor = this.duration < 120 ? 0.125 : this.duration < 350 ? 0.25 : this.duration < 1200 ? 0.5 : 1;
-    this.speed.textContent = this.speedFactor < 1 ? this.copy.slideSlow.replace('{rate}', String(this.speedFactor)) : '';
-    const room = guide.tolerance;
-    const tight = !!room && Math.min(room.earlyMs, room.lateMs) < SLIDE_DEMO_SAMPLE_MS;
-    this.intro.toggleAttribute('data-tight', tight);
-    const label = lines.join(chain ? ' → ' : ' ');
-    this.root.setAttribute('aria-label', label);
-    this.root.querySelector('title')!.textContent = label;
-
-    const chartScale = (this.chartEnd - this.chartStart) / this.duration;
-    this.chartRoute?.setAttribute('transform',
-      `translate(0 ${this.yAt(this.chartStart) - SLIDE_DIAGRAM_BOTTOM * chartScale}) scale(1 ${chartScale})`);
-    this.drawRoute(guide);
-    this.figure.setAttribute('data-ready', '');
-    this.paint(this.selectedMs());
-    this.resume();
-  };
-
-  private drawRoute(guide: SlideGuide): void {
-    let left = '';
-    let right = '';
-    let band = '';
-    for (let i = 1; i < guide.hand.length; i++) {
-      const a = guide.hand[i - 1];
-      const b = guide.hand[i];
-      if (a.toNext === 'move') continue;
-      const y1 = this.yAt(a.ms);
-      const y2 = this.yAt(b.ms);
-      const l1 = slideDiagramX(a.lane);
-      const l2 = slideDiagramX(a.toNext === 'slide' ? b.lane : a.lane);
-      const w = a.width * SLIDE_DIAGRAM_LANE;
-      band += `M${l1} ${y1}L${l2} ${y2}H${l2 + w}L${l1 + w} ${y1}Z`;
-      left += `M${l1} ${y1}L${l2} ${y2}`;
-      right += `M${l1 + w} ${y1}L${l2 + w} ${y2}`;
+    this.steps.length = 0;
+    this.current = -1;
+    const wording = this.wording;
+    if (!wording.length) {
+      const plan = this.activePlan();
+      this.conclusion.textContent = plan?.status === 'impossible' ? this.copy.slideImpossible :
+        plan ? this.copy.slideUnavailable : this.copy.slideError;
+      this.stepTimes = [];
+      return;
     }
-    const trace = detailSvg('g', { 'aria-hidden': 'true' });
-    trace.append(detailSvg('path', { class: 'overview-slide-band', d: band }),
-      detailSvg('path', { class: 'overview-slide-band-edge', d: left + right }));
-    this.root.append(trace, this.overlay);
-    this.overlay.append(this.cursor);
-    this.hand.setAttribute('width', String(guide.hand[0].width * SLIDE_DIAGRAM_LANE));
-    const badges: Array<{ x: number; y: number }> = [];
-    this.marks.forEach(({ atMs: ms, lane: fallbackLane, width }, i) => {
-      const y = this.yAt(ms);
-      const lane = handLaneAt(guide.hand, ms);
-      let low = Number.isNaN(lane) ? fallbackLane : lane;
-      let high = low;
-      // The moving hand can meet a badge before the playhead reaches its centre.
-      const margin = 10 * this.duration / (SLIDE_DIAGRAM_BOTTOM - SLIDE_DIAGRAM_TOP);
-      for (const point of guide.hand) {
-        if (Math.abs(point.ms - ms) > margin || !point.width) continue;
-        low = Math.min(low, point.lane);
-        high = Math.max(high, point.lane);
-      }
-      for (const time of [ms - margin, ms + margin]) {
-        const edge = handLaneAt(guide.hand, time);
-        if (Number.isNaN(edge)) continue;
-        low = Math.min(low, edge);
-        high = Math.max(high, edge);
-      }
-      const left = slideDiagramX(low);
-      const right = slideDiagramX(high + width);
-      const before = left - 8;
-      const after = right + 8;
-      const nearLeft = left >= SLIDE_DIAGRAM_WIDTH - right;
-      const preferred = nearLeft ? before : after;
-      const opposite = preferred === before ? after : before;
-      const room = (x: number) => x >= 6 && x <= SLIDE_DIAGRAM_WIDTH - 6 &&
-        (this.speedFactor === 1 || y >= 34 || x < SLIDE_DIAGRAM_WIDTH - 65) &&
-        badges.every(badge => Math.hypot(badge.x - x, (badge.y - y) * 0.56) >= 12);
-      const gutter = nearLeft ? 6 : SLIDE_DIAGRAM_WIDTH - 6;
-      const x = [preferred, opposite, before - 12, after + 12, gutter, SLIDE_DIAGRAM_WIDTH - gutter].find(room) ??
-        (this.speedFactor < 1 && y < 34 ? 6 : gutter);
-      const badge = detailSvg('g', { class: 'overview-slide-number', transform: `translate(${x} ${y})` });
-      const ink = detailSvg('g', { class: 'overview-slide-number-ink' });
-      const label = detailSvg('text', { y: 3 });
-      label.textContent = String(i + 1);
-      ink.append(detailSvg('circle', { r: 5.4 }), label);
-      badge.append(ink);
-      this.overlay.append(badge);
-      this.badges.push(badge);
-      badges.push({ x, y });
+    const first = this.localWindow ? firstIndex(wording, this.from, step => step.toMs) : 0;
+    const limit = this.localWindow ? firstIndex(wording, this.to + 1e-6, step => step.ms) : Math.min(4, wording.length);
+    const list = document.createElement('div');
+    if (this.localWindow) list.className = 'overview-slide-local-steps';
+    this.stepTimes = [];
+    for (let i = first; i < limit; i++) {
+      const step = wording[i];
+      const item = document.createElement('span');
+      item.className = 'overview-slide-step';
+      item.textContent = !this.localWindow && wording.length > 4 && i === limit - 1 ?
+        this.copy.slideSteps.replace('{count}', String(wording.length - i)) :
+        wording.length > 1 ? `${i + 1}. ${step.text}` : step.text;
+      this.steps.push(item);
+      this.stepTimes.push(step.ms);
+      list.append(item);
+    }
+    this.conclusion.append(list);
+    this.conclusion.title = wording.slice(first, limit).map(step => step.text).join(' → ');
+  }
+
+  private present(): void {
+    const plan = this.activePlan();
+    this.wording = slideInstructions(plan?.steps ?? [], this.copy);
+    const widened = new Set<string>();
+    plan?.route.forEach((contact, i) => {
+      const spare = plan.spare[i];
+      if (!spare || !(spare.left || spare.right)) return;
+      const first = contact.points[0];
+      if (contact.points.every(point => point.lane === first.lane && point.width === first.width)) {
+        widened.add(slideRange(first.lane - spare.left, first.width + spare.left + spare.right));
+      } else widened.add('');
     });
-    this.overlay.append(this.hand);
+    this.spare.textContent = !widened.size ? '' : widened.size === 1 && !widened.has('') ?
+      this.copy.slideSpare.replace('{keys}', [...widened][0]) : this.copy.slideSpareShown;
+    if (plan?.tight && plan.route.length) this.spare.textContent += (this.spare.textContent ? ' · ' : '') + this.copy.slideTight;
+    const nearby = plan?.verdict?.nearby ?? [];
+    const count = new Set(nearby.map(tick => tick.noteId)).size;
+    const misses = [...plan?.verdict?.slide ?? [], ...nearby].filter(tick => tick.grade < this.target);
+    const origin = this.note.msec + this.offset;
+    const detail = misses.map(result => slideFailureLine(result, this.model.chart, this.note.id, origin, this.copy));
+    const headOutside = this.note.lane >= 16 || this.note.lane + this.note.width <= 0;
+    const missingHead = headOutside && plan?.status === 'partial' ? this.copy.slidePartial.replace('{note}', this.copy.slideHead) : '';
+    this.nearby.textContent = detail[0] ?? (count && plan?.status === 'ready' ?
+      (this.target === JudgeGrade.JUSTICE ? this.copy.slideNearbyJustice : this.copy.slideNearbyGood).replace('{count}', String(count)) : missingHead);
+    this.nearby.title = detail.join(' · ');
+    if (plan?.route.length || plan?.verdict || this.localWindow) this.draw(this.selectionMs());
+    else this.updateSteps();
   }
 
-  private selectedMs(): number {
-    const size = this.long.endPosition - this.long.startPosition;
-    const position = size > 0 ? Math.min(1, Math.max(0, (this.selected - this.long.startPosition) / size)) : 0;
-    return this.chartStart + (this.chartEnd - this.chartStart) * position;
-  }
-
-  private yAt(ms: number): number {
-    return SLIDE_DIAGRAM_BOTTOM - (SLIDE_DIAGRAM_BOTTOM - SLIDE_DIAGRAM_TOP) * (ms - this.firstMs) / this.duration;
+  private draw(ms: number): void {
+    const plan = this.activePlan();
+    const route = plan?.route ?? EMPTY_ROUTE;
+    this.from = this.note.msec + this.offset;
+    this.to = this.note.endMsec + this.offset;
+    if (this.localWindow) {
+      this.centre = Math.round(ms / 50) * 50;
+      this.from = this.centre - 1500;
+      this.to = this.centre + 1500;
+    } else {
+      for (const contact of route) {
+        this.from = Math.min(this.from, contact.points[0].ms);
+        this.to = Math.max(this.to, contact.points[contact.points.length - 1].ms);
+      }
+      for (const result of plan?.verdict?.nearby ?? []) {
+        this.from = Math.min(this.from, result.ms);
+        this.to = Math.max(this.to, result.ms);
+      }
+    }
+    this.plot.setSpan(this.from, this.to);
+    this.plot.drawNotes(this.model.chart, this.note, this.offset, plan?.verdict);
+    this.plot.contacts.replaceChildren();
+    route.forEach((contact, i) => {
+      const spare = plan?.spare[i];
+      if (spare && (spare.left || spare.right)) this.plot.band(contact, 'overview-slide-spare', spare.left, spare.right);
+    });
+    for (const contact of route) this.plot.band(contact, 'overview-slide-band');
+    this.plot.showCursor(true);
+    this.updateSteps();
   }
 
   private paint(ms: number): void {
-    this.ms = ms;
-    const demo = this.demo!;
-    const y = this.yAt(ms);
-    this.cursorShift?.setTranslate(0, y);
-    const lane = handLaneAt(demo.guide.hand, ms);
-    const visible = !Number.isNaN(lane);
-    if (visible !== this.handVisible) {
-      this.handVisible = visible;
-      this.hand.setAttribute('class', visible ? 'overview-slide-hand' : 'overview-slide-hand is-lifted');
-    }
-    if (visible) this.handShift?.setTranslate(slideDiagramX(lane), y);
-    this.highlightStep(ms);
-
-    const sample = 3 * (Math.floor(ms / SLIDE_DEMO_SAMPLE_MS + 1e-9) - demo.firstSample);
-    if (this.previousKeys === sample) return;
-    this.previousKeys = sample;
-    const held = demo.keys[sample] || 0;
-    const scoring = demo.keys[sample + 1] || 0;
-    const wait = demo.keys[sample + 2] || 0;
-    for (let i = 0; i < SPACE.LANE_COUNT; i++) {
-      const bit = 1 << i;
-      const state = scoring & bit ? 2 + Number(!!(held & bit)) : wait & bit ? 4 + Number(!!(held & bit)) : Number(!!(held & bit));
-      if (state === this.previousStates[i]) continue;
-      this.previousStates[i] = state;
-      this.cells[i].setAttribute('data-state', KEY_STATES[state]);
-    }
-  }
-
-  private highlightStep(ms: number): void {
-    if (!this.marks.length) return;
-    const hand = this.demo!.guide.hand;
+    this.ms = Math.max(this.from, Math.min(this.to, ms));
+    this.plot.paint(this.ms, this.activePlan()?.route ?? EMPTY_ROUTE);
     let next = -1;
-    if (ms >= hand[0].ms && ms < hand[hand.length - 1].ms) {
-      next = 0;
-      while (next + 1 < this.marks.length && ms >= this.marks[next + 1].fromMs) next++;
+    while (next + 1 < this.stepTimes.length && this.stepTimes[next + 1] <= ms) next++;
+    if (this.steps.length && next >= this.steps.length) next = this.steps.length - 1;
+    if (next !== this.current) {
+      this.steps[this.current]?.classList.remove('is-current');
+      this.steps[next]?.classList.add('is-current');
+      this.current = next;
     }
-    if (next === this.currentStep) return;
-    this.stepText[this.currentStep]?.setAttribute('class', 'overview-slide-step');
-    this.badges[this.currentStep]?.setAttribute('class', 'overview-slide-number');
-    this.currentStep = next;
-    this.stepText[next]?.setAttribute('class', 'overview-slide-step is-current');
-    this.badges[next]?.setAttribute('class', 'overview-slide-number is-current');
   }
 
-  private readonly preference = (): void => {
+  private readonly refreshMotion = (): void => {
     this.stop();
-    if (this.demo) this.paint(this.selectedMs());
+    const ms = this.selectionMs();
+    if (this.localWindow && (!Number.isFinite(this.centre) || Math.abs(ms - this.centre) >= 50)) this.draw(ms);
+    this.paint(ms);
     this.resume();
   };
 
-  private readonly visibility = (): void => {
-    if (document.hidden) this.stop();
-    else this.resume();
-  };
-
   private resume(): void {
-    if (!this.attached || !this.demo || this.timer || this.frame || document.hidden || this.motion?.matches) return;
-    this.timer = window.setTimeout(this.start, Math.max(0, PLAY_DELAY - (Date.now() - this.selectedAt)));
+    if (!this.active || !this.activePlan()?.route.length || this.motion?.matches || document.hidden) return;
+    this.timer = window.setTimeout(() => {
+      this.timer = 0;
+      if (this.active && !document.hidden) this.frame = requestAnimationFrame(this.animate);
+    }, 400);
   }
 
-  private readonly start = (): void => {
-    this.timer = 0;
-    if (this.attached && !document.hidden && !this.motion?.matches) this.frame = requestAnimationFrame(this.animate);
-  };
-
   private readonly animate = (now: number): void => {
-    this.frame = 0;
-    if (!this.attached || document.hidden || this.motion?.matches) return;
-    if (!Number.isNaN(this.lastFrame)) {
-      const elapsed = (now - this.lastFrame) * this.speedFactor;
-      this.paint(this.firstMs + (this.ms - this.firstMs + elapsed) % this.duration);
-    }
+    if (!this.active || document.hidden || this.motion?.matches) { this.frame = 0; return; }
+    if (!Number.isNaN(this.lastFrame)) this.paint(slidePlaybackMs(this.ms, now - this.lastFrame, this.from, this.to));
     this.lastFrame = now;
     this.frame = requestAnimationFrame(this.animate);
   };
 
   private stop(): void {
-    if (this.timer) window.clearTimeout(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     if (this.frame) cancelAnimationFrame(this.frame);
     this.timer = this.frame = 0;
     this.lastFrame = NaN;

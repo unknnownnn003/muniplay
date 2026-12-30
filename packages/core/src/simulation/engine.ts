@@ -1,6 +1,6 @@
 import { JUDGE_TIMING_PRESETS, type JudgeTimingPreset, MS_PER_FRAME, resolveSpeedValue, SPACE } from '../constants.js';
 import { buildSlideContactAreas, calcPosZ, getDcmMultiplier, integrateSoflan } from '../kinematics.js';
-import { calcInterval, getBpmAtMsec, resTickToMsec } from '../parsers/c2s-time.js';
+import { resTickToMsec } from '../parsers/c2s-time.js';
 import { transformChartMirror } from '../mirror.js';
 import { type PlayOptions, getPlayFrame, normalizePlayOptions, replayOptions } from '../options.js';
 import {
@@ -45,6 +45,7 @@ import {
   selectAirWindow,
   selectTapWindow,
 } from './judge.js';
+import { DisabledKeepCheckpoints, isAirHoldNote } from './keep-checkpoints.js';
 import { ScoreTracker, resolveDefaultGaugeConfig, type GaugeConfig } from './score.js';
 
 /** c3d940 accumulates a peak until c3d6f0 carries the current gap to the next tick. */
@@ -71,12 +72,12 @@ class KeepHistory {
     this.consumed.fill(0);
   }
 
-  sample(id: number, time: number, held: boolean): void {
+  sample(id: number, time: number, lower: number, held: boolean): void {
     if (held) {
       this.seen[id] = 1;
       this.last[id] = time;
     }
-    this.gap[id] = time - this.last[id];
+    this.gap[id] = time - Math.max(this.last[id], lower);
     this.peak[id] = Math.max(this.peak[id], this.gap[id]);
   }
 
@@ -90,37 +91,6 @@ class KeepHistory {
     this.consumed[id] = stamp;
     return miss;
   }
-}
-
-// Disabled ProgJudge entries still close a keep interval before the score
-// gate (c46548..c46568). They never appear in the public JudgeTick list.
-function keepCheckpoints(chart: ChartData, note: NoteData): Float32Array | undefined {
-  // Tutorial notes with an Air attachment already suppress all ground ticks.
-  if (!isAirHoldNote(note) || note.airEndResTick === undefined) {
-    return note.disabledKeepMsec && Float32Array.from(note.disabledKeepMsec, frameAt);
-  }
-  const times: number[] = [];
-  const res = chart.header.resolution;
-  let start = note.endResTick;
-  const span = (end: number) => {
-    const bpm = getBpmAtMsec(chart.bpmTable, resTickToMsec(chart.bpmTable, start, res));
-    const first = start + calcInterval(bpm, chart.header.progJudgeBpm, res);
-    if (first < end) times.push(frameAt(resTickToMsec(chart.bpmTable, first, res)));
-    if (end < note.airEndResTick!) times.push(frameAt(resTickToMsec(chart.bpmTable, end, res)));
-    start = end;
-  };
-  if (note.airType === 5 && note.airHoldNodes) {
-    for (const n of note.airHoldNodes) if (n.hasAction) span(n.resTick);
-  }
-  if (note.airType === 8 && note.airSlideNodes) {
-    for (const n of note.airSlideNodes) if (n.isRelay && n.resTick > start) span(n.resTick);
-  }
-  if (start < note.airEndResTick) span(note.airEndResTick);
-  if (note.disabledKeepMsec) {
-    for (const ms of note.disabledKeepMsec) times.push(frameAt(ms));
-    times.sort((a, b) => a - b);
-  }
-  return Float32Array.from(times);
 }
 
 /** Compact alternate bits of the interleaved controller mask. */
@@ -246,10 +216,6 @@ function hitSeKind(
     default:
       return null;
   }
-}
-
-function isAirHoldNote(n: NoteData): boolean {
-  return n.airType === 5 || n.airType === 8;
 }
 
 /** Nominal frame of the first count-in; it sounds one frame earlier, like every guide tone. */
@@ -408,8 +374,9 @@ export class SimulationEngine {
   private readonly slideTriggers: (Float32Array | undefined)[] = [];
   private readonly groundKeep: KeepHistory;
   private readonly airKeep: KeepHistory;
-  private readonly checkpoints: (Float32Array | undefined)[];
-  private readonly checkpointIndex: Uint32Array;
+  private readonly groundKeepFast: Float32Array;
+  private readonly groundCheckpoints: DisabledKeepCheckpoints;
+  private readonly airCheckpoints: DisabledKeepCheckpoints;
   private readonly noteAirArmed: Uint8Array;
   private keepStepCounter = 0;
   private readonly bodyOrder: number[] = [];
@@ -508,6 +475,7 @@ export class SimulationEngine {
     const noteCount = this.chart.notes.length;
     this.bodyStart = new Float64Array(noteCount);
     this.bodyEnd = new Float64Array(noteCount);
+    this.groundKeepFast = new Float32Array(noteCount);
     this.activeBodies = new Uint32Array(noteCount);
     this.airLoopStarted = new Uint8Array(noteCount);
     this.airLoopEndTick = new Int32Array(noteCount).fill(-1);
@@ -555,8 +523,8 @@ export class SimulationEngine {
     this.holdEntered = new Uint8Array(noteCount);
     this.groundKeep = new KeepHistory(noteCount);
     this.airKeep = new KeepHistory(noteCount);
-    this.checkpoints = this.chart.notes.map(note => keepCheckpoints(this.chart, note));
-    this.checkpointIndex = new Uint32Array(noteCount);
+    this.groundCheckpoints = new DisabledKeepCheckpoints(this.chart, false);
+    this.airCheckpoints = new DisabledKeepCheckpoints(this.chart, true);
     this.noteAirArmed = new Uint8Array(noteCount);
 
     const { normGauge, maxGauge } = this.scoreTracker.getGaugeConfig();
@@ -738,6 +706,10 @@ export class SimulationEngine {
       const ground = note.noteType === 1 || note.noteType === 2;
       const air = isAirHoldNote(note) && note.airEndMsec !== undefined;
       if (ground || air) {
+        if (ground) {
+          const win = selectTapWindow(this.preset, this.chart.header.difficulty, note.isEx);
+          this.groundKeepFast[i] = Math.fround(win.FAST_MIS + b);
+        }
         // The existing tick scanner looks ahead 36 frames. Include early
         // head presses and Air arming, then retain the final keep sample.
         this.bodyStart[i] = frameAt(ground ? note.msec : note.endMsec) + b - SCAN_FRAMES;
@@ -758,7 +730,17 @@ export class SimulationEngine {
       }
     }
     this.bodyOrder.sort((i, j) => this.bodyStart[i] - this.bodyStart[j]);
-    this.arbiter.configure(this.chart.judgeTicks, this.chart.header.difficulty, this.preset, Math.fround(this.options.offsetB));
+    const ticks = this.chart.judgeTicks;
+    this.arbiter.configure(ticks, this.chart.header.difficulty, this.preset, b);
+    for (let i = 0; i < ticks.length; i++) {
+      const t = ticks[i];
+      if (t.category !== 'HOLD_HEAD' && t.category !== 'SLIDE_HEAD') continue;
+      let first = Infinity;
+      for (let lane = Math.max(0, t.lane); lane < Math.min(16, t.lane + t.width); lane++) {
+        first = Math.min(first, this.arbiter.fastBoundary(i, lane));
+      }
+      if (first !== Infinity) this.groundKeepFast[t.noteId] = first;
+    }
   }
 
   private updateBodies(frame: number): void {
@@ -803,7 +785,8 @@ export class SimulationEngine {
     this.checkedRows = 0;
     this.groundKeep.reset();
     this.airKeep.reset();
-    this.checkpointIndex.fill(0);
+    this.groundCheckpoints.reset();
+    this.airCheckpoints.reset();
     this.noteAirArmed.fill(0);
     this.keepStepCounter = 0;
 
@@ -940,14 +923,8 @@ export class SimulationEngine {
     const offset = Math.fround(this.options.offsetB);
     const at = Math.fround(play - offset);
     const airFrame = Math.fround(play - this.preset.AIRHOLD.OFFSET);
-    for (let id = 0; id < this.checkpoints.length; id++) {
-      const times = this.checkpoints[id];
-      if (!times) continue;
-      const clock = isAirHoldNote(this.chart.notes[id]) ? airFrame : play;
-      while (Math.fround(times[this.checkpointIndex[id]] + offset) < clock) {
-        this.checkpointIndex[id]++;
-      }
-    }
+    this.groundCheckpoints.seek(play, offset);
+    this.airCheckpoints.seek(airFrame, offset);
 
     // Play mode seek: skip prior ticks cleanly
     const ticks = this.chart.judgeTicks;
@@ -1242,18 +1219,20 @@ export class SimulationEngine {
         // AirHold uses its offset start (+154), AirSlide the unshifted start (+90).
         const origin = note.airType === 5 ? Math.fround(start + offset) : start;
         const win = selectAirWindow(preset, note.noteType, false);
-        if (airFrame >= Math.fround(origin + Math.fround(win.FAST_MIS + offset)) &&
-            airFrame <= end + offset + 1) {
+        const fast = Math.fround(win.FAST_MIS + offset);
+        if (airFrame >= Math.fround(origin + fast) && airFrame <= end + offset + 1) {
           if (!inAirHoldBand || action) this.noteAirArmed[i] = 1;
+          const relative = Math.fround(airFrame - origin);
+          if (relative >= Math.fround(fast + airKeepOffset)) {
+            const time = Math.min(relative, Math.fround(Math.fround(end - start) + airKeepOffset));
+            // c46418 and c4a465 pass an unheld sample before the air origin.
+            const held = airFrame >= origin && inAirHoldBand && this.noteAirArmed[i] === 1;
+            this.airKeep.sample(i, time, airKeepOffset, held);
+          }
           if (airFrame >= origin) {
             this.airInput.markChecked();
-            const time = Math.min(Math.fround(airFrame - origin), Math.fround(end - start + airKeepOffset));
-            this.airKeep.sample(i, time, inAirHoldBand && this.noteAirArmed[i] === 1);
-            const times = this.checkpoints[i];
-            const cursor = this.checkpointIndex[i];
-            if (times && cursor < times.length && airFrame >= Math.fround(times[cursor] + offset)) {
+            if (this.airCheckpoints.take(i, airFrame, offset, this.tickState, TICK_RESOLVED)) {
               this.airKeep.consume(i, stepStamp);
-              this.checkpointIndex[i]++;
             }
           }
         }
@@ -1276,7 +1255,7 @@ export class SimulationEngine {
           this.holdEntered[i] = 1;
           if (Math.fround(start - playFrame) >= 30 || (this.keepStepCounter !== 1 && playFrame < origin)) continue;
         }
-        if (playFrame < selectTapWindow(preset, difficulty, note.isEx).FAST_MIS + offset) continue;
+        if (playFrame < this.groundKeepFast[i]) continue;
         const lo = Math.max(0, note.lane);
         const hi = Math.min(16, note.lane + note.width);
         trigger = area = hi > lo ? (1 << hi) - (1 << lo) : 0;
@@ -1287,15 +1266,16 @@ export class SimulationEngine {
       const armed = (this.armedRows[i] | initialFree | eligible) & (trigger | (trigger << 16));
       this.armedRows[i] = armed;
       const accepted = armed & rows & (area | (area << 16));
-      if (areas || playFrame >= origin) this.checkedRows |= accepted;
-      if (playFrame < origin) continue;
-      const held = accepted !== 0;
-      const time = Math.min(Math.fround(playFrame - origin), Math.fround(end - start + keepOffset));
-      this.groundKeep.sample(i, time, held);
-      const times = this.checkpoints[i];
-      if (times && !isAirHoldNote(note) && playFrame >= Math.fround(times[this.checkpointIndex[i]] + offset)) {
+      // c3236d can record early SLIDE contact; c4df1b forces HOLD unheld.
+      const held = accepted !== 0 && (areas !== undefined || playFrame >= origin);
+      if (held) this.checkedRows |= accepted;
+      const relative = Math.fround(playFrame - origin);
+      if (relative >= Math.fround(this.groundKeepFast[i] + keepOffset)) {
+        const time = Math.min(relative, Math.fround(Math.fround(end - start) + keepOffset));
+        this.groundKeep.sample(i, time, keepOffset, held);
+      }
+      if (playFrame >= origin && this.groundCheckpoints.take(i, playFrame, offset, this.tickState, TICK_RESOLVED)) {
         this.groundKeep.consume(i, stepStamp);
-        this.checkpointIndex[i]++;
       }
     }
 
@@ -1424,17 +1404,20 @@ export class SimulationEngine {
       if (t.category === 'HOLD_TICK' || t.category === 'SLIDE_TICK') {
         const id = t.noteId;
         if (playFrame >= Math.fround(this.targetFrames[i] + offset) && this.groundKeep.consumed[id] !== stepStamp) {
-          const grade = evaluateGroundKeepGrade(this.groundKeep.consume(id, stepStamp), preset);
-          this.resolveTick(i, t, grade, 'NONE', 0, curFrame);
+          const disabled = this.groundCheckpoints.take(id, playFrame, offset, this.tickState, TICK_RESOLVED);
+          const miss = this.groundKeep.consume(id, stepStamp);
+          if (!disabled) this.resolveTick(i, t, evaluateGroundKeepGrade(miss, preset), 'NONE', 0, curFrame);
         }
         continue;
       }
 
       if (t.category === 'AIR_HOLD_TICK' || t.category === 'AIR_SLIDE_TICK') {
         const id = t.noteId;
+        if (t.category === 'AIR_SLIDE_TICK' && airFrame < frameAt(notes[id].endMsec)) continue;
         if (airFrame >= Math.fround(this.targetFrames[i] + offset) && this.airKeep.consumed[id] !== stepStamp) {
-          const grade = evaluateAirKeepGrade(this.airKeep.seen[id] === 1, this.airKeep.consume(id, stepStamp), preset);
-          this.resolveTick(i, t, grade, 'NONE', 0, curFrame);
+          const disabled = this.airCheckpoints.take(id, airFrame, offset, this.tickState, TICK_RESOLVED);
+          const miss = this.airKeep.consume(id, stepStamp);
+          if (!disabled) this.resolveTick(i, t, evaluateAirKeepGrade(this.airKeep.seen[id] === 1, miss, preset), 'NONE', 0, curFrame);
         }
         continue;
       }

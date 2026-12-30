@@ -63,6 +63,18 @@ it('samples AirSlide keep separately from its terminal Action and uses height, n
   expect(hits).toEqual([149.5, 4, 164.5, 4, 196, 0]);
 });
 
+it.each([
+  ['AHD\t1\t0\t4\t4\tTAP\t144\tDEF', 'AIR_HOLD_TICK'],
+  ['ASD\t1\t0\t4\t4\tTAP\t5.0\t144\t4\t4\t6.0\tDEF', 'AIR_SLIDE_TICK'],
+])('does not count a pre-centre-only air contact in %s (0xc46418..0xc46491, 0xc4a465..0xc4a4ec)', (note, category) => {
+  const sample = body(`TAP\t1\t0\t4\t4\n${note}`);
+  sample(118.5, 0);
+  sample(119, 0, 100);
+  sample(119.5, 0);
+  expect(sample(134.5, 0)).toBeUndefined();
+  expect(sample(149.5, 0)).toMatchObject({ category, grade: 0 });
+});
+
 it.each(['HLD\t1\t0\t4\t1\t96', 'SLD\t1\t0\t4\t1\t96\t4\t1\tSLD'])(
   'requires a free sensor or a previous accepted contact for %s', notes => {
     const held = body(notes);
