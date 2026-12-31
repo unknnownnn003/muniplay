@@ -5,6 +5,7 @@ import {
 } from '@muniplay/overview';
 import type { MuniPlayerElement } from '@muniplay/player';
 import baseStyles from '../../../packages/overview/src/theme.css?inline';
+import { songStage } from './catalog.js';
 import { ChartRequestError, chartId, keyFrom, loadChart, loadSong, type ChartRevision, type ChartSource, type Song, type SongChart } from './chart.js';
 import {
   DEFAULT_VIEWER_SETTINGS, FIELD_INFO, FIELD_WALLS, GUIDE_LINES, playOptionsOf, readViewerSettings, type ViewerSettings,
@@ -19,6 +20,8 @@ export type ViewerView = 'chart' | 'preview';
 export interface ChartViewerOptions {
   /** Folder of the kit, with `assets/`, `charts/` and `songs/`. */
   baseUrl: string;
+  /** Optional, separately published stage and HUD folder under assets/. */
+  previewAssets?: string;
   /** Address of the key endpoint. */
   keyUrl: string;
   /** Address of the music of a song, or null without music. */
@@ -169,6 +172,11 @@ export class ChartViewer {
   private player: MuniPlayerElement | null = null;
   private playerLoad: Promise<void> | null = null;
   private playerChart = '';
+  private plainPack: import('./player.js').GameAssetPack | null = null;
+  private stage: string | null = null;
+  private hud = false;
+  private pendingVisual?: 'stage' | 'hud';
+  private failedVisual?: 'stage' | 'hud';
   /** Address of the music in the player. Undefined when unknown. */
   private playerMusic: string | null | undefined;
   private destroyed = false;
@@ -529,6 +537,16 @@ export class ChartViewer {
   private useSong(song: Song): void {
     this.picks.hidden = false;
     this.clear();
+    // A manual download applies only to the current song.
+    if (this.stage || this.player?.getAssetPack()?.hudLayout) {
+      this.player?.remove();
+      this.player = this.playerLoad = this.plainPack = null;
+      this.playerChart = '';
+      this.playerMusic = undefined;
+      this.stage = null;
+      this.hud = false;
+    }
+    this.failedVisual = undefined;
     this.title.textContent = this.title.title = song.title;
     this.artist.textContent = song.artist;
     this.difficulties.replaceChildren(...song.charts.map((chart) => {
@@ -664,6 +682,7 @@ export class ChartViewer {
     for (const button of this.views.children) button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.view === this.view));
     this.seekBar.disabled = !ready;
     this.playButton.disabled = !ready || (this.view === 'preview' && this.playerChart !== this.dataKey);
+    if (!this.sheet.hidden && this.options.previewAssets) this.renderSettings();
   }
 
   private changed(): void {
@@ -692,9 +711,9 @@ export class ChartViewer {
     element.setLocale(this.locale === 'en' ? 'en' : 'zh-CN');
     // A hidden stage has no size to draw at.
     this.previewStage.append(element);
+    this.plainPack = pack;
     if (pack) {
       element.setAssetPack(pack);
-      // The art of the arcade HUD is not part of the kit.
       element.setArcadeHudVisible(false);
       if (pack.manifest.seManifest) void element.loadSePackManifest(`${base}/${pack.manifest.seManifest}`);
     }
@@ -751,7 +770,13 @@ export class ChartViewer {
         return;
       }
       if (signal.aborted) return;
+      // A page may already have registered an older player element in another tool.
       core.getAudioEngine().setPreviewChart?.(data, core.getPlayOptions());
+      const { song, chart } = state;
+      player.setHudSongInfo({
+        title: song.title, artist: song.artist, difficultyId: chart.difficulty, difficultyName: DIFFICULTIES[chart.difficulty],
+        level: parseInt(chart.level, 10) || 0, levelDisplay: chart.level,
+      });
       this.playerChart = dataKey;
       this.say('preview', message);
       this.syncView();
@@ -856,6 +881,46 @@ export class ChartViewer {
     audio.setMasterSeVolume(settings.seVolume);
   }
 
+  private async toggleVisual(kind: 'stage' | 'hud'): Promise<void> {
+    const { player, state, plainPack, previewJob: { signal }, options: { previewAssets } } = this;
+    if (!state || !plainPack || !player || !previewAssets || this.pendingVisual || signal.aborted) return;
+    const stage = kind === 'stage' ? (this.stage ? null : songStage(state.song, state.chart.difficulty)?.id ?? null) : this.stage;
+    const hud = kind === 'hud' ? !this.hud : this.hud;
+    if (kind === 'hud' && player.getAssetPack()?.hudLayout) {
+      player.setArcadeHudVisible(hud);
+      this.hud = hud;
+      this.renderSettings();
+      this.sheet.querySelector<HTMLButtonElement>('[data-visual="hud"]')?.focus({ preventScroll: true });
+      return;
+    }
+    this.pause();
+    this.pendingVisual = kind;
+    this.sheet.focus({ preventScroll: true });
+    this.failedVisual = undefined;
+    this.renderSettings();
+    try {
+      const { previewPack } = await import('./player.js');
+      const pack = await previewPack(plainPack, previewAssets, stage, hud, signal);
+      if (signal.aborted || this.playing) return;
+      if (!pack) throw Error('Incomplete preview');
+      player.setAssetPack(pack);
+      player.setStageId(stage);
+      this.stage = stage;
+      this.hud = hud;
+      await player.player!.getRenderer().whenStageReady?.();
+      if (signal.aborted) return;
+      player.setArcadeHudVisible(hud);
+    } catch {
+      if (!signal.aborted) this.failedVisual = kind;
+    } finally {
+      this.pendingVisual = undefined;
+      if (!this.destroyed && !this.sheet.hidden) {
+        this.renderSettings();
+        if (this.sheet.matches(':focus')) this.sheet.querySelector<HTMLButtonElement>(`[data-visual="${kind}"]`)?.focus({ preventScroll: true });
+      }
+    }
+  }
+
   private toggleSettings(open: boolean): void {
     if (open) this.renderSettings();
     this.sheet.hidden = !open;
@@ -936,6 +1001,24 @@ export class ChartViewer {
     const signed = (value: number) => (value > 0 ? `+${value}` : String(value));
     const percent = (value: number) => `${value}%`;
     const orOff = (value: number) => (value ? String(value) : text.off);
+    if (this.options.previewAssets && this.view === 'preview' && this.state && this.plainPack && this.playerChart === this.dataKey && this.data) {
+      const stage = songStage(this.state.song, this.state.chart.difficulty);
+      const control = (kind: 'stage' | 'hud', label: string, enabled: boolean) => {
+        const row = make('div', 'row');
+        const name = make('span');
+        name.textContent = label;
+        const button = make('button', 'btn', { type: 'button', 'data-visual': kind });
+        button.disabled = !!this.pendingVisual;
+        button.textContent = this.pendingVisual === kind ? text.loading : this.failedVisual === kind ? text.retry
+          : enabled ? text.hide : this.playing ? text.pauseLoad : text.load;
+        button.setAttribute('aria-label', label + ' · ' + button.textContent);
+        button.addEventListener('click', () => void this.toggleVisual(kind));
+        row.append(name, button);
+        return row;
+      };
+      section(text.visuals, ...(stage ? [control('stage', text.stage + ' · ' + stage.name, !!this.stage)] : []),
+        control('hud', text.hud, this.hud));
+    }
     section(text.field,
       stepper(text.speed, Math.max(0, speeds.findIndex(({ display }) => display === settings.speed)), [0, speeds.length - 1],
         (index) => speeds[index].label, (index) => ({ speed: speeds[index].display }), { parse: speedIndex }),

@@ -42,6 +42,24 @@ export interface Song extends SongFields {
   charts: SongChart[];
 }
 
+// Use the song's debut, even on a later ULTIMA or a revised chart.
+const versions = ['CHUNITHM', 'AIR', 'STAR', 'AMAZON', 'CRYSTAL', 'PARADISE', 'PARADISE LOST',
+  'NEW', 'SUN', 'LUMINOUS', 'VERSE', 'MATE'];
+
+export function songStage(song: Song, difficulty: number) {
+  if (difficulty === 5) return { id: '000000', name: "WORLD'S END" };
+  let earliest = Infinity;
+  for (const chart of song.charts) {
+    if (chart.difficulty === 5) continue;
+    const version = chart.revisions[0]?.version;
+    if (!version) continue;
+    const name = version === 'PLUS' ? 'CHUNITHM' : version.replace(/ PLUS$/, '').replace(/^X-VERSE(-X)?$/, 'VERSE');
+    const index = versions.indexOf(name);
+    if (index >= 0) earliest = Math.min(earliest, index);
+  }
+  return Number.isFinite(earliest) ? { id: String(earliest + 1).padStart(6, '0'), name: versions[earliest] } : null;
+}
+
 function paddedMusicId(id: string | number): string {
   if ((typeof id === 'number' && !Number.isSafeInteger(id)) || !/^\d+$/.test(String(id))) {
     throw new RangeError('Invalid music ID');

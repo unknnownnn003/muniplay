@@ -426,7 +426,7 @@ export function releaseUploadedStage(pack: GameAssetPack, stageId: string): void
 
 export async function loadGameAssetPack(
   baseUrl = '/game-assets',
-  options: { preloadHudClips?: boolean; streamWebGL?: boolean; loadStageScenes?: boolean } = {},
+  options: { preloadHudClips?: boolean; streamWebGL?: boolean; loadStageScenes?: boolean; manifest?: GameAssetManifest } = {},
 ): Promise<GameAssetPack | null> {
   if (typeof fetch !== 'function') {
     return null;
@@ -435,7 +435,7 @@ export async function loadGameAssetPack(
   const normalizedBase = normalizeBaseUrl(baseUrl);
 
   try {
-    const manifest = await fetchJson<GameAssetManifest>(
+    const manifest = options.manifest ?? await fetchJson<GameAssetManifest>(
       resolveAssetUrl(normalizedBase, 'manifest.json'),
     );
 
