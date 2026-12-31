@@ -751,6 +751,7 @@ export class ChartViewer {
         return;
       }
       if (signal.aborted) return;
+      core.getAudioEngine().setPreviewChart?.(data, core.getPlayOptions());
       this.playerChart = dataKey;
       this.say('preview', message);
       this.syncView();
@@ -850,6 +851,7 @@ export class ChartViewer {
     player.setNoteThickness(Math.round((1 + settings.noteThickness * 0.05) * 100) / 100);
     player.setFieldInfoMode(settings.fieldInfo);
     const audio = player.player!.getAudioEngine();
+    audio.setPreviewOptions?.(player.player!.getPlayOptions());
     audio.setBgmVolume(settings.musicVolume);
     audio.setMasterSeVolume(settings.seVolume);
   }

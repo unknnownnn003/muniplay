@@ -1800,7 +1800,8 @@ export class MuniPlayer {
       else this.startLoopAfterFrame();
       return;
     }
-    const curMs = this.audio.update(nowPerfMs);
+    // A busy main thread may run this callback well after the RAF timestamp.
+    const curMs = this.audio.update(this.audio.schedulesPreview ? performance.now() : nowPerfMs);
     const curFrame = curMs / MS_PER_FRAME;
 
     if (this.sim) {
@@ -1925,7 +1926,7 @@ export class MuniPlayer {
     seEvents: readonly import('@muniplay/core').SeEvent[],
     curFrame: number,
   ): void {
-    if (seEvents.length > 0) {
+    if (seEvents.length > 0 && !this.audio.schedulesPreview) {
       this.audio.playSeEvents(seEvents, this.playOptions);
     }
 

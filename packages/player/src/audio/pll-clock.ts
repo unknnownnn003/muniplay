@@ -93,6 +93,7 @@ export class PllAudioClock {
   private skew = 1.0;
   private integrator = 0;
   private acquiring = false;
+  private preview = false;
   private acquireSamples = 0;
   private acquireErrorMs = 0;
   private previousSkew = 1;
@@ -117,6 +118,7 @@ export class PllAudioClock {
   }
 
   private resetLoop(): void {
+    this.preview = false;
     this.acquiring = true;
     this.acquireSamples = 0;
     this.acquireErrorMs = 0;
@@ -162,6 +164,16 @@ export class PllAudioClock {
     this.lastPerfMs = nowPerfMs;
     this.resetLoop();
     this.running = true;
+  }
+
+  /** Hold the opening frame until the scheduled sample reaches the device.
+   * Preview can wait once instead of spending the first beats at up to 10% reduced speed. */
+  startPreview(mediaMs: number, ctx: AudioClockSource, start: number): void {
+    this.startAudioContext(mediaMs, ctx, start);
+    this.preview = true;
+    const delay = start - this.outputTimeSec(ctx, this.lastPerfMs);
+    this.lastPerfMs += Math.max(0, delay * 1000);
+    this.acquiring = false;
   }
 
   /**
@@ -337,7 +349,8 @@ export class PllAudioClock {
       this.acquiring = false;
     } else if (Math.abs(phaseErrorMs) >= this.hardSnapMs) {
       // A newly scheduled source may still be in the output queue. Only snap once locked.
-      this.estMediaMs = observedMs;
+      // A stale device timestamp must never rewind autoplay or re-emit a judgement.
+      this.estMediaMs = this.preview ? Math.max(this.estMediaMs, observedMs) : observedMs;
       this.integrator = 0;
       this.skew = this.previousSkew = 1;
       this.hardSnapCount++;

@@ -1,4 +1,4 @@
-import { type PlayOptions, type SeEvent, type SeEventKind } from '@muniplay/core';
+import { MS_PER_FRAME, SimulationEngine, type ChartData, type PlayOptions, type SeEvent, type SeEventKind } from '@muniplay/core';
 import { PllAudioClock, type PllAudioClockOptions, type PllDiagnostics } from './pll-clock.js';
 import {
   type CustomSePackSource,
@@ -11,6 +11,10 @@ import {
   getCueGainFromOptions,
   getCueOptionGain,
 } from './synth-se.js';
+
+// Sample the existing autoplay rules four times per game frame to preserve
+// subdivisions that would otherwise alternate between one and two frames.
+const PREVIEW_STEP = 0.25;
 
 export type PitchMode = 'varispeed' | 'preserve-pitch';
 
@@ -296,6 +300,7 @@ interface SeVoice {
   startAt: number;
   endAt: number;
   tracks: number;
+  preview: boolean;
 }
 
 /** Loop state of `SimulationSnapshot` that drives the continuous voices. */
@@ -353,6 +358,10 @@ export class AudioEngine {
   // Independent SequenceTable Type 6 cursors for 47, 48 and 85.
   private readonly loopLastUs = new Float64Array(3).fill(-Infinity);
   private readonly loopTrack = new Uint8Array(3);
+
+  private preview?: { sim: SimulationEngine; options: PlayOptions; origin: number; frame: number };
+  private previewTime?: number;
+  private previewTimer?: ReturnType<typeof setInterval>;
 
   // Retriggers share a voice across aliases and limited ACF categories.
   // Pool ID 1 includes Voice_System and release tails. PlayMusic uses its own pools.
@@ -645,8 +654,7 @@ export class AudioEngine {
       return;
     }
 
-    // Standalone wall-clock fallback (no BGM or AudioContext still locked)
-    this.clock.startWallClock(targetMs);
+    this.startWithoutMusic(targetMs);
   }
 
   pause(): number {
@@ -704,7 +712,7 @@ export class AudioEngine {
       return;
     }
 
-    this.clock.startWallClock(target);
+    this.startWithoutMusic(target);
   }
 
   setPlaybackRate(rate: number): void {
@@ -715,7 +723,9 @@ export class AudioEngine {
     this.clock.setPlaybackRate(next);
 
     if (this.playing) {
-      if (this.mediaEl && !this.bufferSource) {
+      if (this.schedulesPreview && !this.bufferSource) {
+        this.seek(this.clock.getMediaMs());
+      } else if (this.mediaEl && !this.bufferSource) {
         this.mediaEl.playbackRate = next;
         this.applyPreservesPitch(this.mediaEl, this.pitchMode === 'preserve-pitch');
       } else if (this.bufferSource && this.ctx) {
@@ -789,6 +799,61 @@ export class AudioEngine {
     }
 
     return mediaMs;
+  }
+
+  /** Only the chart viewer opts in. Human input and replays stay on the live judgement path. */
+  setPreviewChart(chart: ChartData, options: PlayOptions): void {
+    if (this.schedulesPreview) this.pause();
+    this.preview = { sim: new SimulationEngine(chart, { mode: 'autoplay', playOptions: options }),
+      options, origin: 0, frame: 0 };
+  }
+
+  setPreviewOptions(options: PlayOptions): void {
+    if (this.preview) this.preview.options = options;
+  }
+
+  get schedulesPreview(): boolean {
+    return this.previewTimer !== undefined;
+  }
+
+  private startWithoutMusic(targetMs: number): void {
+    const ctx = this.ctx;
+    if (this.preview && ctx?.state === 'running') this.startPreview(ctx, targetMs, ctx.currentTime + 0.01);
+    else this.clock.startWallClock(targetMs);
+  }
+
+  private startPreview(ctx: AudioContext, targetMs: number, start: number): void {
+    const preview = this.preview!;
+    this.clock.startPreview(targetMs, ctx, start);
+    preview.origin = start - targetMs / (1000 * this.playbackRate);
+    preview.frame = Math.ceil(targetMs / (MS_PER_FRAME * PREVIEW_STEP)) * PREVIEW_STEP;
+    preview.sim.seek(preview.frame - PREVIEW_STEP);
+    // Keep sound preparation outside the render callback.
+    this.schedulePreview();
+    this.previewTimer = setInterval(() => this.schedulePreview(), 30);
+  }
+
+  private schedulePreview(): void {
+    const preview = this.preview!, now = this.ctx!.currentTime;
+    const seconds = MS_PER_FRAME / (1000 * this.playbackRate);
+    // Keep the original BGM sample anchor. A stall beyond the window discards
+    // missed attacks in one step instead of replaying the backlog on screen.
+    const first = Math.ceil((now - preview.origin) / (seconds * PREVIEW_STEP)) * PREVIEW_STEP;
+    if (preview.frame < first) {
+      preview.sim.step(first - PREVIEW_STEP);
+      preview.frame = first;
+    }
+    const last = (now + 0.12 - preview.origin) / seconds;
+    try {
+      for (; preview.frame <= last; preview.frame += PREVIEW_STEP) {
+        const events = preview.sim.step(preview.frame).seEvents;
+        if (!events.length) continue;
+        this.previewTime = preview.origin + preview.frame * seconds;
+        this.playSeEvents(events, preview.options);
+      }
+    } finally {
+      this.previewTime = undefined;
+    }
   }
 
   getMediaMs(nowPerfMs?: number): number {
@@ -977,6 +1042,7 @@ export class AudioEngine {
     this.disposed = true;
     this.stop();
     this.clearBgm();
+    this.preview = undefined;
     if (this.mediaElNode) {
       try {
         this.mediaElNode.disconnect();
@@ -1033,7 +1099,7 @@ export class AudioEngine {
 
   private startBufferSourcePlayback(ctx: AudioContext, targetMs: number): void {
     if (!this.bgmBuffer) {
-      this.clock.startWallClock(targetMs);
+      this.startWithoutMusic(targetMs);
       return;
     }
 
@@ -1049,8 +1115,7 @@ export class AudioEngine {
     const audioPosSec = Math.max(0, position);
 
     if (audioPosSec >= this.bgmBuffer.duration) {
-      // Beyond BGM end: run on wall-clock
-      this.clock.startWallClock(targetMs);
+      this.startWithoutMusic(targetMs);
       return;
     }
 
@@ -1068,7 +1133,8 @@ export class AudioEngine {
     }
     src.start(startWhen, audioPosSec);
     this.bufferSource = src;
-    this.clock.startAudioContext(targetMs, ctx, clockStart);
+    if (this.preview) this.startPreview(ctx, targetMs, clockStart);
+    else this.clock.startAudioContext(targetMs, ctx, clockStart);
   }
 
   private async startMediaElementPlayback(
@@ -1149,6 +1215,14 @@ export class AudioEngine {
   }
 
   private stopActiveBgmNodes(): void {
+    if (this.schedulesPreview) {
+      clearInterval(this.previewTimer);
+      this.previewTimer = undefined;
+      for (const voice of this.sePool) {
+        if (voice.preview && voice.endAt > this.ctx!.currentTime) this.releaseVoice(voice);
+      }
+      this.cueVoices.clear();
+    }
     if (this.bufferSource) {
       try {
         this.bufferSource.stop();
@@ -1194,7 +1268,7 @@ export class AudioEngine {
     const previous = this.cueVoices.get(group);
     const voice = this.startVoice(entry, level, false, -1, delaySec);
     if (!voice) return;
-    if (previous) this.releaseVoice(previous);
+    if (previous) this.releaseVoice(previous, this.previewTime);
     this.cueVoices.set(group, voice);
   }
 
@@ -1272,7 +1346,7 @@ export class AudioEngine {
     const capacity = 153;
     if (used >= capacity - 1) return null;
     const tracks = entry.tracks ?? 1;
-    const now = time + delaySec;
+    const now = this.previewTime ?? time + delaySec;
     const source = ctx.createBufferSource();
     source.buffer = entry.buffer;
     if (loop) {
@@ -1300,14 +1374,15 @@ export class AudioEngine {
       if (!old.tracks) old.source.stop(time);
     }
     const voice = { key, source, gain, level, startAt: now, releaseSec: entry.releaseSec ?? DEFAULT_RELEASE_SEC,
-      tracks, endAt: loop ? Infinity : now + entry.buffer.duration };
+      tracks, preview: this.previewTime !== undefined, endAt: loop ? Infinity : now + entry.buffer.duration };
     pool.push(voice);
     return voice;
   }
 
-  private releaseVoice(voice: SeVoice): void {
+  private releaseVoice(voice: SeVoice, at?: number): void {
     if (!this.ctx || !voice.tracks) return;
-    const now = this.ctx.currentTime;
+    const now = at ?? this.ctx.currentTime;
+    if (voice.endAt <= now) return;
     // A release envelope belongs only to a voice that has actually started.
     const pending = now < voice.startAt;
     voice.endAt = Math.min(voice.endAt, pending ? now : now + voice.releaseSec);
