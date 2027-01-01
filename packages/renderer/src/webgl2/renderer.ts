@@ -2436,10 +2436,11 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     const effects = this.effects;
     if (!effects) return;
     const airMask = state.input.airMask;
-    const held = airMask !== 0 || (this.arcadeNotes?.isAirHeld ?? false);
+    // Autoplay has no hand to show.
+    const held = state.snapshot.mode !== 'autoplay' && (airMask !== 0 || (this.arcadeNotes?.isAirHeld ?? false));
     let beams = 0;
     if (held) {
-      const sensor = airMask === 0 || state.snapshot.mode === 'autoplay' ? 0 : 31 - Math.clz32(airMask);
+      const sensor = airMask === 0 ? 0 : 31 - Math.clz32(airMask);
       beams = AIR_BEAMS_BY_SENSOR[Math.min(sensor, AIR_BEAMS_BY_SENSOR.length - 1)];
     }
     const step = Math.max(0, state.curFrame - this.airLightsFrame);

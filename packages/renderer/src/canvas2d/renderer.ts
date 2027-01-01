@@ -657,7 +657,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     }
 
     // 6-level IR Air side pillars
-    const airMask = state.input.airMask;
+    const airMask = state.snapshot.mode === 'autoplay' ? 0 : state.input.airMask;
     for (let lvl = 0; lvl < 6; lvl++) {
       const lit = ((airMask >>> lvl) & 1) !== 0;
       const y0 = lvl * SPACE.AIR_HEIGHT_UNIT;
