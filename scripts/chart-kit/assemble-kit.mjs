@@ -95,14 +95,15 @@ async function copyTypes(out) {
   const temporary = join(out, '.sdk');
   const compile = ['--declaration', '--emitDeclarationOnly', '--skipLibCheck', '--target', 'ES2022', '--module', 'ESNext',
     '--moduleResolution', 'bundler', '--strict', '--lib', 'ES2022,DOM,DOM.Iterable', '--rootDir', join(HERE, 'sdk'), '--outDir', temporary];
-  execFileSync(process.execPath, [tsc, ...compile, ...['styles.d', 'chart', 'overview', 'player', 'viewer'].map((name) => join(HERE, 'sdk', `${name}.ts`))], { cwd: REPO, stdio: 'inherit' });
+  execFileSync(process.execPath, [tsc, ...compile, ...['styles.d', 'chart', 'overview', 'player', 'export', 'viewer'].map((name) => join(HERE, 'sdk', `${name}.ts`))], { cwd: REPO, stdio: 'inherit' });
   for (const name of await readdir(temporary)) {
     const text = await readFile(join(temporary, name), 'utf8');
-    await writeFile(join(out, name), text.replace(/(['"])@muniplay\/(\w+)\1/g, '$1./packages/$2/index.js$1'));
+    await writeFile(join(out, name), text.replace(/(['"])@muniplay\/(\w+)(?:\/([\w-]+))?\1/g,
+      (_, quote, name, file = 'index') => `${quote}./packages/${name}/${file}.js${quote}`));
   }
   await rm(temporary, { recursive: true });
   // TypeScript looks for declarations beside the module that a page imports.
-  for (const name of ['chart', 'overview', 'player', 'viewer']) await writeFile(join(out, '..', `${name}.d.ts`), `export * from './types/${name}.js';\n`);
+  for (const name of ['chart', 'overview', 'player', 'export', 'viewer']) await writeFile(join(out, '..', `${name}.d.ts`), `export * from './types/${name}.js';\n`);
 }
 
 async function readOptions() {

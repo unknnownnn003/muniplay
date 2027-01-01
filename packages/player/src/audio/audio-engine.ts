@@ -1,4 +1,5 @@
 import { MS_PER_FRAME, SimulationEngine, type ChartData, type PlayOptions, type SeEvent, type SeEventKind } from '@muniplay/core';
+import type { OfflineTimeline } from './offline-timeline.js';
 import { PllAudioClock, type PllAudioClockOptions, type PllDiagnostics } from './pll-clock.js';
 import {
   type CustomSePackSource,
@@ -28,6 +29,8 @@ export interface AudioEngineOptions {
   masterSeVolume?: number;
   clockOptions?: PllAudioClockOptions;
   onLoopWrap?: (loopStartMs: number) => void;
+  /** Schedule every sound here instead of playing it. */
+  timeline?: OfflineTimeline;
 }
 
 export interface LoopRange {
@@ -382,9 +385,11 @@ export class AudioEngine {
   private pausedMediaMs = 0;
   private playGeneration = 0;
   private disposed = false;
+  private readonly timeline?: OfflineTimeline;
 
   constructor(options?: AudioEngineOptions) {
-    this.clock = new PllAudioClock(options?.clockOptions);
+    const timeline = this.timeline = options?.timeline;
+    this.clock = new PllAudioClock(timeline ? { now: () => timeline.currentTime * 1000 } : options?.clockOptions);
     this.seBank = new SynthSeBank();
     this.playbackRate = clamp(options?.playbackRate ?? 1.0, MIN_RATE, MAX_RATE);
     this.pitchMode = options?.pitchMode ?? 'varispeed';
@@ -1095,9 +1100,9 @@ export class AudioEngine {
         ? AudioContext
         : (globalThis as unknown as { webkitAudioContext?: typeof AudioContext })
             .webkitAudioContext;
-    if (!Ctor) return null;
+    if (!Ctor && !this.timeline) return null;
 
-    const ctx = new Ctor({ latencyHint: 'interactive' });
+    const ctx = this.timeline?.context ?? new Ctor!({ latencyHint: 'interactive' });
     const bgmGain = ctx.createGain();
     bgmGain.gain.value = this.bgmVolume * PHONE_BUS_GAIN;
     bgmGain.connect(ctx.destination);
@@ -1126,7 +1131,7 @@ export class AudioEngine {
 
     this.applyBufferLoop(src, this.bgmBuffer.duration);
 
-    const clockStart = ctx.currentTime + 0.01;
+    const clockStart = ctx.currentTime + (this.timeline ? 0 : 0.01);
     const position = (targetMs + this.musicOffsetMs) / 1000;
     const startWhen = clockStart + Math.max(0, -position) / this.playbackRate;
     const audioPosSec = Math.max(0, position);
@@ -1242,8 +1247,13 @@ export class AudioEngine {
     }
     if (this.bufferSource) {
       try {
-        this.bufferSource.stop();
-        this.bufferSource.disconnect();
+        if (this.timeline) {
+          // The mix is rendered later and still needs the part that came before.
+          this.bufferSource.stop(this.timeline.currentTime);
+        } else {
+          this.bufferSource.stop();
+          this.bufferSource.disconnect();
+        }
       } catch {
         // already stopped
       }

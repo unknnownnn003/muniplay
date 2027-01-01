@@ -9,6 +9,7 @@ export default defineConfig({
     lib: {
       entry: {
         index: resolve(__dirname, 'src/index.ts'),
+        'video-export': resolve(__dirname, 'src/video-export.ts'),
         'element-auto': resolve(__dirname, 'src/element-auto.ts'),
       },
       formats: ['es'],

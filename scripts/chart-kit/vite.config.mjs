@@ -28,8 +28,11 @@ export default defineConfig(({ mode }) => ({
   root: at('.'),
   plugins: mode === 'server' ? [] : [minifyModules()],
   resolve: {
-    alias: ['core', 'renderer', 'overview', 'player'].map((name) => (
-      { find: `@muniplay/${name}`, replacement: at(`../../packages/${name}/src/index.ts`) })),
+    alias: [
+      { find: '@muniplay/player/video-export', replacement: at('../../packages/player/src/video-export.ts') },
+      ...['core', 'renderer', 'overview', 'player'].map((name) => (
+        { find: `@muniplay/${name}`, replacement: at(`../../packages/${name}/src/index.ts`) })),
+    ],
   },
   build: {
     target: TARGET,
@@ -37,7 +40,7 @@ export default defineConfig(({ mode }) => ({
     emptyOutDir: mode !== 'server',
     lib: {
       entry: mode === 'server' ? { 'key-endpoint': at('key-endpoint.mjs') }
-        : { chart: at('sdk/chart.ts'), overview: at('sdk/overview.ts'), player: at('sdk/player.ts'), viewer: at('sdk/viewer.ts') },
+        : { chart: at('sdk/chart.ts'), overview: at('sdk/overview.ts'), player: at('sdk/player.ts'), export: at('sdk/export.ts'), viewer: at('sdk/viewer.ts') },
       formats: ['es'],
     },
     rollupOptions: { output: { chunkFileNames: 'chunks/[name]-[hash].js' } },

@@ -27,6 +27,10 @@
       "types": "./dist/input/controllers/index.d.ts",
       "default": "./dist/input/controllers/index.js"
     },
+    "./video-export": {
+      "types": "./dist/video-export.d.ts",
+      "default": "./dist/video-export.js"
+    },
     "./element": {
       "types": "./dist/element-auto.d.ts",
       "default": "./dist/element-auto.js"
@@ -37,6 +41,7 @@
   },
   "dependencies": {
     "@muniplay/core": "*",
-    "@muniplay/renderer": "*"
+    "@muniplay/renderer": "*",
+    "mediabunny": "^1.66.8"
   }
 }

@@ -136,7 +136,20 @@ player.on('judge', (ev) => {
 
 `MuniPlayer` and `InputHub` accept `touchStroke: false` for Classic, `true` for Stroke, or a tuning object such as `{ minTravelMm: 3.5, coverageMm: 1 }`. Canvas adapters inherit the hub default. To switch live, use `player.setTouchStrokeOptions(false)` or `element.touchStroke = false`. The separate touch deck keeps its AIR strips. Keyboard and controller inputs keep their native sampling.
 
-### 3. Headless Simulation & Deterministic Replay Verification (`@muniplay/core`)
+### 3. Video Export
+
+```ts
+import { exportVideo } from '@muniplay/player/video-export';
+
+const { blob } = await exportVideo({
+  chart: '/charts/0003_03.c2s', music: '/music/0003.mp3', assets: '/game-assets',
+  startMs: 30_000, endMs: 45_000, width: 1920, height: 1080, fps: 60,
+});
+```
+
+`node scripts/export-video.mjs` does the same from a shell. See [docs/VIDEO_EXPORT.md](./docs/VIDEO_EXPORT.md).
+
+### 4. Headless Simulation & Deterministic Replay Verification (`@muniplay/core`)
 
 ```ts
 import { parseC2s, SimulationEngine, verifyReplay } from '@muniplay/core';

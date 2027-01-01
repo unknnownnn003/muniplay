@@ -21,6 +21,7 @@
     "verify:corpus": "node scripts/verify-hdd-corpus.mjs"
   },
   "devDependencies": {
+    "@mediabunny/aac-encoder": "^1.66.8",
     "@playwright/test": "^1.55.0",
     "@types/node": "^22.15.0",
     "jsdom": "^26.1.0",

@@ -39,6 +39,7 @@ import {
   type PllDiagnostics,
   type SePresetId,
 } from './audio/index.js';
+import type { OfflineTimeline } from './audio/offline-timeline.js';
 import {
   CanvasPointerAdapter,
   InputHub,
@@ -215,6 +216,8 @@ export interface MuniPlayerOptions {
   renderer?: IFieldRenderer;
   /** Optional custom renderer factory (e.g. `createFieldRenderer` from `@muniplay/renderer`). */
   createRenderer?: FieldRendererFactory;
+  /** @internal Time and sound of a video export. The host steps the player with `stepOffline()`. */
+  timeline?: OfflineTimeline;
 }
 
 export interface MuniPlayerEventMap {
@@ -318,6 +321,21 @@ function looksLikeChartUrl(str: string): boolean {
     return detectChartFormat(trimmed) === 'unknown' || /\.(c2s|sus|ugc)(\?.*)?$/i.test(trimmed);
   }
   return false;
+}
+
+/** @internal Fetches and parses a chart given as an address, text or `{ text }`. Parsed charts pass through. */
+export async function readChart(
+  source: ChartSourceInput,
+  susAirDownDirMode: PlayOptions['susAirDownDirMode'],
+): Promise<ChartData> {
+  if (isChartDataObject(source)) return source;
+  if (typeof source !== 'string') {
+    return detectAndParseChart(source.text, { filename: source.filename, format: source.format, susAirDownDirMode });
+  }
+  if (!looksLikeChartUrl(source)) return detectAndParseChart(source, { susAirDownDirMode });
+  const resp = await fetch(source);
+  if (!resp.ok) throw new Error(`Failed to fetch chart from "${source}": ${resp.status}`);
+  return detectAndParseChart(await resp.text(), { filename: source, susAirDownDirMode });
 }
 
 function createEmptySnapshot(mode: SimulationMode): SimulationSnapshot {
@@ -470,6 +488,8 @@ export class MuniPlayer {
   private interruptSnapshot: SimulationSnapshot | null = null;
   private contextLost = false;
   private destroyed = false;
+  private readonly timeline?: OfflineTimeline;
+  private skipRender = false;
 
   private readonly judgeHistory: JudgeHistoryEntry[] = [];
   private readonly recentJudges: JudgeEvent[] = [];
@@ -502,6 +522,7 @@ export class MuniPlayer {
       this.ownsCanvas = true;
     }
 
+    this.timeline = options?.timeline;
     this.hudCanvas = options?.hudCanvas ?? null;
     this.lazyHudSurface = options?.lazyHudSurface ?? false;
     this.snapCanvasToDevicePixels = options?.snapCanvasToDevicePixels ?? false;
@@ -600,6 +621,7 @@ export class MuniPlayer {
     }
 
     this.audio = new AudioEngine({
+      timeline: this.timeline,
       sePreset: options?.sePreset ?? 'A',
       playbackRate: options?.playbackRate ?? 1.0,
       pitchMode: options?.pitchMode ?? 'varispeed',
@@ -685,12 +707,14 @@ export class MuniPlayer {
 
     this.canvas.addEventListener('webglcontextlost', this.onContextLost);
     this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', this.onDocumentVisibilityChange);
+    // An export keeps its size and goes on while the page is hidden.
+    if (!this.timeline) {
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', this.onDocumentVisibilityChange);
+      }
+      this.setupResizeObserver();
+      this.watchResolution();
     }
-
-    this.setupResizeObserver();
-    this.watchResolution();
     this.resize();
     this.emit('ready', { backend: this.renderer.backend });
   }
@@ -711,33 +735,8 @@ export class MuniPlayer {
     };
 
     try {
-      let chart: ChartData;
-      if (isChartDataObject(chartSourceOrIR)) {
-        chart = chartSourceOrIR;
-      } else if (typeof chartSourceOrIR === 'string') {
-        if (looksLikeChartUrl(chartSourceOrIR)) {
-          const resp = await fetch(chartSourceOrIR);
-          if (!resp.ok) {
-            throw new Error(`Failed to fetch chart from "${chartSourceOrIR}": ${resp.status}`);
-          }
-          const text = await resp.text();
-          chart = detectAndParseChart(text, {
-            filename: chartSourceOrIR,
-            susAirDownDirMode: this.playOptions.susAirDownDirMode,
-          });
-        } else {
-          chart = detectAndParseChart(chartSourceOrIR, {
-            susAirDownDirMode: this.playOptions.susAirDownDirMode,
-          });
-        }
-      } else {
-        chart = detectAndParseChart(chartSourceOrIR.text, {
-          filename: chartSourceOrIR.filename,
-          format: chartSourceOrIR.format,
-          susAirDownDirMode: this.playOptions.susAirDownDirMode,
-        });
-      }
-
+      const chart = isChartDataObject(chartSourceOrIR) ? chartSourceOrIR
+        : await readChart(chartSourceOrIR, this.playOptions.susAirDownDirMode);
       checkCurrent();
       if (bgm !== undefined) {
         await this.audio.loadBgm(bgm, signal);
@@ -1585,6 +1584,34 @@ export class MuniPlayer {
     return res;
   }
 
+  /**
+   * @internal Plays on to the time of the export timeline. Steps between two pictures pass `render: false`.
+   * Returns false once the song has ended.
+   */
+  stepOffline(render = true): boolean {
+    this.assertNotDestroyed();
+    if (this.contextLost) throw new Error('The graphics context was lost during the export.');
+    if (!this.timeline || this.state !== 'playing') return false;
+    const now = this.timeline.currentTime * 1000;
+    this.skipRender = !render;
+    try {
+      this.advanceFrame(now, now - this.lastRafPerfMs);
+    } finally {
+      this.skipRender = false;
+    }
+    return (this.state as PlayerPlaybackState) === 'playing';
+  }
+
+  /** @internal Copies the field and the HUD over it. Call right after a render, before the field is presented. */
+  drawTo(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+    ctx.drawImage(this.canvas, 0, 0, width, height);
+    const hud = this.hudCanvas;
+    if (!hud || !this.arcadeHudVisible || !hud.width || !hud.height) return;
+    const x = width / this.layoutWidth, y = height / this.layoutHeight;
+    const { left, top, width: w, height: h } = hud.style;
+    ctx.drawImage(hud, parseFloat(left) * x, parseFloat(top) * y, parseFloat(w) * x, parseFloat(h) * y);
+  }
+
   /** Forces an immediate frame render at `curMs` (defaults to current audio clock time). */
   renderNow(curMs?: number): void {
     this.assertNotDestroyed();
@@ -1782,7 +1809,8 @@ export class MuniPlayer {
   // ---------------------------------------------------------------------------
 
   private startLoop(): void {
-    if (this.rafId !== null || typeof requestAnimationFrame !== 'function') return;
+    if (this.timeline) this.lastRafPerfMs = this.timeline.currentTime * 1000;
+    if (this.timeline || this.rafId !== null || typeof requestAnimationFrame !== 'function') return;
     this.quality.resetCadence();
     this.rafIntervals.reset();
     this.presentIntervals.reset();
@@ -1955,7 +1983,7 @@ export class MuniPlayer {
   }
 
   private startLoopAfterFrame(): void {
-    if (this.state === 'playing' && !this.destroyed) {
+    if (this.state === 'playing' && !this.destroyed && !this.timeline) {
       this.rafId = requestAnimationFrame(this.tickFrame);
     }
   }
@@ -2070,7 +2098,7 @@ export class MuniPlayer {
       this.resultScreen.redraw();
       return;
     }
-    if (this.contextLost || this.destroyed) return;
+    if (this.contextLost || this.destroyed || this.skipRender) return;
     const started = performance.now();
     this.hudCpuMs = 0;
     const f = this.renderFrameScratch;
@@ -2145,7 +2173,7 @@ export class MuniPlayer {
         if (nowPerfMs !== undefined) {
           if (Number.isFinite(this.lastHudPerfMs)) this.hudIntervals.add(nowPerfMs - this.lastHudPerfMs);
           this.lastHudPerfMs = nowPerfMs;
-          this.hudCadence.sample(this.hudCpuMs);
+          if (!this.timeline) this.hudCadence.sample(this.hudCpuMs);
         } else {
           this.lastHudPerfMs = -Infinity;
         }

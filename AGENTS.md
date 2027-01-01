@@ -32,6 +32,7 @@ Enforce unidirectional workspace dependencies and zero-bloat constraints:
 3. **`@muniplay/player`** (`packages/player`):
    - Depends on `@muniplay/core` and `@muniplay/renderer`.
    - Framework-agnostic imperative `MuniPlayer` SDK, `<muni-player>` Shadow DOM Custom Element (wired to `WebGL2FieldRenderer` by default), `PllAudioClock`, procedural `SynthSeBank`, and `InputHub` + hardware controller subpaths.
+   - `@muniplay/player/video-export` renders a chart to a video file ([`docs/VIDEO_EXPORT.md`](./docs/VIDEO_EXPORT.md)). Only this subpath may import Mediabunny; the package index must not re-export it.
 4. **`@muniplay/overview`** (`packages/overview`):
    - Depends on `@muniplay/core` and `@muniplay/renderer`; never on the player or Studio.
    - Chart picture with SLIDE advice, revision comparison and PNG export: `ChartOverviewView` embeds it in any page through a shadow root, and Studio mounts the same `OverviewPanel`.

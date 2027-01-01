@@ -5,7 +5,7 @@ an autoplay preview, and sealed chart files with a reference key endpoint.
 
 | Folder | Content |
 | --- | --- |
-| `sdk/` | ES modules `viewer.js`, `overview.js`, `player.js` and `chart.js` with shared `chunks/`, and declarations in `types/`. No other dependency. |
+| `sdk/` | ES modules `viewer.js`, `overview.js`, `player.js`, `export.js` and `chart.js` with shared `chunks/`, and declarations in `types/`. No other dependency. `export.js` contains [Mediabunny](https://github.com/Vanilagy/mediabunny) (MPL-2.0). |
 | `assets/` | The game art and sounds the picture and the preview use. The arcade HUD, stages and voices are left out. |
 | `charts/` | One sealed file per chart revision and `manifest.json`. |
 | `catalog.json` | Song and difficulty list for search, with a revision count for each difficulty. |
@@ -158,6 +158,28 @@ await element.load(chart, '/music/0003.mp3');
 `element.player.on('snapshot', ({ curMs }) => view.setTime(curMs))` ties the playhead of the picture to the preview.
 Music starts only after a user gesture. For listening alone an `<audio>` element with the same file is enough;
 the server has to answer `Range` requests with `206`.
+
+## Video export
+
+`exportVideo(options)` in `export.js` renders a chart, or a part of it, to an MP4 or WebM file in the browser. The
+page that only shows charts does not download it.
+
+```js
+import { loadChart, keyFrom } from './sdk/chart.js';
+import { exportVideo } from './sdk/export.js';
+
+const source = { baseUrl: '/chart-kit/charts', getKey: keyFrom('/api/chart-key') };
+const { blob } = await exportVideo({
+  chart: await loadChart(source, '0003_03', '1'),
+  music: '/music/0003.mp3',
+  assets: '/chart-kit/assets',
+  startMs: 30_000, endMs: 45_000, width: 1280, height: 720,
+  player: { arcadeHudVisible: false, playOptions: { mirror: true } },
+});
+```
+
+`assets` also takes the result of `previewPack()` in `player.js`, for a stage or the arcade HUD. Use a fresh pack for
+every export. [All options](https://github.com/unknnownnn003/muniplay/blob/main/docs/VIDEO_EXPORT.md).
 
 ## Keys
 
