@@ -1,7 +1,10 @@
-import { PLAY_OPTION_SPEED_TABLE, type ChartData } from '@muniplay/core';
 import {
-  ChartOverviewView, DEFAULT_OVERVIEW_LAYERS, applyTheme, loadOverviewAssets, type Layers, type OverviewAssets, type OverviewLocale, type OverviewMetadata,
-  type OverviewText, type OverviewTheme,
+  JUDGE_GRADE_COLORS, JUDGE_TIMING_PRESETS, MS_PER_FRAME, PLAY_OPTION_SPEED_TABLE,
+  selectAirWindow, selectTapWindow, type ChartData,
+} from '@muniplay/core';
+import {
+  ChartOverviewView, DEFAULT_OVERVIEW_LAYERS, applyTheme, loadOverviewAssets, type Layers, type OverviewAssets,
+  type OverviewLocale, type OverviewMetadata, type OverviewText, type OverviewTheme,
 } from '@muniplay/overview';
 import type { MuniPlayerElement } from '@muniplay/player';
 import baseStyles from '../../../packages/overview/src/theme.css?inline';
@@ -16,6 +19,14 @@ import { fill, viewerText, type ViewerText } from './viewer-text.js';
 import styles from './viewer.css?inline';
 
 export type ViewerView = 'chart' | 'preview';
+export type ViewerFullscreenMode = 'module' | 'preview';
+export type ViewerFullscreenMethod = 'native' | 'popover' | 'pseudo';
+
+export interface ViewerFullscreenState {
+  readonly active: boolean;
+  readonly mode: ViewerFullscreenMode | null;
+  readonly method: ViewerFullscreenMethod | null;
+}
 
 export interface ChartViewerOptions {
   /** Folder of the kit, with `assets/`, `charts/` and `songs/`. */
@@ -34,6 +45,8 @@ export interface ChartViewerOptions {
   showTitle?: boolean;
   /** Set to false to hide the zoom, layer and export buttons of the picture. `getOverview()` has a method for each. */
   toolbar?: boolean;
+  /** Set to true when the viewer occupies the full browser viewport edge-to-edge (applies hardware safe-area insets). */
+  fullBleed?: boolean;
   /** Wording that replaces the text of the locale. */
   text?: Partial<ViewerText>;
   overviewText?: Partial<OverviewText>;
@@ -47,6 +60,8 @@ export interface ChartViewerOptions {
   onSettings?(settings: ViewerSettings): void;
   /** Another chart, version or view is open, for the address bar or a heading of the page. */
   onChange?(state: ViewerState): void;
+  /** Notifies host pages when fullscreen state changes (e.g. to relax ancestor `transform`/`overflow` on iOS 15–16). */
+  onFullscreenChange?(state: ViewerFullscreenState): void;
   onExport?(blob: Blob, name: string): void | Promise<void>;
 }
 
@@ -79,6 +94,9 @@ const SETTINGS_ICON = 'M6.81 3.04L6.94 0.98L9.06 0.98L9.19 3.04L10.67 3.65L12.21
 const PLAY_ICON = 'M5 3.2v9.6L12.6 8Z';
 const PAUSE_ICON = 'M5.2 3.4v9.2M10.8 3.4v9.2';
 const CLOSE_ICON = 'M4 4l8 8m0-8-8 8';
+const EXPAND_ICON = 'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10';
+const SHRINK_ICON = 'M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5';
+const CINEMA_IDLE_MS = 2500;
 
 type Attributes = Record<string, string | boolean>;
 
@@ -123,15 +141,21 @@ export class ChartViewer {
   private readonly difficulties = make('div', 'group difficulties', { role: 'group' });
   private readonly picks = make('div', 'picks', { hidden: true });
   private readonly revisions = make('select', 'btn revisions');
-  private readonly compareButton = make('button', 'btn', { type: 'button', 'aria-pressed': 'false' });
+  private readonly compareButton = make('button', 'btn compare', { type: 'button', 'aria-pressed': 'false' });
   private readonly mirrorButton = make('button', 'btn', { type: 'button', 'aria-pressed': 'false' });
   private readonly views = make('div', 'group views', { role: 'group' });
+  private readonly headFullscreenButton = make('button', 'btn icon', { type: 'button', 'aria-pressed': 'false' });
+  private readonly transportFullscreenButton = make('button', 'btn icon', { type: 'button', 'aria-pressed': 'false' });
+  private readonly cinemaPill = make('button', 'btn cinema-pill', { type: 'button' });
   private readonly note = make('div', 'note', { role: 'status', hidden: true });
   private readonly noteText = make('span');
   private readonly retry = make('button', 'btn', { type: 'button' });
+  private readonly noteDismiss = make('button', 'btn note-dismiss', { type: 'button', hidden: true });
   private readonly body = make('div', 'body');
   private readonly chartStage = make('div', 'stage', { hidden: true });
   private readonly previewStage = make('div', 'stage preview', { hidden: true });
+  private readonly judgeLegend = make('aside', 'judge-legend', { hidden: true });
+  private readonly transport = make('footer', 'transport');
   private readonly playButton = make('button', 'btn play', { type: 'button' });
   private readonly seekBar = make('input', 'seek', { type: 'range', min: '0', max: '1', step: 'any', value: '0' });
   private readonly time = make('span', 'time');
@@ -143,6 +167,7 @@ export class ChartViewer {
   private readonly text: ViewerText;
   private readonly locale: OverviewLocale;
   private settings: ViewerSettings;
+  private activeSong: Song | null = null;
   private state: { song: Song; chart: SongChart; revision: ChartRevision } | null = null;
   private data: ChartData | null = null;
   private compare = false;
@@ -151,12 +176,19 @@ export class ChartViewer {
   private job = new AbortController();
   private previewJob = new AbortController();
   /** What each part has to say. A message about the chart covers those of the views. */
-  private readonly notes: Partial<Record<'load' | ViewerView, { message: string; again?: () => void }>> = {};
+  private readonly notes: Partial<Record<'load' | ViewerView, { message: string; again?: () => void; dismissible?: boolean }>> = {};
   /** Chart, revision and comparison of the picture, and chart and revision of `data`. */
   private shown = '';
   private dataKey = '';
   private overview: ChartOverviewView | null = null;
   private assets: Promise<OverviewAssets | null> | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+
+  private fullscreenMode: ViewerFullscreenMode | null = null;
+  private fullscreenMethod: ViewerFullscreenMethod | null = null;
+  private savedBodyOverflow = '';
+  private orientationLocked = false;
+  private cinemaIdleTimer = 0;
 
   private readonly audio = new Audio();
   private readonly silence = { ms: 0, since: 0, running: false };
@@ -167,6 +199,8 @@ export class ChartViewer {
   /** Grows with every start and stop, so that late answers of the browser are recognised. */
   private playRequest = 0;
   private frame = 0;
+  private seekFrame = 0;
+  private pendingSeekMs: number | null = null;
   private ms = 0;
   private smooth = { ms: 0, at: 0 };
   private player: MuniPlayerElement | null = null;
@@ -190,7 +224,7 @@ export class ChartViewer {
     this.source = { baseUrl: `${options.baseUrl.replace(/\/+$/, '')}/charts`, getKey: keyFrom(options.keyUrl) };
     const { songList } = options;
     this.songList = songList ? new SongList(options.baseUrl, this.text, songList === true ? {} : songList,
-      () => this.state?.song.id, (musicId, difficulty) => void this.open({ musicId, difficulty })) : null;
+      () => this.state?.song.id ?? this.activeSong?.id, (musicId, difficulty) => void this.open({ musicId, difficulty })) : null;
     this.audio.preload = 'none';
     this.applyPlayback();
     this.build();
@@ -200,6 +234,7 @@ export class ChartViewer {
     style.textContent = baseStyles + styles;
     this.root.attachShadow({ mode: 'open' }).append(style, this.element);
     target.append(this.root);
+    this.observeContainer(target);
   }
 
   /* Public */
@@ -215,7 +250,7 @@ export class ChartViewer {
     // The key and the file of a known version need not wait for the song.
     if (target.revision) void loadChart(this.source, target.id ?? chartId(songId, wanted), target.revision, signal).catch(() => {});
     this.assets ??= loadOverviewAssets(`${this.options.baseUrl.replace(/\/+$/, '')}/assets`);
-    let song = this.state?.song;
+    let song = this.activeSong;
     try {
       if (!song || Number(song.id) !== Number(songId)) song = await loadSong(this.options.baseUrl, songId, signal);
     } catch (error) {
@@ -226,7 +261,7 @@ export class ChartViewer {
     const { charts } = song;
     const chart = charts.find(({ difficulty }) => difficulty === wanted) ??
       [...charts].sort((a, b) => Math.abs(a.difficulty - wanted) - Math.abs(b.difficulty - wanted) || b.difficulty - a.difficulty)[0];
-    if (song !== this.state?.song) this.useSong(song);
+    if (song !== this.activeSong) this.useSong(song);
     this.compare = !!target.compare;
     if (target.mirror !== undefined) this.setMirror(target.mirror);
     if (target.view) this.switchView(target.view);
@@ -236,6 +271,7 @@ export class ChartViewer {
   /** Opens the list of songs, for a page that starts without a chart. Needs the `songList` option. */
   openSongList(): void {
     if (!this.songList) return;
+    if (!this.sheet.hidden) this.toggleSettings(false);
     void this.songList.open();
     this.pickButton.setAttribute('aria-expanded', 'true');
   }
@@ -244,7 +280,9 @@ export class ChartViewer {
     return this.state && { ...this.state, compare: this.compare, mirror: this.mirror, view: this.view };
   }
 
-  getSettings(): ViewerSettings { return { ...this.settings, layers: { ...this.settings.layers } }; }
+  getSettings(): ViewerSettings {
+    return { ...this.settings, judgeRanges: { ...this.settings.judgeRanges }, layers: { ...this.settings.layers } };
+  }
 
   /** Replaces settings, for example when those of the account arrive late. Does not call `onSettings`. */
   setSettings(change: Partial<ViewerSettings>): void {
@@ -268,11 +306,149 @@ export class ChartViewer {
 
   setView(view: ViewerView): void {
     if (this.view === view) return;
+    // Synchronously unlock WebAudio inside the user gesture before async preview fetches expire activation.
+    if (view === 'preview' && (this.playing || this.resume) && this.player?.player) {
+      void this.player.player.getAudioEngine().unlock();
+    }
+    if (view === 'chart' && this.fullscreenMode === 'preview') {
+      this.fullscreenMode = 'module';
+      this.unlockOrientation();
+      this.syncFullscreenUi();
+    }
     this.switchView(view);
     this.changed();
     if (!this.data) return;
-    if (view === 'chart') this.seek(this.ms);
-    this.goOn();
+    if (view === 'chart') {
+      this.seek(this.ms);
+      this.overview?.showTime(this.ms);
+    }
+    void this.goOn();
+  }
+
+  isFullscreen(): boolean {
+    return this.fullscreenMethod !== null;
+  }
+
+  getFullscreenMode(): ViewerFullscreenMode | null {
+    return this.fullscreenMode;
+  }
+
+  async enterFullscreen(mode: ViewerFullscreenMode = this.view === 'preview' ? 'preview' : 'module'): Promise<void> {
+    if (this.destroyed) return;
+    if (mode === 'preview' && this.view !== 'preview') {
+      this.setView('preview');
+    }
+    if (this.fullscreenMethod !== null) {
+      if (this.fullscreenMode !== mode) {
+        this.fullscreenMode = mode;
+        if (mode === 'preview') this.tryLockLandscape();
+        else this.unlockOrientation();
+        this.syncFullscreenUi();
+        this.notifyFullscreen();
+      }
+      return;
+    }
+
+    const doc = typeof document !== 'undefined'
+      ? (document as Document & { webkitFullscreenEnabled?: boolean })
+      : undefined;
+    const host = this.root as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+    const canNative = Boolean(doc && (doc.fullscreenEnabled || doc.webkitFullscreenEnabled) &&
+      (typeof host.requestFullscreen === 'function' || typeof host.webkitRequestFullscreen === 'function'));
+
+    let method: ViewerFullscreenMethod | null = null;
+    if (canNative) {
+      try {
+        if (typeof host.requestFullscreen === 'function') await host.requestFullscreen();
+        else await host.webkitRequestFullscreen!();
+        method = 'native';
+      } catch {
+        method = null;
+      }
+    }
+
+    if (!method) {
+      const popEl = this.element as HTMLElement & { showPopover?: () => void };
+      if (typeof popEl.showPopover === 'function') {
+        try {
+          const songOpen = Boolean(this.songList?.dialog.open);
+          if (songOpen) this.songList!.dialog.close();
+          this.element.setAttribute('popover', 'manual');
+          popEl.showPopover();
+          if (songOpen) void this.songList!.open();
+          method = 'popover';
+        } catch {
+          this.element.removeAttribute('popover');
+          method = null;
+        }
+      }
+    }
+
+    if (!method) {
+      method = 'pseudo';
+    }
+
+    this.fullscreenMethod = method;
+    this.fullscreenMode = mode;
+    if (method !== 'native' && typeof document !== 'undefined') {
+      this.savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      document.addEventListener('keydown', this.onGlobalFullscreenKey, true);
+    }
+    if (mode === 'preview') this.tryLockLandscape();
+    this.syncFullscreenUi();
+    this.notifyFullscreen();
+  }
+
+  async exitFullscreen(): Promise<void> {
+    const method = this.fullscreenMethod;
+    if (!method) return;
+    this.clearCinemaIdle();
+    this.unlockOrientation();
+    this.fullscreenMethod = null;
+    this.fullscreenMode = null;
+
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onGlobalFullscreenKey, true);
+      if (method !== 'native') {
+        document.body.style.overflow = this.savedBodyOverflow;
+      }
+    }
+
+    if (method === 'native' && typeof document !== 'undefined') {
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+        webkitExitFullscreen?: () => Promise<void> | void;
+      };
+      const active = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+      if (active === this.root) {
+        try {
+          if (typeof doc.exitFullscreen === 'function') await doc.exitFullscreen();
+          else if (typeof doc.webkitExitFullscreen === 'function') await doc.webkitExitFullscreen();
+        } catch {
+          // ignore
+        }
+      }
+    } else if (method === 'popover') {
+      const popEl = this.element as HTMLElement & { hidePopover?: () => void };
+      try { popEl.hidePopover?.(); } catch { /* ignore */ }
+      this.element.removeAttribute('popover');
+    }
+
+    this.syncFullscreenUi();
+    this.notifyFullscreen();
+  }
+
+  async toggleFullscreen(mode?: ViewerFullscreenMode): Promise<void> {
+    if (this.isFullscreen()) {
+      if (mode && this.fullscreenMode !== mode) {
+        await this.enterFullscreen(mode);
+      } else {
+        await this.exitFullscreen();
+      }
+      return;
+    }
+    await this.enterFullscreen(mode);
   }
 
   /** Stops the old view. `resume` remembers that it was playing. */
@@ -371,10 +547,22 @@ export class ChartViewer {
 
   destroy(): void {
     this.destroyed = true;
+    void this.exitFullscreen();
+    if (this.seekFrame) {
+      cancelAnimationFrame(this.seekFrame);
+      this.seekFrame = 0;
+    }
     if (this.settingsTimer) {
       window.clearTimeout(this.settingsTimer);
       this.reportSettings();
     }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('fullscreenchange', this.onNativeFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', this.onNativeFullscreenChange);
+      document.removeEventListener('keydown', this.onGlobalFullscreenKey, true);
+    }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.job.abort();
     this.previewJob.abort();
     this.pause();
@@ -390,12 +578,18 @@ export class ChartViewer {
 
   private build(): void {
     const { text } = this;
+    if (this.options.fullBleed) this.element.setAttribute('data-full-bleed', '');
     const head = make('header', 'head');
     const song = make('div', 'song');
     song.append(this.title, this.artist);
     song.hidden = this.options.showTitle === false;
     this.revisions.setAttribute('aria-label', text.revision);
-    this.compareButton.textContent = text.compare;
+    const compareLong = make('span', 'compare-long');
+    compareLong.textContent = text.compare;
+    const compareShort = make('span', 'compare-short');
+    compareShort.textContent = text.compareCompact;
+    this.compareButton.append(compareLong, compareShort);
+    this.compareButton.title = text.compare;
     this.mirrorButton.textContent = text.mirror;
     for (const view of ['chart', 'preview'] as const) {
       const button = make('button', 'btn', { type: 'button', 'data-view': view });
@@ -407,7 +601,9 @@ export class ChartViewer {
     this.views.lastElementChild!.addEventListener('pointerenter', () => { if (this.data) void this.loadPlayer().catch(() => {}); }, { once: true });
     const { picks } = this;
     picks.append(this.difficulties, this.revisions, this.compareButton, this.mirrorButton);
-    head.append(song, picks, this.views);
+    const headEnd = make('div', 'head-end');
+    headEnd.append(this.views, this.headFullscreenButton);
+    head.append(song, picks, headEnd);
     if (this.songList) {
       const { dialog } = this.songList;
       const pick = this.pickButton;
@@ -420,22 +616,71 @@ export class ChartViewer {
     }
     this.retry.textContent = text.retry;
     this.retry.hidden = true;
-    this.note.append(this.noteText, this.retry);
+    this.noteDismiss.innerHTML = icon(CLOSE_ICON);
+    this.noteDismiss.title = text.songsClose;
+    this.noteDismiss.setAttribute('aria-label', text.songsClose);
+    const noteCard = make('div', 'note-card');
+    noteCard.append(this.noteText, this.retry, this.noteDismiss);
+    this.note.append(noteCard);
+
+    this.cinemaPill.innerHTML = `${icon(EXPAND_ICON)}<span>${text.previewFullscreen}</span>`;
+    this.previewStage.append(this.judgeLegend);
     const { body } = this;
-    body.append(this.chartStage, this.previewStage, this.sheet);
-    const transport = make('footer', 'transport');
+    body.append(this.chartStage, this.previewStage, this.cinemaPill, this.note, this.sheet);
+
     this.seekBar.setAttribute('aria-label', text.position);
     this.settingsButton.innerHTML = icon(SETTINGS_ICON, true);
     this.settingsButton.title = text.settings;
     this.settingsButton.setAttribute('aria-label', text.settings);
-    transport.append(this.playButton, this.seekBar, this.time, this.settingsButton);
-    this.element.prepend(head, this.note, body, transport);
+    this.transport.append(this.playButton, this.seekBar, this.time, this.settingsButton, this.transportFullscreenButton);
+    this.element.prepend(head, body, this.transport);
     this.setPlaying(false);
+    this.syncFullscreenUi();
     this.syncView();
     this.syncTime();
   }
 
+  private observeContainer(hostTarget: HTMLElement): void {
+    const update = (w: number, h: number) => {
+      if (this.destroyed || w <= 0) return;
+      const coarse = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+      this.element.toggleAttribute('data-medium', w <= 1000);
+      this.element.toggleAttribute('data-compact', w <= 720 || (coarse && w <= 860));
+      this.element.toggleAttribute('data-narrow', w <= 400);
+      this.element.toggleAttribute('data-short', h > 0 && h <= 500 && w > h);
+      this.element.toggleAttribute('data-portrait-preview', h > 0 && w < h * 0.96);
+      this.element.toggleAttribute('data-ultrawide', h > 0 && (w - (h * 16) / 9) >= 680);
+      this.element.toggleAttribute('data-has-height', h >= 180);
+      if (!this.options.fullBleed && typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+        const bleed = Math.abs(w - window.innerWidth) <= 2 && Math.abs(h - window.innerHeight) <= 2;
+        this.element.toggleAttribute('data-full-bleed', bleed);
+      }
+    };
+    const rect = hostTarget.getBoundingClientRect?.();
+    if (rect && rect.width > 0) update(rect.width, rect.height);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          update(entry.contentRect.width, entry.contentRect.height);
+        }
+      });
+      this.resizeObserver.observe(this.element);
+    }
+  }
+
   private listen(): void {
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', this.onNativeFullscreenChange);
+      document.addEventListener('webkitfullscreenchange', this.onNativeFullscreenChange);
+    }
+    this.headFullscreenButton.addEventListener('click', () => void this.toggleFullscreen('module'));
+    this.transportFullscreenButton.addEventListener('click', () =>
+      void this.toggleFullscreen(this.view === 'preview' ? 'preview' : 'module'));
+    this.cinemaPill.addEventListener('click', () => void this.enterFullscreen('preview'));
+    this.noteDismiss.addEventListener('click', () => {
+      this.notes[this.view] = undefined;
+      this.renderNote();
+    });
     this.retry.addEventListener('click', () => this.currentNote()?.again?.());
     this.revisions.addEventListener('change', () => {
       if (this.state) void this.show(this.state.song, this.state.chart, this.revisions.value);
@@ -451,25 +696,65 @@ export class ChartViewer {
       this.changed();
     });
     this.playButton.addEventListener('click', () => (this.playing ? this.pause() : this.play()));
-    this.seekBar.addEventListener('input', () => this.seek(Number(this.seekBar.value)));
-    this.settingsButton.addEventListener('click', () => this.toggleSettings(this.sheet.hidden));
-    this.sheet.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') return;
-      // Closes the settings and leaves a dialog around the viewer open.
-      event.preventDefault();
-      event.stopPropagation();
-      this.toggleSettings(false);
+    this.seekBar.addEventListener('input', () => {
+      const target = Number(this.seekBar.value);
+      if (this.view === 'preview' && this.player && this.playerChart) {
+        this.pendingSeekMs = target;
+        if (!this.seekFrame) {
+          this.seekFrame = requestAnimationFrame(() => {
+            this.seekFrame = 0;
+            if (this.pendingSeekMs !== null) {
+              const next = this.pendingSeekMs;
+              this.pendingSeekMs = null;
+              this.seek(next);
+            }
+          });
+        }
+        return;
+      }
+      this.seek(target);
     });
+    this.settingsButton.addEventListener('click', () => this.toggleSettings(this.sheet.hidden));
+    this.element.addEventListener('pointermove', this.wakeCinemaControls, { passive: true });
+    this.element.addEventListener('pointerdown', this.wakeCinemaControls, { passive: true });
+    this.previewStage.addEventListener('click', () => {
+      if (this.fullscreenMode === 'preview') this.wakeCinemaControls();
+    });
+    this.transport.addEventListener('focusin', this.wakeCinemaControls);
     this.element.addEventListener('keydown', (event) => {
-      if (event.key !== ' ' || event.defaultPrevented) return;
-      if ((event.composedPath()[0] as HTMLElement).closest('button, input, select, a, canvas')) return;
-      event.preventDefault();
-      this.playButton.click();
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === 'Escape') {
+        if (!this.sheet.hidden) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.toggleSettings(false);
+          return;
+        }
+        if (this.fullscreenMethod && this.fullscreenMethod !== 'native') {
+          event.preventDefault();
+          event.stopPropagation();
+          void this.exitFullscreen();
+        }
+        return;
+      }
+      const origin = event.composedPath()[0];
+      const el = origin instanceof Element ? origin : null;
+      if (event.key === ' ') {
+        if (el?.closest('button, input, select, textarea, a, [contenteditable="true"], [role="slider"]')) return;
+        event.preventDefault();
+        this.playButton.click();
+        return;
+      }
+      if ((event.key === 'f' || event.key === 'F') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (el?.closest('input, select, textarea, [contenteditable="true"]')) return;
+        event.preventDefault();
+        void this.toggleFullscreen(this.view === 'preview' ? 'preview' : 'module');
+      }
     });
     this.audio.addEventListener('error', () => {
       if (!this.audio.getAttribute('src')) return;
       this.audioUsable = false;
-      this.say('chart', this.text.musicFailed);
+      this.say('chart', this.text.musicFailed, undefined, true);
       if (this.playing && this.view === 'chart') this.startSilence();
       this.syncTime();
     });
@@ -488,6 +773,117 @@ export class ChartViewer {
     });
   }
 
+  private readonly onNativeFullscreenChange = (): void => {
+    if (this.destroyed || this.fullscreenMethod !== 'native' || typeof document === 'undefined') return;
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    const active = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+    if (active !== this.root) {
+      this.clearCinemaIdle();
+      this.unlockOrientation();
+      this.fullscreenMethod = null;
+      this.fullscreenMode = null;
+      this.syncFullscreenUi();
+      this.notifyFullscreen();
+    }
+  };
+
+  private readonly onGlobalFullscreenKey = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape' || event.defaultPrevented || !this.fullscreenMethod || this.fullscreenMethod === 'native') return;
+    if (this.songList?.dialog.open) return;
+    if (!this.sheet.hidden) {
+      event.preventDefault();
+      this.toggleSettings(false);
+      return;
+    }
+    event.preventDefault();
+    void this.exitFullscreen();
+  };
+
+  private tryLockLandscape(): void {
+    const coarse = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+    if (!coarse || typeof screen === 'undefined') return;
+    const orient = screen.orientation as ScreenOrientation & { lock?: (mode: string) => Promise<void> };
+    if (typeof orient?.lock === 'function') {
+      this.orientationLocked = true;
+      void orient.lock('landscape').catch(() => {});
+    }
+  }
+
+  private unlockOrientation(): void {
+    if (!this.orientationLocked) return;
+    this.orientationLocked = false;
+    if (typeof screen === 'undefined') return;
+    const orient = screen.orientation as ScreenOrientation & { unlock?: () => void };
+    try { orient?.unlock?.(); } catch { /* ignore */ }
+  }
+
+  private readonly wakeCinemaControls = (): void => {
+    this.element.removeAttribute('data-idle');
+    this.armCinemaIdle();
+  };
+
+  private armCinemaIdle(): void {
+    this.clearCinemaIdle();
+    if (this.fullscreenMode !== 'preview' || !this.playing || !this.sheet.hidden) return;
+    if (this.transport.matches(':focus-within')) return;
+    this.cinemaIdleTimer = window.setTimeout(() => {
+      this.cinemaIdleTimer = 0;
+      if (this.fullscreenMode === 'preview' && this.playing && this.sheet.hidden && !this.transport.matches(':focus-within')) {
+        this.element.setAttribute('data-idle', '');
+      }
+    }, CINEMA_IDLE_MS);
+  }
+
+  private clearCinemaIdle(): void {
+    if (this.cinemaIdleTimer) {
+      window.clearTimeout(this.cinemaIdleTimer);
+      this.cinemaIdleTimer = 0;
+    }
+    this.element.removeAttribute('data-idle');
+  }
+
+  private syncFullscreenUi(): void {
+    const active = this.isFullscreen();
+    const { text } = this;
+    if (this.fullscreenMethod) {
+      this.root.dataset.fullscreen = this.fullscreenMethod;
+      this.element.dataset.fullscreen = this.fullscreenMethod;
+    } else {
+      delete this.root.dataset.fullscreen;
+      delete this.element.dataset.fullscreen;
+    }
+    if (this.fullscreenMode) this.element.dataset.fullscreenMode = this.fullscreenMode;
+    else delete this.element.dataset.fullscreenMode;
+
+    const headActive = active && this.fullscreenMode === 'module';
+    const headLabel = active ? text.exitFullscreen : text.fullscreen;
+    this.headFullscreenButton.innerHTML = icon(active ? SHRINK_ICON : EXPAND_ICON);
+    this.headFullscreenButton.title = headLabel;
+    this.headFullscreenButton.setAttribute('aria-label', headLabel);
+    this.headFullscreenButton.setAttribute('aria-pressed', String(headActive));
+
+    const transportLabel = active
+      ? text.exitFullscreen
+      : (this.view === 'preview' ? text.previewFullscreen : text.fullscreen);
+    this.transportFullscreenButton.innerHTML = icon(active ? SHRINK_ICON : EXPAND_ICON);
+    this.transportFullscreenButton.title = transportLabel;
+    this.transportFullscreenButton.setAttribute('aria-label', transportLabel);
+    this.transportFullscreenButton.setAttribute('aria-pressed', String(active));
+
+    this.overview?.setFullscreen(active);
+    this.player?.player?.resize();
+    if (this.fullscreenMode === 'preview') this.armCinemaIdle();
+    else this.clearCinemaIdle();
+  }
+
+  private notifyFullscreen(): void {
+    this.options.onFullscreenChange?.({
+      active: this.isFullscreen(),
+      mode: this.fullscreenMode,
+      method: this.fullscreenMethod,
+    });
+  }
+
   /* Charts */
 
   /** Ends what is still loading. */
@@ -501,8 +897,8 @@ export class ChartViewer {
     return this.notes.load ?? this.notes[this.view];
   }
 
-  private say(part: 'load' | ViewerView, message: string, again?: () => void): void {
-    this.notes[part] = message ? { message, again } : undefined;
+  private say(part: 'load' | ViewerView, message: string, again?: () => void, dismissible = false): void {
+    this.notes[part] = message ? { message, again, dismissible } : undefined;
     this.renderNote();
   }
 
@@ -511,6 +907,7 @@ export class ChartViewer {
     this.note.hidden = !note;
     this.noteText.textContent = note?.message ?? '';
     this.retry.hidden = !note?.again;
+    this.noteDismiss.hidden = !note?.dismissible || !!note?.again;
   }
 
   private fail(error: unknown, again: () => void): void {
@@ -535,14 +932,14 @@ export class ChartViewer {
   }
 
   private useSong(song: Song): void {
+    this.activeSong = song;
     this.picks.hidden = false;
     this.clear();
-    // A manual download applies only to the current song.
-    if (this.stage || this.player?.getAssetPack()?.hudLayout) {
-      this.player?.remove();
-      this.player = this.playerLoad = this.plainPack = null;
-      this.playerChart = '';
-      this.playerMusic = undefined;
+    // Reset optional per-song Stage & HUD overlays cleanly without tearing down the WebGL2 player.
+    if ((this.stage || this.hud) && this.player && this.plainPack) {
+      this.player.setStagePack(this.plainPack, null);
+      this.player.setArcadeHudVisible(false);
+      this.player.setAspectMode('fit-field');
       this.stage = null;
       this.hud = false;
     }
@@ -557,7 +954,7 @@ export class ChartViewer {
       short.textContent = SHORT_DIFFICULTIES[chart.difficulty];
       button.append(long, short, ` ${chart.level}`);
       button.addEventListener('click', () => {
-        if (this.state) void this.show(song, chart);
+        if (this.activeSong === song) void this.show(song, chart);
       });
       return button;
     }));
@@ -565,7 +962,7 @@ export class ChartViewer {
     this.audioUsable = !!music;
     if (music) this.audio.src = music;
     else this.audio.removeAttribute('src');
-    this.say('chart', music ? '' : this.text.noMusic);
+    this.say('chart', music ? '' : this.text.noMusic, undefined, !music);
     this.say('preview', '');
     this.ms = 0;
     this.syncTime();
@@ -595,12 +992,10 @@ export class ChartViewer {
     const revision = revisions.find((item) => item.revision === wanted) ?? revisions[revisions.length - 1];
     const signal = this.start();
     const previous = revisions[revisions.indexOf(revision) - 1];
-    this.state = { song, chart, revision };
-    this.syncPicks(!!previous);
-    this.changed();
     const before = this.compare ? previous : undefined;
     const key = `${chart.id}/${revision.revision}/${before?.revision ?? ''}`;
     const keepPlace = this.shown.startsWith(`${chart.id}/`);
+    this.syncPicksFor(chart, revision, !!previous);
     if (this.shown !== key) {
       this.say('load', this.text.loadingChart);
       try {
@@ -621,10 +1016,19 @@ export class ChartViewer {
           this.overview!.setComparison({ before: old, after: data, beforeLabel: this.revisionName(before!), afterLabel: this.revisionName(revision) });
         }
       } catch (error) {
-        if (!signal.aborted) this.fail(error, () => void this.show(song, chart, wanted, ms));
+        if (!signal.aborted) {
+          if (this.state) {
+            const prevIdx = this.state.chart.revisions.indexOf(this.state.revision);
+            this.syncPicksFor(this.state.chart, this.state.revision, prevIdx > 0);
+          }
+          this.fail(error, () => void this.show(song, chart, wanted, ms));
+        }
         return false;
       }
     }
+    this.state = { song, chart, revision };
+    this.syncPicksFor(chart, revision, !!previous);
+    this.changed();
     this.say('load', '');
     this.syncView();
     this.seek(ms ?? this.ms);
@@ -654,11 +1058,11 @@ export class ChartViewer {
       onFollow: (follow, by) => { if (by === 'button') this.change({ follow }); },
     });
     this.overview.setFollow(settings.follow);
+    this.overview.setFullscreen(this.isFullscreen());
     void this.assets?.then((assets) => { if (!this.destroyed) this.overview?.setAssets(assets); });
   }
 
-  private syncPicks(hasPrevious: boolean): void {
-    const { chart, revision } = this.state!;
+  private syncPicksFor(chart: SongChart, revision: ChartRevision, hasPrevious: boolean): void {
     for (const button of this.difficulties.children) {
       button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.difficulty === String(chart.difficulty)));
     }
@@ -669,7 +1073,9 @@ export class ChartViewer {
       return option;
     }));
     this.revisions.value = revision.revision;
-    this.revisions.hidden = this.compareButton.hidden = chart.revisions.length < 2;
+    const singleRev = chart.revisions.length < 2;
+    this.revisions.hidden = this.compareButton.hidden = singleRev;
+    this.picks.toggleAttribute('data-single-rev', singleRev);
     this.compareButton.disabled = !hasPrevious;
     this.compareButton.setAttribute('aria-pressed', String(this.compare && hasPrevious));
     this.mirrorButton.setAttribute('aria-pressed', String(this.mirror));
@@ -677,11 +1083,20 @@ export class ChartViewer {
 
   private syncView(): void {
     const ready = !!this.data;
+    this.element.toggleAttribute('data-ready', ready);
+    this.element.dataset.view = this.view;
     this.chartStage.hidden = !ready || this.view !== 'chart';
-    this.previewStage.hidden = !ready || this.view !== 'preview';
+    const showPreview = ready && this.view === 'preview';
+    const wasHidden = this.previewStage.hidden;
+    this.previewStage.hidden = !showPreview;
+    if (showPreview && wasHidden) {
+      this.player?.player?.resize();
+    }
     for (const button of this.views.children) button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.view === this.view));
     this.seekBar.disabled = !ready;
     this.playButton.disabled = !ready || (this.view === 'preview' && this.playerChart !== this.dataKey);
+    this.renderJudgeLegend();
+    this.syncFullscreenUi();
     if (!this.sheet.hidden && this.options.previewAssets) this.renderSettings();
   }
 
@@ -708,8 +1123,12 @@ export class ChartViewer {
     if (this.destroyed) return;
     const element = document.createElement('muni-player') as MuniPlayerElement;
     element.setAttribute('mode', 'autoplay');
-    element.setLocale(this.locale === 'en' ? 'en' : 'zh-CN');
-    // A hidden stage has no size to draw at.
+    element.setAttribute('quality', 'auto');
+    element.setAttribute('enable-keyboard', 'false');
+    element.setAttribute('enable-canvas-pointer', 'false');
+    element.setAttribute('lazy-hud', '');
+    element.setAttribute('aspect-mode', 'fit-field');
+    element.setLocale(this.locale);
     this.previewStage.append(element);
     this.plainPack = pack;
     if (pack) {
@@ -747,6 +1166,7 @@ export class ChartViewer {
     }
     const { player, data, dataKey, state } = this;
     if (signal.aborted || !player || !data || !state) return;
+    player.player?.resize();
     if (this.playerChart !== dataKey) {
       const core = player.player!;
       const music = this.options.musicUrl(state.song);
@@ -778,7 +1198,7 @@ export class ChartViewer {
         level: parseInt(chart.level, 10) || 0, levelDisplay: chart.level,
       });
       this.playerChart = dataKey;
-      this.say('preview', message);
+      this.say('preview', message, undefined, Boolean(message));
       this.syncView();
     }
     player.seek(this.ms);
@@ -831,6 +1251,8 @@ export class ChartViewer {
     this.playButton.innerHTML = icon(playing ? PAUSE_ICON : PLAY_ICON, !playing);
     this.playButton.title = label;
     this.playButton.setAttribute('aria-label', label);
+    if (playing) this.armCinemaIdle();
+    else this.clearCinemaIdle();
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
     if (!playing || this.view !== 'chart') return;
@@ -870,8 +1292,10 @@ export class ChartViewer {
   private applyPlayback(): void {
     const { settings, player } = this;
     this.audio.volume = settings.musicVolume;
+    this.renderJudgeLegend();
     if (!player) return;
     player.setPlayOptions({ ...playOptionsOf(settings), mirror: this.mirror });
+    player.setJudgeRanges(settings.judgeRanges);
     player.setFieldWallId(settings.fieldWallId);
     player.setNoteThickness(Math.round((1 + settings.noteThickness * 0.05) * 100) / 100);
     player.setFieldInfoMode(settings.fieldInfo);
@@ -881,12 +1305,78 @@ export class ChartViewer {
     audio.setMasterSeVolume(settings.seVolume);
   }
 
+  private renderJudgeLegend(): void {
+    const { judgeRanges, showJusticeHeaven } = this.settings;
+    const active = this.view === 'preview' && !!this.data && judgeRanges.enabled && judgeRanges.opacity > 0 &&
+      (judgeRanges.ground || judgeRanges.flick || judgeRanges.air || judgeRanges.mine);
+    this.judgeLegend.hidden = !active;
+    if (!active) return;
+
+    const { text } = this;
+    const kind = judgeRanges.ground ? 'ground' : judgeRanges.flick ? 'flick' : judgeRanges.air ? 'air' : 'mine';
+    const heading = make('div', 'judge-legend-head');
+    heading.textContent = kind === 'ground' ? text.judgeScaleGround
+      : kind === 'flick' ? text.judgeScaleFlick
+        : kind === 'air' ? text.judgeScaleAir : text.judgeScaleMine;
+
+    const list = make('ul');
+    const swatchColor = (grade: keyof typeof JUDGE_GRADE_COLORS) => {
+      const rgb = JUDGE_GRADE_COLORS[grade].map((c) => Math.round(c * 255));
+      return `rgb(${rgb.join(', ')})`;
+    };
+    const fmtMs = (ms: number, signed = false) => {
+      const r = Number(ms.toFixed(1));
+      const s = r < 0 ? '−' : signed && r > 0 ? '+' : '';
+      return `${s}${Math.abs(r)}`;
+    };
+    const addRow = (grade: keyof typeof JUDGE_GRADE_COLORS, label: string, timing: string) => {
+      const li = make('li');
+      const sw = make('span', 'judge-legend-swatch');
+      sw.style.background = swatchColor(grade);
+      const name = make('span');
+      name.textContent = label;
+      const ms = make('span', 'judge-legend-ms');
+      ms.textContent = timing;
+      li.append(sw, name, ms);
+      list.append(li);
+    };
+
+    if (kind !== 'mine') {
+      const preset = JUDGE_TIMING_PRESETS.normal;
+      const diff = this.state?.chart.difficulty ?? 3;
+      const win = kind === 'air' ? selectAirWindow(preset, undefined, false)
+        : kind === 'flick' ? preset.FLICK.TAP : selectTapWindow(preset, diff, false);
+      const rows: Array<[keyof typeof JUDGE_GRADE_COLORS, string, number, number]> = [];
+      if (showJusticeHeaven && win.LATE_JHV > win.FAST_JHV) rows.push(['heaven', 'JHV', win.FAST_JHV, win.LATE_JHV]);
+      rows.push(
+        ['critical', 'JC', win.FAST_JCR, win.LATE_JCR],
+        ['justice', 'JUSTICE', win.FAST_JUS, win.LATE_JUS],
+        ['attack', 'ATTACK', win.FAST_ATK, win.LATE_ATK],
+        ['miss', 'MISS', win.FAST_ATK, win.LATE_ATK],
+      );
+      for (const [grade, label, fast, late] of rows) {
+        const lower = fast * MS_PER_FRAME;
+        const upper = late * MS_PER_FRAME;
+        const isMiss = grade === 'miss';
+        const timing = lower === -upper
+          ? `${isMiss ? '>' : '±'}${fmtMs(upper)}`
+          : `${isMiss ? '<' : ''}${fmtMs(lower, true)} / ${isMiss ? '>' : ''}${fmtMs(upper, true)}`;
+        addRow(grade, label, timing);
+      }
+    }
+    if (judgeRanges.mine) {
+      addRow('mine', text.judgeRangeMine, '');
+    }
+    this.judgeLegend.replaceChildren(heading, list);
+  }
+
   private async toggleVisual(kind: 'stage' | 'hud'): Promise<void> {
     const { player, state, plainPack, previewJob: { signal }, options: { previewAssets } } = this;
     if (!state || !plainPack || !player || !previewAssets || this.pendingVisual || signal.aborted) return;
     const stage = kind === 'stage' ? (this.stage ? null : songStage(state.song, state.chart.difficulty)?.id ?? null) : this.stage;
     const hud = kind === 'hud' ? !this.hud : this.hud;
     if (kind === 'hud' && player.getAssetPack()?.hudLayout) {
+      player.setAspectMode(hud ? 'locked-16-9' : 'fit-field');
       player.setArcadeHudVisible(hud);
       this.hud = hud;
       this.renderSettings();
@@ -903,8 +1393,8 @@ export class ChartViewer {
       const pack = await previewPack(plainPack, previewAssets, stage, hud, signal);
       if (signal.aborted || this.playing) return;
       if (!pack) throw Error('Incomplete preview');
-      player.setAssetPack(pack);
-      player.setStageId(stage);
+      player.setStagePack(pack, stage);
+      player.setAspectMode(hud ? 'locked-16-9' : 'fit-field');
       this.stage = stage;
       this.hud = hud;
       await player.player!.getRenderer().whenStageReady?.();
@@ -922,12 +1412,19 @@ export class ChartViewer {
   }
 
   private toggleSettings(open: boolean): void {
-    if (open) this.renderSettings();
+    if (open) {
+      this.clearCinemaIdle();
+      this.renderSettings();
+    }
     this.sheet.hidden = !open;
     this.body.toggleAttribute('data-settings', open);
     this.settingsButton.setAttribute('aria-expanded', String(open));
+    this.player?.player?.resize();
     if (open) this.sheet.focus({ preventScroll: true });
-    else this.settingsButton.focus({ preventScroll: true });
+    else {
+      this.settingsButton.focus({ preventScroll: true });
+      this.armCinemaIdle();
+    }
   }
 
   private renderSettings(): void {
@@ -1027,22 +1524,67 @@ export class ChartViewer {
       stepper(text.brightness, settings.fieldColorLevel, [-5, 0], signed, (fieldColorLevel) => ({ fieldColorLevel })),
       choice(text.guides, settings.guideLineDivision, GUIDE_LINES, GUIDE_LINES.map(orOff), (guideLineDivision) => ({ guideLineDivision })),
       stepper(text.thickness, settings.noteThickness, [-10, 10], signed, (noteThickness) => ({ noteThickness })));
+    const judgeRangeToggle = (() => {
+      const row = make('label', 'row');
+      const name = make('span');
+      name.textContent = text.judgeRanges;
+      const input = make('input', 'switch', { type: 'checkbox', role: 'switch', 'data-setting': 'judge-ranges' });
+      input.checked = settings.judgeRanges.enabled;
+      input.addEventListener('change', () => {
+        this.change({ judgeRanges: { ...this.settings.judgeRanges, enabled: input.checked } });
+        this.renderSettings();
+        this.sheet.querySelector<HTMLElement>('[data-setting="judge-ranges"]')?.focus({ preventScroll: true });
+      });
+      row.append(name, input);
+      return row;
+    })();
+    const judgeRangeSubRows: HTMLElement[] = [];
+    if (settings.judgeRanges.enabled) {
+      const typesRow = make('div', 'row');
+      const typesName = make('span');
+      typesName.textContent = text.judgeRangeTypes;
+      const typesGroup = make('div', 'group', { role: 'group', 'aria-label': text.judgeRangeTypes });
+      for (const [key, label] of [
+        ['ground', text.judgeRangeGround],
+        ['flick', text.judgeRangeFlick],
+        ['air', text.judgeRangeAir],
+        ['mine', text.judgeRangeMine],
+      ] as const) {
+        const button = make('button', 'btn', { type: 'button', 'aria-pressed': String(settings.judgeRanges[key]) });
+        button.textContent = label;
+        button.addEventListener('click', () => {
+          const next = !this.settings.judgeRanges[key];
+          button.setAttribute('aria-pressed', String(next));
+          this.change({ judgeRanges: { ...this.settings.judgeRanges, [key]: next } });
+        });
+        typesGroup.append(button);
+      }
+      typesRow.append(typesName, typesGroup);
+      judgeRangeSubRows.push(
+        typesRow,
+        stepper(text.judgeRangeOpacity, Math.round(settings.judgeRanges.opacity * 100), [5, 100], percent,
+          (v) => ({ judgeRanges: { ...this.settings.judgeRanges, opacity: v / 100 } }), { step: 5 }),
+      );
+    }
     section(text.judge,
+      judgeRangeToggle,
+      ...judgeRangeSubRows,
       toggle(text.judgeText, settings.judgeText, (judgeText) => ({ judgeText })),
       choice(text.judgePos, settings.judgePosIndex, [0, 1, 2, 3], text.positions, (judgePosIndex) => ({ judgePosIndex })),
       toggle(text.heaven, settings.showJusticeHeaven, (showJusticeHeaven) => ({ showJusticeHeaven })),
       choice(text.info, settings.fieldInfo, FIELD_INFO, text.infos, (fieldInfo) => ({ fieldInfo })));
     section(text.sound,
-      stepper(text.music, Math.round(settings.musicVolume * 100), [0, 100], percent, (value) => ({ musicVolume: value / 100 }), { step: 5 }),
-      stepper(text.se, Math.round(settings.seVolume * 100), [0, 100], percent, (value) => ({ seVolume: value / 100 }), { step: 5 }),
-      ...(['guideSe', 'tapSe', 'exTapSe', 'slideHoldSe', 'airSe', 'flickSe'] as const).map((key) =>
-        stepper(text[key], settings[`${key}Volume`], [0, 10], number, (value) => ({ [`${key}Volume`]: value }))));
+      stepper(text.music, Math.round(settings.musicVolume * 100), [0, 100], percent,
+        (musicVolume) => ({ musicVolume: musicVolume / 100 }), { step: 5 }),
+      stepper(text.se, Math.round(settings.seVolume * 100), [0, 100], percent,
+        (seVolume) => ({ seVolume: seVolume / 100 }), { step: 5 }),
+      stepper(text.guideSe, settings.guideSeVolume, [0, 10], number, (guideSeVolume) => ({ guideSeVolume })),
+      stepper(text.tapSe, settings.tapSeVolume, [0, 10], number, (tapSeVolume) => ({ tapSeVolume })),
+      stepper(text.exTapSe, settings.exTapSeVolume, [0, 10], number, (exTapSeVolume) => ({ exTapSeVolume })),
+      stepper(text.slideHoldSe, settings.slideHoldSeVolume, [0, 10], number, (slideHoldSeVolume) => ({ slideHoldSeVolume })),
+      stepper(text.airSe, settings.airSeVolume, [0, 10], number, (airSeVolume) => ({ airSeVolume })),
+      stepper(text.flickSe, settings.flickSeVolume, [0, 10], number, (flickSeVolume) => ({ flickSeVolume })));
     this.sheet.replaceChildren(heading, body);
     body.scrollTop = scroll;
   }
 }
-
-export * from './chart.js';
-export type { SongHit, SongListOptions } from './song-list.js';
-export type { ViewerText } from './viewer-text.js';
-export { DEFAULT_VIEWER_SETTINGS, readViewerSettings, type ViewerSettings } from './viewer-settings.js';

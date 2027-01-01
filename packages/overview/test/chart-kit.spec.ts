@@ -47,6 +47,10 @@ it('serves only the public folders, under the policy of the target site', async 
 it('answers ranges so that listening can seek', async () => {
   const part = await fetch(`${url}/music/0001.mp3`, { headers: { Range: 'bytes=3-5' } });
   expect([part.status, await part.text(), part.headers.get('Content-Range')]).toEqual([206, '345', 'bytes 3-5/10']);
+  const idmSafe = await fetch(`${url}/music/0001.audio.json`, { headers: { Range: 'bytes=0-3' } });
+  expect([idmSafe.status, await idmSafe.text(), idmSafe.headers.get('Content-Type')]).toEqual([
+    206, '0123', 'application/json; charset=utf-8',
+  ]);
   expect(await (await fetch(`${url}/music/0001.mp3`, { headers: { Range: 'bytes=-2' } })).text()).toBe('89');
   expect((await fetch(`${url}/music/0001.mp3`, { headers: { Range: 'bytes=10-' } })).status).toBe(416);
   expect(byteRange('bytes=8-99', 10)).toEqual({ start: 8, end: 9, partial: true });

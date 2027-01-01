@@ -195,7 +195,16 @@ export class SongList {
     image.alt = '';
     image.loading = 'lazy';
     image.decoding = 'async';
-    image.addEventListener('error', () => image.remove());
+    const crossOrigin = /^https?:\/\//i.test(url) && (typeof location === 'undefined' || !url.startsWith(location.origin));
+    if (crossOrigin) image.crossOrigin = 'anonymous';
+    image.addEventListener('error', () => {
+      if (image.crossOrigin) {
+        image.removeAttribute('crossorigin');
+        image.src = url;
+        return;
+      }
+      image.remove();
+    });
     image.src = url;
     box.append(image);
     return box;

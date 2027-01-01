@@ -1,6 +1,8 @@
 import { DEFAULT_PLAY_OPTIONS, PLAY_OPTION_SPEED_TABLE, type PlayOptions, type SpeedOption } from '@muniplay/core';
 import type { Layers, OverviewSettings } from '@muniplay/overview';
-import type { FieldInfoMode, FieldWallId } from '@muniplay/renderer';
+import {
+  DEFAULT_JUDGE_RANGE_CONFIG, normalizeJudgeRangeConfig, type FieldInfoMode, type FieldWallId, type JudgeRangeConfig,
+} from '@muniplay/renderer';
 
 /** What one user chose. Plain JSON, so a site can keep it with the account. */
 export interface ViewerSettings {
@@ -20,6 +22,8 @@ export interface ViewerSettings {
   judgePosIndex: number;
   showJusticeHeaven: boolean;
   fieldInfo: FieldInfoMode;
+  /** Per-note 3D judgement range overlay in live preview. */
+  judgeRanges: JudgeRangeConfig;
   /** 0 to 1. */
   musicVolume: number;
   seVolume: number;
@@ -43,9 +47,9 @@ export interface ViewerSettings {
 const { speed, guideLineDivision, judgePosIndex, fieldColorLevel } = DEFAULT_PLAY_OPTIONS;
 export const DEFAULT_VIEWER_SETTINGS: Readonly<ViewerSettings> = Object.freeze({
   speed, fieldWallLevel: 0, fieldWallId: '0001', fieldColorLevel, guideLineDivision, noteThickness: 0,
-  judgeText: true, judgePosIndex, showJusticeHeaven: false, fieldInfo: 'COMBO',
+  judgeText: true, judgePosIndex, showJusticeHeaven: false, fieldInfo: 'COMBO', judgeRanges: DEFAULT_JUDGE_RANGE_CONFIG,
   musicVolume: 1, seVolume: 1, guideSeVolume: 5, tapSeVolume: 5, exTapSeVolume: 5, slideHoldSeVolume: 5, airSeVolume: 5, flickSeVolume: 5,
-  follow: true, measuresPerColumn: null, skin: 'official', showHeaven: false, showAir: false, layers: {},
+  follow: true, measuresPerColumn: null, skin: 'flat', showHeaven: false, showAir: false, layers: {},
 });
 
 export const FIELD_WALLS = ['0001', '0002', '0003'] as const;
@@ -61,8 +65,9 @@ const LAYERS = ['rhythm', 'measures', 'tempo', 'lanes', 'groups', 'density', 'ti
 
 /** Reads stored settings. Anything missing, unknown or out of range gets its default. */
 export function readViewerSettings(stored: unknown): ViewerSettings {
-  const from = (stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>;
-  const settings: ViewerSettings = { ...DEFAULT_VIEWER_SETTINGS, layers: {} };
+  const from = (stored && typeof stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>;
+  const rawRanges = (from.judgeRanges && typeof from.judgeRanges === 'object' ? from.judgeRanges : undefined) as Partial<JudgeRangeConfig> | undefined;
+  const settings: ViewerSettings = { ...DEFAULT_VIEWER_SETTINGS, judgeRanges: normalizeJudgeRangeConfig(rawRanges), layers: {} };
   const out = settings as unknown as Record<string, unknown>;
   for (const [key, [low, high]] of Object.entries(RANGES)) {
     const value = from[key];

@@ -308,9 +308,18 @@ export function offsetHalfPixel(viewProj: Float32Array, width: number, height: n
 }
 
 /**
+ * Minimum aspect ratio under fixed `CAMERA_MOTION_0.fovYDeg` (27.5 deg) that keeps all 16 lanes,
+ * outer rails/field walls (`X = +-36` at `Z = -65`), and passing notes (`X = +-32` at `Z = -48`)
+ * inside `[-1, 1]` without horizontal clipping or vertical FOV distortion.
+ */
+export const MIN_FIELD_ASPECT = 1.26;
+
+/**
  * Computes the optical viewport rectangle inside a physical canvas buffer.
  * - `locked-16-9`: preserves exact 16:9 arcade framing with pillarbox/letterbox centering.
  * - `wide-optical`: fills full buffer while keeping vertical FOV locked to 27.5 deg.
+ * - `fit-field`: keeps vertical FOV locked to 27.5 deg, trimming excess empty side wings down to
+ *   `MIN_FIELD_ASPECT` (1.26) on narrow/square/portrait containers and Hor+ filling on `>= 1.26`.
  */
 export function computeOpticalViewport(
   bufferWidth: number,
@@ -320,17 +329,34 @@ export function computeOpticalViewport(
 ): OpticalViewport {
   const w = Math.max(1, bufferWidth);
   const h = Math.max(1, bufferHeight);
+  const curAspect = w / h;
   if (aspectMode === 'wide-optical') {
     out.x = 0;
     out.y = 0;
     out.width = w;
     out.height = h;
-    out.aspect = w / h;
+    out.aspect = curAspect;
+    return out;
+  }
+  if (aspectMode === 'fit-field') {
+    if (curAspect >= MIN_FIELD_ASPECT) {
+      out.x = 0;
+      out.y = 0;
+      out.width = w;
+      out.height = h;
+      out.aspect = curAspect;
+      return out;
+    }
+    const vpH = Math.max(1, Math.round(w / MIN_FIELD_ASPECT));
+    out.x = 0;
+    out.y = Math.floor((h - vpH) * 0.5);
+    out.width = w;
+    out.height = vpH;
+    out.aspect = MIN_FIELD_ASPECT;
     return out;
   }
 
   const targetAspect = CAMERA_MOTION_0.aspect; // 16 / 9
-  const curAspect = w / h;
   if (curAspect > targetAspect) {
     const vpW = Math.round(h * targetAspect);
     out.x = Math.floor((w - vpW) * 0.5);

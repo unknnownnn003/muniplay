@@ -34,6 +34,7 @@ import {
   type TouchAirOptions,
   type ArcadeHudPlayerProfile,
   type ArcadeHudSongInfo,
+  type AspectMode,
   type FieldInfoMode,
   type FieldRendererFactory,
   type FieldWallId,
@@ -46,6 +47,7 @@ export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
   'src',
   'audio',
   'mode',
+  'aspect-mode',
   'speed',
   'mirror',
   'offset-a',
@@ -63,11 +65,15 @@ export const MUNI_PLAYER_OBSERVED_ATTRIBUTES = Object.freeze([
   'controls',
   'touch-deck',
   'touch-stroke',
+  'enable-keyboard',
+  'enable-canvas-pointer',
+  'lazy-hud',
 ] as const);
 
 export type MuniPlayerAttributeName = (typeof MUNI_PLAYER_OBSERVED_ATTRIBUTES)[number];
 
 const VALID_MODES = new Set<SimulationMode>(['play', 'autoplay', 'replay']);
+const VALID_ASPECT_MODES = new Set<AspectMode>(['locked-16-9', 'wide-optical', 'fit-field']);
 const VALID_PRESETS = new Set<JudgePresetName>(['normal', 'lv1', 'lv2', 'lv3', 'air', 'lv2air']);
 const VALID_FIELD_INFO = new Set<FieldInfoMode>([
   'OFF',
@@ -85,10 +91,20 @@ const VALID_FIELD_INFO = new Set<FieldInfoMode>([
 ]);
 
 const CONTROL_LABELS: Readonly<
-  Record<PlayerLocale, { readonly play: string; readonly pause: string; readonly stop: string }>
+  Record<
+    PlayerLocale,
+    {
+      readonly play: string;
+      readonly pause: string;
+      readonly stop: string;
+      readonly fullscreen: string;
+      readonly exitFullscreen: string;
+    }
+  >
 > = Object.freeze({
-  en: { play: 'Play', pause: 'Pause', stop: 'Stop' },
-  'zh-CN': { play: '播放', pause: '暂停', stop: '停止' },
+  en: { play: 'Play', pause: 'Pause', stop: 'Stop', fullscreen: 'Fullscreen', exitFullscreen: 'Exit fullscreen' },
+  'zh-CN': { play: '播放', pause: '暂停', stop: '停止', fullscreen: '全屏', exitFullscreen: '退出全屏' },
+  ja: { play: '再生', pause: '一時停止', stop: '停止', fullscreen: '全画面', exitFullscreen: '全画面を終了' },
 });
 
 function parseBooleanAttr(val: string | null): boolean {
@@ -123,7 +139,7 @@ const SHADOW_STYLES = `
   display: block;
   position: relative;
   width: 100%;
-  min-height: 240px;
+  min-height: var(--muni-player-min-height, 0px);
   background: #070b14;
   color: #e8eef8;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -133,24 +149,33 @@ const SHADOW_STYLES = `
   -webkit-user-select: none;
 }
 
+:host(:fullscreen),
+:host(:-webkit-full-screen),
+:host([data-fullscreen]) {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  width: 100dvw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  z-index: 2147483647 !important;
+}
+
 .mp-root {
   display: flex;
   flex-direction: column;
   width: 100%;
   height: 100%;
+  min-height: 0;
 }
 
 .mp-stage {
   position: relative;
   flex: 1 1 auto;
-  min-height: 180px;
+  min-height: 0;
   width: 100%;
   background: #050810;
   overflow: hidden;
-}
-
-:host([fixed-frame]) .mp-stage {
-  min-height: 0;
 }
 
 .mp-canvas {
@@ -162,6 +187,12 @@ const SHADOW_STYLES = `
   touch-action: none;
   -webkit-touch-callout: none;
   user-select: none;
+  outline: none;
+}
+
+:host([enable-canvas-pointer="false"]) .mp-canvas,
+:host([enable-canvas-pointer="0"]) .mp-canvas {
+  touch-action: pan-y;
 }
 
 .mp-hud-canvas {
@@ -228,6 +259,12 @@ const SHADOW_STYLES = `
   box-shadow: 0 0 6px rgba(52, 211, 153, 0.7);
 }
 
+:host(:fullscreen) .mp-touch-deck,
+:host(:-webkit-full-screen) .mp-touch-deck,
+:host([data-fullscreen]) .mp-touch-deck {
+  padding: 6px calc(6px + env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) calc(6px + env(safe-area-inset-left, 0px));
+}
+
 .mp-controls {
   display: none;
   flex: 0 0 auto;
@@ -237,6 +274,12 @@ const SHADOW_STYLES = `
   background: #0d1424;
   border-top: 1px solid rgba(148, 163, 184, 0.2);
   font-size: 12px;
+}
+
+:host(:fullscreen) .mp-controls,
+:host(:-webkit-full-screen) .mp-controls,
+:host([data-fullscreen]) .mp-controls {
+  padding: 6px calc(10px + env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
 }
 
 :host([controls]:not([controls="false"]):not([controls="0"])) .mp-controls {
@@ -252,6 +295,7 @@ const SHADOW_STYLES = `
   padding: 4px 10px;
   font-size: 12px;
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 .mp-btn:hover {
@@ -295,8 +339,10 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private readonly controlsEl: HTMLDivElement;
   private readonly playPauseBtn: HTMLButtonElement;
   private readonly stopBtn: HTMLButtonElement;
+  private readonly fullscreenBtn: HTMLButtonElement;
   private readonly scrubInput: HTMLInputElement;
   private readonly readoutEl: HTMLSpanElement;
+  private pseudoFullscreen = false;
 
   private playerInstance: MuniPlayer | null = null;
   private touchDeckAdapter: VirtualTouchDeckAdapter | null = null;
@@ -318,6 +364,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
   private pendingHudPlayerProfile?: Partial<ArcadeHudPlayerProfile>;
   private pendingStageId: string | null = null;
   private pendingFieldWallId?: FieldWallId;
+  private pendingAspectMode?: AspectMode;
 
   /** Optional touch surface surrounding the canvas. Set before connecting the element. */
   canvasTouchSurface?: HTMLElement;
@@ -353,6 +400,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     const canvas = document.createElement('canvas');
     canvas.className = 'mp-canvas';
     canvas.setAttribute('part', 'canvas');
+    canvas.tabIndex = 0;
     stage.appendChild(canvas);
 
     const hudCanvas = document.createElement('canvas');
@@ -422,12 +470,18 @@ export class MuniPlayerElement extends BaseHTMLElement {
     readout.className = 'mp-readout';
     readout.textContent = '0:00';
 
+    const fullscreenBtn = document.createElement('button');
+    fullscreenBtn.type = 'button';
+    fullscreenBtn.className = 'mp-btn';
+    fullscreenBtn.textContent = CONTROL_LABELS.en.fullscreen;
+
     const controlsSlot = document.createElement('slot');
     controlsSlot.name = 'controls';
     controls.appendChild(playPauseBtn);
     controls.appendChild(stopBtn);
     controls.appendChild(scrubInput);
     controls.appendChild(readout);
+    controls.appendChild(fullscreenBtn);
     controls.appendChild(controlsSlot);
 
     wrapper.appendChild(stage);
@@ -445,6 +499,7 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.controlsEl = controls;
     this.playPauseBtn = playPauseBtn;
     this.stopBtn = stopBtn;
+    this.fullscreenBtn = fullscreenBtn;
     this.scrubInput = scrubInput;
     this.readoutEl = readout;
 
@@ -459,6 +514,10 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
     this.stopBtn.addEventListener('click', () => {
       this.playerInstance?.stop();
+    });
+
+    this.fullscreenBtn.addEventListener('click', () => {
+      void this.toggleFullscreen();
     });
 
     this.scrubInput.addEventListener('input', () => {
@@ -512,6 +571,10 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
     this.wirePlayerEvents(player);
     this.syncControlLabels();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', this.onFullscreenChange);
+      document.addEventListener('webkitfullscreenchange', this.onFullscreenChange);
+    }
 
     this.dispatchMuniEvent('ready', { backend: player.getRenderer().backend });
 
@@ -523,6 +586,14 @@ export class MuniPlayerElement extends BaseHTMLElement {
   }
 
   disconnectedCallback(): void {
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('fullscreenchange', this.onFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', this.onFullscreenChange);
+    }
+    if (this.pseudoFullscreen) {
+      this.pseudoFullscreen = false;
+      this.removeAttribute('data-fullscreen');
+    }
     for (let i = 0; i < this.unsubscribers.length; i++) {
       this.unsubscribers[i]();
     }
@@ -561,6 +632,11 @@ export class MuniPlayerElement extends BaseHTMLElement {
     if (name === 'field-info') {
       const mode = (newValue ?? 'COMBO').trim().toUpperCase() as FieldInfoMode;
       if (VALID_FIELD_INFO.has(mode)) this.setFieldInfoMode(mode);
+      return;
+    }
+    if (name === 'aspect-mode') {
+      const mode = (newValue ?? 'locked-16-9').trim().toLowerCase() as AspectMode;
+      if (VALID_ASPECT_MODES.has(mode)) this.setAspectMode(mode);
       return;
     }
     if (!this.playerInstance) return;
@@ -776,13 +852,92 @@ export class MuniPlayerElement extends BaseHTMLElement {
     this.playerInstance?.setStageId(stageId);
   }
 
+  setStagePack(pack: GameAssetPack, stageId?: string | null): void {
+    this.pendingAssetPack = pack;
+    this.pendingStageId = stageId ?? null;
+    this.playerInstance?.setStagePack(pack, stageId);
+  }
+
+  setAspectMode(mode: AspectMode): void {
+    if (!VALID_ASPECT_MODES.has(mode)) return;
+    this.pendingAspectMode = mode;
+    this.playerInstance?.setAspectMode(mode);
+  }
+
+  getAspectMode(): AspectMode {
+    return this.playerInstance?.getAspectMode() ?? this.pendingAspectMode ?? 'locked-16-9';
+  }
+
+  isFullscreen(): boolean {
+    if (this.pseudoFullscreen) return true;
+    if (typeof document === 'undefined') return false;
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    const active = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+    return active === this;
+  }
+
+  async enterFullscreen(): Promise<void> {
+    if (this.isFullscreen()) return;
+    const el = this as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+    const doc = typeof document !== 'undefined'
+      ? (document as Document & { webkitFullscreenEnabled?: boolean })
+      : undefined;
+    const canNative = Boolean(doc && (doc.fullscreenEnabled || doc.webkitFullscreenEnabled));
+    if (canNative && (typeof el.requestFullscreen === 'function' || typeof el.webkitRequestFullscreen === 'function')) {
+      try {
+        if (typeof el.requestFullscreen === 'function') await el.requestFullscreen();
+        else await el.webkitRequestFullscreen!();
+        this.syncControlLabels();
+        this.playerInstance?.resize();
+        return;
+      } catch {
+        // Fall through to CSS pseudo-fullscreen fallback
+      }
+    }
+    this.pseudoFullscreen = true;
+    this.setAttribute('data-fullscreen', 'pseudo');
+    this.syncControlLabels();
+    this.playerInstance?.resize();
+  }
+
+  async exitFullscreen(): Promise<void> {
+    if (this.pseudoFullscreen) {
+      this.pseudoFullscreen = false;
+      this.removeAttribute('data-fullscreen');
+      this.syncControlLabels();
+      this.playerInstance?.resize();
+      return;
+    }
+    if (typeof document === 'undefined') return;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const active = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+    if (active === this) {
+      try {
+        if (typeof doc.exitFullscreen === 'function') await doc.exitFullscreen();
+        else if (typeof doc.webkitExitFullscreen === 'function') await doc.webkitExitFullscreen();
+      } catch {
+        // ignore
+      }
+    }
+    this.syncControlLabels();
+    this.playerInstance?.resize();
+  }
+
+  async toggleFullscreen(): Promise<void> {
+    if (this.isFullscreen()) await this.exitFullscreen();
+    else await this.enterFullscreen();
+  }
+
   setFieldWallId(wallId: FieldWallId): void {
     this.pendingFieldWallId = wallId;
     this.playerInstance?.setFieldWallId(wallId);
   }
 
   setLocale(locale: PlayerLocale): void {
-    this.currentLocale = locale === 'zh-CN' ? 'zh-CN' : 'en';
+    this.currentLocale = locale === 'zh-CN' || locale === 'ja' ? locale : 'en';
     this.playerInstance?.setLocale(this.currentLocale);
     this.syncControlLabels();
   }
@@ -825,11 +980,19 @@ export class MuniPlayerElement extends BaseHTMLElement {
   // Internals
   // ---------------------------------------------------------------------------
 
+  private readonly onFullscreenChange = (): void => {
+    this.syncControlLabels();
+    this.playerInstance?.resize();
+  };
+
   private syncControlLabels(isPlaying?: boolean): void {
     const labels = CONTROL_LABELS[this.currentLocale];
     const playing = isPlaying ?? this.playerInstance?.getState() === 'playing';
     this.playPauseBtn.textContent = playing ? labels.pause : labels.play;
     this.stopBtn.textContent = labels.stop;
+    const fs = this.isFullscreen();
+    this.fullscreenBtn.textContent = fs ? labels.exitFullscreen : labels.fullscreen;
+    this.fullscreenBtn.setAttribute('aria-pressed', String(fs));
   }
 
   private buildInitialOptions(): MuniPlayerOptions {
@@ -863,9 +1026,24 @@ export class MuniPlayerElement extends BaseHTMLElement {
 
     const noteThickness = parseNumberAttr(this.getAttribute('note-thickness'));
     const playbackRate = parseNumberAttr(this.getAttribute('playback-rate'));
+    const aspectAttr = (this.getAttribute('aspect-mode') ?? '').trim().toLowerCase() as AspectMode;
+    const aspectMode = this.pendingAspectMode ?? (VALID_ASPECT_MODES.has(aspectAttr) ? aspectAttr : undefined);
+    const enableKeyboard = this.hasAttribute('enable-keyboard')
+      ? parseBooleanAttr(this.getAttribute('enable-keyboard'))
+      : undefined;
+    const enableCanvasPointer = this.hasAttribute('enable-canvas-pointer')
+      ? parseBooleanAttr(this.getAttribute('enable-canvas-pointer'))
+      : undefined;
+    const lazyHudSurface = this.hasAttribute('lazy-hud')
+      ? parseBooleanAttr(this.getAttribute('lazy-hud'))
+      : false;
 
     return {
       mode,
+      aspectMode,
+      lazyHudSurface,
+      enableKeyboard,
+      enableCanvasPointer,
       playOptions,
       fieldInfoMode,
       quality: this.quality,

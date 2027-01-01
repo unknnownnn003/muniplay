@@ -46,8 +46,33 @@ export function loadImage(url: string): Promise<HTMLImageElement | null> {
     const image = new Image();
     image.crossOrigin = 'anonymous';
     image.decoding = 'async';
-    image.onload = () => resolve(image);
+    image.onload = () => resolve(image.naturalWidth > 0 && image.naturalHeight > 0 ? image : null);
     image.onerror = () => resolve(null);
     image.src = url;
   });
+}
+
+/** Downloads a Blob safely on desktop and iOS Safari (keeping the Object URL alive across confirmation sheets). */
+export function saveOverviewBlob(name: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.rel = 'noopener';
+  link.style.display = 'none';
+  const parent = typeof document !== 'undefined' ? document.body : null;
+  parent?.append(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+export function sanitizeExportFilename(title: string, difficultyLabel?: string): string {
+  const clean = (part: string) => part.replace(/[\\/:*?"<>|]/g, '_').trim();
+  const base = clean(title) || 'chart';
+  const diff = difficultyLabel ? clean(difficultyLabel) : '';
+  return `${diff ? `${base} - ${diff}` : base}.png`;
 }

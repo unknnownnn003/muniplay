@@ -820,6 +820,15 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     return this.visible && this.clips?.startIn ? (lead * 1000) / 60 : 0;
   }
 
+  /** Releases the Canvas2D backing surface when HUD and result overlays are inactive. */
+  releaseSurface(): void {
+    if (this.widthPx === 0 && this.heightPx === 0 && this.canvas.width === 0 && this.canvas.height === 0) return;
+    this.widthPx = 0;
+    this.heightPx = 0;
+    if (this.canvas.width !== 0) this.canvas.width = 0;
+    if (this.canvas.height !== 0) this.canvas.height = 0;
+  }
+
   resize(viewportWidthCss: number, viewportHeightCss: number, dpr = 1): void {
     const safeCssW = Math.max(1, Number.isFinite(viewportWidthCss) ? viewportWidthCss : ARCADE_HUD_WIDTH);
     const safeCssH = Math.max(1, Number.isFinite(viewportHeightCss) ? viewportHeightCss : ARCADE_HUD_HEIGHT);
@@ -832,8 +841,11 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     this.widthPx = w;
     this.heightPx = h;
 
-    const scaleX = (safeCssW * safeDpr) / ARCADE_HUD_WIDTH;
-    const scaleY = (safeCssH * safeDpr) / ARCADE_HUD_HEIGHT;
+    const rawScaleX = (safeCssW * safeDpr) / ARCADE_HUD_WIDTH;
+    const rawScaleY = (safeCssH * safeDpr) / ARCADE_HUD_HEIGHT;
+    const uniform = Math.abs(rawScaleX - rawScaleY) <= 1e-3 ? rawScaleX : Math.min(rawScaleX, rawScaleY);
+    const scaleX = Math.abs(rawScaleX - rawScaleY) <= 1e-3 ? rawScaleX : uniform;
+    const scaleY = Math.abs(rawScaleX - rawScaleY) <= 1e-3 ? rawScaleY : uniform;
     if (scaleX !== this.scaleX || scaleY !== this.scaleY) {
       this.scaleX = scaleX;
       this.scaleY = scaleY;
@@ -863,10 +875,12 @@ export class ArcadeHudRenderer implements IArcadeHudRenderer {
     if (!this.visible || !this.ctx || this.widthPx <= 0 || this.heightPx <= 0) return;
     const ctx = this.ctx;
 
-    // Clear full backing buffer, then set logical 1920x1080 Surfboard transform
+    // Clear full backing buffer, then set logical 1920x1080 Surfboard transform (centered uniformly off-16:9)
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.widthPx, this.heightPx);
-    ctx.setTransform(this.scaleX, 0, 0, this.scaleY, 0, 0);
+    const ox = Math.max(0, (this.widthPx - ARCADE_HUD_WIDTH * this.scaleX) * 0.5);
+    const oy = Math.max(0, (this.heightPx - ARCADE_HUD_HEIGHT * this.scaleY) * 0.5);
+    ctx.setTransform(this.scaleX, 0, 0, this.scaleY, ox, oy);
 
     // Update banner pop-in timer
     if (state.snapshot.finished && state.snapshot.finishFrame !== undefined) {

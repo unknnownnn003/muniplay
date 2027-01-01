@@ -17,7 +17,7 @@ import type { OverviewSlideService } from './slide-service.js';
 
 type Copy = ReturnType<typeof chartOverviewText>;
 type Edit = 'draw' | 'move' | 'left' | 'right' | 'start' | 'end' | 'point';
-type State = { chart: ChartData; note: NoteData; plan?: SlidePlan; justicePlan?: SlidePlan; target?: SlidePlanTarget; cursorMs?: number; origin: HTMLElement; onClose: () => void };
+type State = { chart: ChartData; note: NoteData; plan?: SlidePlan; justicePlan?: SlidePlan; target?: SlidePlanTarget; cursorMs?: number; origin: HTMLElement; inline?: boolean; onClose: () => void };
 type Drag = { id: number; mode: Edit; first: SlideStrokePoint; stroke: SlideStrokePoint[];
   source?: SlideContact; index: number; point: number; x: number; y: number; moved: boolean; painted: boolean; snapPx: number; minLeft: number; maxRight: number; last: SlideStrokePoint };
 type PlotHit = { mode: Edit; index: number; point: number };
@@ -308,9 +308,12 @@ export class OverviewSlideEditor {
     this.selectionChanged();
     this.resultSection.scrollTop = 0;
     showModal(this.element);
-    this.plot.observeSize(() => this.updateTimeView(this.viewFrom));
+    this.plot.observeSize(() => {
+      this.endDrag();
+      this.updateTimeView(this.viewFrom);
+    });
     this.title.focus();
-    this.openHistory();
+    if (!state.inline) this.openHistory();
     document.addEventListener('visibilitychange', this.visibility);
     this.requestJudge();
     return true;

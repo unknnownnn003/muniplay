@@ -175,7 +175,8 @@ export async function compactAssets(root, { ffmpeg, cache }) {
   }
   // Keep each standalone image for the chart picture, which fetches only the layers it uses.
   // The preview needs every layer, and can decode the same images from one response.
-  ribbons.bundle = 'atlases/ribbons.webp.bin';
+  // Named `.webp.json` (like `.audio.json` and `scene.mesh.json`) so download managers such as IDM do not hijack `.bin`.
+  ribbons.bundle = 'atlases/ribbons.webp.json';
   let offset = 0;
   const layers = [];
   for (const layer of ribbons.layers) {

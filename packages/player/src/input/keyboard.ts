@@ -84,12 +84,22 @@ export const DEFAULT_KEYBOARD_BINDINGS: Readonly<KeyboardBindingConfig> = Object
   }),
 });
 
-function isControlTarget(target: EventTarget | null, code: string): boolean {
-  if (!target || typeof HTMLElement === 'undefined') return false;
-  if (!(target instanceof HTMLElement)) return false;
+function isControlNode(target: EventTarget | null, code: string): boolean {
+  if (!target || typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) return false;
   if (target.isContentEditable || target.closest('input, textarea, select, [role="slider"]')) return true;
   return (code === 'Space' || code === 'Enter' || code === 'NumpadEnter') &&
     target.closest('button, a[href], summary, [role="button"]') !== null;
+}
+
+function isControlTarget(ev: KeyboardEvent, code: string): boolean {
+  const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+  if (path.length > 0) {
+    for (let i = 0; i < path.length; i++) {
+      if (isControlNode(path[i], code)) return true;
+    }
+    return false;
+  }
+  return isControlNode(ev.target, code);
 }
 
 /**
@@ -202,7 +212,7 @@ export class KeyboardAdapter {
     if (!this.enabled || ev.defaultPrevented || ev.isComposing) return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const code = ev.code;
-    if (this.ignoreEditableTargets && isControlTarget(ev.target, code)) return;
+    if (this.ignoreEditableTargets && isControlTarget(ev, code)) return;
     const laneBinding = this.bindings.lanes[code];
     const airAction = this.bindings.air[code];
 

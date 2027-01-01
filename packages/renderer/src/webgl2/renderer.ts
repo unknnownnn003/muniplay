@@ -223,7 +223,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   private readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   private readonly gl: WebGL2RenderingContext;
   private readonly maxDpr: number;
-  private readonly aspectMode: AspectMode;
+  private aspectMode: AspectMode;
   private defaultStagePalette: number;
 
   private chart: ChartIR | null = null;
@@ -469,10 +469,12 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
     const adapter = debugInfo?.UNMASKED_RENDERER_WEBGL === undefined ? '' :
       String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) ?? '');
     this.telemetry.adapter = adapter || undefined;
-    const android = typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
-    const unknownAndroid = android && !/nvidia|radeon|intel.*arc/i.test(adapter);
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const android = /android/i.test(ua);
+    const iosPhone = /\b(?:iphone|ipod)\b/i.test(ua);
+    const unknownMobile = (android || iosPhone) && !/nvidia|radeon|intel.*arc/i.test(adapter);
     this.initialQuality = /swiftshader|llvmpipe|basic render|intel.*(?:uhd|hd graphics)/i.test(adapter) ? 'low' :
-      /intel.*iris|adreno|mali|maleoon|powervr|xclipse/i.test(adapter) || unknownAndroid ? 'medium' : 'high';
+      /intel.*iris|adreno|mali|maleoon|powervr|xclipse/i.test(adapter) || unknownMobile || iosPhone ? 'medium' : 'high';
     this.resourceAllocCount += this.gpuTimer.resourceCount;
     this.qualityPlan = options.quality ?? 'high';
     this.configureTargets(this.qualityPlan);
@@ -505,8 +507,9 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       'uFieldColorTint',
       'uBackdropTex',
       'uHasBackdrop',
+      'uViewportAspect',
     ]);
-    this.uStageParticle = this.cacheUniforms(this.stageParticleProg, ['uTexture']);
+    this.uStageParticle = this.cacheUniforms(this.stageParticleProg, ['uTexture', 'uViewportAspect']);
     this.uDeck = this.cacheUniforms(this.deckProg, [
       'uViewProj',
       'uDeckBase',
@@ -1212,6 +1215,59 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
   }
 
   /**
+   * Replaces stage/overlay metadata on an already-uploaded field asset pack without re-uploading
+   * closed field `ImageBitmap`s or tearing down the WebGL2 context.
+   */
+  setStagePack(pack: GameAssetPack, stageId?: string | null): void {
+    if (this.disposed) return;
+    this.assetPack = pack;
+    setStreamingStageMode(pack, this.prepareHigh || this.prepareMedium);
+    this.appliedStageId = null;
+    if (pack.manifest.noStage && !stageId) {
+      this.stageLoading = undefined;
+      this.stageId = DEFAULT_STAGE_ID;
+      this.applyStage(pack, DEFAULT_STAGE_ID);
+      return;
+    }
+    this.setStageId(stageId ?? null);
+  }
+
+  setAspectMode(mode: AspectMode): void {
+    if (this.disposed || this.aspectMode === mode) return;
+    this.aspectMode = mode;
+    if (!this.resized) return;
+    const prevStageW = this.stageViewport.width;
+    const prevStageH = this.stageViewport.height;
+    const prevMedW = this.mediumViewport.width;
+    const prevMedH = this.mediumViewport.height;
+    computeOpticalViewport(this.bufferWidth, this.bufferHeight, this.aspectMode, this.viewport);
+    updateCameraMatrices(this.camera, this.viewport.aspect, this.viewport);
+    fitViewport(this.viewport, 1920, 1080, this.mediumViewport);
+    fitViewport(this.viewport, 1280, 720, this.lowViewport);
+    fitViewport(this.viewport, 960, 540, this.minimalViewport);
+    fitViewport(this.viewport, 1280, 720, this.stageViewport);
+    if (this.canPresentReduced && this.prepareMedium) {
+      if (this.stageViewport.width !== prevStageW || this.stageViewport.height !== prevStageH) {
+        this.stageSceneRenderer.resizeReduced(this.stageViewport.width, this.stageViewport.height);
+      } else {
+        this.stageSceneRenderer.invalidateReducedFrame();
+      }
+      if (this.mediumViewport.width !== prevMedW || this.mediumViewport.height !== prevMedH) {
+        this.releaseMsaa(this.mediumMsaa);
+        this.mediumTarget?.dispose();
+        this.mediumMsaa = this.createMsaa(Math.min(2, this.msaaSamples), this.mediumViewport.width, this.mediumViewport.height);
+        this.mediumTarget = this.createFieldTarget(this.mediumViewport, !this.mediumMsaa);
+      }
+    }
+    const autoTargets = this.canPresentReduced && this.qualityPlan === 'auto';
+    if (autoTargets) {
+      this.lowTarget?.resize(this.lowViewport.width, this.lowViewport.height);
+      this.minimalTarget?.resize(this.minimalViewport.width, this.minimalViewport.height);
+    }
+    this.gpuTimer.invalidate();
+  }
+
+  /**
    * Switches active stage backdrop & stage-matched GuideLine/Barline color layer (`notesFieldLine`)
    * without creating any new WebGLTexture handles.
    */
@@ -1823,6 +1879,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
       gl.uniform1f(this.uBackdrop.uFieldColorTint, fieldColorTint);
       gl.uniform1i(this.uBackdrop.uBackdropTex, 0);
       gl.uniform1f(this.uBackdrop.uHasBackdrop, pack && this.hasStageBackdrop ? 1.0 : 0.0);
+      gl.uniform1f(this.uBackdrop.uViewportAspect, vp.aspect);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texStageBackdrop);
       gl.bindVertexArray(this.emptyVao);
@@ -1841,6 +1898,7 @@ export class WebGL2FieldRenderer implements IFieldRenderer {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.useProgram(this.stageParticleProg);
         gl.uniform1i(this.uStageParticle.uTexture, 0);
+        gl.uniform1f(this.uStageParticle.uViewportAspect, vp.aspect);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.texStageParticles);
         gl.bindVertexArray(this.stageParticleVao);

@@ -7,7 +7,7 @@ import type { StageTonemap } from './webgl2/stage-tonemap.js';
 export type ChartIR = ChartData;
 
 export type RendererBackendType = 'auto' | 'webgl2' | 'canvas2d';
-export type AspectMode = 'locked-16-9' | 'wide-optical';
+export type AspectMode = 'locked-16-9' | 'wide-optical' | 'fit-field';
 
 /** Official SDHD field-wall texture identifiers (`data/A000/ddsFieldWall`). */
 export type FieldWallId = '0001' | '0002' | '0003';
@@ -915,8 +915,11 @@ export interface IFieldRenderer {
   /** Transfer CPU camera state when recreating a lost WebGL context. */
   restoreStageCamera?(previous: IFieldRenderer): void;
   setAssetPack?(pack: GameAssetPack | null): void;
+  /** Switches stage/overlay metadata pack without re-uploading already resident field textures. */
+  setStagePack?(pack: GameAssetPack, stageId?: string | null): void;
   setStageId?(stageId: string | null): void;
   setFieldWallId?(wallId: FieldWallId): void;
+  setAspectMode?(mode: AspectMode): void;
   resize(widthCssPx: number, heightCssPx: number, dpr?: number): void;
   /** Optical rectangle in canvas buffer pixels, measured from the top left. */
   getViewportPixels?(): Readonly<OpticalViewport>;

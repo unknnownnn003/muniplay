@@ -178,6 +178,7 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
       'src',
       'audio',
       'mode',
+      'aspect-mode',
       'speed',
       'mirror',
       'offset-a',
@@ -195,6 +196,9 @@ describe('<muni-player> Custom Element & MuniPlayer SDK', () => {
       'controls',
       'touch-deck',
       'touch-stroke',
+      'enable-keyboard',
+      'enable-canvas-pointer',
+      'lazy-hud',
     ]);
 
     const el = document.createElement('muni-player') as MuniPlayerElement;

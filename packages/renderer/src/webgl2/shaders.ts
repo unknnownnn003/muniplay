@@ -26,12 +26,22 @@ uniform float uTime;
 uniform float uFieldColorTint;
 uniform sampler2D uBackdropTex;
 uniform float uHasBackdrop;
+uniform float uViewportAspect;
 out vec4 fragColor;
 
 void main() {
   if (uHasBackdrop > 0.5) {
+    float vpAspect = uViewportAspect > 0.05 ? uViewportAspect : (16.0 / 9.0);
+    float imgAspect = 16.0 / 9.0;
+    vec2 centered = vUv - 0.5;
+    if (vpAspect > imgAspect) {
+      centered.y *= imgAspect / vpAspect;
+    } else {
+      centered.x *= vpAspect / imgAspect;
+    }
+    vec2 uv = centered + 0.5;
     // UNPACK_FLIP_Y_WEBGL = false -> v=0 is top of 1920x1080 PNG, vUv.y=1 is top of screen
-    vec2 texUv = vec2(clamp(vUv.x, 0.0, 1.0), clamp(1.0 - vUv.y, 0.0, 1.0));
+    vec2 texUv = vec2(clamp(uv.x, 0.0, 1.0), clamp(1.0 - uv.y, 0.0, 1.0));
     vec3 col = texture(uBackdropTex, texUv).rgb;
     fragColor = vec4(col, 1.0);
     return;
@@ -74,18 +84,19 @@ layout(location = 1) in vec4 iRect;     // xy = ndcCenter, zw = halfSizeNdc
 layout(location = 2) in vec4 iRotBlend; // x = rotRad, y = isAdditive
 layout(location = 3) in vec4 iUvRect;   // u0, v0, u1, v1
 layout(location = 4) in vec4 iColor;    // rgba
-const float ASPECT = 16.0 / 9.0;  // of the baked stage image
+uniform float uViewportAspect;
 
 out vec2 vUv;
 out vec4 vColor;
 out float vAdditive;
 
 void main() {
+  float aspect = uViewportAspect > 0.05 ? uViewportAspect : (16.0 / 9.0);
   float c = cos(iRotBlend.x);
   float s = sin(iRotBlend.x);
   // Rotate in units of the frame height; iRect.zw already carries the aspect ratio.
-  vec2 scaled = vec2(aQuad.x * iRect.z * ASPECT, aQuad.y * iRect.w);
-  vec2 rotated = vec2((scaled.x * c - scaled.y * s) / ASPECT, scaled.x * s + scaled.y * c);
+  vec2 scaled = vec2(aQuad.x * iRect.z * aspect, aQuad.y * iRect.w);
+  vec2 rotated = vec2((scaled.x * c - scaled.y * s) / aspect, scaled.x * s + scaled.y * c);
   vec2 ndc = iRect.xy + rotated;
 
   // Top-down image UVs: aQuad.y = +1 -> v0 (top), aQuad.y = -1 -> v1 (bottom)

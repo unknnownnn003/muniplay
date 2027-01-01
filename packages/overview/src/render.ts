@@ -112,7 +112,8 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
  * Needs a page with canvas, so a server uses a headless browser.
  */
 export async function renderChartImage(chart: ChartData, options: ChartImageOptions = {}): Promise<HTMLCanvasElement> {
-  const { assets, skin = 'official', mirror = false, metadata, credit, comparison, measures, signal } = options;
+  const { assets, skin = 'flat', mirror = false, metadata, credit, comparison, measures, signal } = options;
+  const copy = chartOverviewText(options.locale ?? 'zh-CN');
   const layers = { ...IMAGE_LAYERS, ...options.layers };
   const model = new OverviewModel(mirror ? transformChartMirror(chart) : chart, Math.max(1, Math.floor(options.measuresPerColumn ?? 2)));
   model.palette = themePalette(options.theme);
@@ -122,25 +123,33 @@ export async function renderChartImage(chart: ChartData, options: ChartImageOpti
     const input: OverviewComparison = { before, after: model.chart, beforeLabel: comparison.beforeLabel, afterLabel: comparison.afterLabel };
     const side: CompareSide = 'both';
     model.comparison = new ComparisonOverlay(before, model.chart, comparisonDiff(input), side, model.axis,
-      [comparison.beforeLabel ?? '', comparison.afterLabel ?? '']);
+      [comparison.beforeLabel || copy.compareBefore, comparison.afterLabel || copy.compareAfter]);
   }
   const sprites = new OverviewSprites();
   try {
+    if (typeof document !== 'undefined' && document.fonts && document.fonts.status !== 'loaded') {
+      await Promise.race([document.fonts.ready.catch(() => undefined), new Promise<void>((r) => setTimeout(r, 1200))]);
+    }
     const jacketUrl = metadata?.jacketUrl;
     const [jacket] = await abortable(Promise.all([
       jacketUrl ? loadImage(jacketUrl).catch(() => null) : null,
       assets && skin === 'official' ? dressModel(model, sprites, assets, signal) : undefined,
     ]), signal);
     const { scale = 2, maxSide = MAX_SIDE, maxPixels = MAX_PIXELS } = options;
-    let plan = planOverviewPng(model, 8, false, layers.ticks, credit);
+    let columns: OverviewColumnSpan[];
+    let grid: ReturnType<typeof overviewGrid>;
     if (measures) {
-      const columns = cropColumns(model, measures[0], measures[1], model.measuresPerColumn);
-      plan = { ...plan, columns, grid: overviewGrid({ columns }) };
+      columns = cropColumns(model, measures[0], measures[1], model.measuresPerColumn);
+      grid = overviewGrid({ columns });
+    } else {
+      const planned = planOverviewPng(model, 8, false, layers.ticks, credit, Boolean(metadata));
+      columns = planned.columns;
+      grid = planned.grid;
     }
-    const header = metadata ? headerHeight(plan.grid.width, layers.ticks, credit, model.comparison) : 0;
-    const bitmap = fitOverviewBitmap(plan.grid.width, plan.grid.height + header, scale, maxSide, maxPixels);
-    return paintChartOverview(model, layers, sprites, { ...plan, header, bitmap }, metadata && {
-      meta: { ...EMPTY_METADATA, ...metadata }, copy: chartOverviewText(options.locale ?? 'zh-CN'), jacket, credit,
+    const header = metadata ? headerHeight(grid.width, layers.ticks, credit, model.comparison) : 0;
+    const bitmap = fitOverviewBitmap(grid.width, grid.height + header, scale, maxSide, maxPixels);
+    return paintChartOverview(model, layers, sprites, { columns, grid, header, bitmap }, metadata && {
+      meta: { ...EMPTY_METADATA, ...metadata }, copy, jacket, credit,
     });
   } finally {
     sprites.clear();

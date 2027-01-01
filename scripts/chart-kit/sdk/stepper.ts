@@ -111,7 +111,13 @@ export function createStepper(options: StepperOptions): HTMLElement {
     } else if (event.key === 'Enter') {
       typed();
       input.select();
-    } else if (event.key === 'Escape') input.value = show(value);
+    } else if (event.key === 'Escape') {
+      if (input.value !== show(value)) {
+        input.value = show(value);
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }
   });
   sync();
   group.append(less, input, more);

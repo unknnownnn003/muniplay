@@ -1,3 +1,5 @@
+import { saveOverviewBlob } from '@muniplay/overview';
+
 interface MuniPlayHost {
   saveFile(name: string, type: string, base64: string): void;
 }
@@ -16,10 +18,5 @@ export async function saveFile(name: string, blob: Blob, signal?: AbortSignal): 
     if (!signal?.aborted) host.saveFile(name, blob.type, dataUrl.slice(dataUrl.indexOf(',') + 1));
     return;
   }
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  saveOverviewBlob(name, blob);
 }

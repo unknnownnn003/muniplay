@@ -454,9 +454,10 @@ export class AudioEngine {
    */
   async unlock(): Promise<AudioContext | null> {
     if (this.disposed) return null;
+    this.configureAudioSession();
     const ctx = this.ensureAudioContext();
     if (!ctx) return null;
-    if (ctx.state === 'suspended') {
+    if ((ctx.state as string) !== 'running' && (ctx.state as string) !== 'closed') {
       try {
         const resumePromise = ctx.resume();
         void resumePromise
@@ -601,9 +602,11 @@ export class AudioEngine {
         if (url && typeof fetch === 'function') {
           const resp = await fetch(url, { signal });
           if (!resp.ok) throw new Error(`Failed to fetch BGM from ${url}: ${resp.status}`);
+          const rawMime = resp.headers?.get?.('content-type')?.split(';')[0]?.trim();
+          const mime = rawMime && rawMime.startsWith('audio/') ? rawMime : 'audio/mpeg';
           bytes = await resp.arrayBuffer();
           if (this.disposed || id !== this.bgmLoadId || signal?.aborted) return;
-          if (typeof Blob !== 'undefined') blob = new Blob([bytes], { type: 'audio/mpeg' });
+          if (typeof Blob !== 'undefined') blob = new Blob([bytes], { type: mime });
         } else if (blob) {
           bytes = await blob.arrayBuffer();
         } else if (source instanceof ArrayBuffer) {
@@ -939,7 +942,7 @@ export class AudioEngine {
     try {
       const ctx = this.ensureAudioContext();
       if (!ctx) return false;
-      if (typeof ctx.resume === 'function' && ctx.state === 'suspended') {
+      if (typeof ctx.resume === 'function' && (ctx.state as string) !== 'running' && (ctx.state as string) !== 'closed') {
         await ctx.resume().catch(() => undefined);
       }
       let buffer: AudioBuffer | null = null;
@@ -1070,9 +1073,23 @@ export class AudioEngine {
   // Internals
   // ---------------------------------------------------------------------------
 
+  private configureAudioSession(): void {
+    try {
+      const nav = typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { audioSession?: { type?: string } })
+        : undefined;
+      if (nav?.audioSession && nav.audioSession.type !== 'playback' && nav.audioSession.type !== 'play-and-record') {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // Optional iOS 16.4+ WebAudio hardware mute-switch session override
+    }
+  }
+
   private ensureAudioContext(): AudioContext | null {
     if (this.disposed) return null;
     if (this.ctx) return this.ctx;
+    this.configureAudioSession();
     const Ctor =
       typeof AudioContext !== 'undefined'
         ? AudioContext

@@ -20,6 +20,8 @@ export interface OverviewTheme {
   readonly colorScheme?: 'dark' | 'light';
 }
 
+const DEFAULT_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Yu Gothic UI', 'Meiryo', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Noto Sans CJK JP', 'Noto Sans SC', 'Segoe UI', system-ui, -apple-system, sans-serif";
+
 /** What the canvas needs of a theme. */
 export interface OverviewPalette {
   readonly page: string;
@@ -28,11 +30,34 @@ export interface OverviewPalette {
   readonly text: string;
   readonly textMuted: string;
   readonly textFaint: string;
+  readonly fontFamily?: string;
+  readonly isLight?: boolean;
 }
 
 export const DEFAULT_PALETTE: OverviewPalette = {
-  page: '#0b0f17', surface: '#121824', rule: '#475368', text: '#eef2f9', textMuted: '#a4b1c6', textFaint: '#6d7c94',
+  page: '#0b0f17',
+  surface: '#121824',
+  rule: '#475368',
+  text: '#eef2f9',
+  textMuted: '#a4b1c6',
+  textFaint: '#6d7c94',
+  fontFamily: DEFAULT_FONT_FAMILY,
+  isLight: false,
 };
+
+function isLightColor(hex: string): boolean {
+  const clean = hex.trim();
+  const short = /^#([\da-f])([\da-f])([\da-f])$/i.exec(clean);
+  const full = short
+    ? [short[1] + short[1], short[2] + short[2], short[3] + short[3]]
+    : /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})/i.exec(clean)?.slice(1);
+  if (!full) return false;
+  const [r, g, b] = full.map((c) => {
+    const v = Number.parseInt(c, 16) / 255;
+    return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.45;
+}
 
 let probe: CanvasRenderingContext2D | null | undefined;
 
@@ -48,7 +73,8 @@ export function withAlpha(color: string, alpha: number): string {
 
 export function themePalette(theme: OverviewTheme | undefined): OverviewPalette {
   if (!theme) return DEFAULT_PALETTE;
-  const { background, surface, line, text, textMuted, textFaint } = theme;
+  const { background, surface, line, text, textMuted, textFaint, fontFamily, colorScheme } = theme;
+  const resolvedSurface = surface ?? background ?? DEFAULT_PALETTE.surface;
   return {
     page: background ?? DEFAULT_PALETTE.page,
     surface: surface ?? DEFAULT_PALETTE.surface,
@@ -56,6 +82,8 @@ export function themePalette(theme: OverviewTheme | undefined): OverviewPalette 
     text: text ?? DEFAULT_PALETTE.text,
     textMuted: textMuted ?? DEFAULT_PALETTE.textMuted,
     textFaint: textFaint ?? DEFAULT_PALETTE.textFaint,
+    fontFamily: fontFamily?.trim() || DEFAULT_PALETTE.fontFamily,
+    isLight: colorScheme ? colorScheme === 'light' : isLightColor(resolvedSurface),
   };
 }
 

@@ -65,7 +65,9 @@ await viewer.open({ musicId: 63, difficulty: 3 });
 | `text`, `overviewText` | Replace single phrases. |
 | `theme`, `setTheme` | `accent`, `background`, `surface`, `raised`, `hover`, `line`, `text`, `textMuted`, `textFaint`, `fontFamily`, `radius`, `colorScheme`. The lanes keep their colour, because the note art is made for it. |
 | `onChange(state)` | Song, chart, version and view on screen, for the address bar. |
+| `onFullscreenChange(state)` | `{ active, mode, method }` (`'module' \| 'preview'`, `'native' \| 'popover' \| 'pseudo'`), so a host page can relax ancestor `transform`/`overflow` on iOS 15–16 or pause adjacent media. |
 | `onExport(blob, name)` | Takes the exported picture instead of a download. |
+| `enterFullscreen(mode?)`, `exitFullscreen()`, `toggleFullscreen(mode?)`, `isFullscreen()` | Enter or leave module or cinema preview fullscreen in place without detaching WebGL. |
 | `play`, `pause`, `seek`, `setView`, `destroy` | Control from the page. Pause the viewer when another player starts. |
 
 `songList: true` searches title, artist and number. A site with a better search answers itself, and can add jackets:
@@ -96,7 +98,7 @@ const crop = await renderChartImage(chart, { assets, measures: [42, 44], layers:
 ```
 
 `buildChartLayout(chart).measures[i].count` from `chart.js` is the number of notes in a measure, for choosing a crop.
-`mirror`, `skin`, `theme`, `comparison`, `measuresPerColumn`, `maxSide` and `maxPixels` are optional.
+`mirror`, `skin` (`'flat'` default, `'official'`), `theme`, `comparison`, `measuresPerColumn`, `maxSide` and `maxPixels` are optional.
 
 ## Chart picture
 
@@ -132,7 +134,7 @@ The target element needs a height. The view lives in its own shadow root, so pag
 | `selectNote(id \| null)` | Open or close the card of a note, with the SLIDE routes. |
 | `timeToPosition(ms)`, `positionToTime(measure, beat)`, `positionAtPoint(x, y)` | Convert for bookmarks. Store the time in milliseconds: it survives a change of layout. |
 | `setComparison({ before, after, beforeLabel, afterLabel })`, `setCompareSide`, `showRegion(index)`, `getComparison()` | Compare two revisions. `null` returns to the chart. |
-| `exportPng(signal?)` | The whole chart as a PNG with the layers on screen and the credit line below the BPM. |
+| `exportPng(signal?)` | The whole chart as a single-row wide horizontal PNG (with column measure counts packed adaptively) showing the layers on screen and the credit line below the BPM. |
 | `destroy()` | Remove the view and its listeners. |
 
 `credit` appears only in exported pictures. A jacket from another origin needs CORS headers for the export.
@@ -200,7 +202,7 @@ they are copied as they are. `--asset-cache` keeps encodes for the next run.
 
 - The picture has its own small note atlas. The preview keeps the full one.
 - The preview pack holds only what autoplay shows: critical hit effects and their sounds.
-- Sound files keep their `.audio.json` names and contain MP3. The manifest lists the padding of the encoder, and the
+- Sound files keep their `.audio.json` names and contain MP3, and the combined ribbon bundle uses `.webp.json` (served as `application/json`) so download managers such as IDM do not intercept preview assets. Serving song music at `.audio.json` (`Content-Type: application/json`, with `206` Range support) avoids IDM hijacking BGM fetches too. The manifest lists the padding of the encoder, and the
   player cuts it, so the timing stays exact.
 - With the field wall at level zero the panel is hidden, because the arcade HUD that covers it is not in the pack.
 - Serve WebP as `image/webp`, and JSON and JavaScript with gzip or Brotli.

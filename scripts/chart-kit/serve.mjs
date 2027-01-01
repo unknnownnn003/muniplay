@@ -46,7 +46,7 @@ export function createKitServer({ root, music, handleKey }) {
         return void (reply.body ? Readable.fromWeb(reply.body).pipe(response) : response.end());
       }
       if (request.method !== 'GET' && request.method !== 'HEAD') return void fail(405);
-      const song = /^\/music\/(\d{4,})\.mp3$/.exec(path);
+      const song = /^\/music\/(\d{4,})(?:\.mp3|\.audio\.json)$/.exec(path);
       let file;
       if (song && music) file = join(music, `${song[1]}.mp3`);
       else if (PUBLIC.test(path)) file = join(base, path.endsWith('/') ? `${path}index.html` : path);
@@ -58,8 +58,9 @@ export function createKitServer({ root, music, handleKey }) {
       const partial = request.method === 'GET' && (!condition || condition === etag);
       const range = byteRange(partial ? request.headers.range : undefined, info.size);
       if (!range) return void response.writeHead(416, { ...headers, 'Content-Range': `bytes */${info.size}` }).end();
+      const contentType = TYPES[extname(song ? path : file)] ?? 'application/octet-stream';
       response.writeHead(range.partial ? 206 : 200, {
-        ...headers, 'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream', 'Accept-Ranges': 'bytes',
+        ...headers, 'Content-Type': contentType, 'Accept-Ranges': 'bytes',
         'Content-Length': range.end - range.start + 1,
         ...(range.partial ? { 'Content-Range': `bytes ${range.start}-${range.end}/${info.size}` } : {}),
         'Cache-Control': 'no-cache', ETag: etag,

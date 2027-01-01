@@ -79,7 +79,7 @@ import { FrameIntervals, HudCadence, isPlayerQuality, QUALITY_LEVELS, QualityCon
 
 export { isPlayerQuality, type PlayerQuality } from './quality.js';
 
-export type PlayerLocale = 'zh-CN' | 'en';
+export type PlayerLocale = 'zh-CN' | 'en' | 'ja';
 
 export type ChartSourceInput =
   | ChartData
@@ -165,6 +165,8 @@ export interface MuniPlayerOptions {
   fixedFrame?: boolean;
   stagePalette?: number; // 0..9
   aspectMode?: AspectMode;
+  /** Release the 2D HUD canvas backing store while Arcade HUD and result screen are inactive. */
+  lazyHudSurface?: boolean;
   mode?: SimulationMode;
   playOptions?: Partial<PlayOptions>;
   fieldInfoMode?: FieldInfoMode;
@@ -350,9 +352,10 @@ function createEmptySnapshot(mode: SimulationMode): SimulationSnapshot {
  */
 export class MuniPlayer {
   private readonly container: HTMLElement | null;
-  private readonly canvas: HTMLCanvasElement;
+  private canvas: HTMLCanvasElement;
   private readonly ownsCanvas: boolean;
   private readonly hudCanvas: HTMLCanvasElement | null;
+  private readonly lazyHudSurface: boolean;
   private readonly rendererOptions: Omit<FieldRendererOptions, 'canvas'>;
   private readonly rendererFactory?: FieldRendererFactory;
 
@@ -500,6 +503,7 @@ export class MuniPlayer {
     }
 
     this.hudCanvas = options?.hudCanvas ?? null;
+    this.lazyHudSurface = options?.lazyHudSurface ?? false;
     this.snapCanvasToDevicePixels = options?.snapCanvasToDevicePixels ?? false;
     this.fixedFrame = options?.fixedFrame ?? false;
     this.mode = options?.mode ?? 'play';
@@ -681,6 +685,9 @@ export class MuniPlayer {
 
     this.canvas.addEventListener('webglcontextlost', this.onContextLost);
     this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onDocumentVisibilityChange);
+    }
 
     this.setupResizeObserver();
     this.watchResolution();
@@ -1172,9 +1179,46 @@ export class MuniPlayer {
     this.arcadeHudVisible = Boolean(visible);
     this.hudDirty = true;
     this.hudRenderer?.setVisible(this.arcadeHudVisible);
+    if (this.lazyHudSurface) {
+      this.resizeHud(this.quality.active);
+    }
     if (this.state !== 'playing') {
       this.renderCurrentFrame(this.audio.getMediaMs());
     }
+  }
+
+  /**
+   * Switches stage/HUD overlay metadata on an already-uploaded field asset pack without
+   * re-uploading closed field `ImageBitmap`s or tearing down the WebGL2 context.
+   */
+  setStagePack(pack: GameAssetPack, stageId?: string | null): void {
+    this.assertNotDestroyed();
+    this.assetPack = pack;
+    this.stageId = stageId ?? null;
+    if (this.renderer.setStagePack) {
+      this.renderer.setStagePack(pack, this.stageId);
+    } else {
+      this.renderer.setAssetPack?.(pack);
+      this.applyRendererStage(true);
+    }
+    this.hudDirty = true;
+    this.hudRenderer?.setAssetPack(pack.hudLayout ? pack : null);
+    if (this.state !== 'playing') {
+      this.renderCurrentFrame(this.audio.getMediaMs());
+    }
+  }
+
+  setAspectMode(mode: AspectMode): void {
+    this.assertNotDestroyed();
+    const target = this.fixedFrame ? 'locked-16-9' : mode;
+    if (this.rendererOptions.aspectMode === target) return;
+    this.rendererOptions.aspectMode = target;
+    this.renderer.setAspectMode?.(target);
+    this.resizeViewport();
+  }
+
+  getAspectMode(): AspectMode {
+    return this.rendererOptions.aspectMode ?? 'locked-16-9';
   }
 
   isArcadeHudVisible(): boolean {
@@ -1242,7 +1286,7 @@ export class MuniPlayer {
 
   setLocale(locale: PlayerLocale): void {
     this.assertNotDestroyed();
-    this.locale = locale === 'zh-CN' ? 'zh-CN' : 'en';
+    this.locale = locale === 'zh-CN' || locale === 'ja' ? locale : 'en';
   }
 
   getLocale(): PlayerLocale {
@@ -1577,14 +1621,17 @@ export class MuniPlayer {
     if (this.destroyed || this.contextLost) return;
     const target = this.container ?? this.canvas;
     const rect = widthCssPx === undefined || heightCssPx === undefined ? target.getBoundingClientRect?.() : undefined;
-    this.layoutWidth = widthCssPx ?? (rect && rect.width > 0 ? rect.width : this.canvas.clientWidth || 640);
-    this.layoutHeight = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight || 360);
+    const measuredW = widthCssPx ?? (rect && rect.width > 0 ? rect.width : this.canvas.clientWidth);
+    const measuredH = heightCssPx ?? (rect && rect.height > 0 ? rect.height : this.canvas.clientHeight);
+    const hasMeasured = measuredW > 0 && measuredH > 0;
+    this.layoutWidth = measuredW > 0 ? measuredW : 640;
+    this.layoutHeight = measuredH > 0 ? measuredH : 360;
     const requested = dpr ?? (typeof window !== 'undefined' ? window.devicePixelRatio : 1);
     this.layoutDpr = Number.isFinite(requested) && requested > 0 ? requested : 1;
-    this.resizeViewport();
+    this.resizeViewport(hasMeasured);
   }
 
-  private resizeViewport(): void {
+  private resizeViewport(hasMeasuredSize = true): void {
     if (this.contextLost || this.destroyed) return;
     let w = this.layoutWidth, h = this.layoutHeight;
     const ratio = this.layoutDpr;
@@ -1611,10 +1658,15 @@ export class MuniPlayer {
       return;
     }
     if (this.snapCanvasToDevicePixels && this.container) {
-      w = Math.max(1, Math.floor(w * ratio + 0.01)) / ratio;
-      h = Math.max(1, Math.floor(h * ratio + 0.01)) / ratio;
-      this.canvas.style.width = `${w}px`;
-      this.canvas.style.height = `${h}px`;
+      if (hasMeasuredSize) {
+        w = Math.max(1, Math.floor(w * ratio + 0.01)) / ratio;
+        h = Math.max(1, Math.floor(h * ratio + 0.01)) / ratio;
+        this.canvas.style.width = `${w}px`;
+        this.canvas.style.height = `${h}px`;
+      } else {
+        this.canvas.style.width = '';
+        this.canvas.style.height = '';
+      }
     }
     this.renderer.resize(w, h, ratio);
     const actual = this.updateTouchViewport();
@@ -1654,6 +1706,12 @@ export class MuniPlayer {
     );
     return actual;
   }
+
+  private readonly onDocumentVisibilityChange = (): void => {
+    if (!this.destroyed && typeof document !== 'undefined' && document.hidden && this.state === 'playing') {
+      this.pause();
+    }
+  };
 
   private releaseInput(): void {
     this.pointerAdapter?.clearTouches();
@@ -1695,6 +1753,9 @@ export class MuniPlayer {
     this.resolutionQuery = null;
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onDocumentVisibilityChange);
+    }
 
     this.pointerAdapter?.dispose();
     this.keyboardAdapter?.dispose();
@@ -1979,6 +2040,15 @@ export class MuniPlayer {
     this.updateHudReduction(quality);
     this.hudQuality = quality;
     this.lastHudPerfMs = -Infinity; // resizing clears the canvas
+    if (this.lazyHudSurface && !this.arcadeHudVisible && !this.autoResult && !this.resultScreen?.visible) {
+      if (this.hudRenderer instanceof ArcadeHudRenderer) {
+        this.hudRenderer.releaseSurface();
+      } else if (this.hudCanvas) {
+        if (this.hudCanvas.width !== 0) this.hudCanvas.width = 0;
+        if (this.hudCanvas.height !== 0) this.hudCanvas.height = 0;
+      }
+      return;
+    }
     const w = this.hudOpticalWidth, h = this.hudOpticalHeight, dpr = this.hudDeviceScale;
     const limit = quality === 'high' ? 1 : quality === 'medium'
       ? Math.min(1, 1920 / w, 1080 / h) : quality === 'low' ? Math.min(1, 1280 / w, 720 / h)
@@ -2122,6 +2192,9 @@ export class MuniPlayer {
 
   private readonly onContextLost = (ev: Event): void => {
     ev.preventDefault();
+    if (this.state === 'playing') {
+      this.pause();
+    }
     this.contextLost = true;
     this.emit('contextlost', undefined);
   };
@@ -2147,13 +2220,32 @@ export class MuniPlayer {
     } catch {
       // ignore
     }
-    this.renderer = createFieldRendererSync(
-      { canvas: this.canvas, ...this.rendererOptions, quality: this.quality.preference },
-      this.rendererFactory,
-    );
+    try {
+      this.renderer = createFieldRendererSync(
+        { canvas: this.canvas, ...this.rendererOptions, quality: this.quality.preference },
+        this.rendererFactory,
+      );
+    } catch (err) {
+      // A canvas that once bound a 'webgl2' context returns null for getContext('2d');
+      // swap in a fresh <canvas> clone so Canvas2D fallback succeeds cleanly.
+      const parent = this.canvas.parentElement;
+      if (!parent) throw err;
+      const replacement = this.canvas.cloneNode(false) as HTMLCanvasElement;
+      this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+      this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
+      parent.replaceChild(replacement, this.canvas);
+      this.canvas = replacement;
+      this.canvas.addEventListener('webglcontextlost', this.onContextLost);
+      this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
+      this.renderer = createFieldRendererSync(
+        { canvas: this.canvas, ...this.rendererOptions, backend: 'canvas2d', quality: this.quality.preference },
+        this.rendererFactory,
+      );
+    }
     this.syncPreparedQuality();
     this.renderer.restoreStageCamera?.(previous);
     this.pointerAdapter?.setUnprojector((nx, ny) => this.renderer.unprojectPointer(nx, ny));
+    this.applyRendererStage();
     if (this.assetPack) {
       this.renderer.setAssetPack?.(this.assetPack);
     }

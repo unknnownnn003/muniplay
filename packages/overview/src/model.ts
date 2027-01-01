@@ -30,7 +30,7 @@ const TICK_TOTAL_END_PAD = 1;
 export const MIN_TICK_LABEL_SCALE = 0.5;
 const TICK_LABEL_SCALES = [MIN_TICK_LABEL_SCALE, 0.6, 0.7, 0.8, 1, 1.25, 1.6];
 // Keep the canvas stack in sync with --font-ui in tokens.css.
-export const OVERVIEW_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Noto Sans SC', 'Segoe UI', system-ui, -apple-system, sans-serif";
+export const OVERVIEW_FONT_FAMILY = "'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Yu Gothic UI', 'Meiryo', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Noto Sans CJK JP', 'Noto Sans SC', 'Segoe UI', system-ui, -apple-system, sans-serif";
 const OFFICIAL_HEIGHT = 9;
 
 interface LanePoint {

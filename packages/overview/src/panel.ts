@@ -5,7 +5,7 @@ import type { OverviewAssets, OverviewHost, OverviewListener, OverviewPosition, 
 import {
   CHANGE_INK, ComparisonOverlay, comparisonDiff, describeCounts, describeRegion, regionSpan, type ChangePart, type CompareSide, type OverviewComparison,
 } from './compare.js';
-import { closeModal, createButton, loadImage, setButtonLabel, showModal } from './dom.js';
+import { closeModal, createButton, loadImage, sanitizeExportFilename, setButtonLabel, showModal } from './dom.js';
 import {
   GRADE_LABELS, GRADES, LAYERS, TICK_HEIGHT, TICK_LEGEND_INK, TICK_LEGEND_TOTAL,
   drawOverview, gradeFill, hitOverview, overviewColumnHeight, overviewGrid, overviewMarkBounds, playheadBounds,
@@ -30,6 +30,7 @@ const FOLLOW_REST = 0.35;
 const FOLLOW_EASE = 0.14;
 const DETAIL_GAP = 8;
 const DETAIL_MIN_ROOM = 96;
+const DETAIL_MIN_HEIGHT = 172;
 const DETAIL_SIDE_MARGIN = 12;
 type OverviewCopy = ReturnType<typeof chartOverviewText>;
 type CopyKey = Exclude<keyof OverviewCopy, 'slideCauses'>;
@@ -127,6 +128,22 @@ export class OverviewPanel {
   private readonly detailSeek = createButton({ className: 'overview-detail-seek', onClick: () => {
     if (this.pinned) this.seek(this.pinned.resTick);
   } });
+  private readonly detailExpand = createButton({ variant: 'ghost', className: 'overview-detail-expand', onClick: () => {
+    this.detailExpanded = !this.detailExpanded;
+    this.detail.toggleAttribute('data-expanded', this.detailExpanded);
+    this.syncDetailExpandCopy();
+    this.detailSizeDirty = true;
+    this.positionDetail();
+  } });
+  private readonly detailClose = createButton({ variant: 'ghost', className: 'overview-icon overview-detail-close', iconSvg: icon('M4 4l8 8m0-8-8 8'), onClick: () => {
+    this.selectNote(null);
+  } });
+  private detailExpanded = false;
+  private inPositionDetail = false;
+  private dockInsetX = 0;
+  private dockSide: 'left' | 'right' | null = null;
+  private userZoomed = false;
+  private touchScrollPassThrough = false;
   private readonly hitColumn = { index: 0 };
   private readonly detailBounds: OverviewMarkBounds = { left: 0, top: 0, right: 0, bottom: 0 };
   private readonly stackAnchorBounds: OverviewMarkBounds = { left: 0, top: 0, right: 0, bottom: 0 };
@@ -214,7 +231,11 @@ export class OverviewPanel {
   private mouseY = 0;
   private readonly releases: Array<() => void> = [];
   private readonly resize = new ResizeObserver((entries) => {
-    if (entries.some(({ target }) => target === this.viewport)) this.resizeCanvas();
+    if (entries.some(({ target }) => target === this.viewport || target === this.element)) this.resizeCanvas();
+    if (entries.some(({ target }) => target === this.detail) && !this.detail.hidden && !this.inPositionDetail) {
+      this.detailSizeDirty = true;
+      this.requestDetailPosition();
+    }
     if (this.settings.open) this.syncSettingsScroll();
   });
   private readonly columnLabel = node('span');
@@ -277,7 +298,9 @@ export class OverviewPanel {
     const detailLocation = node('div', 'overview-detail-location');
     detailLocation.append(this.detailPosition, this.detailBpm);
     detailLabels.append(detailName, detailLocation);
-    detailHeading.append(detailLabels, this.detailSeek);
+    const detailActions = node('div', 'overview-detail-actions');
+    detailActions.append(this.detailSeek, this.detailExpand, this.detailClose);
+    detailHeading.append(detailLabels, detailActions);
     this.detailScrollHint.hidden = true;
     this.detailScrollHint.setAttribute('aria-hidden', 'true');
     this.detailBody.addEventListener('scroll', this.updateDetailScrollCue, { passive: true });
@@ -303,13 +326,23 @@ export class OverviewPanel {
     this.jacket.alt = '';
     this.jacket.hidden = true;
     this.jacket.addEventListener('load', () => { this.jacket.hidden = false; });
-    this.jacket.addEventListener('error', () => { this.jacket.hidden = true; });
+    this.jacket.addEventListener('error', () => {
+      if (this.jacket.crossOrigin) {
+        const current = this.jacket.getAttribute('src');
+        this.jacket.removeAttribute('crossorigin');
+        if (current) {
+          this.jacket.src = current;
+          return;
+        }
+      }
+      this.jacket.hidden = true;
+    });
     identity.append(this.jacket, labels);
 
     const viewActions = node('div', 'overview-view-actions');
     this.fitHeightButton = this.button('fitHeight', () => this.fit('height'));
     this.fitHeightButton.classList.add('overview-fit-height');
-    this.fitButton = this.button('fit', () => this.fit(this.compact?.matches && this.layoutMode === 'whole' ? 'height' : 'whole'));
+    this.fitButton = this.button('fit', () => this.fit(this.isCompact() && this.layoutMode === 'whole' ? 'height' : 'whole'));
     this.fitControls.append(this.fitHeightButton, this.fitButton);
     this.zoomControls.setAttribute('role', 'group');
     this.zoomControls.append(
@@ -440,10 +473,24 @@ export class OverviewPanel {
     this.element.addEventListener('pointerdown', () => this.viewport.removeAttribute('data-keyboard'), true);
     this.canvas.addEventListener('wheel', (event) => {
       if (!this.model) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.height : 1;
+      const zoomGesture = event.ctrlKey || event.metaKey;
+      const horizontalGesture = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+      const inlinePassThrough = this.inline && !this.element.hasAttribute('data-fullscreen') && !zoomGesture && !horizontalGesture;
+      if (inlinePassThrough) {
+        const verticallyZoomed = this.grid.height * this.scale > this.height + 2;
+        if (!verticallyZoomed) return;
+        const prevY = this.y;
+        this.pan(0, -event.deltaY * unit);
+        if (this.y !== prevY) {
+          this.viewport.removeAttribute('data-keyboard');
+          event.preventDefault();
+        }
+        return;
+      }
       this.viewport.removeAttribute('data-keyboard');
       event.preventDefault();
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.height : 1;
-      if (!event.ctrlKey && !event.metaKey && (event.deltaX || this.layoutMode === 'height' || event.shiftKey)) {
+      if (!zoomGesture && (event.deltaX || this.layoutMode === 'height' || event.shiftKey)) {
         this.pan(-(event.deltaX || event.deltaY) * unit, event.deltaX ? -event.deltaY * unit : 0);
         return;
       }
@@ -478,11 +525,14 @@ export class OverviewPanel {
     }
     this.layoutMode = 'height';
     this.fitOnResize = true;
+    this.userZoomed = false;
     this.mediaMs = this.host.getMediaMs();
     this.updateCopy();
     this.updateLegend();
     this.refreshChart();
+    this.resize.observe(this.element);
     this.resize.observe(this.viewport);
+    this.resize.observe(this.detail);
     this.resize.observe(this.settingsBody);
     this.resize.observe(this.toolbarContent);
     this.compact?.addEventListener?.('change', this.syncSettingsLayout);
@@ -525,8 +575,9 @@ export class OverviewPanel {
   };
 
   dismiss(): void {
-    this.slideEditor.close();
-    this.closeSettings();
+    this.slideEditor.close(!this.inline);
+    this.closeSettings(!this.inline);
+    window.removeEventListener('popstate', restoreSettingsHistoryState);
     if (this.inline) this.element.removeAttribute('open');
     else closeModal(this.element as HTMLDialogElement);
     for (const release of this.releases.splice(0)) release();
@@ -576,7 +627,24 @@ export class OverviewPanel {
   }
 
   private defaultColumns(): number {
-    return this.viewport.clientHeight < 480 ? 1 : 2;
+    const h = this.viewport.clientHeight;
+    return h > 0 && h < 480 ? 1 : 2;
+  }
+
+  private isCompact(): boolean {
+    if (this.compact?.matches) return true;
+    if (!this.inline) return false;
+    const w = this.width || this.element.clientWidth;
+    const h = this.height || this.element.clientHeight;
+    const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+    return w > 0 && h > 0 && (w <= 720 || (coarse && w <= 860) || (h <= 500 && w > h));
+  }
+
+  private isLandscapeShort(): boolean {
+    const w = this.width || this.element.clientWidth;
+    const h = this.height || this.element.clientHeight;
+    if (w > 0 && h > 0 && w > h && h <= 500) return true;
+    return Boolean(window.matchMedia?.('(orientation: landscape) and (max-height: 500px)')?.matches);
   }
 
   /** Column length in measures. Null follows the height of the view. */
@@ -609,6 +677,8 @@ export class OverviewPanel {
     const theme = this.host.getTheme?.();
     applyTheme(this.element, theme);
     this.palette = themePalette(theme);
+    this.element.toggleAttribute('data-light', Boolean(this.palette.isLight));
+    this.tickLegend.style.setProperty('--overview-tick-ink', this.palette.isLight ? '#0b6b82' : TICK_LEGEND_INK);
     if (this.model) this.model.palette = this.palette;
     this.requestDraw();
   }
@@ -815,9 +885,13 @@ export class OverviewPanel {
   }
 
   private readonly syncSettingsLayout = (): void => {
+    const compact = this.isCompact();
+    this.element.toggleAttribute('data-compact', compact);
+    this.element.toggleAttribute('data-landscape-short', this.isLandscapeShort());
     const focused = (this.element.getRootNode() as Document | ShadowRoot).activeElement;
     this.syncViewActions();
-    if (this.compact?.matches) {
+    this.syncExport();
+    if (compact) {
       this.settingsBody.append(this.toolbarContent);
       this.zoomSetting.append(this.zoomControls);
       if (this.toolbarContent.contains(focused)) this.settingsButton.focus();
@@ -836,7 +910,7 @@ export class OverviewPanel {
   };
 
   private openSettings(): void {
-    if (!this.isOpen || !this.compact?.matches || this.settings.open) return;
+    if (!this.isOpen || !this.isCompact() || this.settings.open) return;
     if (this.settingsBackPending) {
       this.reopenSettings = true;
       return;
@@ -847,7 +921,8 @@ export class OverviewPanel {
     this.element.setAttribute('data-settings-open', '');
     this.settingsButton.setAttribute('aria-expanded', 'true');
     this.settingsTitle.focus();
-    // Older browsers need a history entry for Back to dismiss the sheet.
+    if (this.inline) return;
+    // Older browsers need a history entry for Back to dismiss the sheet in standalone modal mode.
     const pageState = window.history.state;
     const id = ++nextSettingsHistoryId;
     try {
@@ -874,7 +949,8 @@ export class OverviewPanel {
     closeModal(this.settings);
     this.element.removeAttribute('data-settings-open');
     this.settingsButton.setAttribute('aria-expanded', 'false');
-    if (this.compact?.matches) this.settingsButton.focus();
+    if (this.isCompact()) this.settingsButton.focus();
+    if (this.inline) return;
     const ownsEntry = this.settingsHistoryState !== null && window.history.state === this.settingsHistoryState;
     this.settingsHistoryState = null;
     if (popHistory && ownsEntry) {
@@ -912,6 +988,9 @@ export class OverviewPanel {
     this.skinLabel.textContent = copy.skin;
     this.skinSelect.options[0].textContent = copy.skinFlat;
     this.skinSelect.options[1].textContent = copy.skinOfficial;
+    this.detailClose.title = copy.detailClose;
+    this.detailClose.setAttribute('aria-label', copy.detailClose);
+    this.syncDetailExpandCopy();
     this.canvas.setAttribute('aria-label', copy.canvas);
     this.zoomControls.setAttribute('aria-label', copy.zoom);
     this.layerControls.setAttribute('aria-label', copy.layers);
@@ -943,14 +1022,25 @@ export class OverviewPanel {
     else this.heavenSwatch.remove();
   }
 
+  private syncDetailExpandCopy(): void {
+    const label = this.detailExpanded ? this.copy.detailCollapse : this.copy.detailExpand;
+    setButtonLabel(this.detailExpand, label);
+    this.detailExpand.title = label;
+    this.detailExpand.setAttribute('aria-label', label);
+    this.detailExpand.setAttribute('aria-expanded', String(this.detailExpanded));
+  }
+
   syncExport(): void {
     this.exportButton.disabled = !this.model || !!this.exportJob || !this.host.metadataReady();
     this.exportButton.setAttribute('aria-busy', String(!!this.exportJob));
-    const label = this.exportJob ? this.copy.saving : this.copy.png;
+    const compact = this.isCompact();
+    const label = this.exportJob ? this.copy.saving : compact ? this.copy.pngCompact : this.copy.png;
+    const fullTitle = this.exportJob ? this.copy.saving : this.copy.png;
     if (this.exportButton.textContent !== label) {
-      this.exportButton.textContent = this.exportButton.title = label;
-      this.exportButton.setAttribute('aria-label', label);
+      this.exportButton.textContent = label;
     }
+    this.exportButton.title = fullTitle;
+    this.exportButton.setAttribute('aria-label', fullTitle);
     this.status.toggleAttribute('data-saving', !!this.exportJob);
     const hint = !!this.model && !this.inspectedBefore && !this.exportJob && !this.exportFailed;
     this.status.toggleAttribute('data-hint', hint);
@@ -1084,8 +1174,15 @@ export class OverviewPanel {
   private showJacket(url: string | null): void {
     if (this.jacket.getAttribute('src') === url) return;
     this.jacket.hidden = true;
-    if (url) this.jacket.src = url;
-    else this.jacket.removeAttribute('src');
+    if (url) {
+      const crossOrigin = /^https?:\/\//i.test(url) && (typeof location === 'undefined' || !url.startsWith(location.origin));
+      if (crossOrigin) this.jacket.crossOrigin = 'anonymous';
+      else this.jacket.removeAttribute('crossorigin');
+      this.jacket.src = url;
+    } else {
+      this.jacket.removeAttribute('crossorigin');
+      this.jacket.removeAttribute('src');
+    }
   }
 
   private syncSpritePack(refresh = false): void {
@@ -1161,22 +1258,61 @@ export class OverviewPanel {
   }
 
   private resizeCanvas(): void {
+    const prevHeight = this.height;
     this.width = this.viewport.clientWidth;
     this.height = this.viewport.clientHeight;
     if (!this.width || !this.height || !this.isOpen) return;
     this.detailSizeDirty = true;
-    const compactDetail = this.compact?.matches ?? false;
+    const compactDetail = this.isCompact();
+    if (this.element.hasAttribute('data-compact') !== compactDetail ||
+        this.element.hasAttribute('data-landscape-short') !== this.isLandscapeShort()) {
+      this.syncSettingsLayout();
+    }
     if (this.compactDetail !== compactDetail) {
       this.compactDetail = compactDetail;
-      if (compactDetail) this.clearHover();
-      else this.dockInset = 0;
+      if (compactDetail) {
+        this.clearHover();
+      } else {
+        this.dockInset = 0;
+        this.dockInsetX = 0;
+        this.dockSide = null;
+        this.detailExpanded = false;
+        this.detail.removeAttribute('data-expanded');
+        this.detail.classList.remove('is-docked-left', 'is-docked-right');
+      }
+      this.syncDetailPin();
     }
-    const bitmap = fitOverviewBitmap(this.width, this.height, Math.min(2, window.devicePixelRatio || 1), 4096, 5_000_000);
+    if (!this.columnsOverridden && this.model) {
+      const nextCols = this.measuresPerColumn === 1
+        ? (this.height >= 496 ? 2 : 1)
+        : (this.height < 464 ? 1 : 2);
+      if (nextCols !== this.measuresPerColumn) {
+        const center = prevHeight > 0 ? this.screenHit(this.width / 2, Math.min(prevHeight, this.height) / 2)?.resTick : undefined;
+        this.measuresPerColumn = nextCols;
+        this.columnSelect.value = String(nextCols);
+        this.model.setColumns(nextCols);
+        this.updateGrid();
+        if (!this.userZoomed) {
+          this.fit(this.layoutMode, center);
+        } else if (center !== undefined) {
+          this.centerAt(center);
+        }
+      }
+    }
+    const coarse = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+    const maxDim = coarse ? 4096 : 8192;
+    const maxPixels = coarse ? 5_000_000 : 14_000_000;
+    const bitmap = fitOverviewBitmap(this.width, this.height, Math.min(2, window.devicePixelRatio || 1), maxDim, maxPixels);
     if (this.canvas.width !== bitmap.width) this.canvas.width = bitmap.width;
     if (this.canvas.height !== bitmap.height) this.canvas.height = bitmap.height;
-    if (this.fitOnResize) this.fit(this.layoutMode);
-    else {
+    if (this.fitOnResize || (!this.userZoomed && prevHeight > 0 && Math.abs(this.height - prevHeight) >= 2)) {
+      const keepCenter = !this.fitOnResize && prevHeight > 0
+        ? this.screenHit(this.width / 2, Math.min(prevHeight, this.height) / 2)?.resTick
+        : undefined;
+      this.fit(this.layoutMode, keepCenter);
+    } else {
       this.constrain();
+      this.syncCanvasTouchAction();
       this.requestViewDraw();
     }
     if (this.pinned) this.positionDetail();
@@ -1205,6 +1341,7 @@ export class OverviewPanel {
       this.syncFitButtons();
     }
     this.fitOnResize = true;
+    this.userZoomed = false;
     this.updateGrid();
     this.scale = this.fitScale();
     if (mode === 'height') {
@@ -1216,23 +1353,36 @@ export class OverviewPanel {
       }
     }
     this.constrain();
+    this.syncCanvasTouchAction();
     this.requestViewDraw();
+  }
+
+  private syncCanvasTouchAction(): void {
+    if (!this.inline) return;
+    const allowVerticalPageScroll = !this.element.hasAttribute('data-fullscreen') &&
+      this.pointers.size < 2 &&
+      this.grid.height * this.scale <= this.height + 2;
+    const desired = allowVerticalPageScroll ? 'pan-y' : 'none';
+    if (this.canvas.style.touchAction !== desired) {
+      this.canvas.style.touchAction = desired;
+    }
   }
 
   private syncFitButtons(): void {
     const whole = this.layoutMode === 'whole';
-    const compact = this.compact?.matches;
-    const label = compact && whole ? this.copy.fitHeight : this.copy.fit;
+    const compact = this.isCompact();
+    const label = compact ? (whole ? this.copy.fitHeightCompact : this.copy.fitCompact) : this.copy.fit;
+    const fullTitle = compact && whole ? this.copy.fitHeight : this.copy.fit;
     this.fitButton.textContent = label;
-    this.fitButton.title = label;
-    this.fitButton.setAttribute('aria-label', label);
+    this.fitButton.title = fullTitle;
+    this.fitButton.setAttribute('aria-label', fullTitle);
     if (compact) this.fitButton.removeAttribute('aria-pressed');
     else this.fitButton.setAttribute('aria-pressed', String(whole));
     this.fitHeightButton.setAttribute('aria-pressed', String(!whole));
   }
 
   private syncViewActions(): void {
-    const compact = this.compact?.matches;
+    const compact = this.isCompact();
     this.followButton.textContent = compact ? this.copy.followCompact : this.copy.follow;
     this.settingsButton.textContent = compact ? this.copy.settingsCompact : this.copy.settings;
     this.syncFitButtons();
@@ -1241,7 +1391,9 @@ export class OverviewPanel {
   private constrain(): void {
     const w = this.grid.width * this.scale;
     const h = this.grid.height * this.scale;
-    this.x = w <= this.width ? (this.width - w) / 2 : Math.max(this.width - w, Math.min(0, this.x));
+    const minX = (w <= this.width ? (this.width - w) / 2 : this.width - w) - (this.dockSide === 'right' ? this.dockInsetX : 0);
+    const maxX = (w <= this.width ? (this.width - w) / 2 : 0) + (this.dockSide === 'left' ? this.dockInsetX : 0);
+    this.x = Math.max(minX, Math.min(maxX, this.x));
     // Allow the compact card to uncover notes even when the whole chart fits vertically.
     const top = Math.max(0, (this.height - h) / 2);
     const bottom = h <= this.height ? top : this.height - h;
@@ -1258,7 +1410,9 @@ export class OverviewPanel {
     this.x = toX - (x - this.x) * this.scale / old;
     this.y = toY - (y - this.y) * this.scale / old;
     this.fitOnResize = false;
+    this.userZoomed = true;
     this.constrain();
+    this.syncCanvasTouchAction();
     if (old !== this.scale || oldX !== this.x || oldY !== this.y) this.requestViewDraw();
   }
 
@@ -1491,13 +1645,24 @@ export class OverviewPanel {
       this.stackAnchor = undefined;
       this.cycleX = NaN;
       this.detailCard = undefined;
+      this.detailExpanded = false;
+      this.detail.removeAttribute('data-expanded');
       this.detail.removeAttribute('data-slide-guide');
+      this.detail.removeAttribute('data-fallback-dock');
+      this.detail.classList.remove('is-docked-left', 'is-docked-right');
       this.detailColumn = undefined;
       this.noteOutline.hidden = true;
       this.detailScrollHint.hidden = true;
       this.detailBody.replaceChildren();
       this.detailStatus.textContent = '';
       this.syncDetailPin();
+      if (this.dockInset !== 0 || this.dockInsetX !== 0) {
+        this.dockInset = 0;
+        this.dockInsetX = 0;
+        this.dockSide = null;
+        this.constrain();
+        this.requestDraw();
+      }
       return;
     }
     const card = this.detailCard = overviewDetail(model, mark, this.copy, this.layers.groups);
@@ -1522,7 +1687,7 @@ export class OverviewPanel {
       slide.edit.disabled = true;
       slide.edit.addEventListener('click', () => {
         if (!this.pinned || this.detailCard?.slide !== slide) return;
-        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.heavenPlan, justicePlan: slide.justicePlan, target: slide.target, cursorMs: slide.selectionMs(), origin: slide.edit,
+        const opened = this.slideEditor.open({ chart: model.chart, note, plan: slide.heavenPlan, justicePlan: slide.justicePlan, target: slide.target, cursorMs: slide.selectionMs(), origin: slide.edit, inline: this.inline,
           onClose: () => { if (this.detailCard?.slide === slide) slide.setEditing(false); } }, play, this.copy);
         if (opened) slide.setEditing(true);
       });
@@ -1534,6 +1699,10 @@ export class OverviewPanel {
       }, alternative => {
         slide.receiveJustice(alternative);
         this.slideEditor.receiveJustice(note, slide.justicePlan);
+        if (slide.justicePlan) {
+          this.detailSizeDirty = true;
+          this.positionDetail();
+        }
       });
     }
     if (this.pinned) this.announceDetail();
@@ -1552,23 +1721,54 @@ export class OverviewPanel {
   private updateDetailWindow(mark: OverviewMark): void {
     const table = this.detailCard!.windowFor(mark);
     if (!table && !this.detailWindow) return;
+    const wasOpen = this.detailWindow instanceof HTMLDetailsElement ? this.detailWindow.open : undefined;
     this.detailWindow?.remove();
-    if (table) this.detailBody.append(table);
-    this.detailWindow = table;
+    if (table) {
+      if (this.inline && this.compactDetail && !this.layers.judge) {
+        const disclosure = node('details', 'overview-judge-disclosure');
+        disclosure.open = wasOpen ?? false;
+        const summary = node('summary');
+        summary.textContent = this.copy.window;
+        disclosure.append(summary, table);
+        disclosure.addEventListener('toggle', () => {
+          this.detailSizeDirty = true;
+          this.requestDetailPosition();
+        });
+        this.detailBody.append(disclosure);
+        this.detailWindow = disclosure;
+      } else {
+        this.detailBody.append(table);
+        this.detailWindow = table;
+      }
+    } else {
+      this.detailWindow = undefined;
+    }
     this.detailSizeDirty = true;
   }
 
   private syncDetailPin(): void {
-    this.detail.dataset.pinned = String(!!this.pinned);
+    const isPinned = !!this.pinned;
+    this.detail.dataset.pinned = String(isPinned);
     this.detail.toggleAttribute('data-stack', !this.detailStack.element.hidden);
-    this.noteOutline.toggleAttribute('data-pinned', !!this.pinned);
-    const hideSeek = !this.pinned;
+    this.noteOutline.toggleAttribute('data-pinned', isPinned);
+    const hideSeek = !isPinned;
     if (this.detailSeek.hidden !== hideSeek) {
       this.detailSeek.hidden = hideSeek;
       this.detailSizeDirty = true;
     }
-    this.detailBody.tabIndex = this.pinned ? 0 : -1;
-    this.detailCard?.slide?.setPinned(!!this.pinned);
+    const hideClose = !isPinned;
+    if (this.detailClose.hidden !== hideClose) {
+      this.detailClose.hidden = hideClose;
+      this.detailSizeDirty = true;
+    }
+    const hideExpand = !isPinned || !this.compactDetail || this.dockSide !== null;
+    if (this.detailExpand.hidden !== hideExpand) {
+      this.detailExpand.hidden = hideExpand;
+      this.detailSizeDirty = true;
+    }
+    this.syncDetailExpandCopy();
+    this.detailBody.tabIndex = isPinned ? 0 : -1;
+    this.detailCard?.slide?.setPinned(isPinned);
   }
 
   private anchorDetail(): void {
@@ -1666,83 +1866,129 @@ export class OverviewPanel {
     this.cancelDetailPosition();
     const mark = this.inspected;
     if (!mark || !this.width || !this.height) return;
-    this.updateNoteOutline();
-    const anchor = this.detailStack.element.hidden ? undefined : this.stackAnchor;
-    const anchorBounds = !anchor || anchor === mark || this.compactDetail ? this.detailBounds : this.stackAnchorBounds;
-    if (anchor && anchorBounds === this.stackAnchorBounds) this.screenMarkBounds(anchor, anchorBounds);
-    if (!this.compactDetail && this.detailHoldPosition) {
-      if (this.detailSizeDirty) {
-        this.measureDetail();
-        const bottom = anchor && this.detailSide === 'above' ? anchorBounds.top : this.height;
-        const room = Math.max(0, bottom - this.detailY - DETAIL_GAP);
-        this.limitDetailHeight(room < this.detailHeight ? room : Infinity);
-      }
-      return;
-    }
-    const keepPosition = this.pinned && this.noteOutline.hidden && Number.isFinite(this.detailX);
-    if (keepPosition && !this.compactDetail && !this.detailSizeDirty) return;
-    if (this.detailSizeDirty) this.measureDetail();
-    const { left, right, top, bottom } = anchorBounds;
-    if (this.compactDetail) {
-      const room = this.height - this.dockInset;
-      // A card about as tall as the picture goes beside the note, on the side with more space.
-      const beside = this.inline && room < DETAIL_MIN_ROOM && this.width >= this.detailWidth + DETAIL_MIN_ROOM;
-      const dockLeft = left + right > this.width;
-      this.detail.classList.toggle('is-docked-left', beside && dockLeft);
-      this.detail.classList.toggle('is-docked-right', beside && !dockLeft);
-      if (beside) {
-        const edge = this.detailWidth + 2 * DETAIL_GAP;
-        const overlap = dockLeft ? Math.max(0, edge - left) : Math.min(0, this.width - edge - right);
-        if (!overlap || right < 0 || left > this.width) return;
-        const oldX = this.x;
-        this.x += overlap;
-        this.constrain();
-        this.cycleX += this.x - oldX;
-        this.updateNoteOutline();
-        this.requestDraw();
+    this.inPositionDetail = true;
+    try {
+      this.updateNoteOutline();
+      const anchor = this.detailStack.element.hidden ? undefined : this.stackAnchor;
+      const anchorBounds = !anchor || anchor === mark || this.compactDetail ? this.detailBounds : this.stackAnchorBounds;
+      if (anchor && anchorBounds === this.stackAnchorBounds) this.screenMarkBounds(anchor, anchorBounds);
+      if (!this.compactDetail && this.detailHoldPosition && !this.detail.hasAttribute('data-fallback-dock')) {
+        if (this.detailSizeDirty) {
+          const prevW = this.detailWidth;
+          this.measureDetail();
+          if (this.detailWidth !== prevW || this.detailX + this.detailWidth > this.width - DETAIL_GAP) {
+            const desiredX = this.detailSide === 'left' ? this.detailX - (this.detailWidth - prevW) : this.detailX;
+            const clampedX = Math.round(Math.max(DETAIL_GAP, Math.min(this.width - this.detailWidth - DETAIL_GAP, desiredX)));
+            if (clampedX !== this.detailX) {
+              this.detailX = clampedX;
+              this.detail.style.setProperty('--overview-detail-x', `${clampedX}px`);
+            }
+          }
+          const bottom = this.detailSide === 'above' ? anchorBounds.top : this.height;
+          let room = Math.max(0, bottom - this.detailY - DETAIL_GAP);
+          if (room < this.detailHeight && this.detailSide !== 'below') {
+            const shiftedY = Math.round(Math.max(DETAIL_GAP, bottom - this.detailHeight - DETAIL_GAP));
+            if (shiftedY < this.detailY) {
+              this.detailY = shiftedY;
+              this.detail.style.setProperty('--overview-detail-y', `${shiftedY}px`);
+              room = Math.max(0, bottom - this.detailY - DETAIL_GAP);
+            }
+          }
+          this.limitDetailHeight(room < this.detailHeight ? Math.max(Math.min(DETAIL_MIN_HEIGHT, this.height - 2 * DETAIL_GAP), room) : Infinity);
+        }
         return;
       }
-      if (bottom > room && top < this.height) {
-        const oldY = this.y;
-        this.y -= bottom - room;
-        this.constrain();
-        this.cycleY += this.y - oldY;
-        this.updateNoteOutline();
-        this.requestDraw();
+      const keepPosition = this.pinned && this.noteOutline.hidden && Number.isFinite(this.detailX);
+      if (keepPosition && !this.compactDetail && !this.detailSizeDirty) return;
+      if (this.detailSizeDirty) this.measureDetail();
+      const { left, right, top, bottom } = anchorBounds;
+      if (this.compactDetail) {
+        this.detail.removeAttribute('data-fallback-dock');
+        const room = this.height - this.dockInset;
+        // A card about as tall as the picture goes beside the note, on the side with more space.
+        const beside = !this.detailExpanded && room < DETAIL_MIN_ROOM && this.width >= this.detailWidth + DETAIL_MIN_ROOM;
+        const dockLeft = left + right > this.width;
+        const nextSide: 'left' | 'right' | null = beside ? (dockLeft ? 'left' : 'right') : null;
+        this.detail.classList.toggle('is-docked-left', nextSide === 'left');
+        this.detail.classList.toggle('is-docked-right', nextSide === 'right');
+        if (this.dockSide !== nextSide) {
+          this.dockSide = nextSide;
+          this.syncDetailPin();
+        }
+        if (beside) {
+          this.dockInset = 0;
+          const edge = this.detailWidth + 2 * DETAIL_GAP;
+          this.dockInsetX = edge;
+          const overlap = dockLeft ? Math.max(0, edge - left) : Math.min(0, this.width - edge - right);
+          if (!overlap || right < 0 || left > this.width) return;
+          const oldX = this.x;
+          this.x += overlap;
+          this.constrain();
+          this.cycleX += this.x - oldX;
+          this.updateNoteOutline();
+          this.requestDraw();
+          return;
+        }
+        this.dockInsetX = 0;
+        if (bottom > room && top < this.height) {
+          const oldY = this.y;
+          this.y -= bottom - room;
+          this.constrain();
+          this.cycleY += this.y - oldY;
+          this.updateNoteOutline();
+          this.requestDraw();
+        }
+        return;
       }
-      return;
-    }
-    if (keepPosition) {
-      this.placeDetailAt(this.detailX, this.detailY, this.detailHeight);
-      return;
-    }
-    const w = this.detailWidth;
-    const naturalHeight = this.detailHeight;
-    const rightRoom = this.width - right - 2 * DETAIL_GAP;
-    const leftRoom = left - 2 * DETAIL_GAP;
-    const above = top - 2 * DETAIL_GAP;
-    const below = this.height - bottom - 2 * DETAIL_GAP;
-    let side = this.detailSide;
-    if (!(side === 'right' && rightRoom >= w) && !(side === 'left' && leftRoom >= w)) {
-      // Give up a working vertical position only when there is room to spare beside the note.
-      const margin = (side === 'above' || side === 'below') && Math.max(above, below) >= naturalHeight ? DETAIL_SIDE_MARGIN : 0;
-      if (rightRoom >= w + margin) side = 'right';
-      else if (leftRoom >= w + margin) side = 'left';
-      else {
-        const stayAbove = side === 'above' && above > 0 && above + DETAIL_SIDE_MARGIN >= Math.min(naturalHeight, below);
-        const stayBelow = side === 'below' && below > 0 && below + DETAIL_SIDE_MARGIN >= Math.min(naturalHeight, above);
-        if (!stayAbove && !stayBelow) side = below >= Math.min(naturalHeight, above) ? 'below' : 'above';
+      if (keepPosition) {
+        this.placeDetailAt(this.detailX, this.detailY, this.detailHeight);
+        return;
       }
+      const w = this.detailWidth;
+      const naturalHeight = this.detailHeight;
+      const rightRoom = this.width - right - 2 * DETAIL_GAP;
+      const leftRoom = left - 2 * DETAIL_GAP;
+      const above = top - 2 * DETAIL_GAP;
+      const below = this.height - bottom - 2 * DETAIL_GAP;
+      const canSide = rightRoom >= w || leftRoom >= w;
+      const minFloor = Math.min(DETAIL_MIN_HEIGHT, Math.max(96, this.height - 2 * DETAIL_GAP));
+      if (!canSide && Math.max(above, below) < minFloor) {
+        // Neither horizontal nor vertical floating slot has readable height; dock cleanly at bottom-right/left clear of note.
+        this.detail.setAttribute('data-fallback-dock', '');
+        const maxH = Math.max(96, Math.min(naturalHeight, this.height - 2 * DETAIL_GAP));
+        this.limitDetailHeight(maxH < naturalHeight ? maxH : Infinity);
+        const dockRight = left + right <= this.width;
+        const fx = dockRight ? this.width - w - DETAIL_GAP : DETAIL_GAP;
+        const fy = this.height - maxH - DETAIL_GAP;
+        this.placeDetailAt(fx, fy, maxH);
+        this.detailHoldPosition = false;
+        return;
+      }
+      this.detail.removeAttribute('data-fallback-dock');
+      let side = this.detailSide;
+      if (!(side === 'right' && rightRoom >= w) && !(side === 'left' && leftRoom >= w)) {
+        // Give up a working vertical position only when there is room to spare beside the note.
+        const margin = (side === 'above' || side === 'below') && Math.max(above, below) >= naturalHeight ? DETAIL_SIDE_MARGIN : 0;
+        if (rightRoom >= w + margin) side = 'right';
+        else if (leftRoom >= w + margin) side = 'left';
+        else {
+          const stayAbove = side === 'above' && above > 0 && above + DETAIL_SIDE_MARGIN >= Math.min(naturalHeight, below);
+          const stayBelow = side === 'below' && below > 0 && below + DETAIL_SIDE_MARGIN >= Math.min(naturalHeight, above);
+          if (!stayAbove && !stayBelow) side = below >= Math.min(naturalHeight, above) ? 'below' : 'above';
+        }
+      }
+      this.detailSide = side;
+      const room = side === 'above' ? above : side === 'below' ? below : Infinity;
+      const limit = Math.max(minFloor, Math.floor(room));
+      this.limitDetailHeight(limit < naturalHeight ? limit : Infinity);
+      const h = Math.min(limit, naturalHeight);
+      const x = side === 'right' ? right + DETAIL_GAP : side === 'left' ? left - w - DETAIL_GAP : (left + right - w) / 2;
+      const y = side === 'below' ? bottom + DETAIL_GAP : side === 'above' ? top - h - DETAIL_GAP : (top + bottom - h) / 2;
+      this.placeDetailAt(x, y, h);
+      this.detailHoldPosition = !!mark.longJudgements;
+    } finally {
+      this.inPositionDetail = false;
     }
-    this.detailSide = side;
-    const room = side === 'above' ? above : side === 'below' ? below : Infinity;
-    const limit = Math.max(0, Math.floor(room));
-    this.limitDetailHeight(limit < naturalHeight ? limit : Infinity);
-    const h = Math.min(limit, naturalHeight);
-    const x = side === 'right' ? right + DETAIL_GAP : side === 'left' ? left - w - DETAIL_GAP : (left + right - w) / 2;
-    const y = side === 'below' ? bottom + DETAIL_GAP : side === 'above' ? top - h - DETAIL_GAP : (top + bottom - h) / 2;
-    this.placeDetailAt(x, y, h);
-    this.detailHoldPosition = !!mark.longJudgements;
   }
 
   private placeDetailAt(left: number, top: number, height: number): void {
@@ -1768,7 +2014,7 @@ export class OverviewPanel {
 
   private activateAt(x: number, y: number, touch = false): void {
     const hit = this.screenHit(x, y, touch, this.hitColumn, this.hitStack);
-    const closeDock = this.compactDetail && !!this.pinned && !hit?.mark;
+    const closeDock = (this.compactDetail || touch) && !!this.pinned && !hit?.mark;
     this.mouseX = NaN;
     if (this.pinned && hit?.mark && Math.hypot(x - this.cycleX, y - this.cycleY) <= (touch ? 12 : 5) &&
       this.detailStack.matches(this.hitStack)) {
@@ -1793,8 +2039,10 @@ export class OverviewPanel {
     this.detailSizeDirty = true;
     this.setPinned(hit?.mark && this.detailStack.first);
     if (this.pinned) this.anchorDetail();
-    else if (this.dockInset) {
+    else if (this.dockInset || this.dockInsetX) {
       this.dockInset = 0;
+      this.dockInsetX = 0;
+      this.dockSide = null;
       this.constrain();
       this.requestDraw();
     }
@@ -1890,9 +2138,16 @@ export class OverviewPanel {
       this.tapX = event.clientX;
       this.tapY = event.clientY;
       this.moved = false;
-    } else this.moved = true;
+      this.touchScrollPassThrough = false;
+    } else {
+      this.moved = true;
+      this.touchScrollPassThrough = false;
+    }
     this.pointers.set(event.pointerId, event);
-    this.canvas.setPointerCapture(event.pointerId);
+    this.syncCanvasTouchAction();
+    if (event.pointerType === 'mouse' || this.pointers.size >= 2 || this.canvas.style.touchAction === 'none') {
+      this.canvas.setPointerCapture(event.pointerId);
+    }
   };
 
   private readonly pointerMove = (event: PointerEvent): void => {
@@ -1901,6 +2156,7 @@ export class OverviewPanel {
       if (this.pointers.size === 0 && event.pointerType === 'mouse') this.hoverAt(event);
       return;
     }
+    if (this.touchScrollPassThrough) return;
     if (event.pointerType === 'mouse') {
       this.mouseX = event.clientX;
       this.mouseY = event.clientY;
@@ -1918,20 +2174,37 @@ export class OverviewPanel {
           x + event.clientX / 2, y + event.clientY / 2);
       }
     } else {
-      if (!this.moved && Math.hypot(event.clientX - this.tapX, event.clientY - this.tapY) < 6) return;
+      const dx = event.clientX - this.tapX;
+      const dy = event.clientY - this.tapY;
+      if (!this.moved && Math.hypot(dx, dy) < 6) return;
+      if (!this.moved && event.pointerType !== 'mouse' && this.inline &&
+          !this.element.hasAttribute('data-fullscreen') && this.grid.height * this.scale <= this.height + 2) {
+        if (Math.abs(dy) > Math.abs(dx) * 1.2) {
+          this.touchScrollPassThrough = true;
+          this.moved = true;
+          this.pointers.delete(event.pointerId);
+          return;
+        }
+        try { this.canvas.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      }
       this.pan(event.clientX - (this.moved ? previous.clientX : this.tapX), event.clientY - (this.moved ? previous.clientY : this.tapY));
       this.moved = true;
     }
   };
 
   private readonly pointerUp = (event: PointerEvent): void => {
-    if (!this.pointers.delete(event.pointerId) || this.moved) return;
+    this.touchScrollPassThrough = false;
+    const removed = this.pointers.delete(event.pointerId);
+    this.syncCanvasTouchAction();
+    if (!removed || this.moved) return;
     const { left, top } = this.canvas.getBoundingClientRect();
     this.activateAt(event.clientX - left, event.clientY - top, event.pointerType !== 'mouse');
   };
 
   private readonly pointerCancel = (event: PointerEvent): void => {
+    this.touchScrollPassThrough = false;
     this.pointers.delete(event.pointerId);
+    this.syncCanvasTouchAction();
   };
 
   private async savePng(): Promise<void> {
@@ -1942,7 +2215,7 @@ export class OverviewPanel {
     this.syncExport();
     try {
       const blob = await this.renderPng(job.signal);
-      if (blob) await this.host.saveFile(`${meta.title.replace(/[\\/:*?"<>|]/g, '_') || 'chart'} - ${meta.difficultyLabel}.png`, blob, job.signal);
+      if (blob) await this.host.saveFile(sanitizeExportFilename(meta.title, meta.difficultyLabel), blob, job.signal);
     } catch {
       if (this.exportJob === job) this.exportFailed = true;
     } finally {
@@ -1967,18 +2240,22 @@ export class OverviewPanel {
     const art = meta.jacketUrl ? loadImage(meta.jacketUrl).then((image) => { jacket = image; }) : null;
     for (;;) {
       // A pack can arrive while the art is baked, which starts the downloads again.
-      const load = performance.now() < deadline ? this.atlasLoad ?? this.ribbonLoad : null;
-      if (load) await waitForExportAtlas(load, deadline - performance.now(), signal);
-      else if (this.sprites.ribbonSkin.hasPending) {
+      const remaining = deadline - performance.now();
+      const load = remaining > 0 ? this.atlasLoad ?? this.ribbonLoad : null;
+      if (load) await waitForExportAtlas(load, remaining, signal);
+      else if (this.sprites.ribbonSkin.hasPending && remaining > 0) {
         this.requestDraw();
         await waitForExportFrame(signal);
       } else break;
       if (signal.aborted) return null;
       this.syncSpritePack();
     }
-    if (art) await waitForExportAtlas(art, Math.max(0, deadline - performance.now()), signal);
+    if (art) await waitForExportAtlas(art, Math.max(1200, deadline - performance.now()), signal);
     if (signal.aborted || model !== this.model) return null;
-    const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites, jacket, this.host.getCredit?.());
+    const blob = await exportChartOverview(model, this.layers, meta, this.copy, this.sprites, jacket, {
+      credit: this.host.getCredit?.(),
+      signal,
+    });
     return signal.aborted ? null : blob;
   }
 }

@@ -1,6 +1,7 @@
 import { DEFAULT_PLAY_OPTIONS, transformChartMirror, type ChartData, type PlayOptions } from '@muniplay/core';
 import type { CompareSide, OverviewComparison } from './compare.js';
 import type { Layer, Layers } from './draw.js';
+import { saveOverviewBlob } from './dom.js';
 import { EMPTY_METADATA } from './host.js';
 import type {
   OverviewAssets, OverviewHost, OverviewListener, OverviewMetadata, OverviewPosition, OverviewSelection, OverviewSettings,
@@ -47,15 +48,6 @@ export interface ChartOverviewOptions {
   onExport?: (blob: Blob, name: string) => void | Promise<void>;
 }
 
-function download(name: string, blob: Blob): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = name;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
-}
-
 /** The chart picture as a component. It fills its target, which needs a height, and keeps its styles to itself. */
 export class ChartOverviewView {
   private readonly root = document.createElement('div');
@@ -72,7 +64,7 @@ export class ChartOverviewView {
   constructor(target: HTMLElement, options: ChartOverviewOptions = {}) {
     this.options = { ...options };
     this.metadata = { ...EMPTY_METADATA, ...options.metadata };
-    this.settings = { skin: 'official', showHeaven: false, showAir: false, ...options.settings };
+    this.settings = { skin: 'flat', showHeaven: false, showAir: false, ...options.settings };
     const host: OverviewHost = {
       getChart: () => this.chart,
       getAssetPack: () => this.options.assets ?? null,
@@ -93,7 +85,7 @@ export class ChartOverviewView {
       },
       saveFile: async (name, blob) => {
         if (this.options.onExport) await this.options.onExport(blob, name);
-        else download(name, blob);
+        else saveOverviewBlob(name, blob);
       },
       getCredit: () => this.options.credit,
       getTheme: () => this.options.theme,
@@ -222,6 +214,8 @@ export class ChartOverviewView {
   timeToPosition(ms: number): OverviewPosition | null { return this.panel.timeToPosition(ms); }
   positionToTime(measure: number, beat = 1): number | null { return this.panel.positionToTime(measure, beat); }
   positionAtPoint(clientX: number, clientY: number): OverviewPosition | null { return this.panel.positionAtPoint(clientX, clientY); }
+
+  setFullscreen(active: boolean): void { this.panel.element.toggleAttribute('data-fullscreen', active); }
 
   async exportPng(signal: AbortSignal = new AbortController().signal): Promise<Blob | null> {
     return this.panel.renderPng(signal);

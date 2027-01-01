@@ -195,6 +195,7 @@ export class CanvasPointerAdapter {
   detach(): void {
     if (!this.attached) return;
     this.attached = false;
+    this.element.style.touchAction = '';
     this.detachSurface(this.surface);
     if (this.testSurface) this.detachSurface(this.testSurface);
     this.pointers.clear();

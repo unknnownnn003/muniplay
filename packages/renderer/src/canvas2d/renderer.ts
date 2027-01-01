@@ -118,7 +118,7 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
   private readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   private readonly ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   private readonly maxDpr: number;
-  private readonly aspectMode: AspectMode;
+  private aspectMode: AspectMode;
   private readonly defaultStagePalette: number;
 
   private chart: ChartIR | null = null;
@@ -369,6 +369,23 @@ export class Canvas2DFallbackRenderer implements IFieldRenderer {
     const fallback = pack.manifest?.fallbackStageId ?? DEFAULT_STAGE_ID;
     this.stageBackdrop = prepareCanvasImage(pack.stageImages?.[id] ?? pack.stageImages?.[fallback] ??
       (pack.manifest?.fallbackStageId ? pack.stageScenes?.[fallback]?.textures.images[0] : null)) ?? null;
+  }
+
+  setStagePack(pack: GameAssetPack, stageId?: string | null): void {
+    this.assetPack = pack;
+    if (pack.manifest.noStage && !stageId) {
+      this.stageId = DEFAULT_STAGE_ID;
+      this.stageBackdrop = null;
+      return;
+    }
+    this.setStageId(stageId ?? null);
+  }
+
+  setAspectMode(mode: AspectMode): void {
+    if (this.disposed || this.aspectMode === mode) return;
+    this.aspectMode = mode;
+    computeOpticalViewport(this.bufferWidth, this.bufferHeight, this.aspectMode, this.viewport);
+    updateCameraMatrices(this.camera, this.viewport.aspect);
   }
 
   setFieldWallId(wallId: FieldWallId): void {

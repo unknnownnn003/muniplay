@@ -778,7 +778,7 @@ export const ZH_CN_DICT: I18nDictionary = {
   optSecAudioTitle: '声音',
   optBgmVolLabel: '音乐音量',
   optMasterSeLabel: '总音效音量',
-  optGuideSeLabel: '引导音',
+  optGuideSeLabel: '正解音',
   optTapSeLabel: 'TAP 音量',
   optExTapSeLabel: 'ExTAP 音量',
   optSlideHoldSeLabel: 'SLIDE / HOLD 音量',

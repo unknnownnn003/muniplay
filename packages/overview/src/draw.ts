@@ -77,6 +77,8 @@ export interface DrawArea {
   top: number;
   bottom: number;
   scale: number;
+  /** Virtual scale used for fixed-size labels & thin marks (decouples PNG poster typography from `1 / scale`). */
+  labelScale?: number;
   pixelScale?: number;
   pixelScaleX?: number;
   pixelOffsetX?: number;
@@ -528,7 +530,7 @@ function rungInset(rung: OverviewRung, scale: number): number {
 }
 
 function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x: number, base: number,
-  low: number, high: number, scale: number, pixelScale: number): void {
+  low: number, high: number, scale: number, pixelScale: number, font = TICK_FONT, exportMode = false): void {
   const { ribbons, tickLabels } = column;
   for (let i = 0; i < ribbons.length; i++) {
     const ribbon = ribbons[i];
@@ -561,10 +563,11 @@ function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x:
     if (moving) ctx.restore();
   }
   ctx.globalAlpha = 1;
-  if (scale < MIN_TICK_LABEL_SCALE || tickLabels.length === 0) return;
+  const visibilityScale = exportMode ? Math.max(scale, 1.25) : scale;
+  if (visibilityScale < MIN_TICK_LABEL_SCALE || tickLabels.length === 0) return;
   ctx.save();
   ctx.scale(1 / scale, 1 / scale);
-  ctx.font = TICK_FONT;
+  ctx.font = font;
   ctx.textAlign = 'center';
   ctx.strokeStyle = '#111824';
   ctx.lineWidth = 2;
@@ -572,7 +575,7 @@ function drawLongTicks(ctx: CanvasRenderingContext2D, column: OverviewColumn, x:
   for (let i = firstIndex(tickLabels, low, atTick); i < tickLabels.length; i++) {
     const label = tickLabels[i];
     if (label.resTick > high) break;
-    if (scale < label.minScale) continue;
+    if (visibilityScale < label.minScale) continue;
     const left = (x + label.left * LANE_WIDTH + label.width / (2 * label.minScale)) * scale - label.width / 2;
     const py = tickY(base, label.resTick) * scale;
     const text = label.ribbon.judgements.text;
@@ -771,16 +774,16 @@ function drawRibbonEdges(ctx: CanvasRenderingContext2D, ribbon: OverviewRibbon, 
 }
 
 function drawRhythm(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn,
-  right: number, base: number, low: number, high: number, scale: number): void {
+  right: number, base: number, low: number, high: number, scale: number, font = LABEL_FONT, exportMode = false): void {
   const gutter = (COLUMN_WIDTH - FIELD_LEFT - FIELD_WIDTH) * scale;
   if (gutter < 4) return;
   const fieldEdge = right * scale;
-  const labelX = fieldEdge + 5;
-  const labelWidth = gutter - 6;
+  const labelX = fieldEdge + (exportMode ? 2.5 : 5);
+  const labelWidth = gutter - (exportMode ? 3.5 : 6);
   const { palette } = model;
   const { moments } = model.rhythm;
   ctx.textAlign = 'left';
-  ctx.font = LABEL_FONT;
+  ctx.font = font;
   for (let i = firstIndex(moments, Math.max(low, column.startTick), atTick); i < moments.length; i++) {
     const tick = moments[i].resTick;
     if (tick >= column.endTick || tick > high) break;
@@ -800,22 +803,24 @@ function drawRhythm(ctx: CanvasRenderingContext2D, model: OverviewModel, column:
 }
 
 function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, column: OverviewColumn, layers: Layers,
-  x: number, base: number, startBar: number, low: number, high: number, scale: number): void {
+  x: number, base: number, startBar: number, low: number, high: number, scale: number,
+  barFont = BAR_NUMBER_FONT, labelFont = LABEL_FONT, exportMode = false): void {
   const edge = x * scale;
   const gutter = FIELD_LEFT * scale;
-  const right = edge - 3.5;
-  const showDensity = layers.density && gutter >= 60;
-  const labelWidth = gutter - (showDensity ? 26 : 4.5);
+  const right = edge - (exportMode ? 2 : 3.5);
+  const showDensity = layers.density && gutter >= (exportMode ? 20 : 60);
+  const labelWidth = gutter - (showDensity ? (exportMode ? 3 : 26) : (exportMode ? 2.5 : 4.5));
   if (labelWidth < 5.5 || INSET * scale < LABEL_HEIGHT / 2) return;
   const bars = model.layout.measures;
   const { palette } = model;
   const { showBar } = model.columnLayout;
   ctx.textAlign = 'right';
   if (layers.measures) {
-    ctx.font = BAR_NUMBER_FONT;
+    const minCharW = exportMode ? 4.2 : 5.5;
+    ctx.font = barFont;
     ctx.fillStyle = palette.text;
     if (column.continuation && column.startTick >= low && column.startTick <= high &&
-      column.continuation.length * 5.5 <= labelWidth) {
+      column.continuation.length * minCharW <= labelWidth) {
       ctx.fillText(column.continuation, right, tickY(base, column.startTick) * scale,
         Math.min(column.continuation.length * BAR_DIGIT_WIDTH, labelWidth));
     }
@@ -823,13 +828,13 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
       const { startTick } = bars[j];
       if (startTick > high) break;
       const text = model.measureLabels[j];
-      if (!showBar[j] || startTick < Math.max(low, column.startTick) || text.length * 5.5 > labelWidth ||
+      if (!showBar[j] || startTick < Math.max(low, column.startTick) || text.length * minCharW > labelWidth ||
         (j > column.firstMeasure && showBar[j - 1] &&
           (startTick - Math.max(column.startTick, bars[j - 1].startTick)) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
       ctx.fillText(text, right, tickY(base, startTick) * scale, Math.min(text.length * BAR_DIGIT_WIDTH, labelWidth));
     }
   }
-  ctx.font = LABEL_FONT;
+  ctx.font = labelFont;
   ctx.fillStyle = palette.textMuted;
   if (showDensity) {
     for (let j = startBar; j < column.endMeasure; j++) {
@@ -838,7 +843,9 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
       if (!showBar[j] || startTick < Math.max(low, column.startTick) ||
         (j > column.firstMeasure && showBar[j - 1] &&
           (startTick - Math.max(column.startTick, bars[j - 1].startTick)) * TICK_HEIGHT * scale < LABEL_HEIGHT)) continue;
-      ctx.fillText(model.densityLabels[j], edge - gutter + 21, tickY(base, startTick) * scale, 20);
+      const densityY = exportMode ? tickY(base, startTick) * scale + LABEL_HEIGHT * 0.95 : tickY(base, startTick) * scale;
+      const densityX = exportMode ? right : edge - gutter + 21;
+      ctx.fillText(model.densityLabels[j], densityX, densityY, 20);
     }
   }
   if (layers.tempo) {
@@ -847,7 +854,7 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
       const label = column.tempoLabels[j];
       if (label.resTick > high) break;
       let width = labelWidth;
-      const y = tickY(base, label.resTick) * scale;
+      let y = tickY(base, label.resTick) * scale;
       if (layers.measures) {
         const barY = tickY(base, Math.max(column.startTick, bars[label.measure].startTick)) * scale;
         const nextBar = label.measure + 1;
@@ -859,7 +866,13 @@ function drawLeftLabels(ctx: CanvasRenderingContext2D, model: OverviewModel, col
         if (hasNext && showBar[nextBar] && y - nextY < LABEL_HEIGHT) {
           reserved = Math.max(reserved, model.measureLabels[nextBar].length * BAR_DIGIT_WIDTH);
         }
-        if (reserved) width -= reserved + 0.5;
+        if (reserved) {
+          if (exportMode && labelWidth - reserved - 0.5 < label.compact.length * 4.5 && y - LABEL_HEIGHT > nextY + LABEL_HEIGHT * 0.5) {
+            y -= LABEL_HEIGHT;
+          } else {
+            width -= reserved + 0.5;
+          }
+        }
       }
       const text = label.text.length * 5 <= width ? label.text : label.compact;
       if (text.length * (width < labelWidth ? 2.7 : 5) > width) continue;
@@ -940,8 +953,14 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
   const groups = layers.groups && model.groups.names.size ? model.groups : undefined;
   const first = Math.max(0, Math.floor((view.left - INSET) / COLUMN_WIDTH));
   const end = Math.min(grid.columnsPerRow, Math.ceil((view.right - INSET) / COLUMN_WIDTH));
-  const inverseScale = 1 / view.scale;
-  const textHeight = LABEL_HEIGHT * 2 * inverseScale;
+  const exportMode = view.labelScale !== undefined;
+  const labelScale = view.labelScale ?? view.scale;
+  const inverseLabelScale = 1 / labelScale;
+  const fontFamily = model.palette.fontFamily || OVERVIEW_FONT_FAMILY;
+  const barFont = fontFamily === OVERVIEW_FONT_FAMILY ? BAR_NUMBER_FONT : `700 11px ${fontFamily}`;
+  const labelFont = fontFamily === OVERVIEW_FONT_FAMILY ? LABEL_FONT : `500 10px ${fontFamily}`;
+  const tickFont = fontFamily === OVERVIEW_FONT_FAMILY ? TICK_FONT : `700 11px ${fontFamily}`;
+  const textHeight = LABEL_HEIGHT * 2 * inverseLabelScale;
   const pixelScale = view.pixelScale ?? view.scale;
   const pixelScaleX = view.pixelScaleX ?? pixelScale;
   const pixelOffsetY = view.pixelOffsetY ?? 0;
@@ -952,7 +971,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
 
   const firstRow = Math.max(0, Math.floor(view.top / grid.rowHeight));
   const lastRow = Math.min(grid.rows, Math.ceil(view.bottom / grid.rowHeight));
-  let prepareTickLabels = layers.ticks && view.scale >= MIN_TICK_LABEL_SCALE && !model.tickLabelsReady;
+  let prepareTickLabels = layers.ticks && (exportMode || view.scale >= MIN_TICK_LABEL_SCALE) && !model.tickLabelsReady;
   for (let row = firstRow; row < lastRow; row++) {
     const rowStart = row * grid.columnsPerRow;
     const rowEnd = Math.min(columns.length, rowStart + end);
@@ -982,7 +1001,7 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       ctx.fillStyle = FIELD_INK;
       ctx.fillRect(x, fieldTop, FIELD_WIDTH, height);
       if (groups) drawGroupZones(ctx, column.zones, x, tickBase,
-        Math.max(startTick, from), Math.min(endTick, to), LANE_WIDTH, TICK_HEIGHT, view.scale, LABEL_FONT);
+        Math.max(startTick, from), Math.min(endTick, to), LANE_WIDTH, TICK_HEIGHT, labelScale, labelFont);
       if (layers.lanes) {
         for (let lane = 1; lane < 16; lane++) {
           ctx.fillStyle = lane % 4 === 0 ? '#34465e' : '#29394e';
@@ -1024,11 +1043,11 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
             }
           }
         }
-        if (j >= column.firstMeasure && j < column.endMeasure && showBar[j] && layers.density && FIELD_LEFT * view.scale >= 3) {
+        if (j >= column.firstMeasure && j < column.endMeasure && showBar[j] && layers.density && FIELD_LEFT * labelScale >= 3) {
           const start = tickY(tickBase, Math.max(startTick, bar.startTick));
           const length = Math.min(1, bar.count / 64) * (start - tickY(tickBase, Math.min(endTick, bar.endTick)));
           ctx.fillStyle = bar.count >= 48 ? '#fc9f76' : '#66bacb';
-          ctx.fillRect(x - 1.25 * inverseScale, start - length, inverseScale, length);
+          ctx.fillRect(x - 1.25 * inverseLabelScale, start - length, inverseLabelScale, length);
         }
       }
       ctx.fillStyle = MEASURE_LINE;
@@ -1043,27 +1062,27 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
       for (const kind of GROUND_RIBBONS) {
         for (let j = 0; j < ribbons.length; j++) {
           if (ribbons[j].kind !== kind) continue;
-          if (layers.ticks) drawJudgedRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
+          if (layers.ticks) drawJudgedRibbon(ctx, ribbons[j], x, tickBase, from, to, labelScale, sprites);
           else drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites);
         }
         if (layers.judge || groundSkin) continue;
         for (let j = 0; j < ribbons.length; j++) {
-          if (ribbons[j].kind === kind) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, view.scale);
+          if (ribbons[j].kind === kind) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, labelScale);
         }
       }
       if (groundSkin) drawGroundRibbonGuides(ctx, groundSkin, ribbons, x, tickBase, from, to);
       if (layers.judge) {
         drawRanges(ctx, model, column, x, tickBase, from, to, view);
-        drawSpines(ctx, ribbons, x, tickBase, from, to, view.scale);
+        drawSpines(ctx, ribbons, x, tickBase, from, to, labelScale);
       }
       if (layers.judge || groundSkin) {
         // Keep the outlines above the overlapping bodies and judgement fills.
-        for (let j = 0; j < ribbons.length; j++) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, view.scale);
+        for (let j = 0; j < ribbons.length; j++) drawRibbonEdges(ctx, ribbons[j], x, tickBase, from, to, labelScale);
       }
       for (let j = 0; j < ribbons.length; j++) {
         if (isAirMark(ribbons[j].kind)) drawRibbon(ctx, ribbons[j], x, tickBase, from, to, view.scale, sprites, true);
       }
-      if (layers.ticks) drawLongTicks(ctx, column, x, tickBase, from, to, view.scale, pixelScale);
+      if (layers.ticks) drawLongTicks(ctx, column, x, tickBase, from, to, labelScale, exportMode ? labelScale : pixelScale, tickFont, exportMode);
       ctx.restore();
 
       ctx.save();
@@ -1148,15 +1167,16 @@ export function drawOverview(ctx: CanvasRenderingContext2D, model: OverviewModel
 
       if (groups) {
         drawGroupMembers(ctx, groups, chart, column.marks, firstIndex(column.marks, Math.max(startTick, low), atTick),
-          Math.min(endTick, high), x, tickBase, LANE_WIDTH, TICK_HEIGHT, view.scale);
+          Math.min(endTick, high), x, tickBase, LANE_WIDTH, TICK_HEIGHT, labelScale);
       }
-      view.comparison?.draw(ctx, column, x, tickBase, FIELD_WIDTH, view.scale);
+      view.comparison?.draw(ctx, column, x, tickBase, FIELD_WIDTH, labelScale);
       if (layers.rhythm || layers.measures || layers.tempo || layers.density) {
         ctx.save();
-        ctx.scale(inverseScale, inverseScale);
-        if (layers.rhythm) drawRhythm(ctx, model, column, x + FIELD_WIDTH, tickBase, low, high, view.scale);
+        ctx.scale(inverseLabelScale, inverseLabelScale);
+        if (layers.rhythm) drawRhythm(ctx, model, column, x + FIELD_WIDTH, tickBase, low, high, labelScale, labelFont, exportMode);
         if (layers.measures || layers.tempo || layers.density) {
-          drawLeftLabels(ctx, model, column, layers, x, tickBase, Math.max(column.firstMeasure, gridBar), low, high, view.scale);
+          drawLeftLabels(ctx, model, column, layers, x, tickBase, Math.max(column.firstMeasure, gridBar), low, high,
+            labelScale, barFont, labelFont, exportMode);
         }
         ctx.restore();
       }
