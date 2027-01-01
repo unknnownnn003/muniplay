@@ -2,7 +2,7 @@ import { DEFAULT_PLAY_OPTIONS, type ChartData } from '@muniplay/core';
 import { loadGameAssetPack, type GameAssetPack } from '@muniplay/renderer';
 import {
   AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output, WebMOutputFormat,
-  getFirstEncodableAudioCodec, getFirstEncodableVideoCodec, type AudioCodec, type VideoCodec,
+  canEncodeVideo, getFirstEncodableAudioCodec, getFirstEncodableVideoCodec, type AudioCodec, type VideoCodec,
 } from 'mediabunny';
 import type { AudioSourceInput } from './audio/index.js';
 import { OfflineTimeline } from './audio/offline-timeline.js';
@@ -138,6 +138,10 @@ export async function exportVideo(options: VideoExportOptions): Promise<VideoExp
   ]);
   if (!videoCodec || !audioCodec) throw new Error(`This browser cannot encode ${format} at ${width}×${height}.`);
 
+  // Chrome's hardware encoder refuses the pictures of some graphics backends, such as Vulkan on Windows.
+  const hardwareAcceleration = await canEncodeVideo(videoCodec, { width, height, bitrate, hardwareAcceleration: 'prefer-software' })
+    ? 'prefer-software' : 'no-preference';
+
   const [chart, music, pack] = await Promise.all([
     readChart(options.chart, options.player?.playOptions?.susAirDownDirMode ?? DEFAULT_PLAY_OPTIONS.susAirDownDirMode),
     options.music ? decodeMusic(options.music, signal) : null,
@@ -188,7 +192,7 @@ export async function exportVideo(options: VideoExportOptions): Promise<VideoExp
     canvas.height = height;
     const ctx = canvas.getContext('2d', { alpha: false })!;
     output = new Output({ format: mp4 ? new Mp4OutputFormat({ fastStart: 'in-memory' }) : new WebMOutputFormat(), target: new BufferTarget() });
-    const pictures = new CanvasSource(canvas, { codec: videoCodec, bitrate });
+    const pictures = new CanvasSource(canvas, { codec: videoCodec, bitrate, hardwareAcceleration });
     const sound = new AudioBufferSource({ codec: audioCodec, bitrate: AUDIO_BITRATE });
     output.addVideoTrack(pictures, { frameRate: fps });
     output.addAudioTrack(sound);

@@ -14,9 +14,16 @@ export interface ExportJob extends Pick<VideoExportOptions, 'startMs' | 'endMs' 
 
 declare global {
   interface Window {
-    runExport(job: ExportJob): Promise<Omit<VideoExportResult, 'blob'>>;
+    runExport(job: ExportJob): Promise<Omit<VideoExportResult, 'blob'> & { renderer: string }>;
     reportProgress(progress: number): void;
   }
+}
+
+/** The graphics card that draws the pictures, or the software in its place. */
+function rendererName(): string {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  const info = gl?.getExtension('WEBGL_debug_renderer_info');
+  return info ? String(gl!.getParameter(info.UNMASKED_RENDERER_WEBGL)) : 'unknown';
 }
 
 window.runExport = async ({ chartName, music, assets, jacket, song, judgeRanges, ...options }) => {
@@ -40,5 +47,5 @@ window.runExport = async ({ chartName, music, assets, jacket, song, judgeRanges,
   });
   const saved = await fetch('/output', { method: 'POST', body: blob });
   if (!saved.ok) throw new Error('Failed to write the video.');
-  return result;
+  return { ...result, renderer: rendererName() };
 };

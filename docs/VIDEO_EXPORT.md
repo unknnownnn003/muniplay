@@ -27,6 +27,8 @@ prints the reason to stderr and exits with 1. `--help` lists every option.
 `player` is the option of the same name below. `song` and `judgeRanges` go to `setHudSongInfo()` and `setJudgeRanges()`.
 
 Pictures are drawn in software unless `--gpu` is given, so a machine without a graphics card works too, slowly.
+`renderer` in the result names what drew them. On a laptop with two graphics cards `--gpu` may pick the slower one;
+`--gpu --angle vulkan` picks the NVIDIA card with Chrome on Windows.
 
 ## From a page
 

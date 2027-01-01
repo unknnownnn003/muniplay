@@ -19,7 +19,8 @@ const USAGE = `Usage: node scripts/export-video.mjs --chart <file.c2s|.sus|.ugc>
   --bitrate <bits/s>     video bitrate
   --settings <json>      file or JSON text: { "player": {…}, "song": {…}, "judgeRanges": {…} }
   --browser <path>       Chrome or Chromium to use (default: the installed Chrome)
-  --gpu                  render on the GPU instead of in software`;
+  --gpu                  render on the GPU instead of in software
+  --angle <backend>      graphics API with --gpu: d3d11, vulkan, metal or gl (default: the browser's choice)`;
 
 const number = (name, value) => {
   if (value === undefined) return undefined;
@@ -33,12 +34,13 @@ async function readOptions() {
   const text = { type: 'string' };
   const { values } = parseArgs({ options: {
     chart: text, out: text, music: text, assets: text, jacket: text, from: text, to: text, size: text, fps: text,
-    bitrate: text, settings: text, browser: text, gpu: { type: 'boolean' }, help: { type: 'boolean' },
+    bitrate: text, settings: text, browser: text, angle: text, gpu: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help || !values.chart || !values.out) {
     console.log(USAGE);
     process.exit(values.help ? 0 : 1);
   }
+  if (values.angle && !values.gpu) throw new Error('--angle needs --gpu.');
   const format = extname(values.out).slice(1).toLowerCase();
   if (format !== 'mp4' && format !== 'webm') throw new Error('--out must end in .mp4 or .webm.');
   const size = /^(\d+)x(\d+)$/.exec(values.size ?? '1920x1080');
@@ -110,7 +112,7 @@ async function main() {
     await server.listen();
     browser = await chromium.launch({
       ...(values.browser ? { executablePath: values.browser } : { channel: 'chrome' }),
-      args: ['--ignore-gpu-blocklist', ...(values.gpu ? ['--enable-gpu'] : ['--use-gl=angle', '--use-angle=swiftshader'])],
+      args: ['--ignore-gpu-blocklist', ...(values.gpu ? ['--enable-gpu', ...(values.angle ? [`--use-angle=${values.angle}`] : [])] : ['--use-gl=angle', '--use-angle=swiftshader'])],
     });
     const page = await browser.newPage();
     page.on('pageerror', (error) => console.error(error.message));
