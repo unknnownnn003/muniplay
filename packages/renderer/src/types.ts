@@ -167,6 +167,8 @@ export interface EffectLeafData {
   start: number;
   records: number[];
   verts?: number[];
+  /** Premultiplied r, g, b per vertex; white when absent. */
+  colors?: number[];
   indices?: number[];
   emitter?: EffectEmitterData;
 }

@@ -54,6 +54,8 @@ interface EffectLeaf {
   readonly frames: number;
   readonly records: Float32Array;
   readonly verts: Float32Array;
+  /** Premultiplied r, g, b per vertex, or null when all are white. */
+  readonly colors: Float32Array | null;
   readonly indices: Uint16Array;
   readonly emitter: EffectEmitter | null;
 }
@@ -186,6 +188,7 @@ function compileLeaf(leaf: EffectLeafData): EffectLeaf {
     frames,
     records,
     verts: Float32Array.from(leaf.verts ?? []),
+    colors: leaf.colors ? Float32Array.from(leaf.colors) : null,
     indices: Uint16Array.from(leaf.indices ?? []),
     emitter: leaf.emitter ? compileEmitter(leaf.emitter, frames) : null,
   };
@@ -332,12 +335,13 @@ export class EffectBatcher {
     const cb = r[o + 16] * this.gain;
     if (cr + cg + cb < 0.004) return;
     const src = leaf.verts;
+    const tint = leaf.colors;
     const count = src.length / LEAF_VERTEX_FLOATS;
     if (this.vertexCount + count > this.maxVertices || this.indexCount + leaf.indices.length > this.indices.length) return;
 
     const out = this.vertices;
     let w = this.vertexCount * EFFECT_VERTEX_FLOATS;
-    for (let v = 0; v < src.length; v += LEAF_VERTEX_FLOATS) {
+    for (let v = 0, c = 0; v < src.length; v += LEAF_VERTEX_FLOATS, c += 3) {
       const px = src[v];
       const py = src[v + 1];
       const pz = src[v + 2];
@@ -346,7 +350,9 @@ export class EffectBatcher {
       out[w++] = z + r[o + 8] * px + r[o + 9] * py + r[o + 10] * pz + r[o + 11];
       out[w++] = src[v + 3] + r[o + 12];
       out[w++] = src[v + 4] + r[o + 13];
-      w = this.writeStyle(w, leaf.rect, cr, cg, cb);
+      w = tint
+        ? this.writeStyle(w, leaf.rect, cr * tint[c], cg * tint[c + 1], cb * tint[c + 2])
+        : this.writeStyle(w, leaf.rect, cr, cg, cb);
     }
     for (let k = 0; k < leaf.indices.length; k++) this.indices[this.indexCount++] = this.vertexCount + leaf.indices[k];
     this.vertexCount += count;

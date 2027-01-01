@@ -93,6 +93,15 @@ describe('acroarts effect runtime', () => {
     expect(cornerAndGrey(-1, 1)).toEqual([10, 8, 1]);
   });
 
+  it('fades a mesh by its vertex colours', () => {
+    const batcher = new EffectBatcher(64);
+    const colors = [0, 0, 0, 1, 1, 1, 0.5, 0.25, 0, 1, 1, 1];
+    batcher.begin(Float32Array.from(IDENTITY));
+    batcher.emit(library({ mine: [[{ ...QUAD, colors }]] }).mine!, 0, 2, 0, 0, 0, 1, 0.5);
+    const rgb = [0, 1, 2, 3].flatMap((i) => Array.from(batcher.vertices.slice(i * EFFECT_VERTEX_FLOATS + 9, (i + 1) * EFFECT_VERTEX_FLOATS)));
+    expect(rgb).toEqual(colors.map((c) => c * 0.5));
+  });
+
   it('fits the width-bucketed Air effects to the note', () => {
     const fx = library({ air_critical_16: [[QUAD]], air_section_06: [[QUAD]] });
     expect(fx.air(false, 0, 8)).toBeNull();
