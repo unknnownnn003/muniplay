@@ -1193,11 +1193,22 @@ export class ChartViewer {
       // A page may already have registered an older player element in another tool.
       core.getAudioEngine().setPreviewChart?.(data, core.getPlayOptions());
       const { song, chart } = state;
+      const jacketUrl = this.options.jacketUrl?.(song) ?? null;
       player.setHudSongInfo({
+        jacketUrl, jacketImage: null,
         title: song.title, artist: song.artist, difficultyId: chart.difficulty, difficultyName: DIFFICULTIES[chart.difficulty],
         level: parseInt(chart.level, 10) || 0, levelDisplay: chart.level,
       });
       this.playerChart = dataKey;
+      // The loaded player survives switching back to the chart while the image loads.
+      if (jacketUrl) {
+        const image = new Image();
+        image.crossOrigin = 'anonymous';
+        image.onload = () => {
+          if (!this.destroyed && this.playerChart === dataKey) player.setHudSongInfo({ jacketImage: image });
+        };
+        image.src = jacketUrl;
+      }
       this.say('preview', message, undefined, Boolean(message));
       this.syncView();
     }
